@@ -369,11 +369,11 @@ class SessionHandles(unittest.TestCase):
         hs = [self.session()["handle"] for _ in range(60)]
         self.assertEqual(len(set(hs)), 60)
         for h in hs:
-            self.assertRegex(h, r"^flash-[a-z]+-[a-z]+(-\d+)?$")
+            self.assertRegex(h, r"^[a-z]+-[a-z]+(-\d+)?$")
         self.assertEqual(self.store.session(f"ses_T3")["handle"], hs[3])   # stored, stable
         # a crowded two-word space still yields a fresh handle
         from ligand import store as S
-        taken = {f"flash-{a}-{n}" for a in S.HANDLE_ADJ for n in S.HANDLE_NOUN}
+        taken = {f"{a}-{n}" for a in S.HANDLE_ADJ for n in S.HANDLE_NOUN}
         with self.store.lock:
             h = self.store._new_session_handle(self.flash["id"], taken)
         self.assertNotIn(h, taken)
@@ -387,7 +387,7 @@ class SessionHandles(unittest.TestCase):
                 self.store.db.execute("UPDATE sessions SET data=? WHERE id=?", (json.dumps(old), s["id"]))
         before = [s["id"] for s in self.store.sessions()]
         self.assertIsNone(self.store.session(a["id"]).get("handle"))
-        self.assertTrue(self.runner._wiki_actor(a)["session_handle"].startswith("flash-"))   # lazily
+        self.assertTrue(self.runner._wiki_actor(a)["session_handle"].count("-") >= 1)   # lazily
         self.store.recover()
         ha, hb = self.store.session(a["id"])["handle"], self.store.session(b["id"])["handle"]
         self.assertTrue(ha and hb and ha != hb)

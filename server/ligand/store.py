@@ -197,11 +197,9 @@ class Store:
 
     def _new_session_handle(self, agent: str | None, taken: set[str]) -> str:
         """A readable handle unique across all sessions. Caller holds self.lock."""
-        p = self.participant(agent) if agent else None
-        base = _handle_base(p["handle"] if p else "")
-        for i in range(200):
-            h = f"{base}-{secrets.choice(HANDLE_ADJ)}-{secrets.choice(HANDLE_NOUN)}"
-            if i >= 100:   # the two-word space for this agent is crowded: add a number
+        for i in range(200):   # two words, no model/agent prefix: the handle names the session itself
+            h = f"{secrets.choice(HANDLE_ADJ)}-{secrets.choice(HANDLE_NOUN)}"
+            if i >= 100:   # the two-word space is crowded: add a number
                 h += f"-{secrets.randbelow(10000)}"
             if h not in taken:
                 return h
