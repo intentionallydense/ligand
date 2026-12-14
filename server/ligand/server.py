@@ -33,6 +33,7 @@ class Api:
         self.store, self.runner, self.models = store, runner, models
         self.routes = [
             ("GET", r"/api/models", self.get_models),
+            ("GET", r"/api/connections", self.get_connections),
             ("GET", r"/api/participants", self.get_participants),
             ("GET", r"/api/me", lambda me, body, q: (200, {"participant": me})),
             ("GET", r"/api/sessions", self.list_sessions),
@@ -141,10 +142,18 @@ class Api:
 
     # each handler: (me, body, query, *groups) -> (status, json)
     def get_models(self, me, body, q):
-        return 200, {"models": [{**m, "status": "ok"} for m in self.runner.model_list()]}
+        return 200, {"models": [{**m, "connection": m["provider"], "status": "ok"} for m in self.runner.model_list()]}
+
+    def get_connections(self, me, body, q):
+        """Credentials sessions run on (one per configured provider). Models name theirs as `connection`."""
+        return 200, {"connections": [{"id": pid, "label": self.runner.connection_label(pid),
+                                      "kind": type(p).__name__, "status": "ok"}
+                                     for pid, p in self.runner.providers.items()]}
 
     def get_participants(self, me, body, q):
-        return 200, {"participants": self.store.participants()}
+        """Humans and outside agents only: built-in agents and the internal actor are not participants."""
+        return 200, {"participants": [p for p in self.store.participants() if not p.get("internal")
+                                      and not (p["kind"] == "agent" and p.get("model"))]}
 
     def _visible(self, me, s):
         return me["kind"] == "human" or me["id"] in s["participants"] or me["id"] == s["agent"]
@@ -158,9 +167,10 @@ class Api:
     def create_session(self, me, body, q):
         if me["kind"] != "human":
             return 403, {"error": "only humans create sessions in v0"}
-        agent = self.store.participant(body.get("agent", ""))
-        if not agent or agent["kind"] != "agent":
-            return 400, {"error": "agent must name an agent participant"}
+        # sessions are the actors now; `agent` is accepted only for older clients naming a built-in agent
+        agent = self.store.participant(body["agent"]) if body.get("agent") else None
+        if not agent or agent["kind"] != "agent" or not agent.get("model"):
+            agent = self.store.internal_agent()
         models = self.runner.model_list()
         model = body.get("model") or models[0]["id"]
         if model not in {m["id"] for m in models}:

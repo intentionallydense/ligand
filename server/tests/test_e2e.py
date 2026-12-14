@@ -315,6 +315,29 @@ class E2E(unittest.TestCase):
         self.assertEqual(self.store.session(s["id"])["notes"], "edited by human")
         self.assertEqual(self.req("PATCH", f"/api/sessions/{s['id']}", {"notes": 5})[0], 400)
 
+    def test_connections_and_sessions_as_actors(self):
+        code, c = self.req("GET", "/api/connections")
+        self.assertEqual(code, 200)
+        self.assertIn("stub", [x["id"] for x in c["connections"]])
+        self.assertTrue(all("connection" in m for m in self.req("GET", "/api/models")[1]["models"]))
+        code, s = self.req("POST", "/api/sessions", {"title": "t", "model": "stub",
+                                                     "placement": {"kind": "tin", "path": self.work}})
+        self.assertEqual(code, 201, s)
+        internal = self.store.participant("ligand")
+        self.assertTrue(internal and internal.get("internal"))
+        self.assertEqual(s["agent"], internal["id"])
+        self.assertTrue(s["handle"])
+        ps = self.req("GET", "/api/participants")[1]["participants"]
+        self.assertNotIn("ligand", [p["handle"] for p in ps])
+        self.assertNotIn("flash", [p["handle"] for p in ps])       # built-in agent: not a participant
+        self.assertIn("mica", [p["handle"] for p in ps])           # outside agent: still one
+        self.req("POST", f"/api/sessions/{s['id']}/input", {"client_id": "m1", "text": "hello"})
+        self.wait_idle(s["id"])
+        msg = [it for it in self.store.items(s["id"]) if it["type"] == "message" and it["role"] == "assistant"]
+        self.assertEqual(msg[-1].get("model"), "stub")
+        sysmsg = self.runner.messages(self.store.session(s["id"]))[0]["content"]
+        self.assertIn(s["handle"], sysmsg)
+
     def test_zz_chain(self):
         ok, n, _ = self.store.verify_chain()
         self.assertTrue(ok)

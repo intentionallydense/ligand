@@ -135,7 +135,8 @@ def _by(body: str, author: str) -> dict:
     """Who made a commit: participant id, and the session + its handle (the author name) if it came from one."""
     t = _trailers(body)
     ses = t.get("Ligand-Session")
-    return {"actor": t.get("Ligand-Actor"), "session": ses, "session_handle": (author or None) if ses else None}
+    return {"actor": t.get("Ligand-Actor"), "session": ses, "session_handle": (author or None) if ses else None,
+            "model": t.get("Ligand-Model") if ses else None}
 
 
 def _summary(body: str) -> str:
@@ -155,7 +156,13 @@ def _session_of(actor: dict) -> tuple[str, str] | None:
 def _commit_msg(summary: str, actor: dict) -> str:
     msg = f"{summary}\n\nLigand-Actor: {actor['id']}"
     ses = _session_of(actor)
-    return msg + f"\nLigand-Session: {ses[0]}" if ses else msg
+    if not ses:
+        return msg
+    msg += f"\nLigand-Session: {ses[0]}"
+    model = actor.get("model")
+    if isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9._:/\-]{1,80}", model):
+        msg += f"\nLigand-Model: {model}"
+    return msg
 
 
 def _name(actor: dict) -> str:
@@ -276,7 +283,8 @@ class Wiki:
                "frontmatter": {"summary": fm.get("summary", ""), "tags": fm.get("tags") or [],
                                "infobox": fm.get("infobox")},
                "updated_at": last[1] if len(last) > 1 else None, "updated_by": by["actor"],
-               "updated_by_session": by["session"], "updated_by_session_handle": by["session_handle"]}
+               "updated_by_session": by["session"], "updated_by_session_handle": by["session_handle"],
+               "updated_by_model": by["model"]}
         if summary_only:
             return out
         out["editable_by_viewer"] = self.can_edit(viewer, ns, fm.get("owner"), fm.get("_unparsed", False)) if viewer else False
@@ -337,7 +345,7 @@ class Wiki:
             out.append({"slug": s, "title": title, "owner": fm.get("owner"), "summary": fm.get("summary", ""),
                         "tags": fm.get("tags") or [], "updated_at": last[0] or None,
                         "updated_by": by["actor"], "updated_by_session": by["session"],
-                        "updated_by_session_handle": by["session_handle"]})
+                        "updated_by_session_handle": by["session_handle"], "updated_by_model": by["model"]})
         return out
 
     def _log(self, paths: list[str], limit: int, until: str | None = None) -> list[dict]:
@@ -366,7 +374,8 @@ class Wiki:
                         "title": title_of(slug), "actor": by["actor"],
                         "summary": _summary(body), "at": at,
                         "insertions": ins, "deletions": dels,
-                        "session": by["session"], "session_handle": by["session_handle"]})
+                        "session": by["session"], "session_handle": by["session_handle"],
+                        "model": by["model"]})
         return out
 
     def _file_parent(self, rev: str, rel: str):
@@ -415,7 +424,7 @@ class Wiki:
         return {"slug": found, "from_rev": frm, "to_rev": to, "actor": by["actor"],
                 "summary": _summary(meta[2] if len(meta) > 2 else ""), "at": meta[0],
                 "frontmatter_changed": a_fm != b_fm, "hunks": line_diff(a.splitlines(), b.splitlines()),
-                "session": by["session"], "session_handle": by["session_handle"]}
+                "session": by["session"], "session_handle": by["session_handle"], "model": by["model"]}
 
     # ---- writes -------------------------------------------------------------------------------
     @staticmethod

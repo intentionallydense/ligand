@@ -197,6 +197,7 @@ class Runner:
         from .worker import local_executor
         self.wiki = wiki
         self.folder = M.Folder(self)
+        self.connection_meta: dict = {}
         self.model_meta = list(model_meta or [{"id": m, "provider": p, "label": m} for m, p in models.items()])
         self.auto_models = auto_models   # {"provider": "go", "exclude": [...]} -> list live from the provider
         self._models_at = 0.0
@@ -210,6 +211,11 @@ class Runner:
         self.lock = threading.RLock()
 
     # ---- models ------------------------------------------------------------------------------
+    CONNECTION_LABELS = {"go": "OpenCode Go", "stub": "Stub (tests)"}
+
+    def connection_label(self, pid: str) -> str:
+        return (self.connection_meta or {}).get(pid, {}).get("label") or self.CONNECTION_LABELS.get(pid, pid)
+
     def model_list(self) -> list[dict]:
         """Configured models first, then (if auto_models) every chat model the provider offers; cached 10 min."""
         if self.auto_models and time.time() - self._models_at > 600:
@@ -278,7 +284,8 @@ class Runner:
     # ---- history -> provider messages -------------------------------------------------------
     def system_message(self, session: dict) -> dict:
         agent = self.store.participant(session["agent"]) or {"display": "Agent"}
-        return {"role": "system", "content": SYSTEM.format(display=agent["display"], cwd=session["placement"]["path"])}
+        name = session.get("handle") if agent.get("internal") or not agent.get("display") else agent["display"]
+        return {"role": "system", "content": SYSTEM.format(display=name or "an agent", cwd=session["placement"]["path"])}
 
     def render(self, items: list[dict], cut: int | None, result_cap: int | None = None, offset: int = 0) -> list:
         """Items -> provider messages. Outputs from user turns <= `cut` (counted within `items`) are elided to a
@@ -434,13 +441,15 @@ class Runner:
                 return
             if buf["thinking"]:
                 if think_item is None:
-                    think_item = st.add_item(sid, turn["id"], agent, "thinking", {"text": buf["thinking"], "redacted": False})
+                    think_item = st.add_item(sid, turn["id"], agent, "thinking", {"text": buf["thinking"], "redacted": False,
+                                                                                   "model": model})
                 else:
                     st.update_item(sid, think_item["id"], append=("text", buf["thinking"]))
                 buf["thinking"] = ""
             if buf["text"]:
                 if msg_item is None:
-                    msg_item = st.add_item(sid, turn["id"], agent, "message", {"role": "assistant", "text": buf["text"]})
+                    msg_item = st.add_item(sid, turn["id"], agent, "message", {"role": "assistant", "text": buf["text"],
+                                                                                 "model": model})
                 else:
                     st.update_item(sid, msg_item["id"], append=("text", buf["text"]))
                 buf["text"] = ""
@@ -513,7 +522,8 @@ class Runner:
         p = self.store.participant(session["agent"])
         if not p:
             return None
-        return {**p, "session": session["id"], "session_handle": self.store.session_handle(session["id"])}
+        return {**p, "session": session["id"], "session_handle": self.store.session_handle(session["id"]),
+                "model": session.get("model")}
 
     def _exec_call(self, session, turn, item, args, bad, cancel):
         st, sid, agent = self.store, session["id"], session["agent"]

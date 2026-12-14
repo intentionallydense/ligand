@@ -435,6 +435,7 @@ class SessionHandles(unittest.TestCase):
         import threading
         s1 = self.session()
         s1["placement"] = {"kind": "tin", "path": "/"}
+        s1["model"] = "glm-5.3"
         turn = self.store.create_turn({"id": "trn_T", "session": s1["id"], "actor": self.syl["id"]})
         item = self.store.add_item(s1["id"], turn["id"], self.flash["id"], "tool_call",
                                    {"call_id": "c1", "tool": "wiki_create", "args": {}, "status": "pending"})
@@ -444,6 +445,8 @@ class SessionHandles(unittest.TestCase):
         self.assertTrue(res["ok"], res["text"])
         h = self.w.history("Wired")[0]
         self.assertEqual((h["actor"], h["session"], h["session_handle"]), (self.flash["id"], s1["id"], s1["handle"]))
+        self.assertEqual(h["model"], s1["model"])
+        self.assertEqual(self.w.page("Wired")["updated_by_model"], s1["model"])
 
     def test_ownership_per_participant(self):
         s1, s2 = self.session(), self.session()

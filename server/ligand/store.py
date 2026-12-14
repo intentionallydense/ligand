@@ -182,6 +182,19 @@ class Store:
             r = self.db.execute("SELECT data FROM participants WHERE id=? OR handle=?", (pid, pid)).fetchone()
         return json.loads(r[0]) if r else None
 
+    def internal_agent(self) -> dict:
+        """The hidden actor for built-in sessions (sessions are the real actors; see session handles)."""
+        p = self.participant("ligand")
+        if p:
+            return p
+        p, _ = self.add_participant("ligand", "agent", "ligand", None, "ligand")
+        with self.lock:   # mark internal (add_participant has no such field)
+            p["internal"] = True
+            with self._tx():
+                self.db.execute("UPDATE participants SET data=? WHERE id=?", (canon(p), p["id"]))
+                self._append("participant.updated", {"id": p["id"], "internal": True}, actor=None)
+        return p
+
     def participants(self) -> list[dict]:
         with self.lock:
             return [json.loads(r[0]) for r in self.db.execute("SELECT data FROM participants ORDER BY handle")]

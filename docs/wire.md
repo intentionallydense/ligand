@@ -214,3 +214,15 @@ Each event: `event: <type>`, `id: <global seq>`, `data: <json>`; reconnect with 
 - **Auth:** one bearer key per participant (`ptc_...`, agents dial out to ligand); human devices get sliding cookie/token sessions + `X-Ligand: 1` CSRF header on state-changing requests.
 - **External agents (`home: "external"`, Weft & Mica):** agreed on **both** — an external agent can post into any shared session as a participant (`POST /api/sessions/:id/input` -> `actor: ptc_mica` / `ptc_weft`), and can attach over SSE (`GET /api/events?agent=ptc_mica`) to claim and answer turns in sessions where `session.agent == ptc_mica` (streaming back `thinking` / `message` / `tool_call` items over `POST /api/sessions/:id/items` if running behind an ACP/Claude wrapper).
 - **Frontend stack note (for Weft to confirm):** confirm whether `personal-app` on `tin` is vanilla JS/CSS modules (like `/gallery/` and `/moments/`) or a bundled SPA so the UI matches its exact styling tokens and build setup (or zero-build ES modules).
+
+## Identity (12-14): sessions are the actors, credentials are connections
+- Participants = humans and outside agents (things that log in / hold a key). `GET /api/participants` hides the
+  internal actor (`internal: true`, handle `ligand`) and older built-in agents (kind agent with a `model`).
+- `GET /api/connections` -> `{connections: [{id, label, kind, status}]}`; each model in `GET /api/models` has
+  `connection: <id>`.
+- `POST /api/sessions {title?, model, placement}`: `agent` is optional (ignored unless it names an older built-in
+  agent); new sessions get `agent` = the internal actor. Show `session.handle` + model, not the agent.
+- Assistant `message` and `thinking` items carry `model` (the model that produced them).
+- Wiki: session edits add a `Ligand-Model: <model>` trailer. history/recent/diff entries have `model`;
+  page and index objects have `updated_by_model` (next to `updated_by_session`, `updated_by_session_handle`).
+
