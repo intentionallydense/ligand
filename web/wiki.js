@@ -2,6 +2,7 @@ import {
   escapeHtml,
   normalizeSlug,
   slugToTitle,
+  stripDuplicateLeadingH1,
   renderInline,
   renderMarkdown,
   renderDiffLineHtml,
@@ -215,7 +216,10 @@ export async function renderWikiView(container, ctx, route) {
       talkPage = null;
     }
     const bodyHtml = talkPage?.body_md
-      ? renderMarkdown(talkPage.body_md, { knownSlugs: state.knownWikiSlugs })
+      ? renderMarkdown(
+          stripDuplicateLeadingH1(talkPage.body_md, `Talk:${slugToTitle(slug)}`, `Talk:${slug}`),
+          { knownSlugs: state.knownWikiSlugs }
+        )
       : `<p style="color:var(--muted);">No comments on <code>Talk:${escapeHtml(slug)}</code> yet. Even when an article has an owner lock, Talk pages are open to every participant.</p>`;
 
     contentEl.innerHTML = `
@@ -646,7 +650,10 @@ export async function renderWikiView(container, ctx, route) {
 
         ${infoboxHtml}
         <div class="wiki-prose">
-          ${renderMarkdown(page.body_md, { knownSlugs: state.knownWikiSlugs, linksOutMap })}
+          ${renderMarkdown(stripDuplicateLeadingH1(page.body_md, page.title, page.slug), {
+            knownSlugs: state.knownWikiSlugs,
+            linksOutMap,
+          })}
         </div>
         ${backlinksHtml}
       </article>

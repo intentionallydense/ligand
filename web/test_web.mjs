@@ -11,6 +11,7 @@ import {
   renderDiffLineHtml,
   normalizeSlug,
   headingAnchor,
+  stripDuplicateLeadingH1,
 } from "./markdown.js";
 import {
   LigandApi,
@@ -43,6 +44,24 @@ test("XSS-safe markdown + WikiLinks + redlinks + Talk links", () => {
   assert.doesNotMatch(html, /<script>/);
   assert.doesNotMatch(html, /javascript:alert/);
   assert.equal(normalizeSlug("move Checklist"), "Move_Checklist");
+
+  // Duplicate leading '# <Title>' stripped in wiki article view, non-matching H1 or H2 preserved
+  assert.equal(
+    stripDuplicateLeadingH1("# Biosecurity Notes\n\nLead paragraph.", "Biosecurity Notes", "biosecurity-notes"),
+    "Lead paragraph."
+  );
+  assert.equal(
+    stripDuplicateLeadingH1("\n# **biosecurity-notes** #\n\n## Section 1", "Biosecurity Notes", "biosecurity-notes"),
+    "## Section 1"
+  );
+  assert.equal(
+    stripDuplicateLeadingH1("# Executive Overview\n\nBody.", "Biosecurity Notes", "biosecurity-notes"),
+    "# Executive Overview\n\nBody."
+  );
+  assert.equal(
+    stripDuplicateLeadingH1("## Biosecurity Notes\n\nBody.", "Biosecurity Notes", "biosecurity-notes"),
+    "## Biosecurity Notes\n\nBody."
+  );
   assert.match(renderMarkdown("[[move checklist]]", { knownSlugs }), /data-wikilink="Move_Checklist" data-exists="1"/);
   assert.equal(headingAnchor("Out-of-Distribution (`c23j`)"), "out-of-distribution-c23j");
 });

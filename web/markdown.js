@@ -20,6 +20,42 @@ export function slugToTitle(slug) {
   return String(slug ?? "").replace(/_/g, " ");
 }
 
+function normalizeHeadingComparison(str) {
+  return String(str || "")
+    .trim()
+    .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, s, l) => l || s)
+    .replace(/^`+|`+$/g, "")
+    .replace(/^\*+|\*+$/g, "")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+export function stripDuplicateLeadingH1(md, title, slug = "") {
+  if (!md) return "";
+  const lines = String(md).replace(/\r\n/g, "\n").split("\n");
+  let idx = 0;
+  while (idx < lines.length && (!lines[idx].trim() || /^\s*<!--.*-->\s*$/.test(lines[idx]))) {
+    idx++;
+  }
+  if (idx >= lines.length) return String(md);
+  const m = lines[idx].match(/^#\s+(.+?)\s*#*\s*$/);
+  if (!m) return String(md);
+  const h1Norm = normalizeHeadingComparison(m[1]);
+  if (!h1Norm) return String(md);
+  const candidates = [title, slug, slug ? slugToTitle(slug) : ""]
+    .map(normalizeHeadingComparison)
+    .filter(Boolean);
+  if (!candidates.includes(h1Norm)) return String(md);
+  const leadingComments = lines.slice(0, idx).filter((l) => l.trim());
+  const rest = lines.slice(idx + 1);
+  while (rest.length && !rest[0].trim()) {
+    rest.shift();
+  }
+  return [...leadingComments, ...rest].join("\n");
+}
+
 export function headingAnchor(text) {
   return String(text ?? "")
     .toLowerCase()
