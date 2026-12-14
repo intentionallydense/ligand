@@ -70,6 +70,9 @@ export function renderInline(raw, opts = {}) {
     return `\u0000CODE${idx}\u0000`;
   });
 
+  // Strip HTML comments (e.g. Talk page <!-- talk:... --> dedupe markers) outside code spans.
+  text = text.replace(/<!--[\s\S]*?-->/g, "");
+
   // Extract [[WikiLink]] or [[Target|Label]] before escaping.
   const linkTokens = [];
   text = text.replace(/\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (_, rawTarget, rawLabel) => {
@@ -141,8 +144,8 @@ export function renderMarkdown(md, opts = {}) {
       continue;
     }
 
-    // Blank line
-    if (!line.trim()) {
+    // Blank line or standalone HTML comment marker (e.g. <!-- talk:id actor -->)
+    if (!line.trim() || /^\s*<!--.*-->\s*$/.test(line)) {
       i++;
       continue;
     }

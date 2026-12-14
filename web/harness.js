@@ -283,7 +283,7 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
     return `
       <details class="thinking-box" data-item-id="${escapeHtml(it.id)}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
         <summary>
-          <span>💭 ${escapeHtml(actorName)} thinking${it.redacted ? " (redacted)" : ""}</span>
+          <span>${escapeHtml(actorName)} thinking${it.redacted ? " (redacted)" : ""}</span>
           <span>${escapeHtml(formatClock(it.at))}</span>
         </summary>
         <div class="thinking-content">${it.redacted ? "Thinking content redacted by provider." : escapeHtml(it.text || "")}</div>
@@ -299,16 +299,23 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
     const blobHtml = res?.body_ref
       ? `<div style="margin-top:6px;"><a href="/api/blobs/${encodeURIComponent(res.body_ref.blob_id)}" target="_blank" rel="noopener noreferrer">Download full output (${Math.round((res.body_ref.size || 0) / 1024)} KB)</a></div>`
       : "";
+    const args = it.args && typeof it.args === "object" ? it.args : {};
+    const cmdText = String(args.command || args.cmd || "").replace(/\s+/g, " ").trim();
+    const targetHint = cmdText
+      ? `$ ${cmdText.length > 78 ? cmdText.slice(0, 75) + "…" : cmdText}`
+      : args.slug
+      ? `[[${args.slug}]]`
+      : args.path || args.file || "";
     const detailKey = `tool:${it.id}`;
     const isOpen = openDetails?.has(detailKey);
     return `
       <details class="tool-box" data-item-id="${escapeHtml(it.id)}" data-call-id="${escapeHtml(it.call_id || "")}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
         <summary>
-          <span class="tool-summary-title">⚙ <code>${escapeHtml(it.tool || "tool")}</code> ${res?.summary ? `— ${escapeHtml(res.summary)}` : ""}</span>
-          <span style="display:inline-flex;gap:6px;align-items:center;">${riskHtml}<span class="chip ${statusCls}">${escapeHtml(status)}</span></span>
+          <span class="tool-summary-title"><code>${escapeHtml(it.tool || "tool")}</code>${targetHint ? ` <code style="color:var(--text-secondary);font-weight:400;">${escapeHtml(targetHint)}</code>` : ""}${res?.summary && !cmdText ? ` — ${escapeHtml(res.summary)}` : ""}</span>
+          <span style="display:inline-flex;gap:6px;align-items:center;flex-shrink:0;">${riskHtml}<span class="chip ${statusCls}">${escapeHtml(status)}</span></span>
         </summary>
-        <div class="tool-content">${escapeHtml(it.args_canonical || JSON.stringify(it.args || {}, null, 2))}${
-      res ? `\n\n--- result ---\n${escapeHtml(res.text || res.summary || "")}` : ""
+        <div class="tool-content">${escapeHtml(cmdText ? `$ ${args.command || args.cmd}` : it.args_canonical || JSON.stringify(args, null, 2))}${
+      res ? `\n\n--- output ---\n${escapeHtml(res.text || res.summary || "")}` : ""
     }</div>
         ${blobHtml}
       </details>
@@ -578,10 +585,10 @@ function renderComposerActionsHtml(active) {
 
 function composerPlaceholder(active, participantById) {
   if (active?.state === "running") {
-    return "Type to queue (Enter) or steer (⌘↵ / Ctrl+↵) while running…";
+    return "Queue (Enter) or steer (Cmd+Enter)…";
   }
   const agentName = participantById.get(active?.agent)?.display || active?.model || "harness";
-  return `Message ${agentName}… (Enter to send, Shift+Enter for newline)`;
+  return `Message ${agentName}…`;
 }
 
 function updateJumpButtonVisibility(container, show) {

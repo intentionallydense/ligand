@@ -2063,4 +2063,26 @@ button:disabled {
   .wiki-article-card {
     padding: 18px 16px 24px;
   }
+
+  .sys-banner {
+    padding: 4px 10px;
+    font-size: 11.5px;
+  }
+
+  .session-topbar {
+    padding: 7px 10px;
+    gap: 6px;
+  }
+
+  .session-title {
+    font-size: 14.5px;
+  }
+
+  .turn-stream {
+    padding: 10px 10px 14px;
+  }
+
+  .composer-wrap {
+    padding: 8px 10px 10px;
+  }
 }

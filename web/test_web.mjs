@@ -147,7 +147,10 @@ test("Demo wire contract: client_id idempotency, owner locks, Talk openness, exp
 test("Hash router parses Harness, Wiki namespaces/diffs, redirect=no, and Calendar", () => {
   assert.deepEqual(parseHashRoute("#/harness"), { tab: "harness" });
   assert.deepEqual(parseHashRoute("#/calendar"), { tab: "calendar" });
+  assert.equal(parseHashRoute("#/wiki").subview, "home");
+  assert.equal(parseHashRoute("#/wiki").slug, "");
   assert.equal(parseHashRoute("#/wiki/Move_Checklist/talk").subview, "talk");
+  assert.doesNotMatch(renderMarkdown("<!-- talk:id1 ptc_sylvia -->\nHello Talk!"), /talk:id1/);
   const hist = parseHashRoute("#/wiki/Move_Checklist/history?from=41c08be&to=7f3a91c");
   assert.equal(hist.subview, "history");
   assert.equal(hist.fromRev, "41c08be");

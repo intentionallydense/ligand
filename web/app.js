@@ -261,7 +261,7 @@ function updateActorBadge() {
     const ptc = state.participants.find((p) => p.id === api.demoActor);
     lbl.textContent = `${ptc?.handle || "sylvia"} (demo)`;
   } else {
-    lbl.textContent = state.me?.handle || state.me?.display || "account";
+    lbl.textContent = state.me?.handle || state.me?.display || "Sign in";
   }
 }
 
@@ -335,7 +335,16 @@ export function parseHashRoute(hashStr) {
   }
   if (pathPart.startsWith("/wiki")) {
     const segs = pathPart.split("/").filter(Boolean); // ["wiki", slug?, sub?]
-    const slug = segs[1] ? safeDecode(segs[1]) : "Move_Checklist";
+    if (!segs[1]) {
+      return {
+        tab: "wiki",
+        slug: "",
+        subview: "home",
+        query: params.get("q") || "",
+        noRedirect: false,
+      };
+    }
+    const slug = safeDecode(segs[1]);
     const subview = segs[2] || "article";
     return {
       tab: "wiki",

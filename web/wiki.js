@@ -19,8 +19,19 @@ function formatTimestamp(iso) {
 
 export async function renderWikiView(container, ctx, route) {
   const { state, api, navigate, setContextPill, openRedlinkSheet } = ctx;
-  const subview = route.subview || "article"; // article | talk | history | edit | index | recent | create
-  const slug = route.slug || "Move_Checklist";
+  let subview = route.subview || "article"; // home | article | talk | history | edit | index | recent | create
+  let slug = route.slug || "";
+  if (subview === "home" || (!slug && subview === "article")) {
+    if (state.knownWikiSlugs.has("Main_Page")) {
+      slug = "Main_Page";
+      subview = "article";
+    } else if (api.demoMode && state.knownWikiSlugs.has("Move_Checklist")) {
+      slug = "Move_Checklist";
+      subview = "article";
+    } else {
+      subview = "index";
+    }
+  }
   const participantById = new Map((state.participants || []).map((p) => [p.id, p]));
   const actorLabel = (id) => participantById.get(id)?.display || id || "unknown";
 
@@ -159,7 +170,7 @@ export async function renderWikiView(container, ctx, route) {
           </div>
           <div class="form-field">
             <label for="wc-body">Markdown body (supports [[WikiLinks]])</label>
-            <textarea id="wc-body" class="form-textarea" rows="12" required>**${escapeHtml(slugToTitle(preSlug || "Page Title"))}** ...\n\n## Details\n- </textarea>
+            <textarea id="wc-body" class="form-textarea" rows="12" placeholder="Write article markdown ([[WikiLinks]] supported)…" required></textarea>
           </div>
           <div class="form-field">
             <label for="wc-commit">Git commit summary</label>
@@ -266,14 +277,14 @@ export async function renderWikiView(container, ctx, route) {
         const hunksHtml = (diff.hunks || [])
           .map((h) => {
             const lines = (h.lines || []).map((ln) => renderDiffLineHtml(ln)).join("");
-            return `<div class="diff-hunk-head">@@ -${h.old_start} +${h.new_start} @@</div>${lines}`;
+            return `<div class="diff-hunk-head">Line ${Number(h.new_start || h.old_start || 1)}</div>${lines}`;
           })
           .join("");
         diffBlockHtml = `
           <div style="margin-bottom:20px;">
             <div style="font-size:13px;color:var(--text-secondary);margin-bottom:6px;">
-              Word-level diff <code>${escapeHtml(String(diff.from_rev || "").slice(0, 7))}</code> → <code>${escapeHtml(String(diff.to_rev || "").slice(0, 7))}</code>
-              by <strong>${escapeHtml(actorLabel(diff.actor))}</strong>: ${escapeHtml(diff.summary || "")}
+              Changes <code>${escapeHtml(String(diff.from_rev || "").slice(0, 7))}</code> → <code>${escapeHtml(String(diff.to_rev || "").slice(0, 7))}</code>
+              by <strong>${escapeHtml(actorLabel(diff.actor))}</strong>${diff.summary ? `: ${escapeHtml(diff.summary)}` : ""}
             </div>
             <div class="diff-box">${hunksHtml || `<div style="padding:10px;color:var(--muted);">No line differences.</div>`}</div>
           </div>
@@ -377,7 +388,7 @@ export async function renderWikiView(container, ctx, route) {
       <div class="wiki-article-card">
         <h1 class="wiki-title">Editing ${escapeHtml(page.title)}</h1>
         <div style="font-size:12.5px;color:var(--muted);margin-bottom:12px;">
-          Optimistic concurrency: patching against <code>expected_rev = ${escapeHtml(page.rev)}</code>
+          Revision <code>${escapeHtml(String(page.rev || "").slice(0, 7))}</code>
         </div>
         <form id="wiki-edit-form" style="display:flex;flex-direction:column;gap:12px;">
           <div class="form-field">
