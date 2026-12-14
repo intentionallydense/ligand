@@ -19,8 +19,8 @@ Tools: bash, read_file, write_file, edit_file, web_fetch. Provider: OpenAI-compa
 `ligand/0.1` user agent, `x-opencode-session`), plus a stub model for tests.
 
 Not yet: sandbox placements, approvals/default mode, grants + broker, wiki, calendar, blobs/attachments API,
-external agents attaching, Nix module.
+external agents attaching.
 
-Next architectural step: split into `ligand` (system user; HTTP, DB, log) and `ligand-worker` (runs as iodide;
-executes tool calls it receives over a unix socket). Then sessions act as Sylvia on tin while the record stays
-out of their reach, as DESIGN v2 requires. Today the tools run inside the server process.
+Server and worker are split: `ligand` (system user; HTTP, DB, log) and `ligand.worker` (runs as iodide;
+executes tool calls over a unix socket, SO_PEERCRED-checked), so sessions act as Sylvia while the record stays
+out of their reach. Set `worker_socket` in config.json to use it. Nix draft: deploy/nix/ligand.nix (not applied).

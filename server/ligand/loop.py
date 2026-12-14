@@ -26,7 +26,9 @@ Work carefully; prefer small verifiable steps; say plainly what you did and what
 
 
 class Runner:
-    def __init__(self, store: Store, providers: dict, models: dict):
+    def __init__(self, store: Store, providers: dict, models: dict, executor=None):
+        from .worker import local_executor
+        self.executor = executor or local_executor   # RemoteExecutor(socket) in production
         self.store = store
         self.providers = providers          # name -> provider object
         self.models = models                # model id -> provider name
@@ -203,7 +205,7 @@ class Runner:
         st.update_item(sid, item["id"], patch={"status": "running"})
         ctx = T.Ctx(cwd=session["placement"]["path"], cancelled=cancel.is_set)
         try:
-            res = T.TOOLS[name][1](ctx, **args)
+            res = self.executor(name, args, ctx)
         except TypeError as e:
             res = T.ToolResult(False, f"bad arguments: {e}", "bad arguments")
         except Exception as e:  # noqa: BLE001 - every tool failure goes back to the model

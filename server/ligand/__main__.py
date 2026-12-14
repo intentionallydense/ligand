@@ -76,7 +76,11 @@ def main(argv=None):
         print(f"ok: {n} events, head {info}" if ok else f"BROKEN: {info}")
         return 0 if ok else 1
     cfg, provs = load(a.dir)
-    runner = Runner(store, provs, {m["id"]: m["provider"] for m in cfg["models"]})
+    executor = None
+    if cfg.get("worker_socket"):
+        from .worker import RemoteExecutor
+        executor = RemoteExecutor(cfg["worker_socket"])
+    runner = Runner(store, provs, {m["id"]: m["provider"] for m in cfg["models"]}, executor)
     httpd = serve(store, runner, cfg["models"], cfg["host"], cfg["port"])
     print(f"ligand on http://{cfg['host']}:{cfg['port']}", flush=True)
     stop = threading.Event()

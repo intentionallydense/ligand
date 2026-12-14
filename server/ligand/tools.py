@@ -9,6 +9,8 @@ import os
 import re
 import signal
 import subprocess
+import threading
+import time
 import urllib.request
 from dataclasses import dataclass, field
 
@@ -40,14 +42,24 @@ def bash(ctx: Ctx, command: str, timeout: float | None = None) -> ToolResult:
     env = {**os.environ, **ctx.env}
     p = subprocess.Popen(["bash", "-lc", command], cwd=ctx.cwd, env=env, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
-    try:
-        out, _ = p.communicate(timeout=t)
-        code = p.returncode
-    except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL)  # kill the whole group by pgid, never by pattern
-        out, _ = p.communicate()
-        code = -9
-        out += f"\n[ligand: killed after {t:.0f}s]".encode()
+    deadline = time.monotonic() + t
+    chunks: list[bytes] = []
+    reader = threading.Thread(target=lambda: chunks.append(p.stdout.read()), daemon=True)
+    reader.start()
+    note = ""
+    while p.poll() is None:
+        if ctx.cancelled():
+            note = "\n[ligand: interrupted]"
+        elif time.monotonic() > deadline:
+            note = f"\n[ligand: killed after {t:.0f}s]"
+        if note:
+            os.killpg(p.pid, signal.SIGKILL)  # the whole group, by pgid; never by pattern
+            p.wait()
+            break
+        time.sleep(0.1)
+    reader.join(5)
+    out = b"".join(chunks) + note.encode()
+    code = p.returncode
     text = out.decode("utf-8", errors="replace")
     return ToolResult(ok=code == 0, text=text + (f"\n[exit {code}]" if code else ""),
                       summary=f"exit {code}, {len(text.splitlines())} lines")
