@@ -153,7 +153,7 @@ class Api:
     def get_participants(self, me, body, q):
         """Humans and outside agents only: built-in agents and the internal actor are not participants."""
         return 200, {"participants": [p for p in self.store.participants() if not p.get("internal")
-                                      and not (p["kind"] == "agent" and p.get("model"))]}
+                                      and not (p["kind"] == "agent" and p.get("home") == "ligand")]}
 
     def _visible(self, me, s):
         return me["kind"] == "human" or me["id"] in s["participants"] or me["id"] == s["agent"]
@@ -169,7 +169,7 @@ class Api:
             return 403, {"error": "only humans create sessions in v0"}
         # sessions are the actors now; `agent` is accepted only for older clients naming a built-in agent
         agent = self.store.participant(body["agent"]) if body.get("agent") else None
-        if not agent or agent["kind"] != "agent" or not agent.get("model"):
+        if not agent or agent["kind"] != "agent" or agent.get("home") != "ligand" or agent.get("internal"):
             agent = self.store.internal_agent()
         models = self.runner.model_list()
         model = body.get("model") or models[0]["id"]

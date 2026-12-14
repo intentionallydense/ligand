@@ -55,6 +55,44 @@ def _size(it: dict) -> int:
     return 0
 
 
+STUB_CHARS = 300          # an elided tool output is sent as a pointer of about this size
+TEXT_CAP = 8_000          # message / tool-argument text shown to the folding model (the ledger keeps user words)
+
+
+def sent_sizes(raw: list[dict], cut: int, offset: int, elide_min: int) -> list[int]:
+    """Size of each raw item as it is actually sent: recent tool outputs in full, elided ones as a pointer.
+    Mirrors Runner.render(); used for the hard cap so it bounds the real prompt."""
+    out, seen = [], offset
+    for it in raw:
+        if it["type"] == "message" and it.get("role") == "user":
+            seen += 1
+        if it["type"] == "tool_result":
+            n = len(it.get("text") or it.get("summary") or "")
+            out.append((STUB_CHARS if cut and seen <= cut and n > elide_min else n) + 40)
+        else:
+            out.append(_size(it))
+    return out
+
+
+def hard_cut(raw: list[dict], sizes: list[int]) -> int | None:
+    """Where to start the raw tail when it exceeds HARD_CHARS. The cut snaps to a grid of CHUNK_CHARS of
+    cumulative size and aims at 3/4 of the cap, so it moves in jumps and the prompt prefix stays cacheable."""
+    total = sum(sizes)
+    if total <= HARD_CHARS:
+        return None
+    target = total - int(HARD_CHARS * 0.75)
+    grid = max(CHUNK_CHARS, HARD_CHARS // 4)
+    snapped = -(-target // grid) * grid
+    acc, pos = 0, []
+    for s in sizes:
+        pos.append(acc)
+        acc += s
+    for b in boundaries(raw):
+        if pos[b] >= snapped:
+            return b
+    return None
+
+
 def select(recalls: list[dict]) -> list[dict]:
     """The coarsest recalls that tile the folded prefix: drop any recall inside a higher-level one."""
     keep = [r for r in recalls
@@ -153,12 +191,6 @@ class FoldError(Exception):
     pass
 
 
-def raw_chars(runner, raw: list[dict], cut: int | None, offset: int = 0) -> int:
-    """Size of the raw tail as it is actually sent (after elision), not as stored."""
-    return sum(len(m.get("content") or "") + len(json.dumps(m.get("tool_calls") or ""))
-               for m in runner.render(raw, cut, offset=offset))
-
-
 class Folder:
     def __init__(self, runner):
         self.runner = runner
@@ -191,7 +223,8 @@ class Folder:
     def over_hard(self, sid: str) -> bool:
         items = live(self.runner.store.items(sid))
         _, raw = split(items)
-        return sum(_size(it) for it in raw) > HARD_CHARS
+        cut, offset = self.runner.elision(items, raw)
+        return sum(sent_sizes(raw, cut, offset, self.runner.ELIDE_MIN)) > HARD_CHARS
 
     # one unit of work: fold the oldest raw stretch, else merge the oldest run of same-level recalls
     def fold_once(self, sid: str) -> bool:
@@ -213,7 +246,7 @@ class Folder:
                 a, b = tn[chunk[0]["seq"]], tn[chunk[-1]["seq"]]
                 lead = continuing(items, chunk[0], tn)
                 msgs = ([lead] if lead else []) \
-                    + self.runner.render(chunk, cut=None, result_cap=RESULT_CAP)
+                    + self.runner.render(chunk, cut=None, result_cap=RESULT_CAP, text_cap=TEXT_CAP)
                 text = self._call(session, sel, items, msgs, L1_PROMPT.format(a=a, b=b, w=RECALL_WORDS[1]))
                 return self._store(sid, 1, chunk[0]["seq"], chunk[-1]["seq"], a, b, text, expect_first=chunk[0]["seq"])
         for level in sorted({r["level"] for r in sel}):
@@ -249,7 +282,10 @@ class Folder:
                                          session_id=session["id"] + "-memory"):
                 if kind == "text":
                     out += val
-            out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
+            out = re.sub(r"<think>.*?</think>", "", out, flags=re.S)
+            if "</think>" in out:          # reasoning with only a closing tag (some served reasoning models)
+                out = out.rsplit("</think>", 1)[1]
+            out = re.sub(r"<think>.*\Z", "", out, flags=re.S).strip()   # unclosed: cut off mid-thought
             if out:
                 return out
         raise FoldError("the model returned an empty memory twice")

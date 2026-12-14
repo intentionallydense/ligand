@@ -287,7 +287,18 @@ class Runner:
         name = session.get("handle") if agent.get("internal") or not agent.get("display") else agent["display"]
         return {"role": "system", "content": SYSTEM.format(display=name or "an agent", cwd=session["placement"]["path"])}
 
-    def render(self, items: list[dict], cut: int | None, result_cap: int | None = None, offset: int = 0) -> list:
+    ELIDE_MIN = ELIDE_MIN
+
+    @staticmethod
+    def elision(items: list[dict], raw: list[dict]) -> tuple[int, int]:
+        """(cut, offset): outputs up to absolute user turn `cut` are elided; `offset` = user turns already folded.
+        The cut moves in batches of ELIDE_BATCH so the prompt prefix stays stable."""
+        all_users = sum(1 for it in items if it["type"] == "message" and it.get("role") == "user")
+        raw_users = sum(1 for it in raw if it["type"] == "message" and it.get("role") == "user")
+        return max(0, (all_users - KEEP_TURNS) // ELIDE_BATCH * ELIDE_BATCH), all_users - raw_users
+
+    def render(self, items: list[dict], cut: int | None, result_cap: int | None = None, offset: int = 0,
+               text_cap: int | None = None) -> list:
         """Items -> provider messages. Outputs from user turns <= `cut` (counted within `items`) are elided to a
         pointer; `result_cap` truncates every output instead. Each assistant message is followed directly by
         its tool results; calls without one are closed as interrupted."""
@@ -298,10 +309,12 @@ class Runner:
         for it in items:
             if it["type"] == "message" and it.get("role") == "user":
                 seen_user += 1
+                text = it["text"] if not text_cap or len(it["text"]) <= text_cap else \
+                    it["text"][:text_cap] + f"\n[... {len(it['text']) - text_cap} more chars]"
                 if msgs and msgs[-1]["role"] == "user":   # several queued messages, or a turn that errored
-                    msgs[-1]["content"] += "\n\n" + it["text"]
+                    msgs[-1]["content"] += "\n\n" + text
                 else:
-                    msgs.append({"role": "user", "content": it["text"]})
+                    msgs.append({"role": "user", "content": text})
                 open_asst = None
             elif it["type"] == "message":
                 if msgs and msgs[-1]["role"] == "assistant" and not msgs[-1].get("tool_calls"):
@@ -316,7 +329,9 @@ class Runner:
                     msgs.append(open_asst)
                 open_asst.setdefault("tool_calls", []).append(
                     {"id": it["call_id"], "type": "function",
-                     "function": {"name": it["tool"], "arguments": json.dumps(it["args"])}})
+                     "function": {"name": it["tool"], "arguments": json.dumps(it["args"]) if not text_cap or
+                                  len(json.dumps(it["args"])) <= text_cap else
+                                  json.dumps({"_truncated": json.dumps(it["args"])[:text_cap]})}})
             elif it["type"] == "tool_result":
                 content = it.get("text") or it.get("summary") or ""
                 if cut and seen_user <= cut and len(content) > ELIDE_MIN:
@@ -343,22 +358,18 @@ class Runner:
                 items = [it for it in items if not (it["type"] == "recall" and it["seq"] > first)]
         recalls, raw = M.split(items)
         tn = M.turn_numbers(items)
-        all_users = sum(1 for it in items if it["type"] == "message" and it.get("role") == "user")
-        folded_users = all_users - sum(1 for it in raw if it["type"] == "message" and it.get("role") == "user")
-        # outputs before absolute user turn `cut` are elided; cut moves in batches so the prefix stays stable
-        cut = max(0, (all_users - KEEP_TURNS) // ELIDE_BATCH * ELIDE_BATCH)
+        cut, folded_users = self.elision(items, raw)
         out = [self.system_message(session)] + [m for r in recalls for m in M.exchange(r, items)]
         if raw:
-            sizes = [M._size(it) for it in raw]
-            if sum(sizes) > M.HARD_CHARS:   # folding fell behind: never send more than the hard cap
-                cuts = [b for b in M.boundaries(raw) if sum(sizes[b:]) <= M.HARD_CHARS]
-                if cuts:
-                    skipped, raw = raw[:cuts[0]], raw[cuts[0]:]
-                    folded_users += sum(1 for it in skipped if it["type"] == "message" and it.get("role") == "user")
-                    out += [{"role": "user", "content": f"[ligand memory] (User turns {tn[skipped[0]['seq']]}-"
-                                                        f"{tn[skipped[-1]['seq']]} aren't folded into memory yet. "
-                                                        "session_recall can search them.)"},
-                            {"role": "assistant", "content": "(noted)"}]
+            sizes = M.sent_sizes(raw, cut, folded_users, ELIDE_MIN)
+            h = M.hard_cut(raw, sizes)
+            if h:   # folding fell behind: never send more than the hard cap (the cut moves in jumps)
+                skipped, raw = raw[:h], raw[h:]
+                folded_users += sum(1 for it in skipped if it["type"] == "message" and it.get("role") == "user")
+                out += [{"role": "user", "content": f"[ligand memory] (User turns {tn[skipped[0]['seq']]}-"
+                                                    f"{tn[skipped[-1]['seq']]} aren't folded into memory yet. "
+                                                    "session_recall can search them.)"},
+                        {"role": "assistant", "content": "(noted)"}]
             lead = M.continuing(items, raw[0], tn)
             if lead:   # raw starts mid-turn (assistant or tool call), so a user message goes first
                 out.append(lead)

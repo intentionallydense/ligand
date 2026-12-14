@@ -227,6 +227,22 @@ class Memory(unittest.TestCase):
         self.assertLess(sum(len(m.get("content") or "") for m in msgs), 9000)
         self.check_valid(msgs)
 
+    def test_hard_cap_counts_what_is_sent(self):
+        saved = M.HARD_CHARS
+        M.HARD_CHARS = 20000
+        self.addCleanup(setattr, M, "HARD_CHARS", saved)
+        self.long_turn(12, size=6000)     # recent, unelided outputs: _size would count each as ~4k
+        msgs = self.runner.messages(self.store.session(self.sid))
+        self.assertLessEqual(sum(len(m.get("content") or "") for m in msgs), M.HARD_CHARS + 2000)
+        self.check_valid(msgs)
+
+    def test_internal_handle_reserved(self):
+        with self.assertRaises(ValueError):
+            self.store.add_participant("ligand", "human", "Someone")
+        p = self.store.internal_agent()
+        self.assertTrue(p["internal"])
+        self.assertEqual(self.store.internal_agent()["id"], p["id"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

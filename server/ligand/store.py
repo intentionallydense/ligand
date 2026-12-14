@@ -78,6 +78,9 @@ CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, siz
 """
 
 
+INTERNAL_HANDLE = "ligand"
+
+
 class Store:
     def __init__(self, data_dir: str):
         self.dir = data_dir
@@ -112,7 +115,8 @@ class Store:
             yield
             self.db.execute("COMMIT")
         except BaseException:
-            self.db.execute("ROLLBACK")
+            if self.db.in_transaction:   # SQLite may already have rolled back (e.g. I/O error on COMMIT)
+                self.db.execute("ROLLBACK")
             self.last_seq, self.last_hash = head
             raise
 
@@ -124,7 +128,8 @@ class Store:
                 seq = self._append(type_, data, session, actor)
                 self.db.execute("COMMIT")
             except BaseException:
-                self.db.execute("ROLLBACK")
+                if self.db.in_transaction:
+                    self.db.execute("ROLLBACK")
                 self.last_seq, self.last_hash = head   # keep the in-memory chain head in step with the DB
                 raise
             self.cv.notify_all()
@@ -161,10 +166,14 @@ class Store:
 
     # ---- participants ----------------------------------------------------------------------
     def add_participant(self, handle: str, kind: str, display: str, model: str | None = None,
-                        home: str = "external", trust: str = "trusted") -> tuple[dict, str]:
+                        home: str = "external", trust: str = "trusted", internal: bool = False) -> tuple[dict, str]:
+        if handle == INTERNAL_HANDLE and not internal:
+            raise ValueError(f"the handle {INTERNAL_HANDLE!r} is reserved for ligand's internal actor")
         key = "lgk_" + secrets.token_urlsafe(32)
         p = {"id": new_id("ptc"), "kind": kind, "handle": handle, "display": display, "model": model,
              "home": home, "trust": trust}
+        if internal:
+            p["internal"] = True
         with self.lock:
             with self._tx():
                 self.db.execute("INSERT INTO participants VALUES(?,?,?,?)", (p["id"], handle, canon(p), key_hash(key)))
@@ -183,17 +192,22 @@ class Store:
         return json.loads(r[0]) if r else None
 
     def internal_agent(self) -> dict:
-        """The hidden actor for built-in sessions (sessions are the real actors; see session handles)."""
-        p = self.participant("ligand")
-        if p:
+        """The hidden actor for built-in sessions (sessions are the real actors; see session handles).
+        Refuses to adopt a real participant who happens to have the handle."""
+        with self.lock:
+            p = self.participant(INTERNAL_HANDLE)
+            if p is None:
+                p, _ = self.add_participant(INTERNAL_HANDLE, "agent", "ligand", None, "ligand", internal=True)
+                return p
+            if p["kind"] != "agent" or p.get("home") != "ligand" or p.get("model"):
+                raise RuntimeError(f"participant {INTERNAL_HANDLE!r} exists and isn't ligand's internal actor; "
+                                   "rename it before starting ligand")
+            if not p.get("internal"):   # repair (e.g. created by an older version)
+                p["internal"] = True
+                with self._tx():
+                    self.db.execute("UPDATE participants SET data=? WHERE id=?", (canon(p), p["id"]))
+                    self._append("participant.updated", {"id": p["id"], "internal": True}, actor=None)
             return p
-        p, _ = self.add_participant("ligand", "agent", "ligand", None, "ligand")
-        with self.lock:   # mark internal (add_participant has no such field)
-            p["internal"] = True
-            with self._tx():
-                self.db.execute("UPDATE participants SET data=? WHERE id=?", (canon(p), p["id"]))
-                self._append("participant.updated", {"id": p["id"], "internal": True}, actor=None)
-        return p
 
     def participants(self) -> list[dict]:
         with self.lock:
@@ -329,7 +343,8 @@ class Store:
                     n += 1
                 self.db.execute("COMMIT")
             except BaseException:
-                self.db.execute("ROLLBACK")
+                if self.db.in_transaction:
+                    self.db.execute("ROLLBACK")
                 self.last_seq, self.last_hash = head
                 raise
             self.cv.notify_all()
