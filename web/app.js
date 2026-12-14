@@ -47,6 +47,7 @@ function loadInspectorOpen() {
 const state = {
   me: null,
   participants: [],
+  connections: [],
   models: [],
   projects: [],
   preferredModel: loadPreferredModel(),
@@ -212,11 +213,30 @@ if (hasDom) document.getElementById("actor-btn")?.addEventListener("click", () =
         `<option value="${escapeHtml(p.id)}" ${p.id === api.demoActor ? "selected" : ""}>${escapeHtml(p.display)} (${escapeHtml(p.id)})</option>`
     )
     .join("");
+  const connRowsHtml = (state.connections || [])
+    .map(
+      (c) =>
+        `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;padding:5px 8px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--surface-2);">
+          <span><strong>${escapeHtml(c.label || c.id)}</strong> <code style="color:var(--muted);">${escapeHtml(c.kind || "")}</code></span>
+          <span class="chip ${c.status === "ok" ? "good" : "warn"}">${escapeHtml(c.status || "unknown")}</span>
+        </div>`
+    )
+    .join("");
 
   openModal(
-    "Participant & Connection",
+    "Participant & Connections",
     `
       <form id="conn-settings-form" style="display:flex;flex-direction:column;gap:12px;">
+        ${
+          connRowsHtml
+            ? `
+              <div class="form-field">
+                <label>Configured model connections</label>
+                <div style="display:flex;flex-direction:column;gap:6px;">${connRowsHtml}</div>
+              </div>
+            `
+            : ""
+        }
         ${
           api.demoMode
             ? `
@@ -638,6 +658,7 @@ if (hasDom) document.getElementById("reconnect-btn")?.addEventListener("click", 
   }
   state.me = boot.me;
   state.participants = boot.participants;
+  state.connections = boot.connections || [];
   state.models = boot.models;
   ensurePreferredModel();
   updateActorBadge();
@@ -675,6 +696,7 @@ function openAuthPrompt() {
     const bootInfo = await api.bootstrap();
     state.me = bootInfo.me;
     state.participants = bootInfo.participants;
+    state.connections = bootInfo.connections || [];
     state.models = bootInfo.models;
     ensurePreferredModel();
     updateActorBadge();
@@ -714,6 +736,7 @@ async function boot() {
   }
   state.me = bootInfo.me;
   state.participants = bootInfo.participants;
+  state.connections = bootInfo.connections || [];
   state.models = bootInfo.models;
   ensurePreferredModel();
   updateActorBadge();

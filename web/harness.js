@@ -117,8 +117,6 @@ function buildProjectGroups(state) {
 async function quickCreateSessionInPath(rawPath, container, ctx) {
   const { state, api, refreshSession } = ctx;
   const path = normalizeProjectPath(rawPath);
-  const agents = (state.participants || []).filter((p) => p.kind === "agent");
-  const defaultAgentId = agents[0]?.id || "ptc_ligand_go";
   const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
   const defaultModelId = state.models?.[0]?.id || "deepseek-v4.1-flash";
   const model = state.preferredModel || active?.model || defaultModelId;
@@ -127,7 +125,6 @@ async function quickCreateSessionInPath(rawPath, container, ctx) {
     : { kind: "tin", path };
 
   const created = await api.createSession({
-    agent: defaultAgentId,
     model,
     placement,
     mode: "bypass",
@@ -230,31 +227,48 @@ function renderSidebarGroupsHtml(state, active) {
     .join("");
 }
 
+function renderModelOptionsHtml(models, connections, selectedId) {
+  const list = Array.isArray(models) && models.length ? models : selectedId ? [{ id: selectedId, label: selectedId }] : [];
+  const connById = new Map((connections || []).map((c) => [c.id, c]));
+  const distinctConns = new Set(list.map((m) => m.connection || "").filter(Boolean));
+  if (distinctConns.size <= 1) {
+    return list
+      .map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === selectedId ? "selected" : ""}>${escapeHtml(m.label || m.id)}</option>`)
+      .join("");
+  }
+  const byGroup = new Map();
+  for (const m of list) {
+    const cid = m.connection || "_other";
+    if (!byGroup.has(cid)) byGroup.set(cid, []);
+    byGroup.get(cid).push(m);
+  }
+  return Array.from(byGroup.entries())
+    .map(([cid, groupModels]) => {
+      const label = connById.get(cid)?.label || (cid === "_other" ? "Other" : cid);
+      const opts = groupModels
+        .map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === selectedId ? "selected" : ""}>${escapeHtml(m.label || m.id)}</option>`)
+        .join("");
+      return `<optgroup label="${escapeHtml(label)}">${opts}</optgroup>`;
+    })
+    .join("");
+}
+
 function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCallId, openDetails, activeSession = null }) {
   if (!it) return "";
   if (it.type === "steps") return ""; // shown in inspector & compact steps bar
   if (it.type === "tool_result" && it.call_id) return ""; // paired inside tool_call card
 
   const actor = participantById.get(it.actor);
-  const isSessionTurnActor =
-    it.role === "assistant" ||
-    it.type === "thinking" ||
-    (!actor && activeSession && it.actor && it.actor === activeSession.agent);
-  const actorName =
-    isSessionTurnActor && activeSession?.handle
-      ? activeSession.handle
-      : actor
-      ? actor.display
-      : activeSession?.handle && !it.actor
-      ? activeSession.handle
-      : it.actor || "system";
-  const actorKind = isSessionTurnActor
-    ? it.model || activeSession?.model || (actor?.kind === "agent" ? actor.model || "agent" : "")
-    : actor
+  // /api/participants contains only humans + external agents (sylvia, mica, weft);
+  // internal session turns (!actor) display session.handle + (it.model || session.model).
+  const actorName = actor
+    ? actor.display
+    : activeSession?.handle || it.actor || "session";
+  const actorKind = actor
     ? actor.kind === "agent"
-      ? actor.model || "agent"
+      ? it.model || actor.model || "agent"
       : "human"
-    : "";
+    : it.model || activeSession?.model || "";
 
   if (it.type === "message") {
     const isQueued = Boolean(it.queued && !it.cancelled);
@@ -321,10 +335,11 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
   if (it.type === "thinking") {
     const detailKey = `think:${it.id}`;
     const isOpen = openDetails?.has(detailKey);
+    const modelNote = !actor && actorKind ? ` (${escapeHtml(actorKind)})` : "";
     return `
       <details class="thinking-box" data-item-id="${escapeHtml(it.id)}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
         <summary>
-          <span>${escapeHtml(actorName)} thinking${it.redacted ? " (redacted)" : ""}</span>
+          <span>${escapeHtml(actorName)}${modelNote} thinking${it.redacted ? " (redacted)" : ""}</span>
           <span>${escapeHtml(formatClock(it.at))}</span>
         </summary>
         <div class="thinking-content">${it.redacted ? "Thinking content redacted by provider." : escapeHtml(it.text || "")}</div>
@@ -1584,12 +1599,7 @@ export function renderHarnessView(container, ctx) {
       availableModels.unshift({ id: active.model, label: active.model });
     }
     const selectedModel = active.model || state.preferredModel || availableModels[0]?.id || "";
-    const modelOpts = availableModels
-      .map(
-        (m) =>
-          `<option value="${escapeHtml(m.id)}" ${m.id === selectedModel ? "selected" : ""}>${escapeHtml(m.label || m.id)}</option>`
-      )
-      .join("");
+    const modelOpts = renderModelOptionsHtml(availableModels, state.connections, selectedModel);
 
     // Active context pill in composer
     const cp = state.composerContext;
@@ -2158,17 +2168,9 @@ function openFolderBrowserModal(ctx, container) {
 function openNewSessionModal(ctx, container) {
   const { state, api, openModal, closeModal, refreshSession } = ctx;
   const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
-  const agents = (state.participants || []).filter((p) => p.kind === "agent");
-  const agentOpts = (agents.length ? agents : [{ id: "ptc_ligand_go", display: "Ligand Harness" }])
-    .map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.display)} (${escapeHtml(a.model || a.handle)})</option>`)
-    .join("");
   const defaultModel = state.preferredModel || active?.model || state.models?.[0]?.id || "deepseek-v4.1-flash";
-  const modelOpts = (state.models?.length ? state.models : [{ id: defaultModel, label: defaultModel }])
-    .map(
-      (m) =>
-        `<option value="${escapeHtml(m.id)}" ${m.id === defaultModel ? "selected" : ""}>${escapeHtml(m.label || m.id)}</option>`
-    )
-    .join("");
+  const modelList = state.models?.length ? state.models : [{ id: defaultModel, label: defaultModel }];
+  const modelOpts = renderModelOptionsHtml(modelList, state.connections, defaultModel);
   const defaultPath = active?.placement?.path || "/home/iodide/ligand";
 
   openModal(
@@ -2178,10 +2180,6 @@ function openNewSessionModal(ctx, container) {
         <div class="form-field">
           <label for="ns-title">Title (optional)</label>
           <input id="ns-title" class="form-input" type="text" placeholder="Leave blank to auto-title from first message">
-        </div>
-        <div class="form-field">
-          <label for="ns-agent">Agent participant</label>
-          <select id="ns-agent" class="form-select">${agentOpts}</select>
         </div>
         <div class="form-field">
           <label for="ns-model">Model</label>
@@ -2234,7 +2232,6 @@ function openNewSessionModal(ctx, container) {
     }
     const rawTitle = document.querySelector("#ns-title").value.trim();
     const payload = {
-      agent: document.querySelector("#ns-agent").value,
       model: document.querySelector("#ns-model").value,
       placement,
       mode: document.querySelector("#ns-mode").value,

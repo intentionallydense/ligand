@@ -732,11 +732,14 @@ test("Live server: queue (Enter) vs steer (⌘↵) while running, cancel queued 
       });
       const api = new LigandApi(`http://127.0.0.1:${port}`);
       await api.setToken(key);
-      await api.bootstrap();
+      const boot = await api.bootstrap();
+      assert.ok(Array.isArray(boot.connections));
+      assert.ok(!boot.participants.some((p) => p.internal || p.handle === "ligand"));
       const sse = [];
       api.connectEvents({ onEvent: (type, data) => sse.push({ type, data }) });
 
-      const ses = await api.createSession({ agent: agentObj.id, model: "stub", placement: { kind: "tin", path: dataDir } });
+      // Agentless session creation (connections + session-as-actor contract)
+      const ses = await api.createSession({ model: "stub", placement: { kind: "tin", path: dataDir } });
       assert.match(ses.handle, /^[a-z]+-[a-z]+$/);
       // Long-running tool call keeps the turn active so follow-ups land mid-turn
       await api.sendInput(ses.id, { client_id: "cli_qs_run", text: "run: sleep 1.5" });
@@ -794,6 +797,8 @@ test("Live server: queue (Enter) vs steer (⌘↵) while running, cancel queued 
       const spillRes = items.find((i) => i.type === "tool_result" && (i.bytes || 0) >= 2400);
       assert.ok(spillRes?.spill, "expected tool_result.spill path for >2KB output");
       assert.ok(spillRes.bytes >= 2400);
+      const asstMsg = items.find((i) => i.type === "message" && i.role === "assistant");
+      assert.equal(asstMsg?.model, "stub");
       const after = items.find((i) => i.id === queuedItem.id);
       assert.equal(after.cancelled, true);
       assert.equal(after.queued, false);

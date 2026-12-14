@@ -99,15 +99,18 @@ export function applyItemUpdate(existingItem, payload) {
 export function createDemoState() {
   const participants = [
     { id: "ptc_sylvia", kind: "human", handle: "sylvia", display: "Sylvia", model: null, home: "external", trust: "trusted" },
-    { id: "ptc_ligand_go", kind: "agent", handle: "harness", display: "Ligand Harness", model: "deepseek-v4.1-flash", home: "ligand", trust: "trusted" },
-    { id: "ptc_weft", kind: "agent", handle: "weft", display: "Weft", model: "claude-opus-5-5", home: "external", trust: "trusted" },
-    { id: "ptc_mica", kind: "agent", handle: "mica", display: "Mica", model: "gemini-4-carbon", home: "external", trust: "trusted" },
+    { id: "ptc_weft", kind: "agent", handle: "weft", display: "Weft", model: null, home: "external", trust: "trusted" },
+    { id: "ptc_mica", kind: "agent", handle: "mica", display: "Mica", model: null, home: "external", trust: "trusted" },
+  ];
+
+  const connections = [
+    { id: "go", label: "OpenCode Go", kind: "openai-compat", status: "ok" },
   ];
 
   const models = [
-    { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash (Go)", provider: "opencode-go", status: "ok" },
-    { id: "claude-opus-5-5", label: "Claude Opus 5.5 (external)", provider: "external", status: "ok" },
-    { id: "gemini-4-carbon", label: "Gemini 4 Carbon (external)", provider: "external", status: "ok" },
+    { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash (Go)", provider: "opencode-go", connection: "go", status: "ok" },
+    { id: "claude-opus-5-5", label: "Claude Opus 5.5 (external)", provider: "external", connection: "go", status: "ok" },
+    { id: "gemini-4-carbon", label: "Gemini 4 Carbon (external)", provider: "external", connection: "go", status: "ok" },
   ];
 
   const sessions = [
@@ -708,6 +711,7 @@ export function createDemoState() {
 
   return {
     participants,
+    connections,
     models,
     sessions,
     itemsBySession,
@@ -806,29 +810,49 @@ export class LigandApi {
   async bootstrap() {
     if (this.demoMode) {
       const me = this.demo.participants.find((p) => p.id === this.demoActor) || this.demo.participants[0];
-      return { demo: true, needsAuth: false, me, participants: this.demo.participants, models: this.demo.models };
+      return {
+        demo: true,
+        needsAuth: false,
+        me,
+        participants: this.demo.participants,
+        connections: this.demo.connections || [],
+        models: this.demo.models,
+      };
     }
     try {
-      const [meRes, participants, models] = await Promise.all([
+      const [meRes, participants, models, connRes] = await Promise.all([
         this.request("GET", "/api/me"),
         this.request("GET", "/api/participants"),
         this.request("GET", "/api/models").catch(() => []),
+        this.request("GET", "/api/connections").catch(() => ({ connections: [] })),
       ]);
       return {
         demo: false,
         needsAuth: false,
         me: meRes?.participant || meRes || null,
         participants: Array.isArray(participants) ? participants : participants?.participants || [],
+        connections: Array.isArray(connRes) ? connRes : connRes?.connections || [],
         models: Array.isArray(models) ? models : models?.models || [],
       };
     } catch (err) {
       if (err && err.status === 401) {
-        return { demo: false, needsAuth: true, me: null, participants: [], models: [] };
+        return { demo: false, needsAuth: true, me: null, participants: [], connections: [], models: [] };
       }
       this.demoMode = true;
       const me = this.demo.participants.find((p) => p.id === this.demoActor) || this.demo.participants[0];
-      return { demo: true, needsAuth: false, me, participants: this.demo.participants, models: this.demo.models };
+      return {
+        demo: true,
+        needsAuth: false,
+        me,
+        participants: this.demo.participants,
+        connections: this.demo.connections || [],
+        models: this.demo.models,
+      };
     }
+  }
+
+  listConnections() {
+    return this.request("GET", "/api/connections");
   }
 
   async retryLive() {
@@ -1094,6 +1118,7 @@ export class LigandApi {
     const p = u.pathname;
 
     if (method === "GET" && p === "/api/participants") return this.demo.participants;
+    if (method === "GET" && p === "/api/connections") return { connections: this.demo.connections || [] };
     if (method === "GET" && p === "/api/models") return this.demo.models;
     if (method === "GET" && p === "/api/sessions") return [...this.demo.sessions];
 
@@ -1164,8 +1189,8 @@ export class LigandApi {
         id: makeClientId("ses"),
         title: rawTitle || "New session",
         owner: this.demoActor,
-        participants: [this.demoActor, body.agent || "ptc_ligand_go"],
-        agent: body.agent || "ptc_ligand_go",
+        participants: [this.demoActor],
+        agent: body.agent || "ptc_ligand",
         handle: demoHandle,
         model: body.model || "deepseek-v4.1-flash",
         placement: body.placement || { kind: "sandbox", workspace: "worktree", path: "/home/iodide/ligand" },
@@ -1252,7 +1277,8 @@ export class LigandApi {
             id: makeClientId("itm"),
             turn: userItem.turn,
             seq: items.length + 1,
-            actor: ses.agent || "ptc_ligand_go",
+            actor: ses.agent || "ptc_ligand",
+            model: ses.model,
             at: new Date().toISOString(),
             type: "message",
             role: "assistant",
