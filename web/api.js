@@ -950,6 +950,12 @@ export class LigandApi {
     return this.request("PATCH", `/api/wiki/pages/${encodeURIComponent(slug)}`, payload);
   }
 
+  moveWikiPage(slug, { new_slug, expected_rev, summary = "" }) {
+    const payload = { new_slug, expected_rev };
+    if (summary) payload.summary = summary;
+    return this.request("POST", `/api/wiki/pages/${encodeURIComponent(slug)}/move`, payload);
+  }
+
   postWikiTalk(slug, { client_id, heading = "", text }) {
     return this.request("POST", `/api/wiki/talk/${encodeURIComponent(slug)}`, {
       client_id: client_id || makeClientId("talk"),
@@ -1409,6 +1415,103 @@ export class LigandApi {
     if (method === "GET" && histMatch) {
       const slug = decodeURIComponent(histMatch[1]);
       return this.demo.wikiHistory[slug] || [];
+    }
+
+    const moveMatch = p.match(/^\/api\/wiki\/pages\/([^/]+)\/move$/);
+    if (method === "POST" && moveMatch) {
+      const slug = decodeURIComponent(moveMatch[1]);
+      const found = this.demo.wikiPages[slug];
+      if (!found) throw Object.assign(new Error("Page not found"), { status: 404 });
+      if (found.owner && found.owner !== this.demoActor) {
+        throw Object.assign(new Error(`Owned by ${found.owner}; cannot move protected page`), { status: 403 });
+      }
+      const newSlug = String(body?.new_slug || "").trim().replace(/\s+/g, "_");
+      if (!newSlug || newSlug === slug) {
+        throw Object.assign(new Error("A distinct new_slug is required"), { status: 400 });
+      }
+      if (body?.expected_rev && body.expected_rev !== found.rev) {
+        throw Object.assign(new Error(`Revision mismatch (expected ${body.expected_rev}, head is ${found.rev})`), { status: 409 });
+      }
+      const existingDest =
+        this.demo.wikiPages[newSlug] ||
+        Object.values(this.demo.wikiPages).find((pg) => pg.slug.toLowerCase() === newSlug.toLowerCase());
+      if (existingDest) {
+        throw Object.assign(new Error(`Destination page ${newSlug} already exists`), { status: 409 });
+      }
+      const prevRev = found.rev;
+      const moveRev = makeClientId("rev").slice(0, 11);
+      const stubRev = makeClientId("rev").slice(0, 11);
+      const nowIso = new Date().toISOString();
+      const defaultOldTitle = slug.replace(/_/g, " ");
+      const nextTitle = found.title === defaultOldTitle ? newSlug.replace(/_/g, " ") : found.title;
+      const movedPage = {
+        ...found,
+        slug: newSlug,
+        title: nextTitle,
+        rev: moveRev,
+        updated_at: nowIso,
+        updated_by: this.demoActor,
+      };
+      this.demo.wikiPages[newSlug] = movedPage;
+      this.demo.wikiPages[slug] = {
+        slug,
+        namespace: "main",
+        title: defaultOldTitle,
+        rev: stubRev,
+        owner: found.owner || null,
+        editable_by_viewer: !found.owner || found.owner === this.demoActor,
+        frontmatter: { summary: `Redirect to ${newSlug}`, tags: [], infobox: null },
+        body_md: `#REDIRECT [[${newSlug}]]`,
+        toc: [],
+        links_out: [{ slug: newSlug, label: newSlug, exists: true }],
+        backlinks: [],
+        talk_meta: { exists: false, turn_count: 0, updated_at: null },
+        updated_at: nowIso,
+        updated_by: this.demoActor,
+      };
+      if (this.demo.talkPages[slug]) {
+        const oldTalk = this.demo.talkPages[slug];
+        delete this.demo.talkPages[slug];
+        this.demo.talkPages[newSlug] = {
+          ...oldTalk,
+          slug: newSlug,
+          title: `Talk:${newSlug.replace(/_/g, " ")}`,
+          rev: moveRev,
+          updated_at: nowIso,
+          updated_by: this.demoActor,
+        };
+      }
+      const oldHist = this.demo.wikiHistory[slug] || [];
+      this.demo.wikiHistory[newSlug] = [
+        {
+          rev: moveRev,
+          parent_rev: null,
+          slug: newSlug,
+          namespace: "main",
+          title: movedPage.title,
+          actor: this.demoActor,
+          summary: body.summary || `Move ${slug} to ${newSlug}`,
+          at: nowIso,
+          insertions: 0,
+          deletions: 0,
+        },
+        ...oldHist,
+      ];
+      this.demo.wikiHistory[slug] = [
+        {
+          rev: stubRev,
+          parent_rev: null,
+          slug,
+          namespace: "main",
+          title: defaultOldTitle,
+          actor: this.demoActor,
+          summary: `Redirect ${slug} -> ${newSlug}`,
+          at: nowIso,
+          insertions: 1,
+          deletions: 0,
+        },
+      ];
+      return movedPage;
     }
 
     const wikiDiffMatch = p.match(/^\/api\/wiki\/pages\/([^/]+)\/diff$/);

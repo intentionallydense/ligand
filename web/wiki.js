@@ -47,6 +47,7 @@ export async function renderWikiView(container, ctx, route) {
               </a>
               <a href="#/wiki/${encodeURIComponent(slug)}/history" class="wiki-tab ${subview === "history" ? "active" : ""}">History</a>
               <a href="#/wiki/${encodeURIComponent(slug)}/edit${route.noRedirect ? "?redirect=no" : ""}" class="wiki-tab ${subview === "edit" ? "active" : ""}">Edit</a>
+              <a href="#/wiki/${encodeURIComponent(slug)}/move${route.noRedirect ? "?redirect=no" : ""}" class="wiki-tab ${subview === "move" ? "active" : ""}">Move</a>
               <span style="color:var(--line-strong);padding:0 4px;">|</span>
             `
             : ""
@@ -267,13 +268,16 @@ export async function renderWikiView(container, ctx, route) {
   // --- Subview: History & Word-Level Diff ---
   if (subview === "history") {
     const history = await api.getWikiHistory(slug, 50);
-    const fromRev = route.fromRev || history[1]?.rev || "";
-    const toRev = route.toRev || history[0]?.rev || "";
+    const defaultDiffEntry = history.find((h) => h.parent_rev);
+    const fromRev = route.fromRev || defaultDiffEntry?.parent_rev || "";
+    const toRev = route.toRev || (route.fromRev ? history[0]?.rev : defaultDiffEntry?.rev) || "";
 
     let diffBlockHtml = "";
     if (fromRev && toRev && fromRev !== toRev) {
       try {
-        const diff = await api.getWikiDiff(slug, fromRev, toRev);
+        const toEntry = history.find((h) => h.rev === toRev);
+        const diffSlug = toEntry?.slug || slug;
+        const diff = await api.getWikiDiff(diffSlug, fromRev, toRev);
         const hunksHtml = (diff.hunks || [])
           .map((h) => {
             const lines = (h.lines || []).map((ln) => renderDiffLineHtml(ln)).join("");
@@ -301,6 +305,7 @@ export async function renderWikiView(container, ctx, route) {
             <div>
               <code>${escapeHtml(String(ed.rev || "").slice(0, 7))}</code>
               <strong>${escapeHtml(ed.summary || "")}</strong>
+              ${ed.slug && ed.slug !== slug ? `<span class="chip" style="margin-left:6px;" title="Pre-move revision under ${escapeHtml(ed.slug)}">as ${escapeHtml(ed.slug)}</span>` : ""}
               <span style="color:var(--muted);margin-left:6px;">by ${escapeHtml(actorLabel(ed.actor))} · ${escapeHtml(formatTimestamp(ed.at))}</span>
             </div>
             <div style="display:flex;gap:8px;align-items:center;">
@@ -309,11 +314,11 @@ export async function renderWikiView(container, ctx, route) {
               ${
                 ed.parent_rev
                   ? `<a class="secondary-btn compact-btn" href="#/wiki/${encodeURIComponent(slug)}/history?from=${encodeURIComponent(ed.parent_rev)}&to=${encodeURIComponent(ed.rev)}">Compare parent</a>`
-                  : idx === 0
+                  : idx === history.length - 1
                   ? `<span class="chip">initial</span>`
-                  : ""
+                  : `<span class="chip">moved</span>`
               }
-              <a class="ghost-btn compact-btn" href="#/wiki/${encodeURIComponent(slug)}?rev=${encodeURIComponent(ed.rev)}">View rev</a>
+              <a class="ghost-btn compact-btn" href="#/wiki/${encodeURIComponent(ed.slug || slug)}?rev=${encodeURIComponent(ed.rev)}">View rev</a>
             </div>
           </div>
         `
@@ -433,6 +438,98 @@ export async function renderWikiView(container, ctx, route) {
         navigate(`#/wiki/${encodeURIComponent(page.slug)}${route.noRedirect ? "?redirect=no" : ""}`);
       } catch (err) {
         window.alert(`Save failed (${err.status === 409 ? "concurrent edit conflict — reload latest rev" : err.message})`);
+      }
+    });
+    return;
+  }
+
+  // --- Subview: Move / Rename Page (POST /api/wiki/pages/:slug/move) ---
+  if (subview === "move") {
+    if (page.editable_by_viewer === false) {
+      contentEl.innerHTML = `
+        <div class="wiki-article-card">
+          <h1 class="wiki-title">Protected page: ${escapeHtml(page.title)}</h1>
+          <p>This page is owned by <strong>${escapeHtml(actorLabel(page.owner))}</strong> (enforced server-side by participant credential).</p>
+          <p>You can propose a move on <a href="#/wiki/${encodeURIComponent(slug)}/talk">Talk:${escapeHtml(page.title)}</a>.</p>
+        </div>
+      `;
+      return;
+    }
+
+    contentEl.innerHTML = `
+      <div class="wiki-article-card">
+        <h1 class="wiki-title">Move ${escapeHtml(page.title)}</h1>
+        <div style="font-size:12.5px;color:var(--muted);margin-bottom:12px;">
+          Current slug <code>${escapeHtml(page.slug)}</code> · Revision <code>${escapeHtml(String(page.rev || "").slice(0, 7))}</code>
+        </div>
+        <p style="font-size:13.5px;color:var(--text-secondary);margin-top:0;">
+          Moving renames this page in git, leaves a <code>#REDIRECT</code> stub at <code>[[${escapeHtml(page.slug)}]]</code>, and carries <code>Talk:${escapeHtml(page.slug)}</code> and revision history along.
+        </p>
+        <div id="wm-error" class="notice-row warn hidden" style="margin-bottom:12px;"></div>
+        <form id="wiki-move-form" style="display:flex;flex-direction:column;gap:12px;">
+          <div class="form-field">
+            <label for="wm-new-slug">New destination slug</label>
+            <input id="wm-new-slug" class="form-input" type="text" value="${escapeHtml(page.slug)}" required>
+            <div id="wm-slug-preview" style="font-size:12px;color:var(--muted);margin-top:4px;">
+              Destination: <code>[[${escapeHtml(page.slug)}]]</code>
+            </div>
+          </div>
+          <div class="form-field">
+            <label for="wm-summary">Move reason (optional git commit summary)</label>
+            <input id="wm-summary" class="form-input" type="text" placeholder="e.g. Rename to canonical page title">
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;">
+            <a class="secondary-btn" href="#/wiki/${encodeURIComponent(page.slug)}${route.noRedirect ? "?redirect=no" : ""}">Cancel</a>
+            <button type="submit" class="primary-btn">Move Page</button>
+          </div>
+        </form>
+      </div>
+    `;
+
+    const slugInput = contentEl.querySelector("#wm-new-slug");
+    const previewEl = contentEl.querySelector("#wm-slug-preview");
+    const errEl = contentEl.querySelector("#wm-error");
+    slugInput?.addEventListener("input", () => {
+      const norm = normalizeSlug(slugInput.value);
+      if (previewEl) {
+        previewEl.innerHTML = norm
+          ? `Destination: <code>[[${escapeHtml(norm)}]]</code>`
+          : `<span style="color:var(--bad);">Enter a valid destination slug</span>`;
+      }
+    });
+
+    contentEl.querySelector("#wiki-move-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      errEl?.classList.add("hidden");
+      const newSlug = normalizeSlug(slugInput.value);
+      const summary = contentEl.querySelector("#wm-summary").value.trim();
+      if (!newSlug || newSlug === page.slug) {
+        if (errEl) {
+          errEl.textContent = "Choose a destination slug different from the current slug.";
+          errEl.classList.remove("hidden");
+        }
+        return;
+      }
+      try {
+        const moved = await api.moveWikiPage(page.slug, {
+          new_slug: newSlug,
+          expected_rev: page.rev,
+          summary,
+        });
+        state.knownWikiSlugs.add(page.slug);
+        state.knownWikiSlugs.add(moved.slug || newSlug);
+        state.wikiSummaryCache.clear();
+        navigate(`#/wiki/${encodeURIComponent(moved.slug || newSlug)}`);
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent =
+            err.status === 409
+              ? `Move conflict: ${err.message || "destination already exists or page revision changed"}`
+              : err.status === 403
+              ? `Protected page: ${err.message}`
+              : `Move failed: ${err.message}`;
+          errEl.classList.remove("hidden");
+        }
       }
     });
     return;

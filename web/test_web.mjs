@@ -167,6 +167,72 @@ test("Hash router parses Harness, Wiki namespaces/diffs, redirect=no, and Calend
   const editNoRedir = parseHashRoute("#/wiki/Old_Checklist/edit?redirect=no");
   assert.equal(editNoRedir.subview, "edit");
   assert.equal(editNoRedir.noRedirect, true);
+
+  const moveRoute = parseHashRoute("#/wiki/Old_Checklist/move");
+  assert.equal(moveRoute.subview, "move");
+  assert.equal(moveRoute.slug, "Old_Checklist");
+});
+
+test("Wiki moveWikiPage: creates #REDIRECT stub, moves Talk, preserves pre-move entry slugs, enforces 409/403", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  const p0 = await api.createWikiPage({
+    slug: "Draft_Checklist",
+    title: "Draft Checklist",
+    frontmatter: { summary: "Draft lead", tags: ["move"], infobox: null },
+    body_md: "Initial items",
+    summary: "Create Draft_Checklist",
+  });
+  await api.postWikiTalk("Draft_Checklist", {
+    client_id: "talk_mv_1",
+    heading: "Naming",
+    text: "Let's rename to House_Move_2026",
+  });
+
+  // 409 on stale expected_rev and on existing destination
+  await assert.rejects(
+    () => api.moveWikiPage("Draft_Checklist", { new_slug: "House_Move_2026", expected_rev: "stale000" }),
+    (err) => err.status === 409
+  );
+  await assert.rejects(
+    () => api.moveWikiPage("Draft_Checklist", { new_slug: "Move_Checklist", expected_rev: p0.rev }),
+    (err) => err.status === 409
+  );
+
+  // Move succeeds
+  const moved = await api.moveWikiPage("Draft_Checklist", {
+    new_slug: "House_Move_2026",
+    expected_rev: p0.rev,
+    summary: "Rename to canonical slug",
+  });
+  assert.equal(moved.slug, "House_Move_2026");
+  assert.equal(moved.title, "House Move 2026");
+
+  // Old slug is now a #REDIRECT stub; default GET follows it with redirected_from
+  const viaOld = await api.getWikiPage("Draft_Checklist");
+  assert.equal(viaOld.slug, "House_Move_2026");
+  assert.equal(viaOld.redirected_from, "Draft_Checklist");
+  const rawStub = await api.getWikiPage("Draft_Checklist", { noRedirect: true });
+  assert.match(rawStub.body_md, /#REDIRECT \[\[House_Move_2026\]\]/);
+
+  // Talk moved along; history retains pre-move entry slug
+  const movedTalk = await api.getWikiPage("House_Move_2026", { namespace: "talk" });
+  assert.match(movedTalk.body_md, /House_Move_2026/);
+  const hist = await api.getWikiHistory("House_Move_2026");
+  assert.equal(hist[0].slug, "House_Move_2026");
+  assert.equal(hist[1].slug, "Draft_Checklist");
+
+  // 403 when non-owner tries to move an owned page (Mica_Notes is owned by ptc_mica in demo fixtures)
+  const owned = await api.createWikiPage({
+    slug: "Mica_Private_Bench",
+    owner: "ptc_mica",
+    body_md: "Private bench notes",
+  });
+  await assert.rejects(
+    () => api.moveWikiPage("Mica_Private_Bench", { new_slug: "Mica_Private_Bench_2", expected_rev: owned.rev }),
+    (err) => err.status === 403
+  );
 });
 
 test("Wiki #REDIRECT following and noRedirect (no_redirect=1) in demo mode", async () => {
@@ -535,6 +601,39 @@ test("Live integration against Python Server v0 (/api/me, static /, SSE, bash to
       assert.ok(idx.some((p) => p.slug === "Move_Checklist" && p.summary === "Updated lead summary for Dec 15"));
       const recent = await api.listWikiRecent(10);
       assert.ok(recent.length >= 4);
+
+      // In demo mode too, move commit starts the new file path (parent_rev: null) while pre-move entries keep their parent_rev
+      // Live wiki move against Python server POST /api/wiki/pages/:slug/move
+      const movable = await api.createWikiPage({
+        slug: "Temp_Draft",
+        title: "Temp Draft",
+        body_md: "Line one\nLine two",
+        summary: "Create Temp_Draft",
+      });
+      const movable2 = await api.patchWikiPage("Temp_Draft", {
+        expected_rev: movable.rev,
+        summary: "Edit before move",
+        edits: [{ target: "Line two", replacement: "Line two updated" }],
+      });
+      await api.postWikiTalk("Temp_Draft", { client_id: "tk_mv_live", text: "Move note" });
+      const movedLive = await api.moveWikiPage("Temp_Draft", {
+        new_slug: "Final_Draft",
+        expected_rev: movable2.rev,
+        summary: "Promote Temp_Draft -> Final_Draft",
+      });
+      assert.equal(movedLive.slug, "Final_Draft");
+      assert.equal(movedLive.title, "Final Draft");
+      const redirLive = await api.getWikiPage("Temp_Draft");
+      assert.equal(redirLive.slug, "Final_Draft");
+      assert.equal(redirLive.redirected_from, "Temp_Draft");
+      const histLive = await api.getWikiHistory("Final_Draft");
+      assert.equal(histLive[0].slug, "Final_Draft");
+      assert.equal(histLive[0].parent_rev, null);
+      const preMoveEntry = histLive.find((h) => h.rev === movable2.rev);
+      assert.equal(preMoveEntry?.slug, "Temp_Draft");
+      assert.equal(preMoveEntry?.parent_rev, movable.rev);
+      const preMoveDiff = await api.getWikiDiff(preMoveEntry.slug, preMoveEntry.parent_rev, preMoveEntry.rev);
+      assert.ok(Array.isArray(preMoveDiff.hunks) && preMoveDiff.hunks.length >= 1);
 
       // Wait briefly for wiki.edited SSE event
       await new Promise((r) => setTimeout(r, 80));

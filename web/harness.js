@@ -303,6 +303,8 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
     const cmdText = String(args.command || args.cmd || "").replace(/\s+/g, " ").trim();
     const targetHint = cmdText
       ? `$ ${cmdText.length > 78 ? cmdText.slice(0, 75) + "…" : cmdText}`
+      : args.slug && args.new_slug
+      ? `[[${args.slug}]] → [[${args.new_slug}]]`
       : args.slug
       ? `[[${args.slug}]]`
       : args.path || args.file || "";
@@ -400,7 +402,12 @@ function extractActivityEntries(items, toolResultsByCallId) {
     let title = it.args_canonical || tool;
 
     const filePath = args.path || args.file || args.file_path || args.target;
-    if (tool.startsWith("wiki_") && args.slug) {
+    if (tool === "wiki_move" && args.slug && args.new_slug) {
+      kind = "wiki";
+      label = `${String(args.slug).replace(/_/g, " ")} → ${String(args.new_slug).replace(/_/g, " ")}`;
+      href = `#/wiki/${encodeURIComponent(args.new_slug)}`;
+      title = `${tool}(${args.slug} -> ${args.new_slug})`;
+    } else if (tool.startsWith("wiki_") && args.slug) {
       kind = "wiki";
       label = String(args.slug).replace(/_/g, " ");
       href = `#/wiki/${encodeURIComponent(args.slug)}`;
