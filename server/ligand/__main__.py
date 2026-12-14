@@ -34,8 +34,8 @@ DEFAULT_CONFIG = {
 }
 
 
-def load(d: str):
-    with open(os.path.join(d, "config.json")) as f:
+def load(d: str, path: str | None = None):
+    with open(path or os.path.join(d, "config.json")) as f:
         cfg = json.load(f)
     provs = {}
     for name, p in cfg["providers"].items():
@@ -52,6 +52,7 @@ def main(argv=None):
     ap.add_argument("--display")
     ap.add_argument("--model")
     ap.add_argument("--home", default="external", choices=["ligand", "external"])
+    ap.add_argument("--config", help="serve: config file to use instead of DIR/config.json (e.g. one from Nix)")
     a = ap.parse_args(argv)
     os.umask(0o077)
     if a.cmd == "init":
@@ -75,7 +76,7 @@ def main(argv=None):
         ok, n, info = store.verify_chain()
         print(f"ok: {n} events, head {info}" if ok else f"BROKEN: {info}")
         return 0 if ok else 1
-    cfg, provs = load(a.dir)
+    cfg, provs = load(a.dir, a.config)
     n = store.recover()
     if n:
         print(f"recovered {n} session(s) left running by a previous process", flush=True)
