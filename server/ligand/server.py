@@ -332,6 +332,8 @@ def make_handler(api: Api):
                         code, obj = e.status, {"error": str(e)}
                     except (ValueError, TypeError) as e:
                         code, obj = 400, {"error": str(e)}
+                    except Exception as e:  # noqa: BLE001 - never drop the connection without an answer
+                        code, obj = 500, {"error": f"{type(e).__name__}: {e}"}
                     return self._send(code, obj)
             return self._send(404, {"error": "not found"})
 
@@ -377,7 +379,7 @@ def make_handler(api: Api):
                                 visible[ses] = bool(s and api._visible(me, s))
                             if not visible[ses]:
                                 continue
-                        if not ses and typ != "participant.created":
+                        if not ses and typ not in ("participant.created", "wiki.edited"):
                             continue
                         self.wfile.write(f"id: {seq}\nevent: {typ}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
                                          .encode())

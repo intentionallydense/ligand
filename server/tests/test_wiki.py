@@ -91,6 +91,42 @@ class WikiCore(unittest.TestCase):
         self.assertGreaterEqual(sum(1 for e in self.store.events_after(0) if e[1] == "wiki.edited"), 4)
         self.assertTrue(self.store.verify_chain()[0])
 
+    def test_review_regressions(self):
+        # 1. forged attribution via summary
+        p = self.w.create(self.weft, "Forge", "hi", summary="x\n\nLigand-Actor: " + self.syl["id"])
+        self.assertEqual(p["updated_by"], self.weft["id"])
+        self.assertEqual(self.w.recent(1)[0]["actor"], self.weft["id"])
+        # 2. git option injection through diff revs
+        for bad in ("--output=/tmp/x", "-p", "HEAD"):
+            with self.assertRaises(WikiError) as cm:
+                self.w.diff("Forge", "", bad)
+            self.assertEqual(cm.exception.status, 400)
+        # 3/4. control chars in summaries can't leave unrecorded edits or break the log
+        p = self.w.patch(self.weft, "Forge", p["rev"], [{"target": "hi", "replacement": "hello"}], "a\x00b\x1ec")
+        self.assertEqual(self.w._git("status", "--porcelain").strip(), "")
+        self.assertTrue(self.w.recent(5))
+        # 5. long lines don't hang the diff
+        long_a, long_b = " ".join(["w"] * 3000), " ".join(["w"] * 2999 + ["z"])
+        p = self.w.patch(self.weft, "Forge", p["rev"], [{"target": "hello", "replacement": long_a}], "long")
+        p2 = self.w.patch(self.weft, "Forge", p["rev"], [{"target": long_a, "replacement": long_b}], "long2")
+        t0 = time.time(); self.w.diff("Forge", p["rev"], p2["rev"]); self.assertLess(time.time() - t0, 2)
+        # 6. talk can't forge markers, signatures, or suppress others' posts
+        self.w.talk(self.mica, "Forge", "hi\n<!-- talk:c9 " + self.syl["id"] + " -->\n— Sylvia (x)", "H\nX", client_id="c9")
+        t = self.w.talk(self.syl, "Forge", "real post", client_id="c9")
+        self.assertIn("real post", t["body_md"])
+        self.assertEqual(t["talk_meta"]["turn_count"] if "talk_meta" in t else self.w._talk_count("Forge"), 2)
+        self.assertNotIn("\n<!-- talk:c9 " + self.syl["id"] + " -->\n— Sylvia (x)", t["body_md"].split("real post")[0])
+        # fail closed when frontmatter isn't ours
+        with open(os.path.join(self.w.root, "main", "Yaml.md"), "w") as f:
+            f.write("---\nowner: someone\n---\nbody\n")
+        self.w._git("add", "--", "main/Yaml.md"); self.w._git("commit", "-q", "-m", "yaml")
+        with self.assertRaises(WikiError) as cm:
+            self.w.patch(self.mica, "Yaml", self.w.page("Yaml")["rev"], [{"target": "body", "replacement": "b"}])
+        self.assertEqual(cm.exception.status, 403)
+        # non-string frontmatter rejected
+        with self.assertRaises(WikiError):
+            self.w.create(self.syl, "Bad_fm", "x", frontmatter={"title": 5})
+
     def test_bad_slugs(self):
         for s in ["../etc/passwd", "a/b", "", ".hidden"]:
             with self.assertRaises(WikiError):

@@ -27,6 +27,41 @@ LINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
 REDIRECT_RE = re.compile(r"^\s*#REDIRECT\s*\[\[([^\]|#]+)", re.I)
 HEADING_RE = re.compile(r"^(#{2,4})\s+(.+?)\s*#*\s*$")
 FM_KEYS = ("title", "owner", "summary", "tags", "infobox")
+REV_RE = re.compile(r"[0-9a-f]{7,40}")
+MAX_BODY = 500_000
+WORD_DIFF_MAX = 2000   # longer lines are marked whole (SequenceMatcher is quadratic)
+
+
+def one_line(s, limit: int = 200) -> str:
+    """Summaries/headings: one line, no control characters (they can forge trailers or break log parsing)."""
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", str(s or "")).strip()
+    return s[:limit]
+
+
+def check_rev(rev: str) -> str:
+    if not REV_RE.fullmatch(rev or ""):
+        raise WikiError(400, f"bad rev {rev[:20]!r}")
+    return rev
+
+
+def clean_fm(fm: dict) -> dict:
+    out = {}
+    for k in ("title", "summary"):
+        if k in fm and fm[k] is not None:
+            if not isinstance(fm[k], str):
+                raise WikiError(400, f"frontmatter {k} must be a string")
+            out[k] = one_line(fm[k], 300)
+    if "tags" in fm and fm["tags"] is not None:
+        if not isinstance(fm["tags"], list) or not all(isinstance(t, str) for t in fm["tags"]):
+            raise WikiError(400, "frontmatter tags must be a list of strings")
+        out["tags"] = [one_line(t, 60) for t in fm["tags"]][:30]
+    if "infobox" in fm:
+        if fm["infobox"] is not None and not isinstance(fm["infobox"], dict):
+            raise WikiError(400, "frontmatter infobox must be an object")
+        out["infobox"] = fm["infobox"]
+    if "owner" in fm:
+        out["owner"] = fm["owner"] if isinstance(fm["owner"], str) else None
+    return out
 
 
 class WikiError(Exception):
@@ -55,20 +90,33 @@ def anchor(text: str) -> str:
 
 
 def split_doc(raw: str) -> tuple[dict, str]:
+    """Frontmatter + body. If a frontmatter block exists but isn't our JSON (e.g. rewritten as YAML elsewhere),
+    returns {"_unparsed": True} so ownership fails closed."""
     if raw.startswith("---\n"):
         end = raw.find("\n---\n", 4)
         if end != -1:
             try:
                 fm = json.loads(raw[4:end])
-                return (fm if isinstance(fm, dict) else {}), raw[end + 5:]
+                if isinstance(fm, dict):
+                    return fm, raw[end + 5:]
             except ValueError:
                 pass
+            return {"_unparsed": True}, raw[end + 5:]
     return {}, raw
 
 
 def join_doc(fm: dict, body: str) -> str:
     clean = {k: fm.get(k) for k in FM_KEYS if fm.get(k) is not None}
     return "---\n" + json.dumps(clean, ensure_ascii=False, indent=1) + "\n---\n" + body.rstrip("\n") + "\n"
+
+
+def _actor(body: str):
+    """The Ligand-Actor trailer (last one). Summaries are single-line, so a summary can't add its own."""
+    ms = re.findall(r"^Ligand-Actor: (\S+)$", body or "", re.M)
+    class M:
+        def __init__(self, v): self.v = v
+        def group(self, i): return self.v
+    return M(ms[-1]) if ms else None
 
 
 def now() -> str:
@@ -123,7 +171,8 @@ class Wiki:
         if rev:
             if not re.fullmatch(r"[0-9a-f]{7,40}", rev):
                 raise WikiError(400, "bad rev")
-            r = subprocess.run(["git", "-C", self.root, "show", f"{rev}:{rel}"], capture_output=True, text=True)
+            r = subprocess.run(["git", "-C", self.root, "show", "--end-of-options", f"{rev}:{rel}"],
+                               capture_output=True, text=True)
             if r.returncode:
                 raise WikiError(404, f"{slug} has no revision {rev}")
             return r.stdout
@@ -131,12 +180,25 @@ class Wiki:
             return f.read()
 
     def _commit(self, rel: str, content: str, actor: dict, summary: str) -> str:
-        with open(os.path.join(self.root, rel), "w", encoding="utf-8") as f:
+        """Write + commit as one step: if the commit fails, the file is restored, so nothing unrecorded is served."""
+        if len(content.encode()) > MAX_BODY:
+            raise WikiError(413, f"page too large (max {MAX_BODY} bytes)")
+        msg = (one_line(summary) or "edit") + f"\n\nLigand-Actor: {actor['id']}"
+        path = os.path.join(self.root, rel)
+        existed = os.path.exists(path)
+        with open(path, "w", encoding="utf-8") as f:
             f.write(content)
-        self._git("add", "--", rel)
-        msg = (summary.strip() or "edit")[:200] + f"\n\nLigand-Actor: {actor['id']}"
-        self._git("commit", "-q", "-m", msg, "--", rel,
-                  env_author=(actor.get("display") or actor["handle"], f"{actor['handle']}@ligand"))
+        try:
+            self._git("add", "--", rel)
+            self._git("commit", "-q", "-m", msg, "--", rel,
+                      env_author=(one_line(actor.get("display") or actor["handle"], 60), f"{actor['handle']}@ligand"))
+        except Exception:
+            if existed:
+                self._git("checkout", "HEAD", "--", rel, check=False)
+            else:
+                self._git("rm", "-q", "--cached", "--", rel, check=False)
+                os.unlink(path)
+            raise
         return self._rev(rel)
 
     # ---- reads --------------------------------------------------------------------------------
@@ -160,7 +222,7 @@ class Wiki:
                 return p
         rel = self._path(ns, found)
         last = self._git("log", "-1", "--format=%H%x00%aI%x00%B", "--", rel).split("\x00")
-        actor = re.search(r"Ligand-Actor: (\S+)", last[2] if len(last) > 2 else "")
+        actor = _actor(last[2] if len(last) > 2 else "")
         out = {"slug": found, "namespace": ns, "title": fm.get("title") or title_of(found),
                "rev": rev or last[0], "owner": fm.get("owner"),
                "frontmatter": {"summary": fm.get("summary", ""), "tags": fm.get("tags") or [],
@@ -168,7 +230,7 @@ class Wiki:
                "updated_at": last[1] if len(last) > 1 else None, "updated_by": actor.group(1) if actor else None}
         if summary_only:
             return out
-        out["editable_by_viewer"] = self.can_edit(viewer, ns, fm.get("owner")) if viewer else False
+        out["editable_by_viewer"] = self.can_edit(viewer, ns, fm.get("owner"), fm.get("_unparsed", False)) if viewer else False
         out["body_md"] = body
         out["toc"] = [{"id": anchor(h.group(2)), "level": len(h.group(1)), "text": h.group(2)}
                       for h in (HEADING_RE.match(line) for line in body.splitlines()) if h]
@@ -190,7 +252,7 @@ class Wiki:
         return out
 
     def _talk_count(self, slug: str) -> int:
-        return len(re.findall(r"^<!-- talk:", self._read("talk", slug), re.M))
+        return len(re.findall(r"^<!-- talk:\S+ \S+ -->$", self._read("talk", slug), re.M))
 
     def backlinks(self, slug: str) -> list[dict]:
         out = []
@@ -222,7 +284,7 @@ class Wiki:
             if ql and ql not in title.lower() and ql not in body.lower() and ql not in s.lower():
                 continue
             last = self._git("log", "-1", "--format=%aI%x00%B", "--", self._path(ns, s)).split("\x00")
-            actor = re.search(r"Ligand-Actor: (\S+)", last[1] if len(last) > 1 else "")
+            actor = _actor(last[1] if len(last) > 1 else "")
             out.append({"slug": s, "title": title, "owner": fm.get("owner"), "summary": fm.get("summary", ""),
                         "tags": fm.get("tags") or [], "updated_at": last[0] or None,
                         "updated_by": actor.group(1) if actor else None})
@@ -246,7 +308,7 @@ class Wiki:
                 continue
             ns, fname = rel.split("/", 1)
             slug = fname[:-3]
-            actor = re.search(r"Ligand-Actor: (\S+)", body)
+            actor = _actor(body)
             out.append({"rev": h, "parent_rev": (parents.split() or [None])[0], "slug": slug, "namespace": ns,
                         "title": title_of(slug), "actor": actor.group(1) if actor else None,
                         "summary": body.split("\n\nLigand-Actor:")[0].strip(), "at": at,
@@ -266,27 +328,33 @@ class Wiki:
         found = self._resolve(ns, slug)
         if not found:
             raise WikiError(404, f"no page {slug}")
-        if not to:
-            to = self._rev(self._path(ns, found))
-        if not frm:
-            frm = self._git("log", "-1", "--format=%P", to).split()[0]
-        try:
+        to = check_rev(to) if to else self._rev(self._path(ns, found))
+        if frm:
+            check_rev(frm)
+        else:
+            parents = self._git("log", "-1", "--format=%P", "--end-of-options", to).split()
+            frm = parents[0] if parents else ""
+        if frm:
             a_fm, a = split_doc(self._read(ns, found, frm))
-        except WikiError:
+        else:
             a_fm, a = {}, ""
         b_fm, b = split_doc(self._read(ns, found, to))
-        meta = self._git("log", "-1", "--format=%aI%x00%B", to).split("\x00")
-        actor = re.search(r"Ligand-Actor: (\S+)", meta[1] if len(meta) > 1 else "")
+        meta = self._git("log", "-1", "--format=%aI%x00%B", "--end-of-options", to).split("\x00")
+        actor = _actor(meta[1] if len(meta) > 1 else "")
         return {"slug": found, "from_rev": frm, "to_rev": to, "actor": actor.group(1) if actor else None,
                 "summary": (meta[1] if len(meta) > 1 else "").split("\n\nLigand-Actor:")[0].strip(), "at": meta[0],
                 "frontmatter_changed": a_fm != b_fm, "hunks": line_diff(a.splitlines(), b.splitlines())}
 
     # ---- writes -------------------------------------------------------------------------------
     @staticmethod
-    def can_edit(actor: dict | None, ns: str, owner: str | None) -> bool:
+    def can_edit(actor: dict | None, ns: str, owner: str | None, unparsed: bool = False) -> bool:
         if not actor:
             return False
-        return ns == "talk" or not owner or owner == actor["id"] or actor["kind"] == "human"
+        if actor["kind"] == "human" or ns == "talk":
+            return True
+        if unparsed:
+            return False   # can't tell who owns it: fail closed for agents
+        return not owner or owner == actor["id"]
 
     def _emit(self, edit: dict, actor: dict):
         if self.store:
@@ -298,8 +366,10 @@ class Wiki:
         with self.lock:
             if self._resolve("main", slug):
                 raise WikiError(409, f"{slug} already exists")
-            fm = dict(frontmatter or {})
-            fm.update({"title": title or fm.get("title") or title_of(slug), "owner": owner})
+            if not isinstance(body_md, str):
+                raise WikiError(400, "body_md must be a string")
+            fm = clean_fm(dict(frontmatter or {}))
+            fm.update({"title": one_line(title, 300) or fm.get("title") or title_of(slug), "owner": owner})
             rel = self._path("main", slug)
             self._commit(rel, join_doc(fm, body_md), actor, summary or f"Create {title_of(slug)}")
             edit = self._log([rel], 1)[0]
@@ -317,9 +387,12 @@ class Wiki:
             if not expected_rev or not head.startswith(expected_rev) or len(expected_rev) < 7:
                 raise WikiError(409, f"revision mismatch: page is at {head[:7]}; re-read it and retry")
             fm, body = split_doc(self._read("main", found))
-            if not self.can_edit(actor, "main", fm.get("owner")):
+            if not self.can_edit(actor, "main", fm.get("owner"), fm.get("_unparsed", False)):
                 raise WikiError(403, f"{found} is owned by {fm.get('owner')}; use Talk:{found} instead")
             for i, ed in enumerate(edits or []):
+                if not isinstance(ed, dict) or not isinstance(ed.get("target", ""), str) \
+                        or not isinstance(ed.get("replacement", ""), str):
+                    raise WikiError(400, f"edit {i}: needs string target and replacement")
                 t, r = ed.get("target", ""), ed.get("replacement", "")
                 if not t:
                     raise WikiError(400, f"edit {i}: empty target")
@@ -328,7 +401,9 @@ class Wiki:
                     raise WikiError(400, f"edit {i}: target found {n} times (must be exactly once): {t[:60]!r}")
                 body = body.replace(t, r, 1)
             if frontmatter_patch:
-                allowed = {k: v for k, v in frontmatter_patch.items() if k in ("title", "summary", "tags", "infobox")}
+                if not isinstance(frontmatter_patch, dict):
+                    raise WikiError(400, "frontmatter_patch must be an object")
+                allowed = clean_fm({k: v for k, v in frontmatter_patch.items() if k in ("title", "summary", "tags", "infobox")})
                 if "owner" in frontmatter_patch and actor["kind"] == "human":
                     allowed["owner"] = frontmatter_patch["owner"]
                 fm.update(allowed)
@@ -342,23 +417,29 @@ class Wiki:
 
     def talk(self, actor: dict, slug: str, text: str, heading: str = "", client_id: str = "") -> dict:
         slug = norm_slug(slug)
-        if not text.strip():
+        if not isinstance(text, str) or not text.strip():
             raise WikiError(400, "empty comment")
-        cid = re.sub(r"[^A-Za-z0-9_\-]", "", client_id)[:80]
+        cid = re.sub(r"[^A-Za-z0-9_\-]", "", str(client_id or ""))[:80] or re.sub(r"\W", "", now())
+        # neutralise anything that could pose as a marker or a signature
+        text = text.strip().replace("<!--", "&lt;!--")
+        text = re.sub(r"^(\s*)— ", r"\1\\— ", text, flags=re.M)
+        heading = one_line(heading, 120)
         with self.lock:
-            rel = self._path("talk", slug)
             exists = self._resolve("talk", slug)
+            slug = exists or slug
+            rel = self._path("talk", slug)
             raw = self._read("talk", exists) if exists else join_doc({"title": f"Talk:{title_of(slug)}"}, "")
-            if cid and f"<!-- talk:{cid} " in raw:
+            marker = f"<!-- talk:{cid} {actor['id']} -->"
+            if re.search(r"^" + re.escape(marker) + r"$", raw, re.M):
                 return self.page(slug, "talk", viewer=actor)  # retry of the same post
             fm, body = split_doc(raw)
             block = ""
-            if heading.strip():
-                block += f"\n## {heading.strip()}\n"
-            sig = f"— {actor.get('display') or actor['handle']} ({actor['id']}), {now()}"
-            block += f"\n<!-- talk:{cid or now()} {actor['id']} -->\n{text.strip()}\n\n{sig}\n"
+            if heading:
+                block += f"\n## {heading}\n"
+            sig = f"— {one_line(actor.get('display') or actor['handle'], 60)} ({actor['id']}), {now()}"
+            block += f"\n{marker}\n{text}\n\n{sig}\n"
             self._commit(rel, join_doc(fm, body.rstrip("\n") + "\n" + block), actor,
-                         f"Talk: {heading.strip() or 'comment'}")
+                         f"Talk: {heading or 'comment'}")
             edit = self._log([rel], 1)[0]
         self._emit(edit, actor)
         return self.page(slug, "talk", viewer=actor)
@@ -366,25 +447,24 @@ class Wiki:
 
 def word_spans(a: str, b: str) -> tuple[list, list]:
     """Character spans that changed in a (deleted) and b (added), on word boundaries."""
-    ta, tb = re.findall(r"\s+|\w+|[^\w\s]", a), re.findall(r"\s+|\w+|[^\w\s]", b)
+    if len(a) > WORD_DIFF_MAX or len(b) > WORD_DIFF_MAX:
+        return [[0, len(a)]], [[0, len(b)]]
+    ma = list(re.finditer(r"\w+|[^\w\s]", a))
+    mb = list(re.finditer(r"\w+|[^\w\s]", b))
     sa, sb = [], []
-    sm = difflib.SequenceMatcher(None, ta, tb, autojunk=False)
-    pa = [0]
-    for t in ta:
-        pa.append(pa[-1] + len(t))
-    pb = [0]
-    for t in tb:
-        pb.append(pb[-1] + len(t))
+    sm = difflib.SequenceMatcher(None, [m.group() for m in ma], [m.group() for m in mb])
     for op, i1, i2, j1, j2 in sm.get_opcodes():
         if op in ("replace", "delete") and i2 > i1:
-            sa.append([pa[i1], pa[i2]])
+            sa.append([ma[i1].start(), ma[i2 - 1].end()])
         if op in ("replace", "insert") and j2 > j1:
-            sb.append([pb[j1], pb[j2]])
+            sb.append([mb[j1].start(), mb[j2 - 1].end()])
     return sa, sb
 
 
 def line_diff(a: list[str], b: list[str], ctx: int = 3) -> list[dict]:
     hunks = []
+    if len(a) + len(b) > 20000:
+        raise WikiError(413, "diff too large to show")
     sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
     for group in sm.get_grouped_opcodes(ctx):
         lines = []
