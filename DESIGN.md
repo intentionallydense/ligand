@@ -92,9 +92,10 @@ model providers see prompts anyway). Not an E2E relay. Not on weft (an agent mus
 - Paid API keys (vast, fal, Anthropic, OpenAI, Gemini, OpenRouter, Tinker, Z.ai, ...) move from iodide's
   passwordless `with-secret` into the ligand broker. Sessions get them only with a per-session **"can spend (up to $X)"**
   grant, via a spend proxy enforcing the budget; provider-side caps where available.
-- GitHub: two credentials. Default one cannot force-push protected branches (enforced server-side by a ruleset on
-  `main`, so no client trick gets around it); the second is on the ruleset's bypass list and is given only with a
-  **"can force-push"** grant. Force-pushing one's own branches is fine with either.
+- GitHub (Sylvia 17:50, "keep it simple"): sessions on tin use one ordinary fine-grained token (all repos, Contents
+  + PRs + Issues + Workflows write, no Administration). No force-push blocking, no push gateway: she rarely shares
+  repos. Safety net = the pre-session snapshot + the log. (Considered and parked: GitHub rulesets, which need Pro for
+  private repos; a ligand push gateway with receive.denyNonFastForwards.)
 - Drive (rclone), YouTube cookies, HF, Colab, R2 etc.: ordinary tools, available to sessions on tin (Sylvia 17:29).
 - Logs and backups: owned by `ligand`, unwritable from sessions.
 - Until the broker move is done, a grant is a label, not a wall: anything running as iodide can fetch every secret.
