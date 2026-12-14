@@ -31,11 +31,11 @@ export async function renderWikiView(container, ctx, route) {
           subview !== "index" && subview !== "recent" && subview !== "create"
             ? `
               <a href="#/wiki/${encodeURIComponent(slug)}" class="wiki-tab ${subview === "article" ? "active" : ""}">Article</a>
-              <a href="#/wiki/${encodeURIComponent(slug)}/talk" class="wiki-tab ${subview === "talk" ? "active" : ""}">
+              <a id="wiki-tab-talk" href="#/wiki/${encodeURIComponent(slug)}/talk" class="wiki-tab ${subview === "talk" ? "active" : ""}">
                 Talk${state.currentWikiPage?.talk_meta?.turn_count ? ` (${state.currentWikiPage.talk_meta.turn_count})` : ""}
               </a>
               <a href="#/wiki/${encodeURIComponent(slug)}/history" class="wiki-tab ${subview === "history" ? "active" : ""}">History</a>
-              <a href="#/wiki/${encodeURIComponent(slug)}/edit" class="wiki-tab ${subview === "edit" ? "active" : ""}">Edit</a>
+              <a href="#/wiki/${encodeURIComponent(slug)}/edit${route.noRedirect ? "?redirect=no" : ""}" class="wiki-tab ${subview === "edit" ? "active" : ""}">Edit</a>
               <span style="color:var(--line-strong);padding:0 4px;">|</span>
             `
             : ""
@@ -72,24 +72,27 @@ export async function renderWikiView(container, ctx, route) {
 
   // --- Subview: All Pages / Search Index ---
   if (subview === "index") {
-    const pages = await api.listWikiIndex({ q: route.query || "" });
+    const rawPages = await api.listWikiIndex({ q: route.query || "" });
+    const pages = Array.isArray(rawPages) ? rawPages : rawPages?.pages || [];
     for (const pg of pages) state.knownWikiSlugs.add(pg.slug);
     const cardsHtml = pages
-      .map(
-        (pg) => `
+      .map((pg) => {
+        const summary = pg.summary ?? pg.frontmatter?.summary ?? "";
+        const tags = pg.tags ?? pg.frontmatter?.tags ?? [];
+        return `
           <div class="agenda-card">
             <div>
               <a href="#/wiki/${encodeURIComponent(pg.slug)}" style="font-family:var(--serif);font-size:1.2rem;font-weight:600;">${escapeHtml(pg.title || slugToTitle(pg.slug))}</a>
               ${pg.owner ? `<span class="chip" style="margin-left:8px;">owner: ${escapeHtml(actorLabel(pg.owner))}</span>` : ""}
-              <div style="color:var(--text-secondary);margin-top:4px;">${escapeHtml(pg.summary || "")}</div>
+              <div style="color:var(--text-secondary);margin-top:4px;">${escapeHtml(summary)}</div>
               <div style="font-size:12px;color:var(--muted);margin-top:6px;">
                 Updated ${escapeHtml(formatTimestamp(pg.updated_at))} by ${escapeHtml(actorLabel(pg.updated_by))}
-                ${(pg.tags || []).map((t) => `<span class="chip" style="margin-left:6px;">#${escapeHtml(t)}</span>`).join("")}
+                ${tags.map((t) => `<span class="chip" style="margin-left:6px;">#${escapeHtml(t)}</span>`).join("")}
               </div>
             </div>
           </div>
-        `
-      )
+        `;
+      })
       .join("");
     contentEl.innerHTML = `
       <div class="wiki-article-card">
@@ -111,7 +114,7 @@ export async function renderWikiView(container, ctx, route) {
           <div class="history-row">
             <div>
               <a href="#/wiki/${encodeURIComponent(ed.slug)}"><strong>${escapeHtml(ed.title || slugToTitle(ed.slug))}</strong></a>
-              <span style="color:var(--muted);margin-left:6px;">(${escapeHtml(ed.rev.slice(0, 7))})</span>
+              <span style="color:var(--muted);margin-left:6px;">(${escapeHtml(String(ed.rev || "").slice(0, 7))})</span>
               <span> — ${escapeHtml(ed.summary || "")}</span>
             </div>
             <div style="display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--muted);">
@@ -269,7 +272,7 @@ export async function renderWikiView(container, ctx, route) {
         diffBlockHtml = `
           <div style="margin-bottom:20px;">
             <div style="font-size:13px;color:var(--text-secondary);margin-bottom:6px;">
-              Word-level diff <code>${escapeHtml(diff.from_rev.slice(0, 7))}</code> → <code>${escapeHtml(diff.to_rev.slice(0, 7))}</code>
+              Word-level diff <code>${escapeHtml(String(diff.from_rev || "").slice(0, 7))}</code> → <code>${escapeHtml(String(diff.to_rev || "").slice(0, 7))}</code>
               by <strong>${escapeHtml(actorLabel(diff.actor))}</strong>: ${escapeHtml(diff.summary || "")}
             </div>
             <div class="diff-box">${hunksHtml || `<div style="padding:10px;color:var(--muted);">No line differences.</div>`}</div>
@@ -285,7 +288,7 @@ export async function renderWikiView(container, ctx, route) {
         (ed, idx) => `
           <div class="history-row">
             <div>
-              <code>${escapeHtml(ed.rev.slice(0, 7))}</code>
+              <code>${escapeHtml(String(ed.rev || "").slice(0, 7))}</code>
               <strong>${escapeHtml(ed.summary || "")}</strong>
               <span style="color:var(--muted);margin-left:6px;">by ${escapeHtml(actorLabel(ed.actor))} · ${escapeHtml(formatTimestamp(ed.at))}</span>
             </div>
@@ -321,11 +324,18 @@ export async function renderWikiView(container, ctx, route) {
   // Fetch main article for `article` or `edit`
   let page = null;
   try {
-    page = await api.getWikiPage(slug, { rev: route.rev || "" });
+    page = await api.getWikiPage(slug, { rev: route.rev || "", noRedirect: Boolean(route.noRedirect) });
+    // Fallback if server doesn't check ?no_redirect=1 yet: passing explicit head rev skips redirect on server
+    if (route.noRedirect && !route.rev && page.redirected_from) {
+      const stubHist = await api.getWikiHistory(page.redirected_from, 1).catch(() => []);
+      if (stubHist[0]?.rev) {
+        page = await api.getWikiPage(page.redirected_from, { rev: stubHist[0].rev, noRedirect: true });
+      }
+    }
     state.currentWikiPage = page;
     state.knownWikiSlugs.add(page.slug);
     // Re-render tab bar turn count if needed
-    const talkTab = container.querySelector(`a[href="#/wiki/${encodeURIComponent(slug)}/talk"]`);
+    const talkTab = container.querySelector("#wiki-tab-talk");
     if (talkTab && page.talk_meta?.turn_count) {
       talkTab.textContent = `Talk (${page.talk_meta.turn_count})`;
     }
@@ -396,13 +406,13 @@ export async function renderWikiView(container, ctx, route) {
       const newLead = contentEl.querySelector("#we-summary-fm").value.trim();
       const commitSummary = contentEl.querySelector("#we-commit").value.trim();
       try {
-        await api.patchWikiPage(slug, {
+        await api.patchWikiPage(page.slug, {
           expected_rev: page.rev,
           summary: commitSummary,
           frontmatter_patch: { summary: newLead },
           edits: newBody !== page.body_md ? [{ target: page.body_md, replacement: newBody }] : [],
         });
-        navigate(`#/wiki/${encodeURIComponent(slug)}`);
+        navigate(`#/wiki/${encodeURIComponent(page.slug)}${route.noRedirect ? "?redirect=no" : ""}`);
       } catch (err) {
         window.alert(`Save failed (${err.status === 409 ? "concurrent edit conflict — reload latest rev" : err.message})`);
       }
@@ -485,20 +495,28 @@ export async function renderWikiView(container, ctx, route) {
       }</span>`
     : `<span class="chip">collaborative</span>`;
 
+  const redirectedFrom = String(page.redirected_from || "").trim();
+  const redirectSubtitleHtml = redirectedFrom
+    ? `<div class="wiki-redirect-note" style="font-size:13px;color:var(--muted);margin-top:2px;">(Redirected from <a href="#/wiki/${encodeURIComponent(redirectedFrom)}?redirect=no">${escapeHtml(slugToTitle(redirectedFrom))}</a>)</div>`
+    : "";
+
   contentEl.innerHTML = `
     <div class="${tocItems.length ? "wiki-grid" : ""}">
       ${tocItems.length ? tocRailHtml : ""}
       <article class="wiki-article-card" id="wiki-article-body" data-slug="${escapeHtml(page.slug)}" data-rev="${escapeHtml(page.rev)}">
         <header class="wiki-article-header">
           <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-            <h1 class="wiki-title">${escapeHtml(page.title)}</h1>
+            <div>
+              <h1 class="wiki-title">${escapeHtml(page.title)}</h1>
+              ${redirectSubtitleHtml}
+            </div>
             <button type="button" class="secondary-btn compact-btn" id="btn-attach-wiki-ctx" title="Attach this page as context in Harness">
               📎 Ask Harness about page
             </button>
           </div>
           <div class="wiki-subtitle">
             ${ownerBadge}
-            <span>rev <code>${escapeHtml(page.rev.slice(0, 7))}</code></span>
+            <span>rev <code>${escapeHtml(String(page.rev || "").slice(0, 7))}</code></span>
             <span>·</span>
             <span>Last edited ${escapeHtml(formatTimestamp(page.updated_at))} by ${escapeHtml(actorLabel(page.updated_by))}</span>
             ${(page.frontmatter?.tags || []).map((t) => `<span class="chip">#${escapeHtml(t)}</span>`).join("")}
@@ -554,8 +572,10 @@ function bindWikiLinks(root, ctx) {
     }
 
     // Wikipedia-style hover summary card
+    let hovered = false;
     a.addEventListener("mouseenter", async (e) => {
       if (!popover || isTalk) return;
+      hovered = true;
       popover.style.left = `${Math.min(window.innerWidth - 320, e.clientX + 12)}px`;
       popover.style.top = `${Math.min(window.innerHeight - 110, e.clientY + 14)}px`;
       if (!exists) {
@@ -567,17 +587,19 @@ function bindWikiLinks(root, ctx) {
       if (!summary) {
         try {
           const pg = await api.getWikiPage(slug, { summaryOnly: true });
-          summary = pg.frontmatter?.summary || pg.body_md?.slice(0, 140) || "Wiki article";
+          summary = (pg.summary ?? pg.frontmatter?.summary) || pg.body_md?.slice(0, 140) || "Wiki article";
           state.wikiSummaryCache.set(slug, summary);
         } catch (_) {
           summary = "Wiki article";
         }
       }
+      if (!hovered) return;
       popover.innerHTML = `<strong>${escapeHtml(slugToTitle(slug))}</strong><div style="color:var(--text-secondary);margin-top:3px;">${escapeHtml(summary)}</div>`;
       popover.classList.remove("hidden");
     });
 
     a.addEventListener("mouseleave", () => {
+      hovered = false;
       popover?.classList.add("hidden");
     });
   });

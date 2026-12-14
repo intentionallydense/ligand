@@ -650,6 +650,58 @@ export function createDemoState() {
     "+- [ ] Set aside passport + charger pouch in daypack",
   ].join("\n");
 
+  const dirs = {
+    "/": {
+      parent: null,
+      entries: [{ name: "home", path: "/home", is_git: false }],
+    },
+    "/home": {
+      parent: "/",
+      entries: [{ name: "iodide", path: "/home/iodide", is_git: false }],
+    },
+    "/home/iodide": {
+      parent: "/home",
+      entries: [
+        { name: ".config", path: "/home/iodide/.config", is_git: false },
+        { name: ".local", path: "/home/iodide/.local", is_git: false },
+        { name: "ligand", path: "/home/iodide/ligand", is_git: true },
+        { name: "notes", path: "/home/iodide/notes", is_git: false },
+        { name: "paint-sim", path: "/home/iodide/paint-sim", is_git: true },
+      ],
+    },
+    "/home/iodide/ligand": {
+      parent: "/home/iodide",
+      entries: [
+        { name: ".git", path: "/home/iodide/ligand/.git", is_git: false },
+        { name: "docs", path: "/home/iodide/ligand/docs", is_git: false },
+        { name: "server", path: "/home/iodide/ligand/server", is_git: false },
+        { name: "web", path: "/home/iodide/ligand/web", is_git: false },
+      ],
+    },
+    "/home/iodide/notes": {
+      parent: "/home/iodide",
+      entries: [
+        { name: "2026-12", path: "/home/iodide/notes/2026-12", is_git: false },
+        { name: "archive", path: "/home/iodide/notes/archive", is_git: false },
+      ],
+    },
+    "/home/iodide/paint-sim": {
+      parent: "/home/iodide",
+      entries: [
+        { name: ".git", path: "/home/iodide/paint-sim/.git", is_git: false },
+        { name: "src", path: "/home/iodide/paint-sim/src", is_git: false },
+      ],
+    },
+    "/home/iodide/.config": {
+      parent: "/home/iodide",
+      entries: [{ name: "ligand", path: "/home/iodide/.config/ligand", is_git: false }],
+    },
+    "/home/iodide/.local": {
+      parent: "/home/iodide",
+      entries: [{ name: "bin", path: "/home/iodide/.local/bin", is_git: false }],
+    },
+  };
+
   return {
     participants,
     models,
@@ -660,6 +712,7 @@ export function createDemoState() {
     wikiHistory,
     calendar,
     sandboxDiff,
+    dirs,
     seenClientIds: new Map(),
   };
 }
@@ -779,6 +832,19 @@ export class LigandApi {
     return this.bootstrap();
   }
 
+  // --- Projects & Filesystem ---
+  listProjects() {
+    return this.request("GET", "/api/projects");
+  }
+
+  listDirs({ path = "~", hidden = false } = {}) {
+    const qs = new URLSearchParams({
+      path: path || "~",
+      hidden: hidden ? "1" : "0",
+    });
+    return this.request("GET", `/api/fs/dirs?${qs.toString()}`);
+  }
+
   // --- Sessions ---
   listSessions() {
     return this.request("GET", "/api/sessions");
@@ -792,8 +858,12 @@ export class LigandApi {
     return this.request("GET", `/api/sessions/${encodeURIComponent(id)}`);
   }
 
-  patchSession(id, patch) {
+  updateSession(id, patch) {
     return this.request("PATCH", `/api/sessions/${encodeURIComponent(id)}`, patch);
+  }
+
+  patchSession(id, patch) {
+    return this.updateSession(id, patch);
   }
 
   sendInput(sessionId, { client_id, text, attachments = [], context_view = null }) {
@@ -854,11 +924,12 @@ export class LigandApi {
     return this.request("GET", `/api/wiki/recent?limit=${limit}`);
   }
 
-  getWikiPage(slug, { rev = "", namespace = "main", summaryOnly = false } = {}) {
+  getWikiPage(slug, { rev = "", namespace = "main", summaryOnly = false, noRedirect = false } = {}) {
     const qs = new URLSearchParams();
     if (rev) qs.set("rev", rev);
     if (namespace && namespace !== "main") qs.set("namespace", namespace);
     if (summaryOnly) qs.set("summary_only", "1");
+    if (noRedirect) qs.set("no_redirect", "1");
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return this.request("GET", `/api/wiki/pages/${encodeURIComponent(slug)}${suffix}`);
   }
@@ -892,6 +963,18 @@ export class LigandApi {
   getCalendarEvents(fromIso, toIso) {
     const qs = new URLSearchParams({ from: fromIso, to: toIso });
     return this.request("GET", `/api/calendar/events?${qs.toString()}`);
+  }
+
+  createCalendarEvent(payload) {
+    return this.request("POST", "/api/calendar/events", payload);
+  }
+
+  updateCalendarEvent(id, payload) {
+    return this.request("PATCH", `/api/calendar/events/${encodeURIComponent(id)}`, payload);
+  }
+
+  deleteCalendarEvent(id) {
+    return this.request("DELETE", `/api/calendar/events/${encodeURIComponent(id)}`);
   }
 
   // --- SSE ---
@@ -996,10 +1079,68 @@ export class LigandApi {
     if (method === "GET" && p === "/api/models") return this.demo.models;
     if (method === "GET" && p === "/api/sessions") return [...this.demo.sessions];
 
+    if (method === "GET" && p === "/api/projects") {
+      const gitSet = new Set();
+      for (const dir of Object.values(this.demo.dirs || {})) {
+        for (const ent of dir.entries || []) {
+          if (ent.is_git) gitSet.add(ent.path);
+        }
+      }
+      const byPath = new Map();
+      for (const s of this.demo.sessions) {
+        const sp = (s.placement?.path || "/home/iodide").replace(/\/+$/, "") || "/";
+        const prev = byPath.get(sp);
+        const ts = s.updated || s.created || null;
+        if (!prev) {
+          byPath.set(sp, {
+            path: sp,
+            name: sp === "/" ? "/" : sp.split("/").pop() || sp,
+            is_git: gitSet.has(sp),
+            last_used: ts,
+            session_count: 1,
+          });
+        } else {
+          prev.session_count += 1;
+          if (ts && (!prev.last_used || ts > prev.last_used)) prev.last_used = ts;
+        }
+      }
+      const fromSessions = Array.from(byPath.values()).sort((a, b) =>
+        String(b.last_used || "").localeCompare(String(a.last_used || ""))
+      );
+      const discoveredGit = [];
+      for (const gp of Array.from(gitSet).sort()) {
+        if (!byPath.has(gp)) {
+          discoveredGit.push({
+            path: gp,
+            name: gp === "/" ? "/" : gp.split("/").pop() || gp,
+            is_git: true,
+            last_used: null,
+            session_count: 0,
+          });
+        }
+      }
+      return [...fromSessions, ...discoveredGit];
+    }
+
+    if (method === "GET" && p === "/api/fs/dirs") {
+      const rawPath = (u.searchParams.get("path") || "~").trim();
+      const showHidden = u.searchParams.get("hidden") === "1" || u.searchParams.get("hidden") === "true";
+      let resolved = rawPath === "~" || !rawPath ? "/home/iodide" : rawPath.replace(/^~(?=\/|$)/, "/home/iodide");
+      if (resolved.length > 1) resolved = resolved.replace(/\/+$/, "");
+      const node = this.demo.dirs?.[resolved];
+      if (node) {
+        const entries = (node.entries || []).filter((e) => showHidden || !e.name.startsWith("."));
+        return { path: resolved, parent: node.parent, entries };
+      }
+      const parent = resolved === "/" ? null : resolved.slice(0, resolved.lastIndexOf("/")) || "/";
+      return { path: resolved, parent, entries: [] };
+    }
+
     if (method === "POST" && p === "/api/sessions") {
+      const rawTitle = typeof body?.title === "string" ? body.title.trim() : "";
       const ses = {
         id: makeClientId("ses"),
-        title: body.title || "Untitled session",
+        title: rawTitle || "New session",
         owner: this.demoActor,
         participants: [this.demoActor, body.agent || "ptc_ligand_go"],
         agent: body.agent || "ptc_ligand_go",
@@ -1031,7 +1172,11 @@ export class LigandApi {
         return { session: ses, items: [...(this.demo.itemsBySession[id] || [])] };
       }
       if (method === "PATCH") {
-        Object.assign(ses, body, { updated: new Date().toISOString() });
+        const patch = {};
+        if (body && typeof body.title === "string" && body.title.trim()) patch.title = body.title.trim();
+        if (body && typeof body.model === "string" && body.model.trim()) patch.model = body.model.trim();
+        if (body && typeof body.mode === "string") patch.mode = body.mode;
+        Object.assign(ses, patch, { updated: new Date().toISOString() });
         return ses;
       }
     }
@@ -1058,6 +1203,10 @@ export class LigandApi {
       items.push(userItem);
       const ses = this.demo.sessions.find((s) => s.id === id);
       if (ses) {
+        if (ses.title === "New session" && body.text && String(body.text).trim()) {
+          const clean = String(body.text).trim().replace(/\s+/g, " ");
+          ses.title = clean.length > 48 ? `${clean.slice(0, 48).trimEnd()}…` : clean;
+        }
         const replyItem = {
           id: makeClientId("itm"),
           turn: userItem.turn,
@@ -1296,12 +1445,26 @@ export class LigandApi {
       const ns = u.searchParams.get("namespace") || "main";
       if (method === "GET") {
         const store = ns === "talk" ? this.demo.talkPages : this.demo.wikiPages;
-        const found =
-          store[slug] ||
-          Object.values(store).find((pg) => pg.slug.toLowerCase() === slug.toLowerCase());
+        const lookup = (s) =>
+          store[s] || Object.values(store).find((pg) => pg.slug.toLowerCase() === String(s).toLowerCase());
+        let found = lookup(slug);
         if (!found) throw Object.assign(new Error("Page not found"), { status: 404 });
+        let redirectedFrom = null;
+        if (ns === "main" && u.searchParams.get("no_redirect") !== "1") {
+          const seen = new Set([found.slug.toLowerCase()]);
+          const redirMatch = String(found.body_md || "").trim().match(/^#REDIRECT\s+\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/i);
+          if (redirMatch) {
+            const targetSlug = redirMatch[1].trim().replace(/\s+/g, "_");
+            const target = lookup(targetSlug);
+            if (target && !seen.has(target.slug.toLowerCase())) {
+              redirectedFrom = found.slug;
+              found = target;
+            }
+          }
+        }
         return {
           ...found,
+          ...(redirectedFrom ? { redirected_from: redirectedFrom } : {}),
           editable_by_viewer: ns === "talk" || !found.owner || found.owner === this.demoActor,
         };
       }
@@ -1347,6 +1510,52 @@ export class LigandApi {
 
     if (method === "GET" && p === "/api/calendar/events") {
       return this.demo.calendar;
+    }
+
+    if (method === "POST" && p === "/api/calendar/events") {
+      const title = String(body?.title || "").trim();
+      if (!title) throw Object.assign(new Error("Event title is required"), { status: 400 });
+      if (!body?.start) throw Object.assign(new Error("Event start is required"), { status: 400 });
+      const evt = {
+        id: makeClientId("evt"),
+        source: body.source || "local",
+        title,
+        start: body.start,
+        end: body.end || body.start,
+        all_day: Boolean(body.all_day),
+        location: body.location || "",
+        linked_wiki_slug: body.linked_wiki_slug || null,
+        notes: body.notes || "",
+        untrusted_notes: false,
+      };
+      this.demo.calendar.events.push(evt);
+      return evt;
+    }
+
+    const calEvtMatch = p.match(/^\/api\/calendar\/events\/([^/]+)$/);
+    if (calEvtMatch) {
+      const id = decodeURIComponent(calEvtMatch[1]);
+      const idx = this.demo.calendar.events.findIndex((e) => e.id === id);
+      if (idx < 0) throw Object.assign(new Error("Calendar event not found"), { status: 404 });
+      const evt = this.demo.calendar.events[idx];
+      const srcObj = this.demo.calendar.sources.find((s) => s.id === evt.source);
+      const isLocal = evt.source === "local" || srcObj?.kind === "local";
+      if (!isLocal) {
+        throw Object.assign(new Error("Cannot modify read-only external ICS event"), { status: 403 });
+      }
+      if (method === "PATCH") {
+        const allowed = ["title", "start", "end", "all_day", "location", "linked_wiki_slug", "notes"];
+        for (const k of allowed) {
+          if (body && Object.prototype.hasOwnProperty.call(body, k)) {
+            evt[k] = body[k];
+          }
+        }
+        return evt;
+      }
+      if (method === "DELETE") {
+        this.demo.calendar.events.splice(idx, 1);
+        return { ok: true, id };
+      }
     }
 
     throw Object.assign(new Error(`Demo route not implemented: ${method} ${p}`), { status: 404 });

@@ -17,6 +17,135 @@ function formatEventTime(evt) {
   }
 }
 
+function isEventEditable(ev, sourceById) {
+  if (ev.editable === true) return true;
+  if (ev.editable === false) return false;
+  if (ev.source === "local") return true;
+  const src = sourceById.get(ev.source);
+  return src?.kind === "local";
+}
+
+function defaultDateForMonth(year, month) {
+  const now = new Date();
+  if (now.getUTCFullYear() === year && now.getUTCMonth() === month) {
+    return now.toISOString().slice(0, 10);
+  }
+  return new Date(Date.UTC(year, month, 1)).toISOString().slice(0, 10);
+}
+
+function openCalendarEventModal(container, ctx, existingEvt = null) {
+  const { state, api, openModal, closeModal } = ctx;
+  const isEdit = Boolean(existingEvt);
+  const initDate = existingEvt?.start
+    ? String(existingEvt.start).slice(0, 10)
+    : defaultDateForMonth(state.calYear, state.calMonth);
+  const initAllDay = Boolean(existingEvt?.all_day);
+  const initStartTime = !initAllDay && existingEvt?.start && String(existingEvt.start).length >= 16
+    ? String(existingEvt.start).slice(11, 16)
+    : "09:00";
+  const initEndTime = !initAllDay && existingEvt?.end && String(existingEvt.end).length >= 16
+    ? String(existingEvt.end).slice(11, 16)
+    : "10:00";
+
+  openModal(
+    isEdit ? "Edit Calendar Event" : "New Calendar Event",
+    `
+      <form id="cal-evt-form" style="display:flex;flex-direction:column;gap:12px;">
+        <div class="form-field">
+          <label for="ce-title">Title</label>
+          <input id="ce-title" class="form-input" type="text" value="${escapeHtml(existingEvt?.title || "")}" placeholder="e.g. Key handoff" required>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;">
+          <div class="form-field" style="flex:1;min-width:150px;">
+            <label for="ce-date">Date (UTC)</label>
+            <input id="ce-date" class="form-input" type="date" value="${escapeHtml(initDate)}" required>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:6px;padding-bottom:8px;font-size:13.5px;cursor:pointer;">
+            <input id="ce-all-day" type="checkbox" ${initAllDay ? "checked" : ""}>
+            All day
+          </label>
+        </div>
+        <div id="ce-time-row" style="display:${initAllDay ? "none" : "flex"};gap:10px;flex-wrap:wrap;">
+          <div class="form-field" style="flex:1;min-width:120px;">
+            <label for="ce-start-time">Start time (UTC, optional)</label>
+            <input id="ce-start-time" class="form-input" type="time" value="${escapeHtml(initStartTime)}">
+          </div>
+          <div class="form-field" style="flex:1;min-width:120px;">
+            <label for="ce-end-time">End time (UTC, optional)</label>
+            <input id="ce-end-time" class="form-input" type="time" value="${escapeHtml(initEndTime)}">
+          </div>
+        </div>
+        <div class="form-field">
+          <label for="ce-location">Location (optional)</label>
+          <input id="ce-location" class="form-input" type="text" value="${escapeHtml(existingEvt?.location || "")}" placeholder="e.g. Terminal 2">
+        </div>
+        <div class="form-field">
+          <label for="ce-slug">Linked wiki slug (optional)</label>
+          <input id="ce-slug" class="form-input" type="text" value="${escapeHtml(existingEvt?.linked_wiki_slug || "")}" placeholder="e.g. Move_Checklist">
+        </div>
+        <div class="form-field">
+          <label for="ce-notes">Notes (optional)</label>
+          <textarea id="ce-notes" class="form-textarea" rows="3" placeholder="Additional context…">${escapeHtml(existingEvt?.notes || "")}</textarea>
+        </div>
+        <div id="cal-evt-err" class="notice-row warn hidden"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+          <button type="button" class="secondary-btn" id="ce-cancel">Cancel</button>
+          <button type="submit" class="primary-btn">${isEdit ? "Save Changes" : "Create Event"}</button>
+        </div>
+      </form>
+    `
+  );
+
+  const allDayEl = document.getElementById("ce-all-day");
+  const timeRowEl = document.getElementById("ce-time-row");
+  allDayEl?.addEventListener("change", () => {
+    if (timeRowEl) timeRowEl.style.display = allDayEl.checked ? "none" : "flex";
+  });
+
+  document.getElementById("ce-cancel")?.addEventListener("click", closeModal);
+  document.getElementById("cal-evt-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const title = document.getElementById("ce-title").value.trim();
+    const date = document.getElementById("ce-date").value.trim();
+    const all_day = Boolean(allDayEl?.checked);
+    const startTime = document.getElementById("ce-start-time").value.trim();
+    const endTime = document.getElementById("ce-end-time").value.trim();
+    const location = document.getElementById("ce-location").value.trim();
+    const rawSlug = document.getElementById("ce-slug").value.trim();
+    const notes = document.getElementById("ce-notes").value.trim();
+
+    if (!title || !date) return;
+
+    const start = all_day ? `${date}T00:00:00Z` : `${date}T${startTime || "09:00"}:00Z`;
+    const end = all_day ? `${date}T23:59:59Z` : `${date}T${endTime || startTime || "09:00"}:00Z`;
+    const payload = {
+      title,
+      start,
+      end,
+      all_day,
+      location,
+      linked_wiki_slug: rawSlug ? normalizeSlug(rawSlug) : null,
+      notes,
+    };
+
+    try {
+      if (isEdit) {
+        await api.updateCalendarEvent(existingEvt.id, payload);
+      } else {
+        await api.createCalendarEvent({ source: "local", ...payload });
+      }
+      closeModal();
+      await renderCalendarView(container, ctx);
+    } catch (err) {
+      const errEl = document.getElementById("cal-evt-err");
+      if (errEl) {
+        errEl.textContent = err.message || "Failed to save event";
+        errEl.classList.remove("hidden");
+      }
+    }
+  });
+}
+
 export async function renderCalendarView(container, ctx) {
   const { state, api, navigate, setContextPill, openRedlinkSheet } = ctx;
   const year = state.calYear;
@@ -24,7 +153,19 @@ export async function renderCalendarView(container, ctx) {
 
   const startOfMonth = new Date(Date.UTC(year, month, 1));
   const endOfMonth = new Date(Date.UTC(year, month + 1, 0, 23, 59, 59));
-  const data = await api.getCalendarEvents(startOfMonth.toISOString(), endOfMonth.toISOString());
+  let data = null;
+  let calendarUnavailable = false;
+  try {
+    data = await api.getCalendarEvents(startOfMonth.toISOString(), endOfMonth.toISOString());
+  } catch (err) {
+    if (err?.status === 404) {
+      calendarUnavailable = true;
+      data = { sources: [], events: [] };
+    } else {
+      container.innerHTML = `<div class="calendar-shell"><div class="notice-row warn">Could not load calendar: ${escapeHtml(err.message)}</div></div>`;
+      return;
+    }
+  }
   const sources = data?.sources || [];
   const events = (data?.events || []).slice().sort((a, b) => String(a.start).localeCompare(String(b.start)));
   const sourceById = new Map(sources.map((s) => [s.id, s]));
@@ -78,6 +219,7 @@ export async function renderCalendarView(container, ctx) {
     })
     .map((ev) => {
       const src = sourceById.get(ev.source);
+      const editable = isEventEditable(ev, sourceById);
       const slug = ev.linked_wiki_slug ? normalizeSlug(ev.linked_wiki_slug) : "";
       const slugExists = slug ? state.knownWikiSlugs.has(slug) : false;
       const wikiLinkHtml = slug
@@ -85,6 +227,7 @@ export async function renderCalendarView(container, ctx) {
             slug
           )}" data-exists="${slugExists ? "1" : "0"}">[[${escapeHtml(slugToTitle(slug))}]]</a>`
         : "";
+      const sourceLabel = src ? src.label : ev.source === "local" ? "Local" : "";
       return `
         <div class="agenda-card" id="evt-card-${escapeHtml(ev.id)}">
           <div>
@@ -92,16 +235,25 @@ export async function renderCalendarView(container, ctx) {
               <strong style="font-size:15px;">${escapeHtml(ev.title)}</strong>
               <span class="chip">${escapeHtml(String(ev.start).slice(0, 10))} · ${escapeHtml(formatEventTime(ev))}</span>
               ${ev.location ? `<span class="chip">📍 ${escapeHtml(ev.location)}</span>` : ""}
-              ${src ? `<span class="chip">${escapeHtml(src.label)}</span>` : ""}
+              ${sourceLabel ? `<span class="chip">${escapeHtml(sourceLabel)}</span>` : ""}
               ${
                 ev.untrusted_notes
                   ? `<span class="chip warn" title="External ICS body: reading notes into a session sets the per-turn taint bit">external ICS notes (taints session)</span>`
                   : ""
               }
             </div>
+            ${ev.notes ? `<div style="margin-top:4px;font-size:13px;color:var(--text-secondary);white-space:pre-wrap;">${escapeHtml(ev.notes)}</div>` : ""}
             ${wikiLinkHtml ? `<div style="margin-top:6px;font-size:13.5px;">Linked wiki page: ${wikiLinkHtml}</div>` : ""}
           </div>
-          <div style="display:flex;gap:6px;align-items:center;">
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            ${
+              editable
+                ? `
+                  <button type="button" class="secondary-btn compact-btn" data-edit-cal="${escapeHtml(ev.id)}">Edit</button>
+                  <button type="button" class="danger-btn compact-btn" data-del-cal="${escapeHtml(ev.id)}">Delete</button>
+                `
+                : ""
+            }
             <button type="button" class="secondary-btn compact-btn" data-ask-cal="${escapeHtml(ev.id)}">📎 Ask Harness</button>
           </div>
         </div>
@@ -122,8 +274,14 @@ export async function renderCalendarView(container, ctx) {
         </div>
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
           ${sourcesHtml}
+          <button type="button" class="primary-btn compact-btn" id="cal-new-event" ${calendarUnavailable ? "disabled" : ""}>+ New Event</button>
         </div>
       </div>
+      ${
+        calendarUnavailable
+          ? `<div class="notice-row">Calendar backend endpoints are not active on this server yet — track dates in Wiki pages or Harness sessions in the meantime.</div>`
+          : ""
+      }
 
       <div class="cal-grid">
         ${DOW.map((d) => `<div class="cal-dow">${d}</div>`).join("")}
@@ -166,6 +324,33 @@ export async function renderCalendarView(container, ctx) {
     state.calYear = now.getUTCFullYear();
     state.calMonth = now.getUTCMonth();
     renderCalendarView(container, ctx);
+  });
+
+  container.querySelector("#cal-new-event")?.addEventListener("click", () => {
+    openCalendarEventModal(container, ctx, null);
+  });
+
+  container.querySelectorAll("[data-edit-cal]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-edit-cal");
+      const ev = events.find((x) => x.id === id);
+      if (ev) openCalendarEventModal(container, ctx, ev);
+    });
+  });
+
+  container.querySelectorAll("[data-del-cal]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-del-cal");
+      const ev = events.find((x) => x.id === id);
+      if (!ev) return;
+      if (!window.confirm(`Delete event "${ev.title}"?`)) return;
+      try {
+        await api.deleteCalendarEvent(ev.id);
+        await renderCalendarView(container, ctx);
+      } catch (err) {
+        window.alert(`Delete failed: ${err.message}`);
+      }
+    });
   });
 
   container.querySelectorAll("[data-jump-evt]").forEach((el) => {

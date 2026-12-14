@@ -62,7 +62,7 @@ function sanitizeHref(url) {
  */
 export function renderInline(raw, opts = {}) {
   const codeTokens = [];
-  let text = String(raw ?? "");
+  let text = String(raw ?? "").replace(/\u0000/g, "");
 
   // Extract inline `code` spans before escaping/formatting.
   text = text.replace(/`([^`\n]+)`/g, (_, code) => {
@@ -126,9 +126,10 @@ export function renderMarkdown(md, opts = {}) {
     const line = lines[i];
 
     // Fenced code block
-    const fence = line.match(/^```([\w.-]*)\s*$/);
+    const fence = line.match(/^```([^\n]*)$/);
     if (fence) {
-      const lang = fence[1] ? ` data-lang="${escapeHtml(fence[1])}"` : "";
+      const langName = fence[1].trim().split(/\s+/)[0] || "";
+      const lang = langName ? ` data-lang="${escapeHtml(langName)}"` : "";
       const buf = [];
       i++;
       while (i < lines.length && !/^```\s*$/.test(lines[i])) {
@@ -239,7 +240,8 @@ export function renderMarkdown(md, opts = {}) {
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^(#{1,4}\s+|```|>\s?|\s*[-*+]\s+|\s*\d+\.\s+|(-{3,}|\*{3,})\s*$)/.test(lines[i])
+      (pLines.length === 0 ||
+        !/^(#{1,4}\s+|```|>\s?|\s*[-*+]\s+|\s*\d+\.\s+|(-{3,}|\*{3,})\s*$)/.test(lines[i]))
     ) {
       pLines.push(lines[i]);
       i++;
@@ -252,7 +254,7 @@ export function renderMarkdown(md, opts = {}) {
 
 /**
  * Render a single WikiDiff line with character/word-level highlight spans:
- * spans = [[start, end], ...] in code-unit indices on `line.text`.
+ * spans = [[start, end], ...] in Unicode code-point indices on `line.text`.
  */
 export function renderDiffLineHtml(line) {
   const op = line.op || "eq";
@@ -263,6 +265,7 @@ export function renderDiffLineHtml(line) {
     return `<div class="diff-line op-${escapeHtml(op)}"><span>${escapeHtml(prefix + text)}</span></div>`;
   }
 
+  const cps = Array.from(text);
   const spanCls = op === "add" ? "diff-span-add" : "diff-span-del";
   const sorted = [...spans]
     .filter((s) => Array.isArray(s) && s.length === 2 && s[1] > s[0])
@@ -271,18 +274,18 @@ export function renderDiffLineHtml(line) {
   let cursor = 0;
   let inner = escapeHtml(prefix);
   for (const [rawStart, rawEnd] of sorted) {
-    const start = Math.max(cursor, Math.min(text.length, rawStart));
-    const end = Math.max(start, Math.min(text.length, rawEnd));
+    const start = Math.max(cursor, Math.min(cps.length, rawStart));
+    const end = Math.max(start, Math.min(cps.length, rawEnd));
     if (start > cursor) {
-      inner += escapeHtml(text.slice(cursor, start));
+      inner += escapeHtml(cps.slice(cursor, start).join(""));
     }
     if (end > start) {
-      inner += `<span class="${spanCls}">${escapeHtml(text.slice(start, end))}</span>`;
+      inner += `<span class="${spanCls}">${escapeHtml(cps.slice(start, end).join(""))}</span>`;
     }
     cursor = end;
   }
-  if (cursor < text.length) {
-    inner += escapeHtml(text.slice(cursor));
+  if (cursor < cps.length) {
+    inner += escapeHtml(cps.slice(cursor).join(""));
   }
   return `<div class="diff-line op-${escapeHtml(op)}"><span>${inner}</span></div>`;
 }

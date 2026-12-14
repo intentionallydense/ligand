@@ -61,6 +61,80 @@ function renderApprovalPreview(preview) {
   return `<div class="approval-preview">${escapeHtml(JSON.stringify(preview))}</div>`;
 }
 
+function normalizeProjectPath(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "/home/iodide";
+  if (s === "/") return "/";
+  return s.replace(/\/+$/, "") || "/";
+}
+
+function projectDisplayName(path) {
+  const norm = normalizeProjectPath(path);
+  if (norm === "/") return "/";
+  return norm.split("/").pop() || norm;
+}
+
+function buildProjectGroups(state) {
+  const groups = new Map();
+  const ensureGroup = (rawPath, meta = {}) => {
+    const path = normalizeProjectPath(rawPath);
+    let g = groups.get(path);
+    if (!g) {
+      g = {
+        path,
+        name: meta.name || projectDisplayName(path),
+        is_git: Boolean(meta.is_git),
+        sessions: [],
+      };
+      groups.set(path, g);
+    } else {
+      if (meta.is_git) g.is_git = true;
+      if (meta.name && !g.name) g.name = meta.name;
+    }
+    return g;
+  };
+
+  for (const p of state.projects || []) {
+    if (p?.path) ensureGroup(p.path, p);
+  }
+  for (const p of state.pinnedProjects || []) {
+    if (p?.path) ensureGroup(p.path, p);
+  }
+  for (const s of state.sessions || []) {
+    const g = ensureGroup(s.placement?.path || "/home/iodide");
+    g.sessions.push(s);
+  }
+  return Array.from(groups.values());
+}
+
+async function quickCreateSessionInPath(rawPath, container, ctx) {
+  const { state, api, refreshSession } = ctx;
+  const path = normalizeProjectPath(rawPath);
+  const agents = (state.participants || []).filter((p) => p.kind === "agent");
+  const defaultAgentId = agents[0]?.id || "ptc_ligand_go";
+  const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
+  const defaultModelId = state.models?.[0]?.id || "deepseek-v4.1-flash";
+  const model = state.preferredModel || active?.model || defaultModelId;
+  const placement = api.demoMode
+    ? { kind: "sandbox", workspace: "worktree", path }
+    : { kind: "tin", path };
+
+  const created = await api.createSession({
+    agent: defaultAgentId,
+    model,
+    placement,
+    mode: "bypass",
+  });
+  if (!state.sessions.some((s) => s.id === created.id)) {
+    state.sessions.unshift(created);
+  }
+  state.activeSessionId = created.id;
+  state.mobileSidebarOpen = false;
+  state.collapsedProjects?.delete(path);
+  await refreshSession(created.id);
+  container.querySelector("#composer-input")?.focus();
+}
+
 export function renderHarnessView(container, ctx) {
   const { state, api, openModal, closeModal, navigate, refreshSession, setContextPill } = ctx;
   const sessions = state.sessions || [];
@@ -80,28 +154,54 @@ export function renderHarnessView(container, ctx) {
     if (it.type === "tool_result" && it.call_id) toolResultsByCallId.set(it.call_id, it);
   }
 
-  const sidebarItemsHtml = sessions
-    .map((s) => {
-      const isAct = active && s.id === active.id;
-      const placeTag = s.placement?.kind === "tin" ? "on tin" : s.placement?.workspace || "sandbox";
-      const stateBadge =
-        s.state === "awaiting_approval"
-          ? `<span class="chip warn">approval</span>`
-          : s.state === "running"
-          ? `<span class="chip accent">running</span>`
-          : "";
+  const projectGroups = buildProjectGroups(state);
+  const sidebarItemsHtml = projectGroups
+    .map((proj) => {
+      const collapsed = state.collapsedProjects?.has(proj.path);
+      const chevron = collapsed ? "▸" : "▾";
+      const gitBadge = proj.is_git ? `<span class="project-git-badge">git</span>` : "";
+      const countBadge = collapsed && proj.sessions.length ? `<span class="project-count">${proj.sessions.length}</span>` : "";
+      const sesHtml = !collapsed
+        ? proj.sessions
+            .map((s) => {
+              const isAct = active && s.id === active.id;
+              const placeTag = s.placement?.kind === "tin" ? "on tin" : s.placement?.workspace || "sandbox";
+              const stateBadge =
+                s.state === "awaiting_approval"
+                  ? `<span class="chip warn">approval</span>`
+                  : s.state === "running"
+                  ? `<span class="chip accent">running</span>`
+                  : "";
+              return `
+                <button type="button" class="session-item ${isAct ? "active" : ""}" data-select-session="${escapeHtml(s.id)}">
+                  <div class="session-item-title">
+                    <span class="session-item-name">${escapeHtml(s.title || s.id)}</span>
+                    ${stateBadge}
+                  </div>
+                  <div class="session-item-meta">
+                    <span>${escapeHtml(placeTag)}</span>
+                    <span>·</span>
+                    <span>${escapeHtml(s.model || "")}</span>
+                  </div>
+                </button>
+              `;
+            })
+            .join("")
+        : "";
+
       return `
-        <button type="button" class="session-item ${isAct ? "active" : ""}" data-select-session="${escapeHtml(s.id)}">
-          <div class="session-item-title">
-            <span>${escapeHtml(s.title || s.id)}</span>
-            ${stateBadge}
+        <div class="project-group" data-project-path="${escapeHtml(proj.path)}">
+          <div class="project-header">
+            <button type="button" class="project-toggle" data-toggle-project="${escapeHtml(proj.path)}" title="${escapeHtml(proj.path)}">
+              <span class="project-chevron" aria-hidden="true">${chevron}</span>
+              <span class="project-name">${escapeHtml(proj.name)}</span>
+              ${gitBadge}
+              ${countBadge}
+            </button>
+            <button type="button" class="project-new-btn" data-new-in-project="${escapeHtml(proj.path)}" title="New session in ${escapeHtml(proj.name)}" aria-label="New session in ${escapeHtml(proj.name)}">+</button>
           </div>
-          <div class="session-item-meta">
-            <span>${escapeHtml(placeTag)}</span>
-            <span>·</span>
-            <span>${escapeHtml(s.model || "")}</span>
-          </div>
-        </button>
+          ${sesHtml ? `<div class="project-sessions">${sesHtml}</div>` : ""}
+        </div>
       `;
     })
     .join("");
@@ -302,11 +402,16 @@ export function renderHarnessView(container, ctx) {
       })
       .join("");
 
-    // Model & Mode selectors
-    const modelOpts = (state.models?.length ? state.models : [{ id: active.model, label: active.model }])
+    // Model list for inline composer picker (include active.model if not in state.models)
+    const availableModels = state.models?.length ? [...state.models] : [];
+    if (active.model && !availableModels.some((m) => m.id === active.model)) {
+      availableModels.unshift({ id: active.model, label: active.model });
+    }
+    const selectedModel = active.model || state.preferredModel || availableModels[0]?.id || "";
+    const modelOpts = availableModels
       .map(
         (m) =>
-          `<option value="${escapeHtml(m.id)}" ${m.id === active.model ? "selected" : ""}>${escapeHtml(m.label || m.id)}</option>`
+          `<option value="${escapeHtml(m.id)}" ${m.id === selectedModel ? "selected" : ""}>${escapeHtml(m.label || m.id)}</option>`
       )
       .join("");
 
@@ -335,8 +440,11 @@ export function renderHarnessView(container, ctx) {
       <div class="session-header">
         <div class="session-header-top">
           <div class="session-title-group">
-            <button type="button" class="secondary-btn compact-btn mobile-sessions-btn" id="btn-mob-sessions">☰ Sessions</button>
-            <h1 class="session-title">${escapeHtml(active.title || active.id)}</h1>
+            <button type="button" class="secondary-btn compact-btn mobile-sessions-btn" id="btn-mob-sessions">☰ Projects</button>
+            <div class="session-title-wrap" id="session-title-wrap">
+              <h1 class="session-title">${escapeHtml(active.title || active.id)}</h1>
+              <button type="button" class="ghost-btn compact-btn rename-btn" id="btn-rename-session" title="Rename session" aria-label="Rename session">✎</button>
+            </div>
             <span class="chip ${isTin ? "warn" : ""}" title="${escapeHtml(place.path || "")}">
               ${isTin ? "on tin" : `sandbox · ${escapeHtml(place.workspace || "worktree")}`}
             </span>
@@ -344,9 +452,6 @@ export function renderHarnessView(container, ctx) {
             ${grantsHtml}
           </div>
           <div class="session-controls">
-            <select id="sel-session-model" class="inline-select" aria-label="Session model" ${active.state === "running" ? "disabled" : ""}>
-              ${modelOpts}
-            </select>
             <select id="sel-session-mode" class="inline-select" aria-label="Permissions mode" ${active.state === "running" ? "disabled" : ""}>
               <option value="default" ${active.mode === "default" ? "selected" : ""}>mode: default (ask)</option>
               <option value="bypass" ${active.mode === "bypass" ? "selected" : ""}>mode: bypass</option>
@@ -367,10 +472,11 @@ export function renderHarnessView(container, ctx) {
 
       <form class="composer-wrap" id="composer-form">
         <div class="composer-inner">
-          <div class="composer-pills">
-            ${composerPillHtml}
-            ${pendingFilesHtml}
-          </div>
+          ${
+            composerPillHtml || pendingFilesHtml
+              ? `<div class="composer-pills">${composerPillHtml}${pendingFilesHtml}</div>`
+              : ""
+          }
           <div class="composer-row">
             <label class="secondary-btn icon-btn" title="Attach file" style="cursor:pointer;">
               📎
@@ -385,6 +491,12 @@ export function renderHarnessView(container, ctx) {
                 : `<button type="submit" class="primary-btn" id="btn-send">Send</button>`
             }
           </div>
+          <div class="composer-toolbar">
+            <select id="composer-model-select" class="inline-select composer-model-select" aria-label="Model" ${active.state === "running" ? "disabled" : ""}>
+              ${modelOpts}
+            </select>
+            <span class="composer-path-hint" title="${escapeHtml(place.path || "")}">${escapeHtml(projectDisplayName(place.path))}</span>
+          </div>
         </div>
       </form>
     `;
@@ -394,11 +506,14 @@ export function renderHarnessView(container, ctx) {
     <div class="harness-layout">
       <aside class="session-sidebar ${state.mobileSidebarOpen ? "mobile-open" : ""}" id="session-sidebar">
         <div class="sidebar-head">
-          <span class="sidebar-title">Sessions</span>
-          <button type="button" class="primary-btn compact-btn" id="btn-new-session">+ New</button>
+          <span class="sidebar-title">Projects</span>
+          <div class="sidebar-actions">
+            <button type="button" class="primary-btn compact-btn" id="btn-browse-folder">+ Folder…</button>
+            <button type="button" class="secondary-btn compact-btn icon-btn" id="btn-advanced-session" title="Advanced new session…" aria-label="Advanced new session">⚙</button>
+          </div>
         </div>
         <div class="session-list">
-          ${sidebarItemsHtml}
+          ${sidebarItemsHtml || `<div style="padding:16px 10px;color:var(--muted);font-size:13px;">No projects yet. Click <strong>+ Folder…</strong> to pick one.</div>`}
         </div>
       </aside>
       <section class="harness-main">
@@ -412,9 +527,39 @@ export function renderHarnessView(container, ctx) {
   if (streamEl) streamEl.scrollTop = streamEl.scrollHeight;
 
   // Event wiring
+  const stepsEl = container.querySelector(".steps-pinned");
+  stepsEl?.addEventListener("toggle", () => {
+    state.stepsExpanded = stepsEl.open;
+  });
+
   container.querySelector("#btn-mob-sessions")?.addEventListener("click", () => {
     state.mobileSidebarOpen = !state.mobileSidebarOpen;
     container.querySelector("#session-sidebar")?.classList.toggle("mobile-open", state.mobileSidebarOpen);
+  });
+
+  container.querySelectorAll("[data-toggle-project]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const path = btn.getAttribute("data-toggle-project");
+      if (!path) return;
+      if (state.collapsedProjects.has(path)) state.collapsedProjects.delete(path);
+      else state.collapsedProjects.add(path);
+      renderHarnessView(container, ctx);
+    });
+  });
+
+  container.querySelectorAll("[data-new-in-project]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const path = btn.getAttribute("data-new-in-project");
+      if (!path) return;
+      btn.disabled = true;
+      try {
+        await quickCreateSessionInPath(path, container, ctx);
+      } catch (err) {
+        window.alert(`Could not create session: ${err.message}`);
+        btn.disabled = false;
+      }
+    });
   });
 
   container.querySelectorAll("[data-select-session]").forEach((btn) => {
@@ -426,22 +571,78 @@ export function renderHarnessView(container, ctx) {
     });
   });
 
-  container.querySelector("#btn-new-session")?.addEventListener("click", () => {
-    openNewSessionModal(ctx);
+  container.querySelector("#btn-browse-folder")?.addEventListener("click", () => {
+    openFolderBrowserModal(ctx, container);
   });
 
-  container.querySelector("#sel-session-model")?.addEventListener("change", async (e) => {
+  container.querySelector("#btn-advanced-session")?.addEventListener("click", () => {
+    openNewSessionModal(ctx, container);
+  });
+
+  container.querySelector("#btn-rename-session")?.addEventListener("click", () => {
     if (!active) return;
-    const updated = await api.patchSession(active.id, { model: e.target.value });
-    Object.assign(active, updated);
-    renderHarnessView(container, ctx);
+    const wrap = container.querySelector("#session-title-wrap");
+    if (!wrap) return;
+    wrap.innerHTML = `
+      <form class="rename-inline-form" id="rename-inline-form">
+        <input type="text" id="rename-title-input" class="form-input rename-input" value="${escapeHtml(active.title || "")}" aria-label="Session title">
+        <button type="submit" class="primary-btn compact-btn">Save</button>
+        <button type="button" class="ghost-btn compact-btn" id="btn-rename-cancel">Cancel</button>
+      </form>
+    `;
+    const inp = wrap.querySelector("#rename-title-input");
+    inp?.focus();
+    inp?.select();
+    wrap.querySelector("#btn-rename-cancel")?.addEventListener("click", () => {
+      renderHarnessView(container, ctx);
+    });
+    inp?.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        renderHarnessView(container, ctx);
+      }
+    });
+    wrap.querySelector("#rename-inline-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const nextTitle = (inp?.value || "").trim();
+      if (!nextTitle || nextTitle === active.title) {
+        renderHarnessView(container, ctx);
+        return;
+      }
+      try {
+        const updated = await api.updateSession(active.id, { title: nextTitle });
+        Object.assign(active, updated || { title: nextTitle });
+        renderHarnessView(container, ctx);
+      } catch (err) {
+        window.alert(`Rename failed: ${err.message}`);
+      }
+    });
+  });
+
+  container.querySelector("#composer-model-select")?.addEventListener("change", async (e) => {
+    const newModel = e.target.value;
+    ctx.setPreferredModel?.(newModel);
+    if (!active) return;
+    try {
+      const updated = await api.updateSession(active.id, { model: newModel });
+      Object.assign(active, updated || { model: newModel });
+      renderHarnessView(container, ctx);
+    } catch (err) {
+      window.alert(`Model update failed: ${err.message}`);
+      renderHarnessView(container, ctx);
+    }
   });
 
   container.querySelector("#sel-session-mode")?.addEventListener("change", async (e) => {
     if (!active) return;
-    const updated = await api.patchSession(active.id, { mode: e.target.value });
-    Object.assign(active, updated);
-    renderHarnessView(container, ctx);
+    try {
+      const updated = await api.updateSession(active.id, { mode: e.target.value });
+      Object.assign(active, updated);
+      renderHarnessView(container, ctx);
+    } catch (err) {
+      window.alert(`Mode update failed: ${err.message}`);
+      renderHarnessView(container, ctx);
+    }
   });
 
   container.querySelector("#btn-manage-grants")?.addEventListener("click", () => {
@@ -592,23 +793,195 @@ export function renderHarnessView(container, ctx) {
   });
 }
 
-function openNewSessionModal(ctx) {
+function openFolderBrowserModal(ctx, container) {
+  const { state, api, openModal, closeModal } = ctx;
+  const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
+  let currentPath = active?.placement?.path || "~";
+  let showHidden = false;
+  let currentDir = null;
+  let currentIsGit = false;
+  let filterText = "";
+
+  const isKnownGit = (path) =>
+    Boolean((state.projects || []).some((p) => normalizeProjectPath(p.path) === normalizeProjectPath(path) && p.is_git));
+
+  const renderModal = () => {
+    const entries = (currentDir?.entries || []).filter((ent) => {
+      if (!filterText) return true;
+      return ent.name.toLowerCase().includes(filterText.toLowerCase());
+    });
+
+    const rowsHtml = entries.length
+      ? entries
+          .map(
+            (ent) => `
+              <button type="button" class="fb-row" data-fb-path="${escapeHtml(ent.path)}" data-fb-git="${ent.is_git ? "1" : "0"}">
+                <span class="fb-row-name">📁 ${escapeHtml(ent.name)}</span>
+                ${ent.is_git ? `<span class="project-git-badge">git</span>` : ""}
+              </button>
+            `
+          )
+          .join("")
+      : `<div class="fb-empty">${currentDir ? "No subdirectories found." : "Loading…"}</div>`;
+
+    openModal(
+      "Browse Folders",
+      `
+        <div class="fb-toolbar">
+          <button type="button" class="secondary-btn compact-btn" id="fb-parent" ${!currentDir?.parent ? "disabled" : ""}>↑ Parent</button>
+          <code class="fb-path-pill" title="${escapeHtml(currentDir?.path || currentPath)}">${escapeHtml(currentDir?.path || currentPath)}</code>
+          <label class="fb-hidden-toggle">
+            <input type="checkbox" id="fb-hidden" ${showHidden ? "checked" : ""}> Show hidden
+          </label>
+        </div>
+        <input type="text" id="fb-filter" class="form-input" value="${escapeHtml(filterText)}" placeholder="Filter folders or jump to path (/… or ~, press Enter)">
+        <div id="fb-err" class="notice-row warn hidden"></div>
+        <div class="fb-list">${rowsHtml}</div>
+        <div class="fb-footer">
+          <button type="button" class="secondary-btn" id="fb-cancel">Cancel</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="secondary-btn" id="fb-pin" ${!currentDir ? "disabled" : ""}>Pin Project</button>
+            <button type="button" class="primary-btn" id="fb-new-here" ${!currentDir ? "disabled" : ""}>New Session Here</button>
+          </div>
+        </div>
+      `
+    );
+
+    document.querySelector("#fb-cancel")?.addEventListener("click", closeModal);
+
+    document.querySelector("#fb-parent")?.addEventListener("click", () => {
+      if (currentDir?.parent) {
+        filterText = "";
+        loadDir(currentDir.parent, isKnownGit(currentDir.parent));
+      }
+    });
+
+    document.querySelector("#fb-hidden")?.addEventListener("change", (e) => {
+      showHidden = Boolean(e.target.checked);
+      loadDir(currentDir?.path || currentPath, currentIsGit);
+    });
+
+    const filterInput = document.querySelector("#fb-filter");
+    filterInput?.addEventListener("input", () => {
+      filterText = filterInput.value;
+      const listEl = document.querySelector(".fb-list");
+      if (!listEl || !currentDir) return;
+      const filtered = (currentDir.entries || []).filter(
+        (ent) => !filterText || ent.name.toLowerCase().includes(filterText.toLowerCase())
+      );
+      listEl.innerHTML = filtered.length
+        ? filtered
+            .map(
+              (ent) => `
+                <button type="button" class="fb-row" data-fb-path="${escapeHtml(ent.path)}" data-fb-git="${ent.is_git ? "1" : "0"}">
+                  <span class="fb-row-name">📁 ${escapeHtml(ent.name)}</span>
+                  ${ent.is_git ? `<span class="project-git-badge">git</span>` : ""}
+                </button>
+              `
+            )
+            .join("")
+        : `<div class="fb-empty">No matching folders.</div>`;
+      wireRows();
+    });
+
+    filterInput?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const val = filterInput.value.trim();
+        if (val.startsWith("/") || val.startsWith("~")) {
+          filterText = "";
+          loadDir(val, isKnownGit(val));
+        }
+      }
+    });
+
+    const wireRows = () => {
+      document.querySelectorAll("[data-fb-path]").forEach((row) => {
+        row.addEventListener("click", () => {
+          const nextPath = row.getAttribute("data-fb-path");
+          const nextGit = row.getAttribute("data-fb-git") === "1";
+          filterText = "";
+          loadDir(nextPath, nextGit);
+        });
+      });
+    };
+    wireRows();
+
+    document.querySelector("#fb-pin")?.addEventListener("click", () => {
+      if (!currentDir?.path) return;
+      const path = normalizeProjectPath(currentDir.path);
+      const hasDotGit = (currentDir.entries || []).some((e) => e.name === ".git");
+      ctx.pinProject?.({
+        path,
+        name: projectDisplayName(path),
+        is_git: currentIsGit || hasDotGit || isKnownGit(path),
+      });
+      closeModal();
+      renderHarnessView(container, ctx);
+    });
+
+    document.querySelector("#fb-new-here")?.addEventListener("click", async () => {
+      if (!currentDir?.path) return;
+      const targetPath = currentDir.path;
+      const btn = document.querySelector("#fb-new-here");
+      if (btn) btn.disabled = true;
+      try {
+        closeModal();
+        await quickCreateSessionInPath(targetPath, container, ctx);
+      } catch (err) {
+        window.alert(`Could not create session: ${err.message}`);
+      }
+    });
+  };
+
+  const loadDir = async (path, knownGit = false) => {
+    currentPath = path;
+    currentIsGit = knownGit;
+    try {
+      const res = await api.listDirs({ path, hidden: showHidden });
+      currentDir = res;
+      if (!currentIsGit) {
+        currentIsGit =
+          isKnownGit(res.path) || (res.entries || []).some((e) => e.name === ".git");
+      }
+      renderModal();
+    } catch (err) {
+      if (!currentDir) renderModal();
+      const errEl = document.querySelector("#fb-err");
+      if (errEl) {
+        errEl.textContent = err.message || "Could not list directory.";
+        errEl.classList.remove("hidden");
+      }
+    }
+  };
+
+  renderModal();
+  loadDir(currentPath, isKnownGit(currentPath));
+}
+
+function openNewSessionModal(ctx, container) {
   const { state, api, openModal, closeModal, refreshSession } = ctx;
+  const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
   const agents = (state.participants || []).filter((p) => p.kind === "agent");
   const agentOpts = (agents.length ? agents : [{ id: "ptc_ligand_go", display: "Ligand Harness" }])
     .map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.display)} (${escapeHtml(a.model || a.handle)})</option>`)
     .join("");
-  const modelOpts = (state.models?.length ? state.models : [{ id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash" }])
-    .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label || m.id)}</option>`)
+  const defaultModel = state.preferredModel || active?.model || state.models?.[0]?.id || "deepseek-v4.1-flash";
+  const modelOpts = (state.models?.length ? state.models : [{ id: defaultModel, label: defaultModel }])
+    .map(
+      (m) =>
+        `<option value="${escapeHtml(m.id)}" ${m.id === defaultModel ? "selected" : ""}>${escapeHtml(m.label || m.id)}</option>`
+    )
     .join("");
+  const defaultPath = active?.placement?.path || "/home/iodide/ligand";
 
   openModal(
-    "New Session",
+    "Advanced New Session",
     `
       <form id="new-ses-form" style="display:flex;flex-direction:column;gap:12px;">
         <div class="form-field">
-          <label for="ns-title">Title</label>
-          <input id="ns-title" class="form-input" type="text" placeholder="e.g. Review move checklist" required>
+          <label for="ns-title">Title (optional)</label>
+          <input id="ns-title" class="form-input" type="text" placeholder="Leave blank to auto-title from first message">
         </div>
         <div class="form-field">
           <label for="ns-agent">Agent participant</label>
@@ -628,7 +1001,7 @@ function openNewSessionModal(ctx) {
         </div>
         <div class="form-field">
           <label for="ns-path">Workspace path</label>
-          <input id="ns-path" class="form-input" type="text" value="/home/iodide/ligand">
+          <input id="ns-path" class="form-input" type="text" value="${escapeHtml(defaultPath)}">
         </div>
         <div class="form-field">
           <label for="ns-mode">Permissions mode</label>
@@ -657,27 +1030,31 @@ function openNewSessionModal(ctx) {
   document.querySelector("#new-ses-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const [pKind, pWs] = document.querySelector("#ns-place").value.split(":");
-    const path = document.querySelector("#ns-path").value.trim() || "/home/iodide/ligand";
+    const path = normalizeProjectPath(document.querySelector("#ns-path").value.trim() || "/home/iodide/ligand");
     const placement = pKind === "tin" ? { kind: "tin", path } : { kind: "sandbox", workspace: pWs, path };
     const grants = [];
     if (document.querySelector("#ns-grant-spend").checked) {
       grants.push({ kind: "spend", budget_usd: Number(document.querySelector("#ns-spend-usd").value || 10), spent_usd: 0 });
     }
+    const rawTitle = document.querySelector("#ns-title").value.trim();
+    const payload = {
+      agent: document.querySelector("#ns-agent").value,
+      model: document.querySelector("#ns-model").value,
+      placement,
+      mode: document.querySelector("#ns-mode").value,
+      grants,
+    };
+    if (rawTitle) payload.title = rawTitle;
     try {
-      const created = await api.createSession({
-        title: document.querySelector("#ns-title").value.trim(),
-        agent: document.querySelector("#ns-agent").value,
-        model: document.querySelector("#ns-model").value,
-        placement,
-        mode: document.querySelector("#ns-mode").value,
-        grants,
-      });
+      const created = await api.createSession(payload);
       if (!state.sessions.some((s) => s.id === created.id)) {
         state.sessions.unshift(created);
       }
       state.activeSessionId = created.id;
+      state.collapsedProjects?.delete(path);
       closeModal();
       await refreshSession(created.id);
+      container?.querySelector("#composer-input")?.focus();
     } catch (err) {
       const errEl = document.querySelector("#ns-err");
       if (errEl) {

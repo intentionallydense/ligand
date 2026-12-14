@@ -46,13 +46,28 @@ test("XSS-safe markdown + WikiLinks + redlinks + Talk links", () => {
   assert.equal(headingAnchor("Out-of-Distribution (`c23j`)"), "out-of-distribution-c23j");
 });
 
-test("Word-level WikiDiff span renderer", () => {
+test("Word-level WikiDiff span renderer (ASCII + astral Unicode code-point indices)", () => {
   const delHtml = renderDiffLineHtml({
     op: "del",
     text: "- Photograph electric meter",
     spans: [[13, 27]],
   });
   assert.match(delHtml, /<span class="diff-span-del">electric meter<\/span>/);
+
+  // Astral emojis (🧪, 🚀) each occupy 2 UTF-16 code units but 1 Python Unicode code point:
+  // cp 0='🧪', 1=' ', 2='🚀', 3=' ', 4..9='hello', 9=' ', 10..15='world'
+  const emojiAddHtml = renderDiffLineHtml({
+    op: "add",
+    text: "🧪 🚀 hello world",
+    spans: [
+      [4, 9],
+      [10, 99],
+    ],
+  });
+  assert.match(
+    emojiAddHtml,
+    /🧪 🚀 <span class="diff-span-add">hello<\/span> <span class="diff-span-add">world<\/span>/
+  );
 });
 
 test("Offset-safe SSE streaming append (ASCII + UTF-8 multibyte + duplicate reconnect replay)", () => {
@@ -128,7 +143,7 @@ test("Demo wire contract: client_id idempotency, owner locks, Talk openness, exp
   );
 });
 
-test("Hash router parses Harness, Wiki namespaces/diffs, and Calendar", () => {
+test("Hash router parses Harness, Wiki namespaces/diffs, redirect=no, and Calendar", () => {
   assert.deepEqual(parseHashRoute("#/harness"), { tab: "harness" });
   assert.deepEqual(parseHashRoute("#/calendar"), { tab: "calendar" });
   assert.equal(parseHashRoute("#/wiki/Move_Checklist/talk").subview, "talk");
@@ -136,7 +151,157 @@ test("Hash router parses Harness, Wiki namespaces/diffs, and Calendar", () => {
   assert.equal(hist.subview, "history");
   assert.equal(hist.fromRev, "41c08be");
   assert.equal(hist.toRev, "7f3a91c");
+  assert.equal(hist.noRedirect, false);
   assert.equal(parseHashRoute("#/wiki:recent").subview, "recent");
+
+  const noRedir = parseHashRoute("#/wiki/Old_Checklist?redirect=no");
+  assert.equal(noRedir.tab, "wiki");
+  assert.equal(noRedir.slug, "Old_Checklist");
+  assert.equal(noRedir.subview, "article");
+  assert.equal(noRedir.noRedirect, true);
+
+  const editNoRedir = parseHashRoute("#/wiki/Old_Checklist/edit?redirect=no");
+  assert.equal(editNoRedir.subview, "edit");
+  assert.equal(editNoRedir.noRedirect, true);
+});
+
+test("Wiki #REDIRECT following and noRedirect (no_redirect=1) in demo mode", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  await api.createWikiPage({
+    slug: "Old_Checklist",
+    title: "Old Checklist",
+    frontmatter: { summary: "Redirect stub", tags: [], infobox: null },
+    body_md: "#REDIRECT [[Move_Checklist]]",
+    summary: "Create redirect stub",
+  });
+
+  // Default fetch follows #REDIRECT and sets redirected_from
+  const followed = await api.getWikiPage("Old_Checklist");
+  assert.equal(followed.slug, "Move_Checklist");
+  assert.equal(followed.redirected_from, "Old_Checklist");
+
+  // With noRedirect: true, returns the stub itself without redirected_from
+  const stub = await api.getWikiPage("Old_Checklist", { noRedirect: true });
+  assert.equal(stub.slug, "Old_Checklist");
+  assert.equal(stub.redirected_from, undefined);
+  assert.match(stub.body_md, /#REDIRECT \[\[Move_Checklist\]\]/);
+});
+
+test("Demo Calendar CRUD: create, update, delete local events & reject read-only ICS edits", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  // Create local event
+  const created = await api.createCalendarEvent({
+    source: "local",
+    title: "Meter Reading <script>x</script>",
+    start: "2026-12-16T09:00:00Z",
+    end: "2026-12-16T10:00:00Z",
+    all_day: false,
+    location: "Utility Closet",
+    linked_wiki_slug: "Move_Checklist",
+    notes: "Take photos of gas and electric meters",
+  });
+  assert.ok(created.id.startsWith("evt_"));
+  assert.equal(created.source, "local");
+  assert.equal(created.title, "Meter Reading <script>x</script>");
+
+  // Verify present in list
+  const cal1 = await api.getCalendarEvents("2026-12-01T00:00:00Z", "2026-12-31T23:59:59Z");
+  assert.ok(cal1.events.some((e) => e.id === created.id));
+
+  // Update local event
+  const updated = await api.updateCalendarEvent(created.id, {
+    title: "Meter Reading Updated",
+    all_day: true,
+    notes: "Done",
+  });
+  assert.equal(updated.title, "Meter Reading Updated");
+  assert.equal(updated.all_day, true);
+  assert.equal(updated.notes, "Done");
+
+  // Read-only ICS event (cal_main) cannot be patched or deleted (403)
+  await assert.rejects(
+    () => api.updateCalendarEvent("evt_move", { title: "Hacked" }),
+    (err) => err.status === 403
+  );
+  await assert.rejects(
+    () => api.deleteCalendarEvent("evt_move"),
+    (err) => err.status === 403
+  );
+
+  // Delete local event
+  const delRes = await api.deleteCalendarEvent(created.id);
+  assert.equal(delRes.ok, true);
+  const cal2 = await api.getCalendarEvents("2026-12-01T00:00:00Z", "2026-12-31T23:59:59Z");
+  assert.ok(!cal2.events.some((e) => e.id === created.id));
+});
+
+test("Demo projects, folder browser (/api/fs/dirs hidden=0|1), optional-title session auto-titling, and PATCH /api/sessions/:id", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  // 1. /api/projects lists past session folders first, then discovered git repos
+  const projects = await api.listProjects();
+  assert.ok(Array.isArray(projects) && projects.length >= 2);
+  assert.equal(projects[0].path, "/home/iodide/ligand");
+  assert.equal(projects[0].is_git, true);
+  assert.ok(projects[0].session_count >= 1);
+  assert.ok(projects.some((p) => p.path === "/home/iodide/notes" && p.session_count >= 1));
+  assert.ok(projects.some((p) => p.path === "/home/iodide/paint-sim" && p.is_git === true));
+
+  // 2. /api/fs/dirs honors hidden=0 vs hidden=1 and ~ resolution
+  const homeVisible = await api.listDirs({ path: "~", hidden: false });
+  assert.equal(homeVisible.path, "/home/iodide");
+  assert.equal(homeVisible.parent, "/home");
+  assert.ok(homeVisible.entries.some((e) => e.name === "ligand" && e.is_git === true));
+  assert.ok(homeVisible.entries.some((e) => e.name === "notes" && e.is_git === false));
+  assert.ok(!homeVisible.entries.some((e) => e.name === ".config"));
+
+  const homeHidden = await api.listDirs({ path: "~", hidden: true });
+  assert.ok(homeHidden.entries.some((e) => e.name === ".config"));
+
+  // 3. Optional title on POST /api/sessions defaults to "New session" and auto-titles on first input
+  const created = await api.createSession({
+    agent: "ptc_ligand_go",
+    model: "deepseek-v4.1-flash",
+    placement: { kind: "sandbox", workspace: "worktree", path: "/home/iodide/ligand" },
+    mode: "bypass",
+  });
+  assert.equal(created.title, "New session");
+
+  await api.sendInput(created.id, {
+    client_id: "cli_autotitle_1",
+    text: "Inspect the sidebar grouping and verify zero-modal session creation flow",
+  });
+  const afterTurn1 = await api.getSession(created.id);
+  assert.notEqual(afterTurn1.session.title, "New session");
+  assert.ok(afterTurn1.session.title.startsWith("Inspect the sidebar grouping"));
+  assert.ok(afterTurn1.session.title.length <= 49);
+
+  // 4. PATCH /api/sessions/:id via updateSession updates title & model
+  const patched = await api.updateSession(created.id, {
+    title: "Renamed Session",
+    model: "claude-opus-5-5",
+  });
+  assert.equal(patched.title, "Renamed Session");
+  assert.equal(patched.model, "claude-opus-5-5");
+});
+
+test("Markdown parser edge cases: info-string spaces, bare headings, and null-byte safety", () => {
+  const md = [
+    "```python title=demo",
+    "print('<x>')",
+    "```",
+    "##   ",
+    "Safe \u0000CODE0\u0000 `inline` text",
+  ].join("\n");
+  const html = renderMarkdown(md);
+  assert.match(html, /<pre data-lang="python"><code>print\(&#39;&lt;x&gt;&#39;\)<\/code><\/pre>/);
+  assert.match(html, /<code>inline<\/code>/);
+  assert.doesNotMatch(html, /<x>/);
 });
 
 test("Live integration against Python Server v0 (/api/me, static /, SSE, bash tool, hash chain)", async () => {
@@ -197,12 +362,17 @@ test("Live integration against Python Server v0 (/api/me, static /, SSE, bash to
       const sseEvents = [];
       api.connectEvents({ onEvent: (type, data) => sseEvents.push({ type, data }) });
 
+      // 1. Live /api/fs/dirs and /api/projects + optional-title auto-titled session + PATCH session
+      const dirs = await api.listDirs({ path: dataDir, hidden: false });
+      assert.equal(dirs.path, dataDir);
+
       const ses = await api.createSession({
-        title: "E2E Stub Session",
         agent: agentObj.id,
         model: "stub",
         placement: { kind: "tin", path: dataDir },
       });
+      assert.equal(ses.title, "New session");
+
       await api.sendInput(ses.id, { client_id: "cli_live_1", text: "run: echo hello-from-server-v0" });
 
       const deadline = Date.now() + 5000;
@@ -212,13 +382,92 @@ test("Live integration against Python Server v0 (/api/me, static /, SSE, bash to
         const done = (full.items || []).some(
           (it) => it.type === "message" && it.role === "assistant" && String(it.text).includes("hello-from-server-v0")
         );
-        if (done && full.session.state === "idle") break;
+        if (done && full.session.state === "idle" && full.session.title !== "New session") break;
         await new Promise((r) => setTimeout(r, 80));
       }
-      api.disconnectEvents();
       assert.equal(full.session.state, "idle");
+      assert.notEqual(full.session.title, "New session");
+
+      const renamed = await api.updateSession(ses.id, { title: "Renamed Live Session" });
+      assert.equal(renamed.title, "Renamed Live Session");
+
+      const projects = await api.listProjects();
+      assert.ok(projects.some((p) => p.path === dataDir && p.session_count >= 1));
+
+      // 2. Live git-backed Wiki E2E: create, TOC anchor parity, frontmatter-only patch, body patch + astral diff, Talk dedupe, redirect
+      const createdWiki = await api.createWikiPage({
+        slug: "Move_Checklist",
+        title: "Move Checklist",
+        frontmatter: { summary: "Initial lead summary", tags: ["move", "dec15"], infobox: null },
+        body_md: "Intro to [[Flight_Dec_21|Dec 21 Flight]].\n\n## Key [[Flight_Dec_21|Flight Notes]]\n- 🧪 Pack chargers",
+        summary: "Create Move_Checklist",
+      });
+      assert.equal(createdWiki.slug, "Move_Checklist");
+      assert.equal(createdWiki.toc[0].id, "key-flight-notes");
+      assert.equal(createdWiki.editable_by_viewer, true);
+
+      // Frontmatter-only patch (edits: [])
+      const fmPatched = await api.patchWikiPage("Move_Checklist", {
+        expected_rev: createdWiki.rev,
+        summary: "Refine lead summary only",
+        frontmatter_patch: { summary: "Updated lead summary for Dec 15" },
+        edits: [],
+      });
+      assert.equal(fmPatched.frontmatter.summary, "Updated lead summary for Dec 15");
+      assert.notEqual(fmPatched.rev, createdWiki.rev);
+
+      // Body patch with astral emoji before changed word -> verify Unicode code-point diff spans
+      const bodyPatched = await api.patchWikiPage("Move_Checklist", {
+        expected_rev: fmPatched.rev,
+        summary: "Add meter photo step",
+        edits: [{ target: "- 🧪 Pack chargers", replacement: "- 🧪 Pack chargers & meter photos" }],
+      });
+      const diff = await api.getWikiDiff("Move_Checklist", fmPatched.rev, bodyPatched.rev);
+      assert.ok(Array.isArray(diff.hunks) && diff.hunks.length >= 1);
+      const addLine = diff.hunks[0].lines.find((l) => l.op === "add");
+      assert.ok(addLine);
+      assert.match(renderDiffLineHtml(addLine), /diff-span-add/);
+
+      // Talk post + client_id dedupe
+      const t1 = await api.postWikiTalk("Move_Checklist", {
+        client_id: "talk_e2e_1",
+        heading: "Meters",
+        text: "Don't forget gas meter too!",
+      });
+      const t2 = await api.postWikiTalk("Move_Checklist", {
+        client_id: "talk_e2e_1",
+        heading: "Meters",
+        text: "Don't forget gas meter too!",
+      });
+      assert.equal(t1.rev, t2.rev);
+      const reloadedMain = await api.getWikiPage("Move_Checklist");
+      assert.equal(reloadedMain.talk_meta.turn_count, 1);
+
+      // Redirect page -> target carries redirected_from, and head rev lookup recovers stub
+      const redirStub = await api.createWikiPage({
+        slug: "Moving_Day",
+        title: "Moving Day",
+        body_md: "#REDIRECT [[Move_Checklist]]",
+        summary: "Redirect Moving_Day -> Move_Checklist",
+      });
+      const followed = await api.getWikiPage("Moving_Day");
+      assert.equal(followed.slug, "Move_Checklist");
+      assert.equal(followed.redirected_from, "Moving_Day");
+      const rawStub = await api.getWikiPage("Moving_Day", { rev: redirStub.rev, noRedirect: true });
+      assert.equal(rawStub.slug, "Moving_Day");
+      assert.match(rawStub.body_md, /#REDIRECT/);
+
+      const idx = await api.listWikiIndex({ q: "meter photos" });
+      assert.ok(idx.some((p) => p.slug === "Move_Checklist" && p.summary === "Updated lead summary for Dec 15"));
+      const recent = await api.listWikiRecent(10);
+      assert.ok(recent.length >= 4);
+
+      // Wait briefly for wiki.edited SSE event
+      await new Promise((r) => setTimeout(r, 80));
+      api.disconnectEvents();
       assert.ok(sseEvents.some((e) => e.type === "session.created"));
       assert.ok(sseEvents.some((e) => e.type === "item.updated"));
+      assert.ok(sseEvents.some((e) => e.type === "wiki.edited" && e.data?.slug === "Move_Checklist"));
     } finally {
       proc.kill("SIGTERM");
     }

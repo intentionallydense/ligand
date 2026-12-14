@@ -7,10 +7,35 @@ import { renderCalendarView } from "./calendar.js";
 const api = new LigandApi();
 const now = new Date();
 
+function loadPreferredModel() {
+  try {
+    return (typeof localStorage !== "undefined" && localStorage.getItem("ligand_preferred_model")) || "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function loadPinnedProjects() {
+  try {
+    if (typeof localStorage === "undefined") return [];
+    const raw = localStorage.getItem("ligand_pinned_projects");
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((p) => p && typeof p.path === "string" && p.path.trim())
+      : [];
+  } catch (_) {
+    return [];
+  }
+}
+
 const state = {
   me: null,
   participants: [],
   models: [],
+  projects: [],
+  preferredModel: loadPreferredModel(),
+  pinnedProjects: loadPinnedProjects(),
+  collapsedProjects: new Set(),
   sessions: [],
   activeSessionId: null,
   itemsBySession: new Map(),
@@ -28,6 +53,40 @@ const state = {
   calYear: now.getUTCFullYear(),
   calMonth: now.getUTCMonth(),
 };
+
+function setPreferredModel(modelId) {
+  const val = String(modelId || "").trim();
+  state.preferredModel = val;
+  try {
+    if (typeof localStorage !== "undefined") {
+      if (val) localStorage.setItem("ligand_preferred_model", val);
+      else localStorage.removeItem("ligand_preferred_model");
+    }
+  } catch (_) {}
+}
+
+function pinProject({ path, name, is_git = false }) {
+  const norm = String(path || "").trim().replace(/\/+$/, "") || "/";
+  const label = name || (norm === "/" ? "/" : norm.split("/").pop() || norm);
+  const existingIdx = state.pinnedProjects.findIndex((p) => p.path === norm);
+  const entry = { path: norm, name: label, is_git: Boolean(is_git) };
+  if (existingIdx >= 0) {
+    state.pinnedProjects[existingIdx] = entry;
+  } else {
+    state.pinnedProjects.unshift(entry);
+  }
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("ligand_pinned_projects", JSON.stringify(state.pinnedProjects));
+    }
+  } catch (_) {}
+}
+
+function ensurePreferredModel() {
+  if (!state.preferredModel && state.models.length) {
+    state.preferredModel = state.models[0].id;
+  }
+}
 
 const hasDom = typeof document !== "undefined";
 const mainView = hasDom ? document.getElementById("main-view") : null;
@@ -221,6 +280,14 @@ function updateConnPill(mode) {
 }
 
 // --- Route Parsing ---
+function safeDecode(str) {
+  try {
+    return decodeURIComponent(str);
+  } catch (_) {
+    return str;
+  }
+}
+
 export function parseHashRoute(hashStr) {
   const raw = (hashStr || "#/harness").replace(/^#/, "");
   const [pathPart, qsPart = ""] = raw.split("?");
@@ -240,7 +307,7 @@ export function parseHashRoute(hashStr) {
   }
   if (pathPart.startsWith("/wiki")) {
     const segs = pathPart.split("/").filter(Boolean); // ["wiki", slug?, sub?]
-    const slug = segs[1] ? decodeURIComponent(segs[1]) : "Move_Checklist";
+    const slug = segs[1] ? safeDecode(segs[1]) : "Move_Checklist";
     const subview = segs[2] || "article";
     return {
       tab: "wiki",
@@ -249,6 +316,7 @@ export function parseHashRoute(hashStr) {
       rev: params.get("rev") || "",
       fromRev: params.get("from") || "",
       toRev: params.get("to") || "",
+      noRedirect: params.get("redirect") === "no" || params.get("no_redirect") === "1",
     };
   }
   return { tab: "harness" };
@@ -285,14 +353,17 @@ async function refreshSession(sessionId) {
 }
 
 async function fullSync() {
-  const [sessions, wikiIdx] = await Promise.all([
+  const [sessions, wikiIdx, projects] = await Promise.all([
     api.listSessions().catch(() => []),
     api.listWikiIndex().catch(() => []),
+    api.listProjects().catch(() => []),
   ]);
   state.sessions = Array.isArray(sessions) ? sessions : sessions?.sessions || [];
+  state.projects = Array.isArray(projects) ? projects : projects?.projects || [];
   for (const pg of Array.isArray(wikiIdx) ? wikiIdx : wikiIdx?.pages || []) {
     if (pg.slug) state.knownWikiSlugs.add(pg.slug);
-    if (pg.slug && pg.summary) state.wikiSummaryCache.set(pg.slug, pg.summary);
+    const summary = pg.summary ?? pg.frontmatter?.summary ?? "";
+    if (pg.slug && summary) state.wikiSummaryCache.set(pg.slug, summary);
   }
   if (!state.activeSessionId && state.sessions[0]) {
     state.activeSessionId = state.sessions[0].id;
@@ -312,6 +383,8 @@ function buildCtx() {
     navigate,
     refreshSession,
     setContextPill,
+    setPreferredModel,
+    pinProject,
     openRedlinkSheet,
     askHarnessToDraft,
   };
@@ -375,8 +448,13 @@ function handleSseEvent(type, data) {
     if (ses && data.patch) {
       Object.assign(ses, data.patch);
       updateApprovalBadges();
-      if (parseHashRoute(window.location.hash).tab === "harness" && state.activeSessionId === ses.id) {
-        renderHarnessView(mainView, buildCtx());
+      if (parseHashRoute(window.location.hash).tab === "harness") {
+        if (state.activeSessionId === ses.id) {
+          renderHarnessView(mainView, buildCtx());
+        } else if (data.patch.title && mainView) {
+          const btn = mainView.querySelector(`[data-select-session="${CSS.escape(ses.id)}"] .session-item-title > span`);
+          if (btn) btn.textContent = ses.title;
+        }
       }
     }
     return;
@@ -431,7 +509,11 @@ function handleSseEvent(type, data) {
     state.knownWikiSlugs.add(data.slug);
     state.wikiSummaryCache.delete(data.slug);
     const route = parseHashRoute(window.location.hash);
-    if (route.tab === "wiki" && (route.subview === "recent" || route.slug === data.slug)) {
+    if (
+      route.tab === "wiki" &&
+      route.subview !== "edit" &&
+      (route.subview === "recent" || route.slug === data.slug)
+    ) {
       renderCurrentRoute();
     }
     return;
@@ -462,7 +544,7 @@ function renderPresenceStrip() {
 if (hasDom) document.addEventListener("selectionchange", () => {
   if (!selectionBtn) return;
   const sel = window.getSelection();
-  if (!sel || sel.isCollapsed) {
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
     selectionBtn.classList.add("hidden");
     return;
   }
@@ -492,8 +574,16 @@ if (hasDom) document.addEventListener("selectionchange", () => {
 // --- Reconnect button ---
 if (hasDom) document.getElementById("reconnect-btn")?.addEventListener("click", async () => {
   const boot = await api.retryLive();
+  if (boot.needsAuth) {
+    updateConnPill("unauthorized");
+    openAuthPrompt();
+    return;
+  }
+  state.me = boot.me;
   state.participants = boot.participants;
   state.models = boot.models;
+  ensurePreferredModel();
+  updateActorBadge();
   updateConnPill(boot.demo ? "demo" : "live");
   api.connectEvents({
     onStatus: (st) => updateConnPill(st),
@@ -529,6 +619,7 @@ function openAuthPrompt() {
     state.me = bootInfo.me;
     state.participants = bootInfo.participants;
     state.models = bootInfo.models;
+    ensurePreferredModel();
     updateActorBadge();
     updateConnPill("demo");
     closeModal();
@@ -567,6 +658,7 @@ async function boot() {
   state.me = bootInfo.me;
   state.participants = bootInfo.participants;
   state.models = bootInfo.models;
+  ensurePreferredModel();
   updateActorBadge();
   updateConnPill(bootInfo.demo ? "demo" : "live");
 
