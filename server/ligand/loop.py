@@ -44,7 +44,8 @@ WIKI_TOOLS = {
                               {"q": {"type": "string"}}, []),
                     _wiki_call(lambda w, a, q="": w.index(q))),
     "wiki_create": (T._schema("wiki_create", "Create a new wiki page. Slug like Move_Checklist. Markdown body; link "
-                              "pages with [[Slug]]. Fails if it exists.",
+                              "pages with [[Slug]]. Fails if it exists. Write plain text: & not &amp; "
+                              "(no HTML entities; the UI escapes for you).",
                               {"slug": {"type": "string"}, "title": {"type": "string"},
                                "body_md": {"type": "string"}, "summary": {"type": "string",
                                                                           "description": "edit summary"}},
@@ -52,14 +53,17 @@ WIKI_TOOLS = {
                     _wiki_call(lambda w, a, slug, body_md, summary, title="":
                                _brief_page(w.create(a, slug, body_md, title, None, None, summary)))),
     "wiki_patch": (T._schema("wiki_patch", "Edit a wiki page: each edit replaces one exact, unique target string. "
-                             "Pass expected_rev from wiki_read; on a 409, re-read and retry.",
+                             "Pass expected_rev from wiki_read; on a 409, re-read and retry. Optional title "
+                             "renames the page's display title. Plain text, no HTML entities.",
                              {"slug": {"type": "string"}, "expected_rev": {"type": "string"},
                               "edits": {"type": "array", "items": {"type": "object", "properties": {
                                   "target": {"type": "string"}, "replacement": {"type": "string"}},
                                   "required": ["target", "replacement"]}},
-                              "summary": {"type": "string"}}, ["slug", "expected_rev", "edits", "summary"]),
-                   _wiki_call(lambda w, a, slug, expected_rev, edits, summary:
-                              _brief_page(w.patch(a, slug, expected_rev, edits, summary)))),
+                              "summary": {"type": "string"}, "title": {"type": "string"}},
+                             ["slug", "expected_rev", "edits", "summary"]),
+                   _wiki_call(lambda w, a, slug, expected_rev, edits, summary, title=None:
+                              _brief_page(w.patch(a, slug, expected_rev, edits, summary,
+                                                  {"title": title} if title else None)))),
     "wiki_talk": (T._schema("wiki_talk", "Add a signed comment to a page's Talk page (open to everyone).",
                             {"slug": {"type": "string"}, "text": {"type": "string"},
                              "heading": {"type": "string"}}, ["slug", "text"]),

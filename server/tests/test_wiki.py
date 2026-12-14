@@ -192,3 +192,16 @@ class WikiHttp(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class ToolTitlePatch(unittest.TestCase):
+    def test_wiki_patch_title_only(self):
+        import tempfile
+        from ligand import loop
+        w = Wiki(tempfile.mkdtemp())
+        a = {"id": "p1", "kind": "agent", "display": "T", "handle": "t"}
+        loop.WIKI_TOOLS["wiki_create"][1](w, a, slug="T_Page", body_md="# x\n\nhi", summary="s", title="A &amp; B")
+        rev = w.page("T_Page", "main", viewer=a)["rev"]
+        r = loop.WIKI_TOOLS["wiki_patch"][1](w, a, slug="T_Page", expected_rev=rev, edits=[], summary="t", title="A & B")
+        self.assertTrue(r.ok)
+        self.assertEqual(w.page("T_Page", "main", viewer=a)["title"], "A & B")
