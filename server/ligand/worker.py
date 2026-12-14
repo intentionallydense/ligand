@@ -1,0 +1,130 @@
+"""ligand-worker: executes tool calls for the ligand server, as the session user (iodide on tin).
+
+The server (system user `ligand`) owns the database and log; the worker owns nothing but the ability to act.
+Protocol on a unix socket: one connection per call. Client sends one JSON line
+  {"tool": "bash", "args": {...}, "cwd": "/home/iodide/x", "timeout": 600}
+and the worker answers with one JSON line {"ok", "text", "summary", "taints"}.
+Closing the connection early cancels the call (the process group is killed).
+Only peers whose uid is in --allow-uid may connect (SO_PEERCRED), on top of the socket's file mode.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import select
+import socket
+import socketserver
+import struct
+import threading
+
+from . import tools as T
+
+
+def peer_uid(sock: socket.socket) -> int:
+    creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    return struct.unpack("3i", creds)[1]
+
+
+def make_server(path: str, allow_uids: set[int], mode: int = 0o660):
+    class H(socketserver.StreamRequestHandler):
+        def handle(self):
+            if peer_uid(self.request) not in allow_uids:
+                return
+            line = self.rfile.readline(4_000_000)
+            try:
+                req = json.loads(line)
+                name, args, cwd = req["tool"], req.get("args") or {}, req["cwd"]
+                fn = T.TOOLS[name][1]
+            except (ValueError, KeyError) as e:
+                return self._reply(T.ToolResult(False, f"bad request: {e}", "bad request"))
+            cancelled = threading.Event()
+
+            def watch():  # EOF from the server = cancel
+                while not cancelled.is_set():
+                    r, _, _ = select.select([self.request], [], [], 0.2)
+                    if r:
+                        try:
+                            if not self.request.recv(1, socket.MSG_PEEK):
+                                cancelled.set()
+                        except OSError:
+                            cancelled.set()
+                        return
+
+            threading.Thread(target=watch, daemon=True).start()
+            ctx = T.Ctx(cwd=cwd, timeout=float(req.get("timeout") or 600), cancelled=cancelled.is_set)
+            try:
+                res = fn(ctx, **args)
+            except TypeError as e:
+                res = T.ToolResult(False, f"bad arguments: {e}", "bad arguments")
+            except Exception as e:  # noqa: BLE001
+                res = T.ToolResult(False, f"{type(e).__name__}: {e}", "error")
+            if not cancelled.is_set():
+                self._reply(res)
+            cancelled.set()
+
+        def _reply(self, res: T.ToolResult):
+            try:
+                self.wfile.write((json.dumps({"ok": res.ok, "text": res.text, "summary": res.summary,
+                                              "taints": res.taints}) + "\n").encode())
+            except OSError:
+                pass
+
+    if os.path.exists(path):
+        os.unlink(path)
+    srv = socketserver.ThreadingUnixStreamServer(path, H)
+    srv.daemon_threads = True
+    os.chmod(path, mode)
+    return srv
+
+
+class RemoteExecutor:
+    """Server-side client. execute() blocks until the result, or cancels when cancel() turns true."""
+
+    def __init__(self, path: str):
+        self.path = path
+
+    def __call__(self, name: str, args: dict, ctx: T.Ctx) -> T.ToolResult:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(self.path)
+        except OSError as e:
+            return T.ToolResult(False, f"ligand-worker unavailable: {e}", "worker unavailable")
+        try:
+            s.sendall((json.dumps({"tool": name, "args": args, "cwd": ctx.cwd, "timeout": ctx.timeout}) + "\n").encode())
+            buf = b""
+            while not buf.endswith(b"\n"):
+                if ctx.cancelled():
+                    return T.ToolResult(False, "[ligand: interrupted]", "interrupted")
+                r, _, _ = select.select([s], [], [], 0.2)
+                if r:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+            if not buf:
+                return T.ToolResult(False, "ligand-worker closed the connection", "worker error")
+            d = json.loads(buf)
+            return T.ToolResult(d["ok"], d["text"], d["summary"], d["taints"])
+        except (OSError, ValueError, KeyError) as e:
+            return T.ToolResult(False, f"ligand-worker error: {e}", "worker error")
+        finally:
+            s.close()
+
+
+def local_executor(name: str, args: dict, ctx: T.Ctx) -> T.ToolResult:
+    return T.TOOLS[name][1](ctx, **args)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ligand-worker")
+    ap.add_argument("--socket", required=True)
+    ap.add_argument("--allow-uid", type=int, action="append", required=True)
+    ap.add_argument("--mode", default="660", help="socket file mode (octal); the uid allowlist is the real gate")
+    a = ap.parse_args(argv)
+    srv = make_server(a.socket, set(a.allow_uid), int(a.mode, 8))
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

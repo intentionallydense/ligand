@@ -1,0 +1,223 @@
+"""The agent loop: one worker thread per running turn.
+
+Invariants (Mica #204):
+- messages[0] is a static system prompt per session, so provider prefix caches hit.
+- history is rebuilt from persisted items, so a restart mid-turn loses nothing that was recorded;
+  dangling tool calls (no result) are closed with an error result on resume.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+
+from . import tools as T
+from .provider import ProviderError, RateLimited
+from .store import Store, now
+
+MAX_STEPS = 60
+FLUSH_CHARS = 120
+FLUSH_SECS = 0.25
+
+SYSTEM = """You are {display}, working in ligand, a shared workspace on Sylvia's server "tin".
+Session folder: {cwd}. You act as the user `iodide` with real files, git and tools.
+Work carefully; prefer small verifiable steps; say plainly what you did and what you didn't check."""
+
+
+class Runner:
+    def __init__(self, store: Store, providers: dict, models: dict, executor=None):
+        from .worker import local_executor
+        self.executor = executor or local_executor   # RemoteExecutor(socket) in production
+        self.store = store
+        self.providers = providers          # name -> provider object
+        self.models = models                # model id -> provider name
+        self.active: dict[str, threading.Event] = {}  # session id -> cancel flag
+        self.lock = threading.Lock()
+
+    # ---- public ----------------------------------------------------------------------------
+    def start_turn(self, sid: str, turn: dict) -> bool:
+        with self.lock:
+            if sid in self.active:
+                return False
+            cancel = threading.Event()
+            self.active[sid] = cancel
+        threading.Thread(target=self._run, args=(sid, turn, cancel), daemon=True, name=f"turn-{sid}").start()
+        return True
+
+    def interrupt(self, sid: str) -> bool:
+        with self.lock:
+            ev = self.active.get(sid)
+        if ev:
+            ev.set()
+        return bool(ev)
+
+    def busy(self, sid: str) -> bool:
+        with self.lock:
+            return sid in self.active
+
+    # ---- history -> provider messages -------------------------------------------------------
+    def messages(self, session: dict) -> list:
+        agent = self.store.participant(session["agent"]) or {"display": "Agent"}
+        msgs = [{"role": "system", "content": SYSTEM.format(display=agent["display"],
+                                                             cwd=session["placement"]["path"])}]
+        open_asst = None   # assistant message that tool calls of the current step attach to
+        tool_msgs: dict[str, dict] = {}
+        for it in self.store.items(session["id"]):
+            if it["type"] == "message" and it["role"] == "user":
+                msgs.append({"role": "user", "content": it["text"]})
+                open_asst = None
+            elif it["type"] == "message":
+                open_asst = {"role": "assistant", "content": it["text"]}
+                msgs.append(open_asst)
+            elif it["type"] == "tool_call":
+                if open_asst is None or any(c["id"] in tool_msgs for c in open_asst.get("tool_calls", [])):
+                    open_asst = {"role": "assistant", "content": None}
+                    msgs.append(open_asst)
+                open_asst.setdefault("tool_calls", []).append(
+                    {"id": it["call_id"], "type": "function",
+                     "function": {"name": it["tool"], "arguments": json.dumps(it["args"])}})
+            elif it["type"] == "tool_result":
+                tool_msgs[it["call_id"]] = {"role": "tool", "tool_call_id": it["call_id"],
+                                            "content": it.get("text") or it.get("summary") or ""}
+        # each assistant message is followed directly by its tool results; dangling calls get closed
+        out: list = []
+        for m in msgs:
+            out.append(m)
+            for c in m.get("tool_calls") or []:
+                out.append(tool_msgs.get(c["id"]) or {"role": "tool", "tool_call_id": c["id"],
+                           "content": "[ligand: this call was interrupted before it finished]"})
+        return out
+
+    # ---- the loop ----------------------------------------------------------------------------
+    def _run(self, sid: str, turn: dict, cancel: threading.Event):
+        st = self.store
+        try:
+            st.update_session(sid, {"state": "running", "backoff_until": None})
+            for _ in range(MAX_STEPS):
+                if cancel.is_set():
+                    break
+                session = st.session(sid)
+                more = self._step(session, turn, cancel)
+                if not more:
+                    break
+            else:
+                st.add_item(sid, turn["id"], session["agent"], "notice",
+                            {"kind": "info", "text": f"stopped after {MAX_STEPS} steps"})
+            if cancel.is_set():
+                st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice",
+                            {"kind": "info", "text": "interrupted"})
+        except Exception as e:  # noqa: BLE001 - surface every loop failure in the session
+            st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice", {"kind": "info", "text": f"error: {e}"})
+        finally:
+            st.end_turn(turn["id"])
+            s = st.session(sid)
+            if s["state"] != "rate_limited":
+                st.update_session(sid, {"state": "idle"})
+            with self.lock:
+                self.active.pop(sid, None)
+
+    def _step(self, session: dict, turn: dict, cancel: threading.Event) -> bool:
+        st, sid, agent = self.store, session["id"], session["agent"]
+        model = session["model"]
+        prov = self.providers[self.models[model]]
+        schemas = [s for s, _ in T.TOOLS.values()]
+        msg_item = think_item = None
+        buf = {"text": "", "thinking": ""}
+        last_flush = time.monotonic()
+        calls = []
+
+        def flush(force=False):
+            nonlocal msg_item, think_item, last_flush
+            if not force and time.monotonic() - last_flush < FLUSH_SECS and \
+                    len(buf["text"]) + len(buf["thinking"]) < FLUSH_CHARS:
+                return
+            if buf["thinking"]:
+                if think_item is None:
+                    think_item = st.add_item(sid, turn["id"], agent, "thinking", {"text": buf["thinking"], "redacted": False})
+                else:
+                    st.update_item(sid, think_item["id"], append=("text", buf["thinking"]))
+                buf["thinking"] = ""
+            if buf["text"]:
+                if msg_item is None:
+                    msg_item = st.add_item(sid, turn["id"], agent, "message", {"role": "assistant", "text": buf["text"]})
+                else:
+                    st.update_item(sid, msg_item["id"], append=("text", buf["text"]))
+                buf["text"] = ""
+            last_flush = time.monotonic()
+
+        try:
+            for kind, val in prov.stream(model, self.messages(session), schemas, session_id=sid):
+                if cancel.is_set():
+                    break
+                if kind == "text":
+                    buf["text"] += val
+                elif kind == "reasoning":
+                    buf["thinking"] += val
+                elif kind == "tool_call":
+                    calls.append(val)
+                flush()
+        except RateLimited as e:
+            flush(force=True)
+            until = (datetime.now(timezone.utc) + timedelta(seconds=e.retry_after)).isoformat(timespec="seconds")
+            st.update_session(sid, {"state": "rate_limited", "backoff_until": until.replace("+00:00", "Z")})
+            st.add_item(sid, turn["id"], agent, "notice", {"kind": "rate_limit", "text": str(e)})
+            return False
+        except ProviderError as e:
+            flush(force=True)
+            st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text": f"provider error: {e}"})
+            return False
+        flush(force=True)
+        if not calls or cancel.is_set():
+            return False
+        recorded = [self._record_call(session, turn, c) for c in calls]
+        for item, args, bad in recorded:
+            if cancel.is_set():
+                break
+            self._exec_call(session, turn, item, args, bad, cancel)
+        return True
+
+    def _record_call(self, session: dict, turn: dict, c: dict):
+        st, sid, agent = self.store, session["id"], session["agent"]
+        name = c["name"]
+        try:
+            args = json.loads(c["arguments"] or "{}")
+            if not isinstance(args, dict):
+                raise ValueError("arguments must be an object")
+        except ValueError as e:
+            args, bad = {"_raw": c["arguments"]}, f"invalid JSON arguments: {e}"
+        else:
+            bad = None if name in T.TOOLS else f"unknown tool {name!r}"
+        item = st.add_item(sid, turn["id"], agent, "tool_call", {
+            "call_id": c["id"] or f"call_{time.time_ns()}", "tool": name, "args": args,
+            "args_canonical": json.dumps(args, sort_keys=True, ensure_ascii=False),
+            "risk": T.risk_flags(name, args), "status": "pending"})
+        return item, args, bad
+
+    def _exec_call(self, session, turn, item, args, bad, cancel):
+        st, sid, agent = self.store, session["id"], session["agent"]
+        call_id, name = item["call_id"], item["tool"]
+        if bad:
+            st.update_item(sid, item["id"], patch={"status": "error"})
+            st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": False, "summary": bad,
+                                                                "text": bad, "body_ref": None})
+            return
+        st.update_item(sid, item["id"], patch={"status": "running"})
+        ctx = T.Ctx(cwd=session["placement"]["path"], cancelled=cancel.is_set)
+        try:
+            res = self.executor(name, args, ctx)
+        except TypeError as e:
+            res = T.ToolResult(False, f"bad arguments: {e}", "bad arguments")
+        except Exception as e:  # noqa: BLE001 - every tool failure goes back to the model
+            res = T.ToolResult(False, f"{type(e).__name__}: {e}", "error")
+        body_ref, text = None, res.text
+        raw = res.text.encode()
+        if len(raw) > T.INLINE_LIMIT:
+            body_ref = st.put_blob(raw)
+            text = res.text[: T.INLINE_LIMIT // 2] + f"\n[... truncated; full output in {body_ref['blob_id']}]"
+        st.update_item(sid, item["id"], patch={"status": "done" if res.ok else "error"})
+        st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": res.ok, "summary": res.summary,
+                                                            "text": text, "body_ref": body_ref})
+        if res.taints and not session.get("taint"):
+            st.update_session(sid, {"taint": True})
+            session["taint"] = True

@@ -1,0 +1,263 @@
+"""Persistence: one SQLite file owned by the `ligand` user.
+
+Every state change is an *event* in a single append-only table whose rows are hash-chained
+(BLAKE2b over prev_hash + canonical JSON). Items and sessions are materialised views kept in
+their own tables for fast reads; the event table is the record. SSE replays from it.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+import threading
+import time
+from datetime import datetime, timezone
+
+_B32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def new_id(prefix: str) -> str:
+    """prefix + 26-char ULID (48-bit ms time + 80 random bits), Crockford base32."""
+    n = (int(time.time() * 1000) << 80) | secrets.randbits(80)
+    s = "".join(_B32[(n >> (5 * i)) & 31] for i in range(25, -1, -1))
+    return f"{prefix}_{s}"
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def canon(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def key_hash(key: str) -> str:
+    return hashlib.blake2b(key.encode(), digest_size=32).hexdigest()
+
+
+GENESIS = "0" * 64
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY, at TEXT NOT NULL, type TEXT NOT NULL, session TEXT,
+  actor TEXT, data TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS events_session ON events(session, seq);
+CREATE TABLE IF NOT EXISTS participants (
+  id TEXT PRIMARY KEY, handle TEXT UNIQUE NOT NULL, data TEXT NOT NULL, key_hash TEXT UNIQUE);
+CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS turns (
+  id TEXT PRIMARY KEY, session TEXT NOT NULL, client_id TEXT, data TEXT NOT NULL,
+  UNIQUE(session, client_id));
+CREATE TABLE IF NOT EXISTS items (
+  id TEXT PRIMARY KEY, session TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL,
+  UNIQUE(session, seq));
+CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, size INTEGER, mime TEXT);
+"""
+
+
+class Store:
+    def __init__(self, data_dir: str):
+        self.dir = data_dir
+        os.makedirs(os.path.join(data_dir, "blobs"), exist_ok=True)
+        self.db = sqlite3.connect(os.path.join(data_dir, "ligand.db"), check_same_thread=False,
+                                  isolation_level=None)
+        self.db.executescript(SCHEMA)
+        self.lock = threading.RLock()
+        self.cv = threading.Condition(self.lock)
+        row = self.db.execute("SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
+        self.last_seq, self.last_hash = (row if row else (0, GENESIS))
+
+    # ---- event log -------------------------------------------------------------------------
+    def _append(self, type_: str, data: dict, session: str | None = None, actor: str | None = None) -> int:
+        """Caller holds self.lock and is inside a transaction."""
+        at = now()
+        body = canon({"at": at, "type": type_, "session": session, "actor": actor, "data": data})
+        h = hashlib.blake2b((self.last_hash + body).encode(), digest_size=32).hexdigest()
+        cur = self.db.execute(
+            "INSERT INTO events(at,type,session,actor,data,prev_hash,hash) VALUES(?,?,?,?,?,?,?)",
+            (at, type_, session, actor, canon(data), self.last_hash, h))
+        self.last_seq, self.last_hash = cur.lastrowid, h
+        return cur.lastrowid
+
+    def emit(self, type_: str, data: dict, session: str | None = None, actor: str | None = None) -> int:
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                seq = self._append(type_, data, session, actor)
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+            self.cv.notify_all()
+            return seq
+
+    def events_after(self, seq: int, session: str | None = None, limit: int = 500):
+        q = "SELECT seq, type, session, data FROM events WHERE seq > ?"
+        args: list = [seq]
+        if session:
+            q += " AND session = ?"
+            args.append(session)
+        q += " ORDER BY seq LIMIT ?"
+        args.append(limit)
+        with self.lock:
+            return [(s, t, ses, json.loads(d)) for s, t, ses, d in self.db.execute(q, args)]
+
+    def wait_for(self, seq: int, timeout: float) -> bool:
+        with self.cv:
+            return self.cv.wait_for(lambda: self.last_seq > seq, timeout)
+
+    def verify_chain(self) -> tuple[bool, int, str]:
+        prev = GENESIS
+        n = 0
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT seq, at, type, session, actor, data, prev_hash, hash FROM events ORDER BY seq").fetchall()
+        for seq, at, t, ses, actor, data, ph, h in rows:
+            body = canon({"at": at, "type": t, "session": ses, "actor": actor, "data": json.loads(data)})
+            want = hashlib.blake2b((prev + body).encode(), digest_size=32).hexdigest()
+            if ph != prev or h != want:
+                return False, seq, f"chain broken at seq {seq}"
+            prev, n = h, n + 1
+        return True, n, prev
+
+    # ---- participants ----------------------------------------------------------------------
+    def add_participant(self, handle: str, kind: str, display: str, model: str | None = None,
+                        home: str = "external", trust: str = "trusted") -> tuple[dict, str]:
+        key = "lgk_" + secrets.token_urlsafe(32)
+        p = {"id": new_id("ptc"), "kind": kind, "handle": handle, "display": display, "model": model,
+             "home": home, "trust": trust}
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("INSERT INTO participants VALUES(?,?,?,?)", (p["id"], handle, canon(p), key_hash(key)))
+            self._append("participant.created", p, actor=None)
+            self.db.execute("COMMIT")
+        return p, key
+
+    def participant_by_key(self, key: str) -> dict | None:
+        with self.lock:
+            r = self.db.execute("SELECT data FROM participants WHERE key_hash=?", (key_hash(key),)).fetchone()
+        return json.loads(r[0]) if r else None
+
+    def participant(self, pid: str) -> dict | None:
+        with self.lock:
+            r = self.db.execute("SELECT data FROM participants WHERE id=? OR handle=?", (pid, pid)).fetchone()
+        return json.loads(r[0]) if r else None
+
+    def participants(self) -> list[dict]:
+        with self.lock:
+            return [json.loads(r[0]) for r in self.db.execute("SELECT data FROM participants ORDER BY handle")]
+
+    # ---- sessions --------------------------------------------------------------------------
+    def create_session(self, s: dict, actor: str) -> dict:
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("INSERT INTO sessions VALUES(?,?,?)", (s["id"], canon(s), s["updated"]))
+            self._append("session.created", s, session=s["id"], actor=actor)
+            self.db.execute("COMMIT")
+            self.cv.notify_all()
+        return s
+
+    def session(self, sid: str) -> dict | None:
+        with self.lock:
+            r = self.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()
+        return json.loads(r[0]) if r else None
+
+    def sessions(self) -> list[dict]:
+        with self.lock:
+            return [json.loads(r[0]) for r in
+                    self.db.execute("SELECT data FROM sessions ORDER BY updated DESC")]
+
+    def update_session(self, sid: str, patch: dict, actor: str | None = None) -> dict:
+        with self.lock:
+            s = self.session(sid)
+            s.update(patch)
+            s["updated"] = now()
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("UPDATE sessions SET data=?, updated=? WHERE id=?", (canon(s), s["updated"], sid))
+            self._append("session.updated", {"id": sid, "patch": patch}, session=sid, actor=actor)
+            self.db.execute("COMMIT")
+            self.cv.notify_all()
+        return s
+
+    # ---- turns & items ---------------------------------------------------------------------
+    def turn_by_client_id(self, sid: str, client_id: str) -> dict | None:
+        with self.lock:
+            r = self.db.execute("SELECT data FROM turns WHERE session=? AND client_id=?", (sid, client_id)).fetchone()
+        return json.loads(r[0]) if r else None
+
+    def create_turn(self, t: dict) -> dict:
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("INSERT INTO turns VALUES(?,?,?,?)", (t["id"], t["session"], t.get("client_id"), canon(t)))
+            self._append("turn.started", t, session=t["session"], actor=t["actor"])
+            self.db.execute("COMMIT")
+            self.cv.notify_all()
+        return t
+
+    def end_turn(self, tid: str) -> None:
+        with self.lock:
+            r = self.db.execute("SELECT data FROM turns WHERE id=?", (tid,)).fetchone()
+            t = json.loads(r[0])
+            t["ended"] = now()
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("UPDATE turns SET data=? WHERE id=?", (canon(t), tid))
+            self._append("turn.ended", {"id": tid, "ended": t["ended"]}, session=t["session"])
+            self.db.execute("COMMIT")
+            self.cv.notify_all()
+
+    def add_item(self, sid: str, turn: str, actor: str, type_: str, body: dict) -> dict:
+        with self.lock:
+            r = self.db.execute("SELECT COALESCE(MAX(seq),0) FROM items WHERE session=?", (sid,)).fetchone()
+            it = {"id": new_id("itm"), "turn": turn, "seq": r[0] + 1, "actor": actor, "at": now(), "type": type_,
+                  **body}
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("INSERT INTO items VALUES(?,?,?,?)", (it["id"], sid, it["seq"], canon(it)))
+            self._append("item.created", it, session=sid, actor=actor)
+            self.db.execute("COMMIT")
+            self.cv.notify_all()
+        return it
+
+    def update_item(self, sid: str, iid: str, patch: dict | None = None, append: tuple[str, str] | None = None) -> dict:
+        """patch: replace fields. append: (field, text) appended; event carries offset so replays never double."""
+        with self.lock:
+            it = json.loads(self.db.execute("SELECT data FROM items WHERE id=?", (iid,)).fetchone()[0])
+            ev: dict = {"id": iid}
+            if append:
+                field, text = append
+                ev.update({"field": field, "offset": len(it.get(field, "")), "append": text})
+                it[field] = it.get(field, "") + text
+            if patch:
+                it.update(patch)
+                ev["patch"] = patch
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("UPDATE items SET data=? WHERE id=?", (canon(it), iid))
+            self._append("item.updated", ev, session=sid)
+            self.db.execute("COMMIT")
+            self.cv.notify_all()
+        return it
+
+    def items(self, sid: str, after: int = 0, limit: int = 1000) -> list[dict]:
+        with self.lock:
+            return [json.loads(r[0]) for r in self.db.execute(
+                "SELECT data FROM items WHERE session=? AND seq>? ORDER BY seq LIMIT ?", (sid, after, limit))]
+
+    # ---- blobs (tool outputs > 64 KB) ------------------------------------------------------
+    def put_blob(self, data: bytes, mime: str = "text/plain") -> dict:
+        sha = hashlib.sha256(data).hexdigest()
+        bid = "blob_" + sha[:32]
+        path = os.path.join(self.dir, "blobs", bid)
+        if not os.path.exists(path):
+            with open(path, "wb") as f:
+                f.write(data)
+        with self.lock:
+            self.db.execute("INSERT OR IGNORE INTO blobs VALUES(?,?,?,?)", (bid, sha, len(data), mime))
+        return {"blob_id": bid, "sha256": sha, "size": len(data), "mime": mime}
+
+    def blob_path(self, bid: str) -> str | None:
+        if not bid.startswith("blob_") or "/" in bid:
+            return None
+        p = os.path.join(self.dir, "blobs", bid)
+        return p if os.path.exists(p) else None

@@ -1,0 +1,125 @@
+"""Model providers. One OpenAI-compatible streaming client (OpenCode Go and friends) and a stub for tests.
+
+A provider's `stream(messages, tools, session_id)` yields tuples:
+  ("text", str) | ("reasoning", str) | ("tool_call", {"id","name","arguments"}) | ("done", {"finish", "usage"})
+Raises RateLimited(retry_after_seconds) on HTTP 429.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import urllib.error
+import urllib.request
+
+USER_AGENT = "ligand/0.1"
+
+
+class RateLimited(Exception):
+    def __init__(self, retry_after: float):
+        super().__init__(f"rate limited, retry after {retry_after}s")
+        self.retry_after = retry_after
+
+
+class ProviderError(Exception):
+    pass
+
+
+def _read_key(spec: str) -> str:
+    """spec: 'env:NAME' | 'file:/path' | 'secret:NAME' (tin's with-secret)."""
+    kind, _, name = spec.partition(":")
+    if kind == "env":
+        return os.environ[name]
+    if kind == "file":
+        with open(name) as f:
+            return f.read().strip()
+    if kind == "secret":
+        out = subprocess.run(["with-secret", name, "--", "sh", "-c", f'printf %s "${name}"'],
+                             capture_output=True, text=True, timeout=20)
+        if out.returncode:
+            raise ProviderError(f"with-secret {name} failed")
+        return out.stdout
+    raise ValueError(f"bad key spec {spec!r}")
+
+
+class OpenAICompat:
+    def __init__(self, base_url: str, key_spec: str, timeout: float = 300):
+        self.base_url = base_url.rstrip("/")
+        self.key_spec = key_spec
+        self.timeout = timeout
+        self._key: str | None = None
+
+    def _headers(self, session_id: str | None) -> dict:
+        if self._key is None:
+            self._key = _read_key(self.key_spec)
+        h = {"Authorization": f"Bearer {self._key}", "Content-Type": "application/json",
+             "Accept": "text/event-stream", "User-Agent": USER_AGENT}
+        if session_id:
+            h["x-opencode-session"] = session_id
+        return h
+
+    def stream(self, model: str, messages: list, tools: list, session_id: str | None = None):
+        body = {"model": model, "messages": messages, "stream": True,
+                "stream_options": {"include_usage": True}}
+        if tools:
+            body["tools"] = tools
+        req = urllib.request.Request(self.base_url + "/chat/completions", data=json.dumps(body).encode(),
+                                     headers=self._headers(session_id), method="POST")
+        try:
+            resp = urllib.request.urlopen(req, timeout=self.timeout)
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                ra = e.headers.get("retry-after")
+                raise RateLimited(float(ra) if ra and ra.replace(".", "").isdigit() else 60.0)
+            raise ProviderError(f"HTTP {e.code}: {e.read()[:500].decode(errors='replace')}")
+        calls: dict[int, dict] = {}
+        finish, usage = None, None
+        with resp:
+            for raw in resp:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                chunk = json.loads(data)
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
+                for ch in chunk.get("choices") or []:
+                    d = ch.get("delta") or {}
+                    if d.get("reasoning_content"):
+                        yield ("reasoning", d["reasoning_content"])
+                    if d.get("content"):
+                        yield ("text", d["content"])
+                    for tc in d.get("tool_calls") or []:
+                        c = calls.setdefault(tc.get("index", 0), {"id": "", "name": "", "arguments": ""})
+                        c["id"] = tc.get("id") or c["id"]
+                        fn = tc.get("function") or {}
+                        c["name"] += fn.get("name") or ""
+                        c["arguments"] += fn.get("arguments") or ""
+                    finish = ch.get("finish_reason") or finish
+        for i in sorted(calls):
+            yield ("tool_call", calls[i])
+        yield ("done", {"finish": finish, "usage": usage})
+
+
+class Stub:
+    """Deterministic fake model for tests: on a user message, runs one bash command taken from the text after
+    'run:' (if any), then answers with the tool output. Otherwise echoes."""
+
+    def stream(self, model: str, messages: list, tools: list, session_id: str | None = None):
+        last = messages[-1]
+        if last["role"] == "user" and "run:" in last["content"]:
+            cmd = last["content"].split("run:", 1)[1].strip()
+            yield ("reasoning", "The user wants a command run.")
+            yield ("text", "Running it.")
+            yield ("tool_call", {"id": "call_1", "name": "bash", "arguments": json.dumps({"command": cmd})})
+            yield ("done", {"finish": "tool_calls", "usage": None})
+        elif last["role"] == "tool":
+            for part in ["Output: ", last["content"].strip()[:200]]:
+                yield ("text", part)
+            yield ("done", {"finish": "stop", "usage": None})
+        else:
+            for w in ("You ", "said: ", str(last.get("content"))):
+                yield ("text", w)
+            yield ("done", {"finish": "stop", "usage": None})

@@ -1,0 +1,163 @@
+"""End-to-end with the stub model: create participants, a session, run a turn with a tool call,
+read it back over HTTP and SSE, check idempotency, interrupt, and the hash chain."""
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from ligand.__main__ import DEFAULT_CONFIG  # noqa: E402
+from ligand.loop import Runner  # noqa: E402
+from ligand.provider import Stub  # noqa: E402
+from ligand.server import serve  # noqa: E402
+from ligand.store import Store  # noqa: E402
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+class E2E(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.work = tempfile.mkdtemp()
+        cls.store = Store(cls.tmp)
+        cls.human, cls.hkey = cls.store.add_participant("sylvia", "human", "Sylvia")
+        cls.agent, cls.akey = cls.store.add_participant("flash", "agent", "Flash", "stub", "ligand")
+        cls.other, cls.okey = cls.store.add_participant("mica", "agent", "Mica")
+        models = [{"id": "stub", "provider": "stub", "label": "Stub"}]
+        cls.runner = Runner(cls.store, {"stub": Stub()}, {"stub": "stub"})
+        cls.port = free_port()
+        cls.httpd = serve(cls.store, cls.runner, models, "127.0.0.1", cls.port)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+
+    def req(self, method, path, body=None, key=None, csrf=True):
+        h = {"Authorization": f"Bearer {key or self.hkey}", "Content-Type": "application/json"}
+        if csrf:
+            h["X-Ligand"] = "1"
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", method=method, headers=h,
+                                   data=json.dumps(body).encode() if body is not None else None)
+        try:
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def new_session(self):
+        code, s = self.req("POST", "/api/sessions", {"title": "t", "agent": "flash", "model": "stub",
+                                                     "placement": {"kind": "tin", "path": self.work}})
+        self.assertEqual(code, 201, s)
+        return s
+
+    def wait_idle(self, sid, timeout=10):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if not self.runner.busy(sid):
+                return
+            time.sleep(0.05)
+        self.fail("turn did not finish")
+
+    def test_auth_and_csrf(self):
+        self.assertEqual(self.req("GET", "/api/sessions", key="lgk_nope")[0], 401)
+        self.assertEqual(self.req("POST", "/api/sessions", {}, csrf=False)[0], 403)
+        self.assertEqual(self.req("POST", "/api/sessions", {"agent": "flash"}, key=self.akey)[0], 403)
+
+    def test_turn_with_tool_call(self):
+        s = self.new_session()
+        code, r = self.req("POST", f"/api/sessions/{s['id']}/input", {"client_id": "c1", "text": "run: echo hello > f.txt; cat f.txt"})
+        self.assertEqual(code, 202, r)
+        self.wait_idle(s["id"])
+        code, got = self.req("GET", f"/api/sessions/{s['id']}")
+        types = [(i["type"], i.get("role")) for i in got["items"]]
+        self.assertEqual(types, [("message", "user"), ("thinking", None), ("message", "assistant"),
+                                 ("tool_call", None), ("tool_result", None), ("message", "assistant")])
+        call, res, final = got["items"][3], got["items"][4], got["items"][5]
+        self.assertEqual(call["status"], "done")
+        self.assertIn("hello", res["text"])
+        self.assertIn("hello", final["text"])
+        self.assertEqual(open(os.path.join(self.work, "f.txt")).read(), "hello\n")
+        self.assertEqual(got["session"]["state"], "idle")
+        # idempotent retry: same client_id returns the original turn, no new items
+        code, r2 = self.req("POST", f"/api/sessions/{s['id']}/input", {"client_id": "c1", "text": "run: echo again"})
+        self.assertEqual((code, r2.get("duplicate")), (200, True))
+        self.assertEqual(len(self.req("GET", f"/api/sessions/{s['id']}/items")[1]["items"]), 6)
+        # history round-trips into valid provider messages
+        msgs = self.runner.messages(self.store.session(s["id"]))
+        self.assertEqual([m["role"] for m in msgs], ["system", "user", "assistant", "tool", "assistant"])
+        self.assertEqual(msgs[2]["tool_calls"][0]["id"], msgs[3]["tool_call_id"])
+
+    def test_sse_replay_and_live(self):
+        s = self.new_session()
+        url = f"http://127.0.0.1:{self.port}/api/events?session={s['id']}"
+        got = []
+
+        def listen():
+            r = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.hkey}"})
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                ev = {}
+                for raw in resp:
+                    line = raw.decode().rstrip("\n")
+                    if line.startswith("id: "):
+                        ev["id"] = int(line[4:])
+                    elif line.startswith("event: "):
+                        ev["event"] = line[7:]
+                    elif line.startswith("data: "):
+                        ev["data"] = json.loads(line[6:])
+                    elif line == "" and ev:
+                        got.append(ev)
+                        ev = {}
+                        if got[-1]["event"] == "turn.ended":
+                            return
+
+        th = threading.Thread(target=listen, daemon=True)
+        th.start()
+        time.sleep(0.3)
+        self.req("POST", f"/api/sessions/{s['id']}/input", {"client_id": "c2", "text": "run: echo sse"})
+        th.join(10)
+        kinds = [e["event"] for e in got]
+        self.assertEqual(kinds[0], "session.created")
+        self.assertIn("item.created", kinds)
+        self.assertIn("turn.ended", kinds)
+        ids = [e["id"] for e in got]
+        self.assertEqual(ids, sorted(ids))
+        # replay from the middle with Last-Event-ID gives exactly the tail
+        mid = ids[len(ids) // 2]
+        tail = self.store.events_after(mid, session=s["id"])
+        self.assertEqual([t[0] for t in tail if t[0] <= ids[-1]], [i for i in ids if i > mid])
+
+    def test_visibility(self):
+        s = self.new_session()
+        self.assertEqual(self.req("GET", f"/api/sessions/{s['id']}", key=self.okey)[0], 404)
+        self.assertEqual(self.req("GET", f"/api/sessions/{s['id']}", key=self.akey)[0], 200)
+
+    def test_interrupt(self):
+        s = self.new_session()
+        self.req("POST", f"/api/sessions/{s['id']}/input", {"client_id": "c3", "text": "run: sleep 30"})
+        time.sleep(0.5)
+        # bash ignores the cancel flag mid-command in v0; interrupt stops the loop before the next step
+        self.assertEqual(self.req("POST", f"/api/sessions/{s['id']}/interrupt")[1]["interrupted"], True)
+
+    def test_zz_chain(self):
+        ok, n, _ = self.store.verify_chain()
+        self.assertTrue(ok)
+        self.assertGreater(n, 10)
+        # tamper -> detected
+        self.store.db.execute("UPDATE events SET data='{}' WHERE seq=2")
+        self.assertFalse(self.store.verify_chain()[0])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
