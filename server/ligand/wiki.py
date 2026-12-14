@@ -309,11 +309,16 @@ class Wiki:
             ns, fname = rel.split("/", 1)
             slug = fname[:-3]
             actor = _actor(body)
-            out.append({"rev": h, "parent_rev": (parents.split() or [None])[0], "slug": slug, "namespace": ns,
+            out.append({"rev": h, "parent_rev": self._file_parent(h, rel), "slug": slug, "namespace": ns,
                         "title": title_of(slug), "actor": actor.group(1) if actor else None,
                         "summary": body.split("\n\nLigand-Actor:")[0].strip(), "at": at,
                         "insertions": ins, "deletions": dels})
         return out
+
+    def _file_parent(self, rev: str, rel: str):
+        """The previous commit that touched this page (None for its first revision), not git's parent commit."""
+        out = self._git("log", "-1", "--format=%H", "--end-of-options", f"{rev}^", "--", rel, check=False).strip()
+        return out or None
 
     def recent(self, limit: int = 50) -> list[dict]:
         return self._log(["main", "talk"], min(max(limit, 1), 500))
@@ -436,7 +441,7 @@ class Wiki:
             block = ""
             if heading:
                 block += f"\n## {heading}\n"
-            sig = f"— {one_line(actor.get('display') or actor['handle'], 60)} ({actor['id']}), {now()}"
+            sig = f"— {one_line(actor.get('display') or actor['handle'], 60)}, {now()[:16].replace('T', ' ')} UTC"
             block += f"\n{marker}\n{text}\n\n{sig}\n"
             self._commit(rel, join_doc(fm, body.rstrip("\n") + "\n" + block), actor,
                          f"Talk: {heading or 'comment'}")

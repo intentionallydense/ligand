@@ -138,8 +138,12 @@ def list_dirs(ctx: Ctx, path: str = "~", hidden: bool = False) -> ToolResult:
     rp = os.path.realpath(os.path.expanduser(path or "~"))
     try:
         names = sorted(os.listdir(rp), key=str.lower)
+    except FileNotFoundError:
+        return ToolResult(False, f"No folder at {rp}", "error")
+    except PermissionError:
+        return ToolResult(False, f"No permission to open {rp}", "error")
     except OSError as e:
-        return ToolResult(False, str(e), "error")
+        return ToolResult(False, f"Can't open {rp}: {e.strerror}", "error")
     entries = []
     for n in names:
         if n.startswith(".") and not hidden:
