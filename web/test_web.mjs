@@ -17,6 +17,8 @@ import {
   LigandApi,
   applyTextAppend,
   applyItemUpdate,
+  sortItemsBySeq,
+  insertItemBySeq,
 } from "./api.js";
 import { parseHashRoute } from "./app.js";
 import { patchHarnessStream, selectRecalls } from "./harness.js";
@@ -484,6 +486,78 @@ test("Demo queue, steer, and cancelQueuedInput while session is running", async 
   );
 });
 
+test("Seq-ordered item insertion, tail-window floor filtering, and ?after=<event_seq> SSE cursor", async () => {
+  // 1. Out-of-order SSE items never append older seq after newer seq; approvals without seq stay at tail
+  const list = [
+    { id: "m10", seq: 10, type: "message", text: "mid" },
+    { id: "m12", seq: 12, type: "message", text: "latest" },
+    { id: "apr1", type: "approval", reason: "confirm" },
+  ];
+  assert.deepEqual(insertItemBySeq(list, { id: "m11", seq: 11, type: "message", text: "between" }), {
+    inserted: true,
+    index: 1,
+  });
+  assert.deepEqual(insertItemBySeq(list, { id: "m1", seq: 1, type: "message", text: "hello!!" }), {
+    inserted: true,
+    index: 0,
+  });
+  // Duplicate id is ignored
+  assert.deepEqual(insertItemBySeq(list, { id: "m1", seq: 1, type: "message", text: "hello!!" }), {
+    inserted: false,
+    index: -1,
+  });
+  assert.deepEqual(
+    list.map((i) => i.id),
+    ["m1", "m10", "m11", "m12", "apr1"]
+  );
+  assert.deepEqual(
+    sortItemsBySeq([list[3], list[4], list[0], list[2], list[1]]).map((i) => i.id),
+    ["m1", "m10", "m11", "m12", "apr1"]
+  );
+
+  // 2. When a >200-item session is loaded as a [-200:] tail window (floorSeq = 45), replayed seq < 45 is ignored
+  const tailWindow = [
+    { id: "m45", seq: 45, type: "message", text: "window start" },
+    { id: "m244", seq: 244, type: "message", text: "window end" },
+  ];
+  assert.equal(insertItemBySeq(tailWindow, { id: "m1", seq: 1, type: "message", text: "18:34 hello!!" }, { floorSeq: 45 }).inserted, false);
+  assert.equal(insertItemBySeq(tailWindow, { id: "m245", seq: 245, type: "message", text: "21:50 live" }, { floorSeq: 45 }).inserted, true);
+  assert.deepEqual(
+    tailWindow.map((i) => i.id),
+    ["m45", "m244", "m245"]
+  );
+
+  // 3. EventSource receives ?after=<event_seq> after getSession(), and omits ?after= when cursor is unknown
+  const prevES = globalThis.EventSource;
+  const openedUrls = [];
+  class FakeEventSource {
+    constructor(url) {
+      openedUrls.push(url);
+    }
+    addEventListener() {}
+    close() {}
+  }
+  globalThis.EventSource = FakeEventSource;
+  try {
+    const liveClient = new LigandApi("https://ligand.example");
+    liveClient.connectEvents({});
+    assert.equal(openedUrls[0], "https://ligand.example/api/events");
+    liveClient.noteEventSeq(1850);
+    liveClient.connectEvents({});
+    assert.equal(openedUrls[1], "https://ligand.example/api/events?after=1850");
+    liveClient.disconnectEvents();
+
+    const demoClient = new LigandApi();
+    demoClient.demoMode = true;
+    const demoSessions = await demoClient.listSessions();
+    const snap = await demoClient.getSession(demoSessions[0].id);
+    assert.equal(typeof snap.event_seq, "number");
+    assert.equal(demoClient.lastEventId, String(snap.event_seq));
+  } finally {
+    globalThis.EventSource = prevES;
+  }
+});
+
 test("Live integration against Python Server v0 (/api/me, static /, SSE, bash tool, hash chain)", async () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const serverDir = join(here, "..", "server");
@@ -540,7 +614,7 @@ test("Live integration against Python Server v0 (/api/me, static /, SSE, bash to
       assert.equal(boot.me?.handle, "sylvia");
 
       const sseEvents = [];
-      api.connectEvents({ onEvent: (type, data) => sseEvents.push({ type, data }) });
+      api.connectEvents({ after: 0, onEvent: (type, data) => sseEvents.push({ type, data }) });
 
       // 1. Live /api/fs/dirs and /api/projects + optional-title auto-titled session + PATCH session
       const dirs = await api.listDirs({ path: dataDir, hidden: false });
@@ -675,6 +749,32 @@ test("Live integration against Python Server v0 (/api/me, static /, SSE, bash to
       const preMoveDiff = await api.getWikiDiff(preMoveEntry.slug, preMoveEntry.parent_rev, preMoveEntry.rev);
       assert.ok(Array.isArray(preMoveDiff.hunks) && preMoveDiff.hunks.length >= 1);
 
+      // Fresh page-load client: getSession returns event_seq, and connectEvents(?after=event_seq) replays 0 historical items
+      const freshClient = new LigandApi(baseUrl);
+      await freshClient.setToken(keyMatch[1]);
+      const snapBefore = await freshClient.getSession(ses.id);
+      assert.ok(typeof snapBefore.event_seq === "number" && snapBefore.event_seq > 0);
+      assert.equal(freshClient.lastEventId, String(snapBefore.event_seq));
+      const freshSse = [];
+      await new Promise((resolve) => {
+        freshClient.connectEvents({
+          after: snapBefore.event_seq,
+          onStatus: (st) => {
+            if (st === "live") resolve();
+          },
+          onEvent: (type, data) => freshSse.push({ type, data }),
+        });
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(freshSse.length, 0, "expected zero historical SSE replay after ?after=event_seq");
+      await freshClient.updateSession(ses.id, { title: "Post-Snapshot Live Update" });
+      await new Promise((r) => setTimeout(r, 80));
+      freshClient.disconnectEvents();
+      assert.ok(
+        freshSse.some((e) => e.type === "session.updated" && e.data?.patch?.title === "Post-Snapshot Live Update"),
+        "expected live events after event_seq cursor"
+      );
+
       // Wait briefly for wiki.edited SSE event
       await new Promise((r) => setTimeout(r, 80));
       api.disconnectEvents();
@@ -736,7 +836,7 @@ test("Live server: queue (Enter) vs steer (⌘↵) while running, cancel queued 
       assert.ok(Array.isArray(boot.connections));
       assert.ok(!boot.participants.some((p) => p.internal || p.handle === "ligand"));
       const sse = [];
-      api.connectEvents({ onEvent: (type, data) => sse.push({ type, data }) });
+      api.connectEvents({ after: 0, onEvent: (type, data) => sse.push({ type, data }) });
 
       // Agentless session creation (connections + session-as-actor contract)
       const ses = await api.createSession({ model: "stub", placement: { kind: "tin", path: dataDir } });

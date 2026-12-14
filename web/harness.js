@@ -1,5 +1,5 @@
 import { escapeHtml, renderMarkdown } from "./markdown.js";
-import { makeClientId } from "./api.js";
+import { makeClientId, insertItemBySeq, sortItemsBySeq } from "./api.js";
 
 function formatClock(iso) {
   if (!iso) return "";
@@ -258,6 +258,9 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
   if (it.type === "steps") return ""; // shown in inspector & compact steps bar
   if (it.type === "tool_result" && it.call_id) return ""; // paired inside tool_call card
 
+  const seqAttr =
+    typeof it.seq === "number" && Number.isFinite(it.seq) ? ` data-item-seq="${it.seq}"` : "";
+
   const actor = participantById.get(it.actor);
   // /api/participants contains only humans + external agents (sylvia, mica, weft);
   // internal session turns (!actor) display session.handle + (it.model || session.model).
@@ -313,7 +316,7 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
       .join(" ");
 
     return `
-      <article class="${cardClasses}" data-item-id="${escapeHtml(it.id)}">
+      <article class="${cardClasses}" data-item-id="${escapeHtml(it.id)}"${seqAttr}>
         <div class="msg-head">
           <span class="actor-badge">
             ${escapeHtml(actorName)}
@@ -337,7 +340,7 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
     const isOpen = openDetails?.has(detailKey);
     const modelNote = !actor && actorKind ? ` (${escapeHtml(actorKind)})` : "";
     return `
-      <details class="thinking-box" data-item-id="${escapeHtml(it.id)}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
+      <details class="thinking-box" data-item-id="${escapeHtml(it.id)}"${seqAttr} data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
         <summary>
           <span>${escapeHtml(actorName)}${modelNote} thinking${it.redacted ? " (redacted)" : ""}</span>
           <span>${escapeHtml(formatClock(it.at))}</span>
@@ -386,7 +389,7 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
     const detailKey = `tool:${it.id}`;
     const isOpen = openDetails?.has(detailKey);
     return `
-      <details class="tool-box" data-item-id="${escapeHtml(it.id)}" data-call-id="${escapeHtml(it.call_id || "")}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
+      <details class="tool-box" data-item-id="${escapeHtml(it.id)}"${seqAttr} data-call-id="${escapeHtml(it.call_id || "")}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
         <summary>
           <span class="tool-summary-title"><code>${escapeHtml(it.tool || "tool")}</code>${targetHint ? ` <code style="color:var(--text-secondary);font-weight:400;">${escapeHtml(targetHint)}</code>` : ""}${res?.summary && !cmdText ? ` — ${escapeHtml(res.summary)}` : ""}</span>
           <span style="display:inline-flex;gap:6px;align-items:center;flex-shrink:0;">${riskHtml}${bytesChipHtml}<span class="chip ${statusCls}">${escapeHtml(status)}</span></span>
@@ -411,7 +414,7 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
           : `turns ${it.from_turn}–${it.to_turn}`
         : `seq ${it.from_seq ?? "?"}–${it.to_seq ?? "?"}`;
     return `
-      <details class="recall-box" data-item-id="${escapeHtml(it.id)}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
+      <details class="recall-box" data-item-id="${escapeHtml(it.id)}"${seqAttr} data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
         <summary>
           <span class="recall-summary-title">Memory: ${escapeHtml(turnSpan)} <span class="chip">L${lvl}</span></span>
           <span style="display:inline-flex;gap:6px;align-items:center;">${
@@ -425,14 +428,14 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
 
   if (it.type === "notice") {
     const isWarn = it.kind === "budget_warn" || it.kind === "rate_limit";
-    return `<div class="notice-row ${isWarn ? "warn" : ""}" data-item-id="${escapeHtml(it.id)}"><span>ℹ ${escapeHtml(it.text || "")}</span></div>`;
+    return `<div class="notice-row ${isWarn ? "warn" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span>ℹ ${escapeHtml(it.text || "")}</span></div>`;
   }
 
   if (it.type === "approval") {
     const decided = Boolean(it.decision);
     const scopeLabel = it.session_scope_label || "Allow similar calls for this session";
     return `
-      <section class="approval-card ${decided ? "resolved" : ""}" data-item-id="${escapeHtml(it.id)}" data-approval-id="${escapeHtml(it.id)}">
+      <section class="approval-card ${decided ? "resolved" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr} data-approval-id="${escapeHtml(it.id)}">
         <div class="approval-head">
           <div class="approval-title">
             <span>${decided ? "✓ Approval resolved" : "🔒 Approval requested"}</span>
@@ -1052,8 +1055,8 @@ function createSubmitComposer(container, ctx) {
         await refreshSession(active.id);
       } else if (res?.item?.id) {
         const list = state.itemsBySession.get(active.id) || [];
-        if (!list.some((x) => x.id === res.item.id)) {
-          list.push(res.item);
+        const { inserted } = insertItemBySeq(list, res.item);
+        if (inserted) {
           state.itemsBySession.set(active.id, list);
           patchHarnessStream(container, ctx, { kind: "item.created", item: res.item });
         }
@@ -1216,6 +1219,33 @@ function updateInspectorDom(container, ctx, active, items) {
   }
 }
 
+function insertStreamNodeBySeq(streamInner, node, seq) {
+  if (!streamInner || !node) return;
+  const numSeq = typeof seq === "number" && Number.isFinite(seq) ? seq : null;
+  if (numSeq === null) {
+    streamInner.appendChild(node);
+    return;
+  }
+  const children = streamInner.children;
+  for (let i = children.length - 1; i >= 0; i--) {
+    const raw = children[i].getAttribute("data-item-seq");
+    if (raw !== null && raw !== "") {
+      const childSeq = Number(raw);
+      if (Number.isFinite(childSeq) && childSeq <= numSeq) {
+        const afterEl = children[i].nextElementSibling;
+        if (afterEl) streamInner.insertBefore(node, afterEl);
+        else streamInner.appendChild(node);
+        return;
+      }
+    }
+  }
+  if (streamInner.firstElementChild) {
+    streamInner.insertBefore(node, streamInner.firstElementChild);
+  } else {
+    streamInner.appendChild(node);
+  }
+}
+
 export function patchHarnessStream(container, ctx, evt) {
   if (!container || !evt) return false;
   const layoutEl = container.querySelector(".harness-layout");
@@ -1371,7 +1401,7 @@ export function patchHarnessStream(container, ctx, evt) {
         tpl.innerHTML = html.trim();
         const node = tpl.content.firstElementChild;
         if (node) {
-          streamInner.appendChild(node);
+          insertStreamNodeBySeq(streamInner, node, it.seq);
           wireItemSubtree(node, container, ctx, active);
         }
       }
@@ -1452,7 +1482,7 @@ export function patchHarnessStream(container, ctx, evt) {
         tpl.innerHTML = html.trim();
         const node = tpl.content.firstElementChild;
         if (node) {
-          streamInner.appendChild(node);
+          insertStreamNodeBySeq(streamInner, node, it.seq);
           wireItemSubtree(node, container, ctx, active);
         }
       }
@@ -1514,7 +1544,7 @@ export function renderHarnessView(container, ctx) {
   if (active && state.activeSessionId !== active.id) {
     state.activeSessionId = active.id;
   }
-  const items = active ? state.itemsBySession.get(active.id) || [] : [];
+  const items = active ? sortItemsBySeq(state.itemsBySession.get(active.id) || []) : [];
   const participantById = new Map((state.participants || []).map((p) => [p.id, p]));
   const knownSlugs = state.knownWikiSlugs;
 

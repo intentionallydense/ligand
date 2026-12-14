@@ -93,6 +93,52 @@ export function applyItemUpdate(existingItem, payload) {
   return next;
 }
 
+function numericItemSeq(it) {
+  return typeof it?.seq === "number" && Number.isFinite(it.seq) ? it.seq : null;
+}
+
+/**
+ * Stable ascending sort by `item.seq`. Items without a numeric `seq` (e.g.
+ * synthetic approval cards) preserve their relative order at the tail.
+ */
+export function sortItemsBySeq(items) {
+  if (!Array.isArray(items)) return [];
+  return items
+    .map((it, idx) => {
+      const s = numericItemSeq(it);
+      return { it, idx, seq: s === null ? Number.POSITIVE_INFINITY : s };
+    })
+    .sort((a, b) => (a.seq !== b.seq ? a.seq - b.seq : a.idx - b.idx))
+    .map((x) => x.it);
+}
+
+/**
+ * Insert `item` into `list` in ascending `seq` order, deduplicating by `id`
+ * and optionally dropping stale replays older than `floorSeq` (when a >200-item
+ * session was loaded as a tail window). Mutates `list` in place.
+ */
+export function insertItemBySeq(list, item, { floorSeq = 0 } = {}) {
+  if (!Array.isArray(list) || !item?.id) return { inserted: false, index: -1 };
+  if (list.some((x) => x.id === item.id)) return { inserted: false, index: -1 };
+  const seq = numericItemSeq(item);
+  if (floorSeq > 1 && seq !== null && seq < floorSeq) {
+    return { inserted: false, index: -1 };
+  }
+  if (seq === null) {
+    list.push(item);
+    return { inserted: true, index: list.length - 1 };
+  }
+  for (let i = list.length - 1; i >= 0; i--) {
+    const prevSeq = numericItemSeq(list[i]);
+    if (prevSeq !== null && prevSeq <= seq) {
+      list.splice(i + 1, 0, item);
+      return { inserted: true, index: i + 1 };
+    }
+  }
+  list.unshift(item);
+  return { inserted: true, index: 0 };
+}
+
 // ============================================================================
 // Demo Fixtures (used automatically when /api is unreachable or ?demo=1)
 // ============================================================================
@@ -721,6 +767,7 @@ export function createDemoState() {
     calendar,
     sandboxDiff,
     dirs,
+    eventSeq: 12,
     seenClientIds: new Map(),
   };
 }
@@ -737,6 +784,20 @@ export class LigandApi {
     this.demoActor = (typeof localStorage !== "undefined" && localStorage.getItem("ligand_demo_actor")) || "ptc_sylvia";
     this.es = null;
     this.sseAbort = null;
+    this.lastEventId = "";
+  }
+
+  noteEventSeq(seq) {
+    if (seq === undefined || seq === null || seq === "") return;
+    const n = Number(seq);
+    if (!Number.isFinite(n) || n < 0) return;
+    const cur = this.lastEventId === "" ? -1 : Number(this.lastEventId);
+    if (this.lastEventId === "" || !Number.isFinite(cur) || n > cur) {
+      this.lastEventId = String(Math.trunc(n));
+    }
+  }
+
+  resetEventCursor() {
     this.lastEventId = "";
   }
 
@@ -882,8 +943,12 @@ export class LigandApi {
     return this.request("POST", "/api/sessions", spec);
   }
 
-  getSession(id) {
-    return this.request("GET", `/api/sessions/${encodeURIComponent(id)}`);
+  async getSession(id) {
+    const res = await this.request("GET", `/api/sessions/${encodeURIComponent(id)}`);
+    if (res && typeof res.event_seq === "number") {
+      this.noteEventSeq(res.event_seq);
+    }
+    return res;
   }
 
   updateSession(id, patch) {
@@ -1020,12 +1085,20 @@ export class LigandApi {
   }
 
   // --- SSE ---
-  connectEvents(handlers) {
+  connectEvents(handlers = {}) {
     this.disconnectEvents();
+    if (handlers.after !== undefined && handlers.after !== null && handlers.after !== "") {
+      this.noteEventSeq(handlers.after);
+    }
     if (this.demoMode) {
       handlers.onStatus?.("demo");
       return;
     }
+
+    const sseUrl =
+      this.lastEventId !== ""
+        ? `${this.baseUrl}/api/events?after=${encodeURIComponent(this.lastEventId)}`
+        : `${this.baseUrl}/api/events`;
 
     const eventTypes = [
       "participant.created",
@@ -1043,13 +1116,17 @@ export class LigandApi {
     ];
 
     if (typeof EventSource !== "undefined") {
-      const es = new EventSource(`${this.baseUrl}/api/events`, { withCredentials: true });
+      const es = new EventSource(sseUrl, { withCredentials: true });
       this.es = es;
       es.onopen = () => handlers.onStatus?.("live");
       es.onerror = () => handlers.onStatus?.("reconnecting");
       for (const type of eventTypes) {
         es.addEventListener(type, (evt) => {
-          if (evt.lastEventId) this.lastEventId = evt.lastEventId;
+          if (evt.lastEventId) {
+            const n = Number(evt.lastEventId);
+            if (Number.isFinite(n)) this.noteEventSeq(n);
+            else this.lastEventId = evt.lastEventId;
+          }
           try {
             handlers.onEvent?.(type, JSON.parse(evt.data), evt.lastEventId);
           } catch (_) {}
@@ -1070,7 +1147,7 @@ export class LigandApi {
         const headers = { Accept: "text/event-stream" };
         if (this.token) headers["Authorization"] = `Bearer ${this.token}`;
         if (this.lastEventId) headers["Last-Event-ID"] = this.lastEventId;
-        const res = await fetch(`${this.baseUrl}/api/events`, { headers, signal: ac.signal });
+        const res = await fetch(sseUrl, { headers, signal: ac.signal });
         if (!res.ok || !res.body) return;
         handlers.onStatus?.("live");
         const reader = res.body.getReader();
@@ -1086,7 +1163,11 @@ export class LigandApi {
             buf = buf.slice(nl + 1);
             if (!line) {
               if (dataLines.length) {
-                if (evId) this.lastEventId = evId;
+                if (evId) {
+                  const n = Number(evId);
+                  if (Number.isFinite(n)) this.noteEventSeq(n);
+                  else this.lastEventId = evId;
+                }
                 try { handlers.onEvent?.(evType, JSON.parse(dataLines.join("\n")), evId); } catch (_) {}
               }
               evId = ""; evType = "message"; dataLines = [];
@@ -1218,7 +1299,8 @@ export class LigandApi {
       const ses = this.demo.sessions.find((s) => s.id === id);
       if (!ses) throw Object.assign(new Error("Session not found"), { status: 404 });
       if (method === "GET") {
-        return { session: ses, items: [...(this.demo.itemsBySession[id] || [])] };
+        const all = this.demo.itemsBySession[id] || [];
+        return { session: ses, items: all.slice(-200), event_seq: this.demo.eventSeq || 12 };
       }
       if (method === "PATCH") {
         const keys = Object.keys(body || {});

@@ -1,4 +1,4 @@
-import { LigandApi, applyItemUpdate } from "./api.js";
+import { LigandApi, applyItemUpdate, insertItemBySeq, sortItemsBySeq } from "./api.js";
 import { escapeHtml, normalizeSlug, slugToTitle } from "./markdown.js";
 import { renderHarnessView, patchHarnessStream } from "./harness.js";
 import { renderWikiView } from "./wiki.js";
@@ -56,6 +56,7 @@ const state = {
   sessions: [],
   activeSessionId: null,
   itemsBySession: new Map(),
+  windowFloorBySession: new Map(),
   turnToSession: new Map(),
   knownWikiSlugs: new Set(),
   wikiSummaryCache: new Map(),
@@ -397,8 +398,39 @@ function setContextPill(pill) {
 async function refreshSession(sessionId) {
   if (!sessionId) return;
   const data = await api.getSession(sessionId);
+  if (typeof data?.event_seq === "number") {
+    api.noteEventSeq(data.event_seq);
+  }
   const ses = data.session || data;
-  const items = data.items || [];
+  const snapItems = sortItemsBySeq(Array.isArray(data.items) ? [...data.items] : []);
+  let minSeq = Number.POSITIVE_INFINITY;
+  let maxSeq = -1;
+  for (const it of snapItems) {
+    if (typeof it?.seq === "number" && Number.isFinite(it.seq)) {
+      if (it.seq < minSeq) minSeq = it.seq;
+      if (it.seq > maxSeq) maxSeq = it.seq;
+    }
+  }
+  if (snapItems.length >= 200 && Number.isFinite(minSeq) && minSeq > 1) {
+    state.windowFloorBySession.set(ses.id, minSeq);
+  } else {
+    state.windowFloorBySession.delete(ses.id);
+  }
+  const prevItems = state.itemsBySession.get(ses.id) || [];
+  const snapIds = new Set(snapItems.map((i) => i.id));
+  for (const prev of prevItems) {
+    if (
+      prev?.id &&
+      !snapIds.has(prev.id) &&
+      typeof prev.seq === "number" &&
+      maxSeq >= 0 &&
+      prev.seq > maxSeq
+    ) {
+      snapItems.push(prev);
+      snapIds.add(prev.id);
+    }
+  }
+  const items = sortItemsBySeq(snapItems);
   if (data.pending_approval && !items.some((i) => i.type === "approval" && i.id === data.pending_approval.id)) {
     items.push({ type: "approval", ...data.pending_approval });
   }
@@ -531,8 +563,9 @@ function handleSseEvent(type, data) {
     const sid = data.session || state.turnToSession.get(data.turn) || state.activeSessionId;
     if (!sid) return;
     const list = state.itemsBySession.get(sid) || [];
-    if (!list.some((x) => x.id === data.id)) {
-      list.push(data);
+    const floorSeq = state.windowFloorBySession.get(sid) || 0;
+    const { inserted } = insertItemBySeq(list, data, { floorSeq });
+    if (inserted) {
       state.itemsBySession.set(sid, list);
       if (parseHashRoute(window.location.hash).tab === "harness" && state.activeSessionId === sid) {
         const ctx = buildCtx();
@@ -663,11 +696,13 @@ if (hasDom) document.getElementById("reconnect-btn")?.addEventListener("click", 
   ensurePreferredModel();
   updateActorBadge();
   updateConnPill(boot.demo ? "demo" : "live");
+  api.resetEventCursor();
+  await fullSync();
   api.connectEvents({
+    after: api.lastEventId,
     onStatus: (st) => updateConnPill(st),
     onEvent: handleSseEvent,
   });
-  await fullSync();
   await renderCurrentRoute();
 });
 
@@ -744,6 +779,7 @@ async function boot() {
 
   await fullSync();
   api.connectEvents({
+    after: api.lastEventId,
     onStatus: (st) => updateConnPill(st),
     onEvent: handleSseEvent,
   });
