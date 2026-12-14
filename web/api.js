@@ -16,11 +16,12 @@ export function makeClientId(prefix = "cli") {
 }
 
 /**
- * Offset-safe streaming text append (`item.updated` from docs/wire.md):
- * Supports `offset` as UTF-8 byte offset (default) or char offset so SSE
- * reconnects never double-append chunks.
+ * Offset-safe streaming text append (`item.updated` from server/ligand/store.py):
+ * Server v0 computes `offset = len(it.get(field, ""))` in Python Unicode codepoints.
+ * Using `Array.from(...)` matches Python `len(str)` 1-for-1 across ASCII, accents, and astral emoji,
+ * while still supporting `"bytes"` if requested.
  */
-export function applyTextAppend(currentText, appendChunk, offset, offsetUnit = "bytes") {
+export function applyTextAppend(currentText, appendChunk, offset, offsetUnit = "codepoints") {
   const cur = String(currentText ?? "");
   const chunk = String(appendChunk ?? "");
   if (!chunk) return cur;
@@ -28,12 +29,21 @@ export function applyTextAppend(currentText, appendChunk, offset, offsetUnit = "
     return cur + chunk;
   }
 
-  if (offsetUnit === "chars") {
-    if (offset + chunk.length <= cur.length && cur.slice(offset, offset + chunk.length) === chunk) {
-      return cur;
+  if (offsetUnit === "codepoints" || offsetUnit === "chars") {
+    const curCps = Array.from(cur);
+    const chunkCps = Array.from(chunk);
+    if (offset + chunkCps.length <= curCps.length) {
+      let same = true;
+      for (let i = 0; i < chunkCps.length; i++) {
+        if (curCps[offset + i] !== chunkCps[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return cur;
     }
-    if (offset <= cur.length) {
-      return cur.slice(0, offset) + chunk;
+    if (offset <= curCps.length) {
+      return curCps.slice(0, offset).join("") + chunk;
     }
     return cur + chunk;
   }
@@ -74,7 +84,7 @@ export function applyTextAppend(currentText, appendChunk, offset, offsetUnit = "
 }
 
 /**
- * Mutate/merge an item record with an `item.updated` payload `{id, offset?, append?, patch?}`.
+ * Mutate/merge an item record with an `item.updated` payload `{id, field?, offset?, append?, patch?}`.
  */
 export function applyItemUpdate(existingItem, payload) {
   const next = { ...existingItem };
@@ -82,14 +92,12 @@ export function applyItemUpdate(existingItem, payload) {
     Object.assign(next, payload.patch);
   }
   if (typeof payload.append === "string") {
-    const field = next.type === "thinking" || next.type === "message" || next.type === "tool_result"
-      ? "text"
-      : "text";
+    const field = payload.field || "text";
     next[field] = applyTextAppend(
       next[field] || "",
       payload.append,
       payload.offset,
-      payload.offset_unit || "bytes"
+      payload.offset_unit || "codepoints"
     );
   }
   return next;
@@ -670,12 +678,14 @@ export function createDemoState() {
 // LigandApi Client
 // ============================================================================
 export class LigandApi {
-  constructor() {
+  constructor(baseUrl = "") {
+    this.baseUrl = baseUrl;
     this.demoMode = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("demo") === "1";
     this.demo = createDemoState();
     this.token = (typeof localStorage !== "undefined" && localStorage.getItem("ligand_token")) || "";
     this.demoActor = (typeof localStorage !== "undefined" && localStorage.getItem("ligand_demo_actor")) || "ptc_sylvia";
-    this.es = null;
+    this.sseAbort = null;
+    this.sseTimer = null;
     this.lastEventId = "";
   }
 
@@ -724,7 +734,7 @@ export class LigandApi {
         payload = JSON.stringify(body);
       }
     }
-    const res = await fetch(path, { method, headers, body: payload, credentials: "same-origin" });
+    const res = await fetch(this.baseUrl + path, { method, headers, body: payload, credentials: "same-origin" });
     if (!res.ok) {
       let detail = `${res.status} ${res.statusText}`;
       try {
@@ -745,10 +755,10 @@ export class LigandApi {
     return res.text();
   }
 
-  // Bootstrap probe: switches to Demo Fixture Mode cleanly if /api isn't running yet
+  // Bootstrap probe: distinguishes 401 (live server needing key) from network/404 (offline demo fallback)
   async bootstrap() {
     if (this.demoMode) {
-      return { demo: true, participants: this.demo.participants, models: this.demo.models };
+      return { demo: true, needsAuth: false, participants: this.demo.participants, models: this.demo.models };
     }
     try {
       const [participants, models] = await Promise.all([
@@ -757,12 +767,16 @@ export class LigandApi {
       ]);
       return {
         demo: false,
+        needsAuth: false,
         participants: Array.isArray(participants) ? participants : participants?.participants || [],
         models: Array.isArray(models) ? models : models?.models || [],
       };
-    } catch (_) {
+    } catch (err) {
+      if (err && err.status === 401) {
+        return { demo: false, needsAuth: true, participants: [], models: [] };
+      }
       this.demoMode = true;
-      return { demo: true, participants: this.demo.participants, models: this.demo.models };
+      return { demo: true, needsAuth: false, participants: this.demo.participants, models: this.demo.models };
     }
   }
 
@@ -886,48 +900,98 @@ export class LigandApi {
     return this.request("GET", `/api/calendar/events?${qs.toString()}`);
   }
 
-  // --- SSE ---
-  connectEvents(handlers) {
+  // --- SSE over fetch() + ReadableStream (supports Authorization: Bearer + Last-Event-ID + cookies) ---
+  connectEvents(handlers, { sessionId = "" } = {}) {
     this.disconnectEvents();
-    if (this.demoMode || typeof EventSource === "undefined") {
+    if (this.demoMode || typeof fetch === "undefined") {
       handlers.onStatus?.(this.demoMode ? "demo" : "offline");
       return;
     }
-    const url = "/api/events";
-    const es = new EventSource(url, { withCredentials: true });
-    this.es = es;
+    const ac = new AbortController();
+    this.sseAbort = ac;
 
-    es.onopen = () => handlers.onStatus?.("live");
-    es.onerror = () => handlers.onStatus?.("reconnecting");
-
-    const eventTypes = [
-      "item.created",
-      "item.updated",
-      "session.updated",
-      "approval.requested",
-      "approval.resolved",
-      "wiki.edited",
-      "presence",
-      "stream.resync",
-    ];
-
-    for (const type of eventTypes) {
-      es.addEventListener(type, (evt) => {
-        if (evt.lastEventId) this.lastEventId = evt.lastEventId;
+    const runStream = async () => {
+      while (!ac.signal.aborted) {
+        const headers = { Accept: "text/event-stream" };
+        if (this.token) headers["Authorization"] = `Bearer ${this.token}`;
+        if (this.lastEventId) headers["Last-Event-ID"] = this.lastEventId;
+        const qs = sessionId ? `?session=${encodeURIComponent(sessionId)}` : "";
         try {
-          const data = JSON.parse(evt.data);
-          handlers.onEvent?.(type, data, evt.lastEventId);
-        } catch (_) {
-          // ignore malformed event frame
+          const res = await fetch(`${this.baseUrl}/api/events${qs}`, {
+            method: "GET",
+            headers,
+            credentials: "same-origin",
+            signal: ac.signal,
+          });
+          if (!res.ok || !res.body) {
+            handlers.onStatus?.(res.status === 401 ? "unauthorized" : "reconnecting");
+            if (res.status === 401) return;
+            await new Promise((r) => setTimeout(r, 2000));
+            continue;
+          }
+          handlers.onStatus?.("live");
+          const reader = res.body.getReader();
+          const dec = new TextDecoder();
+          let buf = "";
+          let evId = "";
+          let evType = "message";
+          let dataLines = [];
+
+          while (!ac.signal.aborted) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            let nl;
+            while ((nl = buf.indexOf("\n")) >= 0) {
+              const line = buf.slice(0, nl).replace(/\r$/, "");
+              buf = buf.slice(nl + 1);
+              if (line === "") {
+                if (dataLines.length) {
+                  if (evId) this.lastEventId = evId;
+                  const rawData = dataLines.join("\n");
+                  try {
+                    handlers.onEvent?.(evType, JSON.parse(rawData), evId || this.lastEventId);
+                  } catch (_) {
+                    // ignore malformed JSON frame
+                  }
+                }
+                evId = "";
+                evType = "message";
+                dataLines = [];
+              } else if (line.startsWith(":")) {
+                // heartbeat comment
+              } else if (line.startsWith("id:")) {
+                evId = line.slice(3).trim();
+              } else if (line.startsWith("event:")) {
+                evType = line.slice(6).trim();
+              } else if (line.startsWith("data:")) {
+                dataLines.push(line.slice(5).replace(/^ /, ""));
+              }
+            }
+          }
+        } catch (err) {
+          if (ac.signal.aborted) return;
+          handlers.onStatus?.("reconnecting");
         }
-      });
-    }
+        if (!ac.signal.aborted) {
+          await new Promise((r) => {
+            this.sseTimer = setTimeout(r, 2000);
+          });
+        }
+      }
+    };
+
+    runStream();
   }
 
   disconnectEvents() {
-    if (this.es) {
-      this.es.close();
-      this.es = null;
+    if (this.sseTimer) {
+      clearTimeout(this.sseTimer);
+      this.sseTimer = null;
+    }
+    if (this.sseAbort) {
+      this.sseAbort.abort();
+      this.sseAbort = null;
     }
   }
 

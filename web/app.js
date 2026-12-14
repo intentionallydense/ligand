@@ -13,6 +13,7 @@ const state = {
   sessions: [],
   activeSessionId: null,
   itemsBySession: new Map(),
+  turnToSession: new Map(),
   knownWikiSlugs: new Set(),
   wikiSummaryCache: new Map(),
   currentWikiPage: null,
@@ -205,6 +206,9 @@ function updateConnPill(mode) {
   } else if (mode === "reconnecting") {
     connPill.textContent = "↻ reconnecting…";
     connPill.className = "status-pill warn";
+  } else if (mode === "unauthorized") {
+    connPill.textContent = "🔒 key needed";
+    connPill.className = "status-pill warn";
   } else {
     connPill.textContent = "offline";
     connPill.className = "status-pill bad";
@@ -327,11 +331,26 @@ async function renderCurrentRoute() {
   }
 }
 
-// --- Live SSE Handling (docs/wire.md) ---
+// --- Live SSE Handling (docs/wire.md + Server v0) ---
 function handleSseEvent(type, data) {
   if (type === "stream.resync") {
-    // Cursor fell off ring buffer -> clean full state resync
     fullSync().then(() => renderCurrentRoute());
+    return;
+  }
+
+  if (type === "session.created" && data?.id) {
+    if (!state.sessions.some((s) => s.id === data.id)) {
+      state.sessions.unshift(data);
+      if (!state.activeSessionId) state.activeSessionId = data.id;
+      if (parseHashRoute(window.location.hash).tab === "harness") {
+        renderHarnessView(mainView, buildCtx());
+      }
+    }
+    return;
+  }
+
+  if (type === "turn.started" && data?.id && data?.session) {
+    state.turnToSession.set(data.id, data.session);
     return;
   }
 
@@ -348,7 +367,7 @@ function handleSseEvent(type, data) {
   }
 
   if (type === "item.created" && data?.id) {
-    const sid = data.session || state.activeSessionId;
+    const sid = data.session || state.turnToSession.get(data.turn) || state.activeSessionId;
     if (!sid) return;
     const list = state.itemsBySession.get(sid) || [];
     if (!list.some((x) => x.id === data.id)) {
@@ -468,11 +487,73 @@ if (hasDom) document.getElementById("reconnect-btn")?.addEventListener("click", 
   await renderCurrentRoute();
 });
 
+function openAuthPrompt() {
+  openModal(
+    "Connect to Ligand Server",
+    `
+      <form id="auth-prompt-form" style="display:flex;flex-direction:column;gap:12px;">
+        <p style="margin:0;color:var(--text-secondary);font-size:13.5px;">
+          Ligand server is online and requires a participant key (<code>lgk_...</code> from <code>add-participant</code>).
+        </p>
+        <div class="form-field">
+          <label for="ap-key">Participant bearer key</label>
+          <input id="ap-key" type="password" class="form-input" placeholder="lgk_..." required>
+        </div>
+        <div id="ap-err" class="notice-row warn hidden"></div>
+        <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="secondary-btn" id="ap-use-demo">Preview offline demo fixtures</button>
+          <button type="submit" class="primary-btn">Connect</button>
+        </div>
+      </form>
+    `
+  );
+  document.getElementById("ap-use-demo")?.addEventListener("click", async () => {
+    api.demoMode = true;
+    const bootInfo = await api.bootstrap();
+    state.participants = bootInfo.participants;
+    state.models = bootInfo.models;
+    updateActorBadge();
+    updateConnPill("demo");
+    closeModal();
+    await fullSync();
+    await renderCurrentRoute();
+  });
+  document.getElementById("auth-prompt-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const key = document.getElementById("ap-key").value.trim();
+    api.setToken(key);
+    const bootInfo = await api.bootstrap();
+    if (bootInfo.needsAuth) {
+      const errEl = document.getElementById("ap-err");
+      if (errEl) {
+        errEl.textContent = "Key rejected (401 Unauthorized). Check the lgk_... key.";
+        errEl.classList.remove("hidden");
+      }
+      return;
+    }
+    state.participants = bootInfo.participants;
+    state.models = bootInfo.models;
+    updateActorBadge();
+    updateConnPill("live");
+    closeModal();
+    await fullSync();
+    api.connectEvents({ onStatus: (st) => updateConnPill(st), onEvent: handleSseEvent });
+    await renderCurrentRoute();
+  });
+}
+
 // --- Boot ---
 async function boot() {
   initTheme();
   if (api.token) await api.syncCookie();
   const bootInfo = await api.bootstrap();
+  if (bootInfo.needsAuth) {
+    updateConnPill("unauthorized");
+    window.addEventListener("hashchange", () => renderCurrentRoute());
+    await renderCurrentRoute();
+    openAuthPrompt();
+    return;
+  }
   state.participants = bootInfo.participants;
   state.models = bootInfo.models;
   updateActorBadge();

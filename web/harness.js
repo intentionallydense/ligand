@@ -621,9 +621,9 @@ function openNewSessionModal(ctx) {
         <div class="form-field">
           <label for="ns-place">Placement</label>
           <select id="ns-place" class="form-select">
-            <option value="sandbox:worktree">Sandbox — git worktree (recommended default)</option>
+            <option value="tin:live" ${!api.demoMode ? "selected" : ""}>On tin — live folder (supported in Server v0)</option>
+            <option value="sandbox:worktree" ${api.demoMode ? "selected" : ""}>Sandbox — git worktree</option>
             <option value="sandbox:overlay">Sandbox — copy-on-write overlay</option>
-            <option value="tin:live">On tin — live filesystem (takes snapshot first)</option>
           </select>
         </div>
         <div class="form-field">
@@ -644,6 +644,7 @@ function openNewSessionModal(ctx) {
             <input type="number" id="ns-spend-usd" class="form-input" value="10" min="1" step="1" style="width:86px;">
           </div>
         </div>
+        <div id="ns-err" class="notice-row warn hidden"></div>
         <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
           <button type="button" class="secondary-btn" id="ns-cancel">Cancel</button>
           <button type="submit" class="primary-btn">Create Session</button>
@@ -662,18 +663,28 @@ function openNewSessionModal(ctx) {
     if (document.querySelector("#ns-grant-spend").checked) {
       grants.push({ kind: "spend", budget_usd: Number(document.querySelector("#ns-spend-usd").value || 10), spent_usd: 0 });
     }
-    const created = await api.createSession({
-      title: document.querySelector("#ns-title").value.trim(),
-      agent: document.querySelector("#ns-agent").value,
-      model: document.querySelector("#ns-model").value,
-      placement,
-      mode: document.querySelector("#ns-mode").value,
-      grants,
-    });
-    state.sessions.unshift(created);
-    state.activeSessionId = created.id;
-    closeModal();
-    await refreshSession(created.id);
+    try {
+      const created = await api.createSession({
+        title: document.querySelector("#ns-title").value.trim(),
+        agent: document.querySelector("#ns-agent").value,
+        model: document.querySelector("#ns-model").value,
+        placement,
+        mode: document.querySelector("#ns-mode").value,
+        grants,
+      });
+      if (!state.sessions.some((s) => s.id === created.id)) {
+        state.sessions.unshift(created);
+      }
+      state.activeSessionId = created.id;
+      closeModal();
+      await refreshSession(created.id);
+    } catch (err) {
+      const errEl = document.querySelector("#ns-err");
+      if (errEl) {
+        errEl.textContent = err.message;
+        errEl.classList.remove("hidden");
+      }
+    }
   });
 }
 
