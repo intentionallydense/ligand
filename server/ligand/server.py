@@ -134,7 +134,7 @@ class Api:
 
     # each handler: (me, body, query, *groups) -> (status, json)
     def get_models(self, me, body, q):
-        return 200, {"models": self.runner.model_list()}
+        return 200, {"models": [{**m, "status": "ok"} for m in self.runner.model_list()]}
 
     def get_participants(self, me, body, q):
         return 200, {"participants": self.store.participants()}
@@ -187,7 +187,9 @@ class Api:
             return 404, {"error": "no such session"}
         if self.runner.busy(sid):
             return 409, {"error": "session is running; change it between turns"}
-        patch = {k: body[k] for k in ("title", "model") if k in body}
+        patch = {k: body[k] for k in ("title", "model", "mode") if k in body}
+        if patch.get("mode") not in (None, "bypass"):
+            return 400, {"error": "only bypass mode exists until approvals are built"}
         if "model" in patch and patch["model"] not in {m["id"] for m in self.runner.model_list()}:
             return 400, {"error": "unknown model"}
         return 200, self.store.update_session(sid, patch, actor=me["id"])
