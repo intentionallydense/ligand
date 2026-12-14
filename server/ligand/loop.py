@@ -14,6 +14,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
+from . import memory as M
 from . import tools as T
 from .provider import ProviderError, RateLimited
 from .store import Store, now
@@ -194,6 +195,7 @@ class Runner:
                  model_meta: list | None = None, auto_models: dict | None = None):
         from .worker import local_executor
         self.wiki = wiki
+        self.folder = M.Folder(self)
         self.model_meta = list(model_meta or [{"id": m, "provider": p, "label": m} for m, p in models.items()])
         self.auto_models = auto_models   # {"provider": "go", "exclude": [...]} -> list live from the provider
         self._models_at = 0.0
@@ -273,21 +275,21 @@ class Runner:
         threading.Thread(target=run, daemon=True, name=f"title-{sid}").start()
 
     # ---- history -> provider messages -------------------------------------------------------
-    def messages(self, session: dict) -> list:
+    def system_message(self, session: dict) -> dict:
         agent = self.store.participant(session["agent"]) or {"display": "Agent"}
-        msgs = [{"role": "system", "content": SYSTEM.format(display=agent["display"],
-                                                             cwd=session["placement"]["path"])}]
+        return {"role": "system", "content": SYSTEM.format(display=agent["display"], cwd=session["placement"]["path"])}
+
+    def render(self, items: list[dict], cut: int | None, result_cap: int | None = None) -> list:
+        """Items -> provider messages. Outputs from user turns <= `cut` (counted within `items`) are elided to a
+        pointer; `result_cap` truncates every output instead. Each assistant message is followed directly by
+        its tool results; calls without one are closed as interrupted."""
+        msgs: list = []
         open_asst = None   # assistant message that tool calls of the current step attach to
         tool_msgs: dict[str, dict] = {}
-        items = [it for it in self.store.items(session["id"]) if not (it.get("queued") or it.get("cancelled"))]
-        n_user = sum(1 for it in items if it["type"] == "message" and it.get("role") == "user")
-        # outputs before user turn number `cut` are elided; cut moves in batches so the prefix stays stable
-        cut = max(0, (n_user - KEEP_TURNS) // ELIDE_BATCH * ELIDE_BATCH)
         seen_user = 0
         for it in items:
             if it["type"] == "message" and it.get("role") == "user":
                 seen_user += 1
-            if it["type"] == "message" and it["role"] == "user":
                 msgs.append({"role": "user", "content": it["text"]})
                 open_asst = None
             elif it["type"] == "message":
@@ -306,21 +308,31 @@ class Runner:
                     where = f"full output in {it['spill']} (read_file / grep it) or " if it.get("spill") else ""
                     content = (f"[ligand: older output elided to save context: {it.get('summary') or 'output'}, "
                                f"{it.get('bytes') or len(content)} bytes. {where}session_recall(call_id={it['call_id']!r})]")
+                elif result_cap and len(content) > result_cap:
+                    content = content[:result_cap] + f"\n[... {len(content) - result_cap} more chars]"
                 tool_msgs[it["call_id"]] = {"role": "tool", "tool_call_id": it["call_id"], "content": content}
-        notes = (session.get("notes") or "").strip()
-        if notes:   # carried on the latest user message, so earlier history (and the provider's cache) is untouched
-            for m in reversed(msgs):
-                if m["role"] == "user":
-                    m["content"] = (f"<session-notes>\n{notes}\n</session-notes>\n"
-                                    "(Your notes for this session, kept by you with notes_update.)\n\n" + m["content"])
-                    break
-        # each assistant message is followed directly by its tool results; dangling calls get closed
         out: list = []
         for m in msgs:
             out.append(m)
             for c in m.get("tool_calls") or []:
                 out.append(tool_msgs.get(c["id"]) or {"role": "tool", "tool_call_id": c["id"],
                            "content": "[ligand: this call was interrupted before it finished]"})
+        return out
+
+    def messages(self, session: dict) -> list:
+        items = [it for it in self.store.items(session["id"]) if not (it.get("queued") or it.get("cancelled"))]
+        recalls, raw = M.split(items)
+        n_user = sum(1 for it in raw if it["type"] == "message" and it.get("role") == "user")
+        # outputs before user turn number `cut` are elided; cut moves in batches so the prefix stays stable
+        cut = max(0, (n_user - KEEP_TURNS) // ELIDE_BATCH * ELIDE_BATCH)
+        out = [self.system_message(session)] + [m for r in recalls for m in M.exchange(r)] + self.render(raw, cut)
+        notes = (session.get("notes") or "").strip()
+        if notes:   # carried on the latest user message, so earlier history (and the provider's cache) is untouched
+            for m in reversed(out):
+                if m["role"] == "user":
+                    m["content"] = (f"<session-notes>\n{notes}\n</session-notes>\n"
+                                    "(Your notes for this session, kept by you with notes_update.)\n\n" + m["content"])
+                    break
         return out
 
     # ---- the loop ----------------------------------------------------------------------------
@@ -371,6 +383,8 @@ class Runner:
                         t = st.create_turn({"id": new_id("trn"), "session": sid, "actor": live[-1]["actor"],
                                             "client_id": None, "started": _now(), "ended": None})
                         self.start_turn(sid, t)
+                    else:
+                        self.folder.kick(sid)   # idle: fold older history into memories, a few units at a time
 
     def _step(self, session: dict, turn: dict, cancel: threading.Event) -> bool:
         st, sid, agent = self.store, session["id"], session["agent"]

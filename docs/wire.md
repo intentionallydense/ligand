@@ -62,6 +62,10 @@ Items are an ordered, append-only list; the UI renders by `type`:
   "spill": null | "~/.cache/ligand/sessions/<sid>/<call_id>.txt", "bytes": 291044 }`. `spill` is a copy of
   outputs > 2 KB in the session user's home that agents can reopen; older outputs are elided from the model's
   context (not from items) with a pointer to it and to the `session_recall` tool. Additive, optional fields.
+- `recall`: `{ "level": 1, "from_seq": 12, "to_seq": 80, "from_turn": 1, "to_turn": 6, "text": "I remember ...",
+  "model": "deepseek-v4.1-flash" }`. A first-person memory, written by the session's own model, that stands in
+  for items from_seq..to_seq in what the model sees (those items stay in the store and the UI). Level 2+ merges
+  lower recalls; the model sees the coarsest recalls that tile the folded prefix. Folding runs after turns end.
 - `approval`: see below
 - `steps`: `{ "steps": [ { "text": "...", "state": "todo" | "doing" | "done" } ] }` (pinned checklist; latest item wins)
 - `notice`: `{ "kind": "grant_used" | "budget_warn" | "rate_limit" | "placement_snapshot" | "info", "text": "..." }`
