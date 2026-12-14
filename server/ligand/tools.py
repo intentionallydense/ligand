@@ -132,7 +132,52 @@ def check_dir(ctx: Ctx, path: str) -> ToolResult:
     return ToolResult(False, f"{rp} is not an existing directory (as {os.environ.get('USER', '?')})", "missing")
 
 
-INTERNAL = {"check_dir": check_dir}
+def list_dirs(ctx: Ctx, path: str = "~", hidden: bool = False) -> ToolResult:
+    """Internal: directories in `path`, as the session user (for the folder picker)."""
+    import json as _json
+    rp = os.path.realpath(os.path.expanduser(path or "~"))
+    try:
+        names = sorted(os.listdir(rp), key=str.lower)
+    except OSError as e:
+        return ToolResult(False, str(e), "error")
+    entries = []
+    for n in names:
+        if n.startswith(".") and not hidden:
+            continue
+        fp = os.path.join(rp, n)
+        if os.path.isdir(fp) and not os.path.islink(fp):
+            entries.append({"name": n, "path": fp, "is_git": os.path.isdir(os.path.join(fp, ".git"))})
+        if len(entries) >= 500:
+            break
+    parent = os.path.dirname(rp) if rp != "/" else None
+    return ToolResult(True, _json.dumps({"path": rp, "parent": parent, "entries": entries}), "ok")
+
+
+def find_projects(ctx: Ctx, depth: int = 2) -> ToolResult:
+    """Internal: git repos up to `depth` levels under the home directory."""
+    import json as _json
+    home = os.path.expanduser("~")
+    out = []
+    def walk(d, level):
+        if level > depth or len(out) >= 200:
+            return
+        try:
+            names = sorted(os.listdir(d), key=str.lower)
+        except OSError:
+            return
+        for n in names:
+            fp = os.path.join(d, n)
+            if n.startswith(".") or n in ("node_modules", "nix", "go") or os.path.islink(fp) or not os.path.isdir(fp):
+                continue
+            if os.path.isdir(os.path.join(fp, ".git")):
+                out.append({"path": fp, "name": n, "is_git": True})
+            else:
+                walk(fp, level + 1)
+    walk(home, 1)
+    return ToolResult(True, _json.dumps(out), "ok")
+
+
+INTERNAL = {"check_dir": check_dir, "list_dirs": list_dirs, "find_projects": find_projects}
 
 
 def _schema(name, desc, props, required):

@@ -183,6 +183,26 @@ class E2E(unittest.TestCase):
         self.assertEqual(self.store.session(s["id"])["state"], "idle")
         self.assertEqual(self.store.items(s["id"])[-1]["type"], "notice")
 
+    def test_auto_title(self):
+        code, s = self.req("POST", "/api/sessions", {"agent": "flash", "model": "stub",
+                                                     "placement": {"kind": "tin", "path": self.work}})
+        self.assertEqual(s["title"], "New session")
+        self.req("POST", f"/api/sessions/{s['id']}/input", {"client_id": "t", "text": "hello there"})
+        self.wait_idle(s["id"])
+        time.sleep(0.3)
+        self.assertEqual(self.store.session(s["id"])["title"], "You said: hello there")  # the stub's reply
+
+    def test_fs_and_projects(self):
+        os.makedirs(os.path.join(self.work, "sub", ".git"), exist_ok=True)
+        code, d = self.req("GET", "/api/fs/dirs?path=" + self.work)
+        self.assertEqual(code, 200, d)
+        self.assertIn({"name": "sub", "path": os.path.join(os.path.realpath(self.work), "sub"), "is_git": True}, d["entries"])
+        self.assertEqual(self.req("GET", "/api/fs/dirs", key=self.akey)[0], 403)
+        self.assertEqual(self.req("GET", "/api/fs/dirs?path=/nonexistent-x")[0], 400)
+        code, pr = self.req("GET", "/api/projects")
+        self.assertEqual(code, 200)
+        self.assertEqual(pr[0]["path"], os.path.realpath(self.work))
+
     def test_zz_chain(self):
         ok, n, _ = self.store.verify_chain()
         self.assertTrue(ok)

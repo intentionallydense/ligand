@@ -61,6 +61,11 @@ class OpenAICompat:
             h["x-opencode-session"] = session_id
         return h
 
+    def list_models(self) -> list[str]:
+        req = urllib.request.Request(self.base_url + "/models", headers=self._headers(None))
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return [m["id"] for m in json.load(r).get("data", [])]
+
     def stream(self, model: str, messages: list, tools: list, session_id: str | None = None):
         body = {"model": model, "messages": messages, "stream": True,
                 "stream_options": {"include_usage": True}}
@@ -104,6 +109,19 @@ class OpenAICompat:
         for i in sorted(calls):
             yield ("tool_call", calls[i])
         yield ("done", {"finish": finish, "usage": usage})
+
+
+def pretty(model_id: str) -> str:
+    out = []
+    for part in model_id.replace("_", "-").split("-"):
+        if part[:1].isdigit() or part[:1] == "v" and part[1:2].isdigit():
+            out.append(part.upper() if part[0] == "v" else part)
+        elif part in ("gpt", "glm", "hy4"):
+            out.append(part.upper())
+        else:
+            out.append(part.capitalize())
+    s = " ".join(out)
+    return re.sub(r"(?<=\d) (?=\d)", ".", s)   # claude-haiku-5-5 -> Claude Haiku 5.5
 
 
 class Stub:

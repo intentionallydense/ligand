@@ -39,6 +39,9 @@ let
       base_url = "https://opencode.ai/zen/go/v1";
       key = "file:/run/credentials/ligand.service/go_key";
     };
+    # every chat model on the Go plan is listed live; these come first. Excluded: embeddings, decision
+    # classifiers, and "contributor"/free models (they train on request data, blocked by her workspace setting).
+    auto_models = { provider = "go"; exclude = [ "embedding" "contributor" "decision" "-free" ]; };
     models = [
       { id = "deepseek-v4.1-flash"; provider = "go"; label = "DeepSeek V4.1 Flash"; }
       { id = "deepseek-v4-pro"; provider = "go"; label = "DeepSeek V4 Pro"; }
@@ -70,6 +73,7 @@ in
     wants = [ "network-online.target" "ligand-worker.service" ];
     wantedBy = [ "multi-user.target" ];
     environment.PYTHONUNBUFFERED = "1";
+    path = [ pkgs.git ]; # the wiki is a git repo in /var/lib/ligand/wiki
     serviceConfig = {
       Type = "simple";
       User = "ligand";

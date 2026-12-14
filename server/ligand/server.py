@@ -23,6 +23,7 @@ from .store import Store, new_id, now
 SSE_PAGE = 500
 WEB_DIR = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "..", "web"))
 COOKIE = "ligand_key"
+UNTITLED = "New session"
 HEARTBEAT = 15.0
 
 
@@ -40,6 +41,8 @@ class Api:
             ("GET", r"/api/sessions/(ses_\w+)/items", self.get_items),
             ("POST", r"/api/sessions/(ses_\w+)/input", self.post_input),
             ("POST", r"/api/sessions/(ses_\w+)/interrupt", self.post_interrupt),
+            ("GET", r"/api/fs/dirs", self.fs_dirs),
+            ("GET", r"/api/projects", self.projects),
             ("GET", r"/api/wiki/index", self.wiki_index),
             ("GET", r"/api/wiki/recent", self.wiki_recent),
             ("POST", r"/api/wiki/pages", self.wiki_create),
@@ -49,6 +52,42 @@ class Api:
             ("PATCH", r"/api/wiki/pages/([^/]+)", self.wiki_patch),
             ("POST", r"/api/wiki/talk/([^/]+)", self.wiki_talk),
         ]
+
+    def _internal(self, name, args):
+        from .tools import Ctx
+        r = self.runner.executor(name, args, Ctx(cwd="/"))
+        if not r.ok:
+            raise ValueError(r.text)
+        return json.loads(r.text)
+
+    def fs_dirs(self, me, body, q):
+        if me["kind"] != "human":
+            return 403, {"error": "humans only"}
+        return 200, self._internal("list_dirs", {"path": self._q(q, "path", "~") or "~",
+                                                 "hidden": self._q(q, "hidden") == "1"})
+
+    def projects(self, me, body, q):
+        if me["kind"] != "human":
+            return 403, {"error": "humans only"}
+        used: dict[str, dict] = {}
+        for s in self.store.sessions():
+            p = s["placement"].get("path")
+            if not p:
+                continue
+            u = used.setdefault(p, {"path": p, "name": os.path.basename(p) or p, "is_git": None,
+                                    "last_used": s["updated"], "session_count": 0})
+            u["session_count"] += 1
+            u["last_used"] = max(u["last_used"], s["updated"])
+        out = sorted(used.values(), key=lambda x: x["last_used"], reverse=True)
+        try:
+            for r in self._internal("find_projects", {}):
+                if r["path"] in used:
+                    used[r["path"]]["is_git"] = True
+                else:
+                    out.append({**r, "last_used": None, "session_count": 0})
+        except ValueError:
+            pass
+        return 200, out
 
     @property
     def wiki(self):
@@ -95,7 +134,7 @@ class Api:
 
     # each handler: (me, body, query, *groups) -> (status, json)
     def get_models(self, me, body, q):
-        return 200, {"models": self.models}
+        return 200, {"models": self.runner.model_list()}
 
     def get_participants(self, me, body, q):
         return 200, {"participants": self.store.participants()}
@@ -115,8 +154,9 @@ class Api:
         agent = self.store.participant(body.get("agent", ""))
         if not agent or agent["kind"] != "agent":
             return 400, {"error": "agent must name an agent participant"}
-        model = body.get("model") or self.models[0]["id"]
-        if model not in {m["id"] for m in self.models}:
+        models = self.runner.model_list()
+        model = body.get("model") or models[0]["id"]
+        if model not in {m["id"] for m in models}:
             return 400, {"error": f"unknown model {model}"}
         pl = body.get("placement") or {}
         if pl.get("kind") != "tin":
@@ -128,7 +168,7 @@ class Api:
             return 400, {"error": chk.text}
         path = chk.text
         t = now()
-        s = {"id": new_id("ses"), "title": body.get("title") or "untitled", "owner": me["id"],
+        s = {"id": new_id("ses"), "title": (body.get("title") or "").strip() or UNTITLED, "owner": me["id"],
              "participants": sorted({me["id"], agent["id"]}), "agent": agent["id"], "model": model,
              "placement": {"kind": "tin", "path": path}, "workspace_status": None,
              "mode": "bypass", "grants": [], "state": "idle", "backoff_until": None, "taint": False,
@@ -148,7 +188,7 @@ class Api:
         if self.runner.busy(sid):
             return 409, {"error": "session is running; change it between turns"}
         patch = {k: body[k] for k in ("title", "model") if k in body}
-        if "model" in patch and patch["model"] not in {m["id"] for m in self.models}:
+        if "model" in patch and patch["model"] not in {m["id"] for m in self.runner.model_list()}:
             return 400, {"error": "unknown model"}
         return 200, self.store.update_session(sid, patch, actor=me["id"])
 
@@ -178,6 +218,8 @@ class Api:
                              "context_view": body.get("context_view")})
         if me["id"] != s["agent"]:
             self.runner.start_turn(sid, turn)
+        if s["title"] in (UNTITLED, "untitled", ""):
+            self.runner.auto_title(sid, text)
         return 202, {"turn": turn}
 
     def post_interrupt(self, me, body, q, sid):

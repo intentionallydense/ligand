@@ -86,7 +86,8 @@ def main(argv=None):
         executor = RemoteExecutor(cfg["worker_socket"])
     from .wiki import Wiki
     wiki = Wiki(cfg.get("wiki_dir") or os.path.join(a.dir, "wiki"), store)
-    runner = Runner(store, provs, {m["id"]: m["provider"] for m in cfg["models"]}, executor, wiki)
+    runner = Runner(store, provs, {m["id"]: m["provider"] for m in cfg["models"]}, executor, wiki,
+                    model_meta=cfg["models"], auto_models=cfg.get("auto_models"))
     httpd = serve(store, runner, cfg["models"], cfg["host"], cfg["port"])
     print(f"ligand on http://{cfg['host']}:{cfg['port']}", flush=True)
     stop = threading.Event()

@@ -73,15 +73,40 @@ Work carefully; prefer small verifiable steps; say plainly what you did and what
 
 
 class Runner:
-    def __init__(self, store: Store, providers: dict, models: dict, executor=None, wiki=None):
+    def __init__(self, store: Store, providers: dict, models: dict, executor=None, wiki=None,
+                 model_meta: list | None = None, auto_models: dict | None = None):
         from .worker import local_executor
         self.wiki = wiki
+        self.model_meta = list(model_meta or [{"id": m, "provider": p, "label": m} for m, p in models.items()])
+        self.auto_models = auto_models   # {"provider": "go", "exclude": [...]} -> list live from the provider
+        self._models_at = 0.0
         self.executor = executor or local_executor   # RemoteExecutor(socket) in production
         self.store = store
         self.providers = providers          # name -> provider object
         self.models = models                # model id -> provider name
         self.active: dict[str, threading.Event] = {}  # session id -> cancel flag
         self.lock = threading.Lock()
+
+    # ---- models ------------------------------------------------------------------------------
+    def model_list(self) -> list[dict]:
+        """Configured models first, then (if auto_models) every chat model the provider offers; cached 10 min."""
+        if self.auto_models and time.time() - self._models_at > 600:
+            from .provider import pretty
+            pname = self.auto_models["provider"]
+            excl = [x.lower() for x in self.auto_models.get("exclude", ["embedding", "contributor", "decision", "-free"])]
+            try:
+                ids = self.providers[pname].list_models()
+                known = {m["id"] for m in self.model_meta}
+                extra = [{"id": i, "provider": pname, "label": pretty(i)} for i in sorted(ids)
+                         if i not in known and not any(x in i.lower() for x in excl)]
+                self.model_meta = [m for m in self.model_meta if m["provider"] != pname or m["id"] in ids
+                                   or not ids] + extra
+                for m in self.model_meta:
+                    self.models[m["id"]] = m["provider"]
+                self._models_at = time.time()
+            except Exception:  # noqa: BLE001 - keep the last good list if the provider is down
+                self._models_at = time.time() - 540  # retry in a minute
+        return self.model_meta
 
     # ---- public ----------------------------------------------------------------------------
     def start_turn(self, sid: str, turn: dict) -> bool:
@@ -103,6 +128,29 @@ class Runner:
     def busy(self, sid: str) -> bool:
         with self.lock:
             return sid in self.active
+
+    def auto_title(self, sid: str, first_text: str) -> None:
+        """Name an untitled session from its first message: one small model call, else the first words."""
+        def run():
+            words = first_text.split()
+            title = " ".join(words[:6]) + ("…" if len(words) > 6 else "")
+            s = self.store.session(sid)
+            try:
+                prov = self.providers[self.models[s["model"]]]
+                out = ""
+                for kind, val in prov.stream(s["model"], [
+                        {"role": "system", "content": "You name chat sessions. Reply with only a 2-6 word title, "
+                                                      "no quotes, no trailing punctuation."},
+                        {"role": "user", "content": first_text[:2000]}], [], session_id=sid + "-title"):
+                    if kind == "text":
+                        out += val
+                out = out.strip().strip('"\'').splitlines()[0].strip() if out.strip() else ""
+                if 0 < len(out) <= 80:
+                    title = out
+            except Exception:  # noqa: BLE001 - the fallback title is fine
+                pass
+            self.store.update_session(sid, {"title": title})
+        threading.Thread(target=run, daemon=True, name=f"title-{sid}").start()
 
     # ---- history -> provider messages -------------------------------------------------------
     def messages(self, session: dict) -> list:
