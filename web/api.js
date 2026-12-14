@@ -82,9 +82,7 @@ export function applyItemUpdate(existingItem, payload) {
     Object.assign(next, payload.patch);
   }
   if (typeof payload.append === "string") {
-    const field = next.type === "thinking" || next.type === "message" || next.type === "tool_result"
-      ? "text"
-      : "text";
+    const field = payload.field || "text";
     next[field] = applyTextAppend(
       next[field] || "",
       payload.append,
@@ -670,12 +668,14 @@ export function createDemoState() {
 // LigandApi Client
 // ============================================================================
 export class LigandApi {
-  constructor() {
+  constructor(baseUrl = "") {
+    this.baseUrl = baseUrl;
     this.demoMode = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("demo") === "1";
     this.demo = createDemoState();
     this.token = (typeof localStorage !== "undefined" && localStorage.getItem("ligand_token")) || "";
     this.demoActor = (typeof localStorage !== "undefined" && localStorage.getItem("ligand_demo_actor")) || "ptc_sylvia";
     this.es = null;
+    this.sseAbort = null;
     this.lastEventId = "";
   }
 
@@ -694,7 +694,7 @@ export class LigandApi {
     const opts = this.token
       ? { method: "POST", headers: { Authorization: `Bearer ${this.token}`, "X-Ligand": "1" } }
       : { method: "DELETE", headers: { "X-Ligand": "1" } };
-    return fetch("/api/auth/session", { ...opts, credentials: "same-origin" }).catch(() => {});
+    return fetch(`${this.baseUrl}/api/auth/session`, { ...opts, credentials: "same-origin" }).catch(() => {});
   }
 
   setDemoActor(actorId) {
@@ -724,7 +724,7 @@ export class LigandApi {
         payload = JSON.stringify(body);
       }
     }
-    const res = await fetch(path, { method, headers, body: payload, credentials: "same-origin" });
+    const res = await fetch(this.baseUrl + path, { method, headers, body: payload, credentials: "same-origin" });
     if (!res.ok) {
       let detail = `${res.status} ${res.statusText}`;
       try {
@@ -745,24 +745,32 @@ export class LigandApi {
     return res.text();
   }
 
-  // Bootstrap probe: switches to Demo Fixture Mode cleanly if /api isn't running yet
+  // Bootstrap probe: distinguishes 401 (live server needing key) from offline demo fallback
   async bootstrap() {
     if (this.demoMode) {
-      return { demo: true, participants: this.demo.participants, models: this.demo.models };
+      const me = this.demo.participants.find((p) => p.id === this.demoActor) || this.demo.participants[0];
+      return { demo: true, needsAuth: false, me, participants: this.demo.participants, models: this.demo.models };
     }
     try {
-      const [participants, models] = await Promise.all([
+      const [meRes, participants, models] = await Promise.all([
+        this.request("GET", "/api/me"),
         this.request("GET", "/api/participants"),
         this.request("GET", "/api/models").catch(() => []),
       ]);
       return {
         demo: false,
+        needsAuth: false,
+        me: meRes?.participant || meRes || null,
         participants: Array.isArray(participants) ? participants : participants?.participants || [],
         models: Array.isArray(models) ? models : models?.models || [],
       };
-    } catch (_) {
+    } catch (err) {
+      if (err && err.status === 401) {
+        return { demo: false, needsAuth: true, me: null, participants: [], models: [] };
+      }
       this.demoMode = true;
-      return { demo: true, participants: this.demo.participants, models: this.demo.models };
+      const me = this.demo.participants.find((p) => p.id === this.demoActor) || this.demo.participants[0];
+      return { demo: true, needsAuth: false, me, participants: this.demo.participants, models: this.demo.models };
     }
   }
 
@@ -889,21 +897,19 @@ export class LigandApi {
   // --- SSE ---
   connectEvents(handlers) {
     this.disconnectEvents();
-    if (this.demoMode || typeof EventSource === "undefined") {
-      handlers.onStatus?.(this.demoMode ? "demo" : "offline");
+    if (this.demoMode) {
+      handlers.onStatus?.("demo");
       return;
     }
-    const url = "/api/events";
-    const es = new EventSource(url, { withCredentials: true });
-    this.es = es;
-
-    es.onopen = () => handlers.onStatus?.("live");
-    es.onerror = () => handlers.onStatus?.("reconnecting");
 
     const eventTypes = [
+      "participant.created",
+      "session.created",
+      "session.updated",
+      "turn.started",
+      "turn.ended",
       "item.created",
       "item.updated",
-      "session.updated",
       "approval.requested",
       "approval.resolved",
       "wiki.edited",
@@ -911,23 +917,71 @@ export class LigandApi {
       "stream.resync",
     ];
 
-    for (const type of eventTypes) {
-      es.addEventListener(type, (evt) => {
-        if (evt.lastEventId) this.lastEventId = evt.lastEventId;
-        try {
-          const data = JSON.parse(evt.data);
-          handlers.onEvent?.(type, data, evt.lastEventId);
-        } catch (_) {
-          // ignore malformed event frame
-        }
-      });
+    if (typeof EventSource !== "undefined") {
+      const es = new EventSource(`${this.baseUrl}/api/events`, { withCredentials: true });
+      this.es = es;
+      es.onopen = () => handlers.onStatus?.("live");
+      es.onerror = () => handlers.onStatus?.("reconnecting");
+      for (const type of eventTypes) {
+        es.addEventListener(type, (evt) => {
+          if (evt.lastEventId) this.lastEventId = evt.lastEventId;
+          try {
+            handlers.onEvent?.(type, JSON.parse(evt.data), evt.lastEventId);
+          } catch (_) {}
+        });
+      }
+      return;
     }
+
+    if (typeof fetch === "undefined") {
+      handlers.onStatus?.("offline");
+      return;
+    }
+    // Node / non-EventSource fallback using Bearer header
+    const ac = new AbortController();
+    this.sseAbort = ac;
+    (async () => {
+      try {
+        const headers = { Accept: "text/event-stream" };
+        if (this.token) headers["Authorization"] = `Bearer ${this.token}`;
+        if (this.lastEventId) headers["Last-Event-ID"] = this.lastEventId;
+        const res = await fetch(`${this.baseUrl}/api/events`, { headers, signal: ac.signal });
+        if (!res.ok || !res.body) return;
+        handlers.onStatus?.("live");
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "", evId = "", evType = "message", dataLines = [];
+        while (!ac.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let nl;
+          while ((nl = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, nl).replace(/\r$/, "");
+            buf = buf.slice(nl + 1);
+            if (!line) {
+              if (dataLines.length) {
+                if (evId) this.lastEventId = evId;
+                try { handlers.onEvent?.(evType, JSON.parse(dataLines.join("\n")), evId); } catch (_) {}
+              }
+              evId = ""; evType = "message"; dataLines = [];
+            } else if (line.startsWith("id:")) evId = line.slice(3).trim();
+            else if (line.startsWith("event:")) evType = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""));
+          }
+        }
+      } catch (_) {}
+    })();
   }
 
   disconnectEvents() {
     if (this.es) {
       this.es.close();
       this.es = null;
+    }
+    if (this.sseAbort) {
+      this.sseAbort.abort();
+      this.sseAbort = null;
     }
   }
 

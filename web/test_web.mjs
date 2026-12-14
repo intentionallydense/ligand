@@ -1,5 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { execFileSync, spawn } from "node:child_process";
 
 import {
   renderMarkdown,
@@ -132,4 +137,98 @@ test("Hash router parses Harness, Wiki namespaces/diffs, and Calendar", () => {
   assert.equal(hist.fromRev, "41c08be");
   assert.equal(hist.toRev, "7f3a91c");
   assert.equal(parseHashRoute("#/wiki:recent").subview, "recent");
+});
+
+test("Live integration against Python Server v0 (/api/me, static /, SSE, bash tool, hash chain)", async () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const serverDir = join(here, "..", "server");
+  const dataDir = mkdtempSync(join(tmpdir(), "ligand-ui-e2e-"));
+  const port = 18790 + Math.floor(Math.random() * 1000);
+
+  try {
+    execFileSync("python3", ["-m", "ligand", "init", dataDir], { cwd: serverDir });
+    const cfgPath = join(dataDir, "config.json");
+    const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+    cfg.port = port;
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+
+    const outHuman = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "sylvia", "--kind", "human", "--display", "Sylvia"],
+      { cwd: serverDir, encoding: "utf8" }
+    );
+    const keyMatch = outHuman.match(/key \(shown once\): (lgk_\S+)/);
+    assert.ok(keyMatch, "expected lgk_ key");
+
+    const outAgent = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "harness", "--kind", "agent", "--display", "Harness", "--home", "ligand"],
+      { cwd: serverDir, encoding: "utf8" }
+    );
+    const agentObj = JSON.parse(outAgent.split("\n")[0]);
+
+    const proc = spawn("python3", ["-m", "ligand", "serve", dataDir], {
+      cwd: serverDir,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("server start timeout")), 5000);
+        proc.stdout.on("data", (chunk) => {
+          if (String(chunk).includes("ligand on http://")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      const baseUrl = `http://127.0.0.1:${port}`;
+      const unauthBoot = await new LigandApi(baseUrl).bootstrap();
+      assert.equal(unauthBoot.demo, false);
+      assert.equal(unauthBoot.needsAuth, true);
+
+      const api = new LigandApi(baseUrl);
+      await api.setToken(keyMatch[1]);
+      const boot = await api.bootstrap();
+      assert.equal(boot.demo, false);
+      assert.equal(boot.me?.handle, "sylvia");
+
+      const sseEvents = [];
+      api.connectEvents({ onEvent: (type, data) => sseEvents.push({ type, data }) });
+
+      const ses = await api.createSession({
+        title: "E2E Stub Session",
+        agent: agentObj.id,
+        model: "stub",
+        placement: { kind: "tin", path: dataDir },
+      });
+      await api.sendInput(ses.id, { client_id: "cli_live_1", text: "run: echo hello-from-server-v0" });
+
+      const deadline = Date.now() + 5000;
+      let full = null;
+      while (Date.now() < deadline) {
+        full = await api.getSession(ses.id);
+        const done = (full.items || []).some(
+          (it) => it.type === "message" && it.role === "assistant" && String(it.text).includes("hello-from-server-v0")
+        );
+        if (done && full.session.state === "idle") break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      api.disconnectEvents();
+      assert.equal(full.session.state, "idle");
+      assert.ok(sseEvents.some((e) => e.type === "session.created"));
+      assert.ok(sseEvents.some((e) => e.type === "item.updated"));
+    } finally {
+      proc.kill("SIGTERM");
+    }
+
+    const verifyOut = execFileSync("python3", ["-m", "ligand", "verify", dataDir], {
+      cwd: serverDir,
+      encoding: "utf8",
+    });
+    assert.match(verifyOut, /^ok:/);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });
