@@ -106,6 +106,8 @@ class RemoteExecutor:
                 return T.ToolResult(False, "ligand-worker closed the connection", "worker error")
             d = json.loads(buf)
             return T.ToolResult(d["ok"], d["text"], d["summary"], d["taints"])
+        except (OSError, ValueError, KeyError) as e:
+            return T.ToolResult(False, f"ligand-worker error: {e}", "worker error")
         finally:
             s.close()
 
