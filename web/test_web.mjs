@@ -19,7 +19,7 @@ import {
   applyItemUpdate,
 } from "./api.js";
 import { parseHashRoute } from "./app.js";
-import { patchHarnessStream } from "./harness.js";
+import { patchHarnessStream, selectRecalls } from "./harness.js";
 
 test("XSS-safe markdown + WikiLinks + redlinks + Talk links", () => {
   const knownSlugs = new Set(["Move_Checklist", "Mica_Notes"]);
@@ -465,8 +465,23 @@ test("Demo queue, steer, and cancelQueuedInput while session is running", async 
   // PATCH {notes} is allowed even while running, while title/model PATCH returns 409 while running, and >6000 chars returns 400
   const withNotes = await api.updateSession(created.id, { notes: "## Working Goal\n- Keep notes concise" });
   assert.equal(withNotes.notes, "## Working Goal\n- Keep notes concise");
+  assert.match(withNotes.handle, /^[a-z]+-[a-z]+$/);
   await assert.rejects(() => api.updateSession(created.id, { title: "Blocked while running" }), (err) => err.status === 409);
   await assert.rejects(() => api.updateSession(created.id, { notes: "x".repeat(6001) }), (err) => err.status === 400);
+
+  // Coarsest recall tiling matches server/ligand/memory.py:select
+  const sampleItems = [
+    { id: "r1", type: "recall", level: 1, from_seq: 1, to_seq: 20, from_turn: 1, to_turn: 3, text: "L1 early" },
+    { id: "r2", type: "recall", level: 1, from_seq: 21, to_seq: 45, from_turn: 4, to_turn: 6, text: "L1 mid" },
+    { id: "r_l2", type: "recall", level: 2, from_seq: 1, to_seq: 45, from_turn: 1, to_turn: 6, text: "L2 merged" },
+    { id: "r3", type: "recall", level: 1, from_seq: 46, to_seq: 70, from_turn: 7, to_turn: 9, text: "L1 recent" },
+    { id: "m1", type: "message", role: "user", seq: 71, text: "Raw tail" },
+  ];
+  const tiled = selectRecalls(sampleItems);
+  assert.deepEqual(
+    tiled.map((r) => r.id),
+    ["r_l2", "r3"]
+  );
 });
 
 test("Live integration against Python Server v0 (/api/me, static /, SSE, bash tool, hash chain)", async () => {
@@ -722,6 +737,7 @@ test("Live server: queue (Enter) vs steer (⌘↵) while running, cancel queued 
       api.connectEvents({ onEvent: (type, data) => sse.push({ type, data }) });
 
       const ses = await api.createSession({ agent: agentObj.id, model: "stub", placement: { kind: "tin", path: dataDir } });
+      assert.match(ses.handle, /^[a-z]+-[a-z]+$/);
       // Long-running tool call keeps the turn active so follow-ups land mid-turn
       await api.sendInput(ses.id, { client_id: "cli_qs_run", text: "run: sleep 1.5" });
 

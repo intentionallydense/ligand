@@ -159,6 +159,22 @@ function getLatestStepsAndToolResults(items) {
   return { latestSteps, toolResultsByCallId };
 }
 
+export function selectRecalls(items) {
+  const recalls = (items || []).filter((it) => it && it.type === "recall" && !it.cancelled);
+  return recalls
+    .filter(
+      (r) =>
+        !recalls.some(
+          (o) =>
+            o !== r &&
+            Number(o.level || 1) > Number(r.level || 1) &&
+            Number(o.from_seq || 0) <= Number(r.from_seq || 0) &&
+            Number(r.to_seq || 0) <= Number(o.to_seq || 0)
+        )
+    )
+    .sort((a, b) => Number(a.from_seq || 0) - Number(b.from_seq || 0));
+}
+
 function renderSidebarGroupsHtml(state, active) {
   const projectGroups = buildProjectGroups(state);
   return projectGroups
@@ -185,6 +201,7 @@ function renderSidebarGroupsHtml(state, active) {
                     <span class="session-item-badge">${stateBadge}</span>
                   </div>
                   <div class="session-item-meta">
+                    ${s.handle ? `<code class="session-item-handle">${escapeHtml(s.handle)}</code><span>·</span>` : ""}
                     <span>${escapeHtml(placeTag)}</span>
                     <span>·</span>
                     <span class="session-item-model">${escapeHtml(s.model || "")}</span>
@@ -213,14 +230,31 @@ function renderSidebarGroupsHtml(state, active) {
     .join("");
 }
 
-function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCallId, openDetails }) {
+function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCallId, openDetails, activeSession = null }) {
   if (!it) return "";
   if (it.type === "steps") return ""; // shown in inspector & compact steps bar
   if (it.type === "tool_result" && it.call_id) return ""; // paired inside tool_call card
 
   const actor = participantById.get(it.actor);
-  const actorName = actor ? actor.display : it.actor || "system";
-  const actorKind = actor ? (actor.kind === "agent" ? actor.model || "agent" : "human") : "";
+  const isSessionTurnActor =
+    it.role === "assistant" ||
+    it.type === "thinking" ||
+    (!actor && activeSession && it.actor && it.actor === activeSession.agent);
+  const actorName =
+    isSessionTurnActor && activeSession?.handle
+      ? activeSession.handle
+      : actor
+      ? actor.display
+      : activeSession?.handle && !it.actor
+      ? activeSession.handle
+      : it.actor || "system";
+  const actorKind = isSessionTurnActor
+    ? it.model || activeSession?.model || (actor?.kind === "agent" ? actor.model || "agent" : "")
+    : actor
+    ? actor.kind === "agent"
+      ? actor.model || "agent"
+      : "human"
+    : "";
 
   if (it.type === "message") {
     const isQueued = Boolean(it.queued && !it.cancelled);
@@ -347,6 +381,29 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
     }</div>
         ${spillHtml}
         ${blobHtml}
+      </details>
+    `;
+  }
+
+  if (it.type === "recall") {
+    const detailKey = `recall:${it.id}`;
+    const isOpen = openDetails?.has(detailKey);
+    const lvl = Number(it.level || 1);
+    const turnSpan =
+      it.from_turn != null && it.to_turn != null
+        ? it.from_turn === it.to_turn
+          ? `turn ${it.from_turn}`
+          : `turns ${it.from_turn}–${it.to_turn}`
+        : `seq ${it.from_seq ?? "?"}–${it.to_seq ?? "?"}`;
+    return `
+      <details class="recall-box" data-item-id="${escapeHtml(it.id)}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
+        <summary>
+          <span class="recall-summary-title">Memory: ${escapeHtml(turnSpan)} <span class="chip">L${lvl}</span></span>
+          <span style="display:inline-flex;gap:6px;align-items:center;">${
+            it.model ? `<code>${escapeHtml(it.model)}</code>` : ""
+          }<span>${escapeHtml(formatClock(it.at))}</span></span>
+        </summary>
+        <div class="recall-content">${renderMarkdown(it.text || "", { knownSlugs })}</div>
       </details>
     `;
   }
@@ -501,9 +558,46 @@ function renderInspectorNotesHtml(active, state) {
   `;
 }
 
-function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId) {
+function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId, state) {
   const place = active.placement || { kind: "sandbox", workspace: "worktree", path: "" };
   const isTin = place.kind === "tin";
+
+  // 0. Coarsest Recall Tiling ("What the agent remembers")
+  const tiledRecalls = selectRecalls(items);
+  const memoriesSectionHtml = tiledRecalls.length
+    ? `
+      <div class="inspector-section">
+        <div class="inspector-heading">
+          <span>What agent remembers</span>
+          <span class="chip">${tiledRecalls.length}</span>
+        </div>
+        <div class="inspector-recall-list">
+          ${tiledRecalls
+            .map((r) => {
+              const key = `insp-recall:${r.id}`;
+              const isOpen = state?.openDetails?.has(key);
+              const lvl = Number(r.level || 1);
+              const span =
+                r.from_turn != null && r.to_turn != null
+                  ? r.from_turn === r.to_turn
+                    ? `Turn ${r.from_turn}`
+                    : `Turns ${r.from_turn}–${r.to_turn}`
+                  : `Seq ${r.from_seq ?? "?"}–${r.to_seq ?? "?"}`;
+              return `
+                <details class="inspector-recall-card" data-detail-key="${escapeHtml(key)}" ${isOpen ? "open" : ""}>
+                  <summary>
+                    <span>${escapeHtml(span)}</span>
+                    <span class="chip">L${lvl}</span>
+                  </summary>
+                  <div class="inspector-recall-body">${renderMarkdown(r.text || "", { knownSlugs: state?.knownWikiSlugs })}</div>
+                </details>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+    `
+    : "";
 
   // 1. Steps section
   let stepsBody = `<div class="inspector-empty">No active checklist yet.</div>`;
@@ -594,6 +688,8 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
       : "good";
 
   return `
+    ${memoriesSectionHtml}
+
     <div class="inspector-section">
       <div class="inspector-heading">
         <span>Steps</span>
@@ -616,6 +712,16 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
         <span class="chip ${stateChipCls}">${escapeHtml(active.state || "idle")}</span>
       </div>
       <dl class="inspector-kv">
+        ${
+          active.handle
+            ? `
+              <div class="inspector-kv-row">
+                <dt>Handle</dt>
+                <dd><code id="inspector-session-handle">${escapeHtml(active.handle)}</code></dd>
+              </div>
+            `
+            : ""
+        }
         <div class="inspector-kv-row">
           <dt>Workspace</dt>
           <dd><code class="inspector-path-pill" title="${escapeHtml(place.path || "")}">${escapeHtml(place.path || "/home/iodide")}</code></dd>
@@ -655,7 +761,7 @@ function renderInspectorHtml(active, items, latestSteps, toolResultsByCallId, st
       ${renderInspectorNotesHtml(active, state)}
     </div>
     <div class="inspector-live-slot" id="inspector-live-slot">
-      ${renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId)}
+      ${renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId, state)}
     </div>
   `;
 }
@@ -675,7 +781,7 @@ function composerPlaceholder(active, participantById) {
   if (active?.state === "running") {
     return "Queue (Enter) or steer (Cmd+Enter)…";
   }
-  const agentName = participantById.get(active?.agent)?.display || active?.model || "harness";
+  const agentName = active?.handle || participantById.get(active?.agent)?.display || active?.model || "harness";
   return `Message ${agentName}…`;
 }
 
@@ -1068,7 +1174,7 @@ function updateInspectorDom(container, ctx, active, items) {
     const liveSlot = inspectorEl.querySelector("#inspector-live-slot");
     const notesSlot = inspectorEl.querySelector("#inspector-notes-slot");
     if (liveSlot && notesSlot) {
-      liveSlot.innerHTML = renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId);
+      liveSlot.innerHTML = renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId, ctx.state);
       wireItemSubtree(liveSlot, container, ctx, active);
       const isEditingActiveNotes =
         ctx.state.notesEditingSessionId === active.id && Boolean(notesSlot.querySelector("#inspector-notes-textarea"));
@@ -1218,6 +1324,7 @@ export function patchHarnessStream(container, ctx, evt) {
           knownSlugs,
           toolResultsByCallId,
           openDetails: state.openDetails,
+          activeSession: active,
         });
         const tpl = document.createElement("template");
         tpl.innerHTML = html.trim();
@@ -1242,6 +1349,7 @@ export function patchHarnessStream(container, ctx, evt) {
         knownSlugs,
         toolResultsByCallId,
         openDetails: state.openDetails,
+        activeSession: active,
       });
       if (html) {
         const tpl = document.createElement("template");
@@ -1289,6 +1397,7 @@ export function patchHarnessStream(container, ctx, evt) {
             knownSlugs,
             toolResultsByCallId,
             openDetails: state.openDetails,
+            activeSession: active,
           }).trim();
           const fresh = tpl.content.firstElementChild;
           if (fresh) {
@@ -1305,6 +1414,7 @@ export function patchHarnessStream(container, ctx, evt) {
           knownSlugs,
           toolResultsByCallId,
           openDetails: state.openDetails,
+          activeSession: active,
         }).trim();
         const fresh = tpl.content.firstElementChild;
         if (fresh) {
@@ -1320,6 +1430,7 @@ export function patchHarnessStream(container, ctx, evt) {
         knownSlugs,
         toolResultsByCallId,
         openDetails: state.openDetails,
+        activeSession: active,
       });
       if (html) {
         const tpl = document.createElement("template");
@@ -1349,6 +1460,7 @@ export function patchHarnessStream(container, ctx, evt) {
       knownSlugs,
       toolResultsByCallId,
       openDetails: state.openDetails,
+      activeSession: active,
     });
     const tpl = document.createElement("template");
     tpl.innerHTML = html.trim();
@@ -1461,6 +1573,7 @@ export function renderHarnessView(container, ctx) {
           knownSlugs,
           toolResultsByCallId,
           openDetails: state.openDetails,
+          activeSession: active,
         })
       )
       .join("");

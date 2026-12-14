@@ -973,7 +973,7 @@ button:disabled {
   font-size: 13px;
 }
 
-.thinking-box summary, .tool-box summary {
+.thinking-box summary, .tool-box summary, .recall-box summary {
   padding: 7px 12px;
   cursor: pointer;
   color: var(--muted);
@@ -983,6 +983,34 @@ button:disabled {
   gap: 8px;
   user-select: none;
 }
+
+.recall-box {
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: 12.5px;
+}
+
+.recall-summary-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.recall-content {
+  padding: 8px 12px 10px;
+  border-top: 1px dashed var(--line);
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.55;
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.recall-content > *:first-child { margin-top: 0; }
+.recall-content > *:last-child { margin-bottom: 0; }
 
 .thinking-content, .tool-content {
   padding: 8px 12px 10px;
@@ -1168,6 +1196,43 @@ button:disabled {
   min-height: 132px;
   resize: vertical;
 }
+
+.inspector-recall-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.inspector-recall-card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: 12px;
+}
+
+.inspector-recall-card summary {
+  padding: 5px 8px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.inspector-recall-body {
+  padding: 6px 8px 8px;
+  border-top: 1px solid var(--line);
+  color: var(--text-secondary);
+  line-height: 1.45;
+  max-height: 220px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.inspector-recall-body > *:first-child { margin-top: 0; }
+.inspector-recall-body > *:last-child { margin-bottom: 0; }
 
 .tool-spill-meta {
   margin-top: 6px;

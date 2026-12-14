@@ -117,6 +117,7 @@ export function createDemoState() {
       owner: "ptc_sylvia",
       participants: ["ptc_sylvia", "ptc_ligand_go", "ptc_weft", "ptc_mica"],
       agent: "ptc_ligand_go",
+      handle: "amber-finch",
       model: "deepseek-v4.1-flash",
       placement: { kind: "sandbox", workspace: "worktree", path: "/home/iodide/ligand" },
       workspace_status: {
@@ -142,6 +143,7 @@ export function createDemoState() {
       owner: "ptc_sylvia",
       participants: ["ptc_sylvia", "ptc_mica"],
       agent: "ptc_mica",
+      handle: "quartz-heron",
       model: "gemini-4-carbon",
       placement: { kind: "tin", path: "/home/iodide/notes" },
       workspace_status: null,
@@ -1154,12 +1156,17 @@ export class LigandApi {
 
     if (method === "POST" && p === "/api/sessions") {
       const rawTitle = typeof body?.title === "string" ? body.title.trim() : "";
+      const adjs = ["slate", "cedar", "cobalt", "moss", "coral", "flint"];
+      const nouns = ["wren", "lark", "otter", "swift", "kestrel", "robin"];
+      const idx = this.demo.sessions.length;
+      const demoHandle = `${adjs[idx % adjs.length]}-${nouns[(idx * 3 + 1) % nouns.length]}`;
       const ses = {
         id: makeClientId("ses"),
         title: rawTitle || "New session",
         owner: this.demoActor,
         participants: [this.demoActor, body.agent || "ptc_ligand_go"],
         agent: body.agent || "ptc_ligand_go",
+        handle: demoHandle,
         model: body.model || "deepseek-v4.1-flash",
         placement: body.placement || { kind: "sandbox", workspace: "worktree", path: "/home/iodide/ligand" },
         workspace_status:

@@ -35,6 +35,7 @@ export async function renderWikiView(container, ctx, route) {
   }
   const participantById = new Map((state.participants || []).map((p) => [p.id, p]));
   const actorLabel = (id) => participantById.get(id)?.display || id || "unknown";
+  const editorLabel = (actorId, sessionHandle) => sessionHandle || actorLabel(actorId);
 
   const toolbarHtml = `
     <div class="wiki-toolbar">
@@ -99,7 +100,7 @@ export async function renderWikiView(container, ctx, route) {
               ${pg.owner ? `<span class="chip" style="margin-left:8px;">owner: ${escapeHtml(actorLabel(pg.owner))}</span>` : ""}
               <div style="color:var(--text-secondary);margin-top:4px;">${escapeHtml(summary)}</div>
               <div style="font-size:12px;color:var(--muted);margin-top:6px;">
-                Updated ${escapeHtml(formatTimestamp(pg.updated_at))} by ${escapeHtml(actorLabel(pg.updated_by))}
+                Updated ${escapeHtml(formatTimestamp(pg.updated_at))} by ${escapeHtml(editorLabel(pg.updated_by, pg.updated_by_session_handle))}
                 ${tags.map((t) => `<span class="chip" style="margin-left:6px;">#${escapeHtml(t)}</span>`).join("")}
               </div>
             </div>
@@ -133,7 +134,7 @@ export async function renderWikiView(container, ctx, route) {
             <div style="display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--muted);">
               <span class="diff-ins">+${Number(ed.insertions || 0)}</span>
               <span class="diff-del">-${Number(ed.deletions || 0)}</span>
-              <span>${escapeHtml(actorLabel(ed.actor))}</span>
+              <span>${escapeHtml(editorLabel(ed.actor, ed.session_handle))}</span>
               <span>${escapeHtml(formatTimestamp(ed.at))}</span>
               ${
                 ed.parent_rev
@@ -292,7 +293,7 @@ export async function renderWikiView(container, ctx, route) {
           <div style="margin-bottom:20px;">
             <div style="font-size:13px;color:var(--text-secondary);margin-bottom:6px;">
               Changes <code>${escapeHtml(String(diff.from_rev || "").slice(0, 7))}</code> → <code>${escapeHtml(String(diff.to_rev || "").slice(0, 7))}</code>
-              by <strong>${escapeHtml(actorLabel(diff.actor))}</strong>${diff.summary ? `: ${escapeHtml(diff.summary)}` : ""}
+              by <strong>${escapeHtml(editorLabel(diff.actor, diff.session_handle))}</strong>${diff.summary ? `: ${escapeHtml(diff.summary)}` : ""}
             </div>
             <div class="diff-box">${hunksHtml || `<div style="padding:10px;color:var(--muted);">No line differences.</div>`}</div>
           </div>
@@ -310,7 +311,7 @@ export async function renderWikiView(container, ctx, route) {
               <code>${escapeHtml(String(ed.rev || "").slice(0, 7))}</code>
               <strong>${escapeHtml(ed.summary || "")}</strong>
               ${ed.slug && ed.slug !== slug ? `<span class="chip" style="margin-left:6px;" title="Pre-move revision under ${escapeHtml(ed.slug)}">as ${escapeHtml(ed.slug)}</span>` : ""}
-              <span style="color:var(--muted);margin-left:6px;">by ${escapeHtml(actorLabel(ed.actor))} · ${escapeHtml(formatTimestamp(ed.at))}</span>
+              <span style="color:var(--muted);margin-left:6px;">by ${escapeHtml(editorLabel(ed.actor, ed.session_handle))} · ${escapeHtml(formatTimestamp(ed.at))}</span>
             </div>
             <div style="display:flex;gap:8px;align-items:center;">
               <span class="diff-ins">+${Number(ed.insertions || 0)}</span>
@@ -637,7 +638,7 @@ export async function renderWikiView(container, ctx, route) {
             ${ownerBadge}
             <span>rev <code>${escapeHtml(String(page.rev || "").slice(0, 7))}</code></span>
             <span>·</span>
-            <span>Last edited ${escapeHtml(formatTimestamp(page.updated_at))} by ${escapeHtml(actorLabel(page.updated_by))}</span>
+            <span>Last edited ${escapeHtml(formatTimestamp(page.updated_at))} by ${escapeHtml(editorLabel(page.updated_by, page.updated_by_session_handle))}</span>
             ${(page.frontmatter?.tags || []).map((t) => `<span class="chip">#${escapeHtml(t)}</span>`).join("")}
           </div>
         </header>
