@@ -1,0 +1,93 @@
+"""python3 -m ligand <command>
+
+  init DIR                       write DIR/config.json (edit it) and create the database
+  add-participant DIR HANDLE --kind human|agent [--display NAME] [--model ID] [--home ligand|external]
+                                 prints the participant's key ONCE
+  serve DIR                      run the server
+  verify DIR                     check the hash chain of the event log
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import threading
+
+from .loop import Runner
+from .provider import OpenAICompat, Stub
+from .server import serve
+from .store import Store
+
+DEFAULT_CONFIG = {
+    "host": "127.0.0.1",
+    "port": 8790,
+    "providers": {
+        "go": {"type": "openai", "base_url": "https://opencode.ai/zen/go/v1", "key": "secret:opencode_go_key"},
+        "stub": {"type": "stub"},
+    },
+    "models": [
+        {"id": "deepseek-v4.1-flash", "provider": "go", "label": "DeepSeek V4.1 Flash"},
+        {"id": "stub", "provider": "stub", "label": "Stub (tests)"},
+    ],
+}
+
+
+def load(d: str):
+    with open(os.path.join(d, "config.json")) as f:
+        cfg = json.load(f)
+    provs = {}
+    for name, p in cfg["providers"].items():
+        provs[name] = Stub() if p["type"] == "stub" else OpenAICompat(p["base_url"], p["key"])
+    return cfg, provs
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ligand", description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    ap.add_argument("cmd", choices=["init", "add-participant", "serve", "verify"])
+    ap.add_argument("dir")
+    ap.add_argument("handle", nargs="?")
+    ap.add_argument("--kind", choices=["human", "agent"])
+    ap.add_argument("--display")
+    ap.add_argument("--model")
+    ap.add_argument("--home", default="external", choices=["ligand", "external"])
+    a = ap.parse_args(argv)
+    os.umask(0o077)
+    if a.cmd == "init":
+        os.makedirs(a.dir, exist_ok=True)
+        p = os.path.join(a.dir, "config.json")
+        if not os.path.exists(p):
+            with open(p, "w") as f:
+                json.dump(DEFAULT_CONFIG, f, indent=2)
+        Store(a.dir)
+        print(f"initialised {a.dir}")
+        return 0
+    store = Store(a.dir)
+    if a.cmd == "add-participant":
+        if not a.handle or not a.kind:
+            ap.error("add-participant needs HANDLE and --kind")
+        p, key = store.add_participant(a.handle, a.kind, a.display or a.handle, a.model, a.home)
+        print(json.dumps(p))
+        print(f"key (shown once): {key}")
+        return 0
+    if a.cmd == "verify":
+        ok, n, info = store.verify_chain()
+        print(f"ok: {n} events, head {info}" if ok else f"BROKEN: {info}")
+        return 0 if ok else 1
+    cfg, provs = load(a.dir)
+    runner = Runner(store, provs, {m["id"]: m["provider"] for m in cfg["models"]})
+    httpd = serve(store, runner, cfg["models"], cfg["host"], cfg["port"])
+    print(f"ligand on http://{cfg['host']}:{cfg['port']}", flush=True)
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    try:
+        stop.wait()
+    except KeyboardInterrupt:
+        pass
+    httpd.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

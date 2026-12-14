@@ -1,0 +1,154 @@
+"""Tools available to sessions. v0: placement "tin" only (runs as the session user in the session folder).
+
+Each tool: name -> (schema, fn(ctx, **args) -> ToolResult). `ctx` has cwd, env, and a `taint()` callback.
+Risk flags are computed per call for the log and, later, approvals.
+"""
+from __future__ import annotations
+
+import os
+import re
+import signal
+import subprocess
+import urllib.request
+from dataclasses import dataclass, field
+
+INLINE_LIMIT = 64 * 1024
+
+
+@dataclass
+class ToolResult:
+    ok: bool
+    text: str
+    summary: str = ""
+    taints: bool = False
+
+
+@dataclass
+class Ctx:
+    cwd: str
+    env: dict = field(default_factory=dict)
+    timeout: float = 600
+    cancelled: callable = lambda: False
+
+
+def _path(ctx: Ctx, p: str) -> str:
+    return os.path.normpath(os.path.join(ctx.cwd, os.path.expanduser(p)))
+
+
+def bash(ctx: Ctx, command: str, timeout: float | None = None) -> ToolResult:
+    t = min(float(timeout or ctx.timeout), ctx.timeout)
+    env = {**os.environ, **ctx.env}
+    p = subprocess.Popen(["bash", "-lc", command], cwd=ctx.cwd, env=env, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    try:
+        out, _ = p.communicate(timeout=t)
+        code = p.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)  # kill the whole group by pgid, never by pattern
+        out, _ = p.communicate()
+        code = -9
+        out += f"\n[ligand: killed after {t:.0f}s]".encode()
+    text = out.decode("utf-8", errors="replace")
+    return ToolResult(ok=code == 0, text=text + (f"\n[exit {code}]" if code else ""),
+                      summary=f"exit {code}, {len(text.splitlines())} lines")
+
+
+def read_file(ctx: Ctx, path: str, offset: int = 1, limit: int = 2000) -> ToolResult:
+    fp = _path(ctx, path)
+    try:
+        with open(fp, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError as e:
+        return ToolResult(False, str(e), "error")
+    sel = lines[max(offset, 1) - 1: max(offset, 1) - 1 + limit]
+    body = "".join(f"{i}\t{l}" for i, l in enumerate(sel, start=max(offset, 1)))
+    return ToolResult(True, body, f"{len(sel)} of {len(lines)} lines")
+
+
+def write_file(ctx: Ctx, path: str, content: str) -> ToolResult:
+    fp = _path(ctx, path)
+    os.makedirs(os.path.dirname(fp) or ".", exist_ok=True)
+    with open(fp, "w", encoding="utf-8") as f:
+        f.write(content)
+    return ToolResult(True, f"wrote {len(content)} chars to {fp}", "written")
+
+
+def edit_file(ctx: Ctx, path: str, old: str, new: str, replace_all: bool = False) -> ToolResult:
+    fp = _path(ctx, path)
+    try:
+        with open(fp, encoding="utf-8") as f:
+            s = f.read()
+    except OSError as e:
+        return ToolResult(False, str(e), "error")
+    n = s.count(old)
+    if n == 0:
+        return ToolResult(False, "old text not found", "not found")
+    if n > 1 and not replace_all:
+        return ToolResult(False, f"old text occurs {n} times; add context or set replace_all", "ambiguous")
+    s = s.replace(old, new) if replace_all else s.replace(old, new, 1)
+    with open(fp, "w", encoding="utf-8") as f:
+        f.write(s)
+    return ToolResult(True, f"replaced {n if replace_all else 1} occurrence(s) in {fp}", "edited")
+
+
+def web_fetch(ctx: Ctx, url: str) -> ToolResult:
+    if not re.match(r"^https?://", url):
+        return ToolResult(False, "only http(s) URLs", "error")
+    req = urllib.request.Request(url, headers={"User-Agent": "ligand/0.1"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = r.read(2_000_000)
+            ctype = r.headers.get("content-type", "")
+    except Exception as e:  # noqa: BLE001 - report any fetch failure to the model
+        return ToolResult(False, f"fetch failed: {e}", "error", taints=True)
+    text = data.decode("utf-8", errors="replace")
+    if "html" in ctype:
+        text = re.sub(r"(?is)<(script|style).*?</\1>", "", text)
+        text = re.sub(r"(?s)<[^>]+>", " ", text)
+        text = re.sub(r"[ \t]+", " ", text)
+        text = re.sub(r"\n\s*\n+", "\n\n", text)
+    return ToolResult(True, text, f"{len(data)} bytes, {ctype}", taints=True)
+
+
+def _schema(name, desc, props, required):
+    return {"type": "function", "function": {"name": name, "description": desc, "parameters": {
+        "type": "object", "properties": props, "required": required}}}
+
+
+TOOLS = {
+    "bash": (_schema("bash", "Run a shell command in the session folder. Returns combined stdout/stderr.",
+                     {"command": {"type": "string"}, "timeout": {"type": "number", "description": "seconds"}},
+                     ["command"]), bash),
+    "read_file": (_schema("read_file", "Read a text file with line numbers.",
+                          {"path": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}},
+                          ["path"]), read_file),
+    "write_file": (_schema("write_file", "Create or overwrite a file.",
+                           {"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"]),
+                   write_file),
+    "edit_file": (_schema("edit_file", "Replace exact text in a file. `old` must be unique unless replace_all.",
+                          {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"},
+                           "replace_all": {"type": "boolean"}}, ["path", "old", "new"]), edit_file),
+    "web_fetch": (_schema("web_fetch", "Fetch a URL and return its text. Marks the session as tainted.",
+                          {"url": {"type": "string"}}, ["url"]), web_fetch),
+}
+
+OUTWARD = re.compile(r"\b(git\s+push|gh\s+(pr|issue|release|repo)\s+(create|comment|edit|delete)|curl\b.*-X\s*(POST|PUT|DELETE)"
+                     r"|letters\s+send|ssh\b|scp\b|rsync\b)")
+SPEND = re.compile(r"\b(vastai|vast\s+create|fal\b|with-secret\s+\S*(vast|fal|openai|anthropic|gemini|openrouter))", re.I)
+
+
+def risk_flags(name: str, args: dict) -> list[str]:
+    flags = []
+    if name == "web_fetch":
+        flags.append("untrusted_input")
+    if name == "bash":
+        c = args.get("command", "")
+        if OUTWARD.search(c):
+            flags.append("outward")
+        if SPEND.search(c):
+            flags.append("spend")
+        if re.search(r"\brm\s+-[a-zA-Z]*r", c):
+            flags.append("delete")
+    if name in ("write_file", "edit_file"):
+        flags.append("write")
+    return flags
