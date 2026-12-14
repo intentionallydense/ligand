@@ -228,8 +228,8 @@ class Store:
             ev: dict = {"id": iid}
             if append:
                 field, text = append
-                # offset in Unicode code points (Python len; JS Array.from(str).length) — agreed with Mica #215
-                ev.update({"field": field, "offset": len(it.get(field, "")), "append": text})
+                # offset in UTF-8 bytes (wire.md; matches web/api.js applyTextAppend default)
+                ev.update({"field": field, "offset": len(it.get(field, "").encode()), "append": text})
                 it[field] = it.get(field, "") + text
             if patch:
                 it.update(patch)

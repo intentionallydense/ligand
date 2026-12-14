@@ -172,7 +172,7 @@ class E2E(unittest.TestCase):
         it = self.store.add_item(s["id"], "trn_x", self.agent["id"], "message", {"role": "assistant", "text": "ü✓"})
         self.store.update_item(s["id"], it["id"], append=("text", "x"))
         ev = self.store.events_after(0, session=s["id"])[-1][3]
-        self.assertEqual(ev["offset"], len("ü✓"))  # code points
+        self.assertEqual(ev["offset"], len("ü✓".encode()))  # UTF-8 bytes
 
     def test_recover(self):
         s = self.new_session()

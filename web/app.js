@@ -8,6 +8,7 @@ const api = new LigandApi();
 const now = new Date();
 
 const state = {
+  me: null,
   participants: [],
   models: [],
   sessions: [],
@@ -169,8 +170,12 @@ if (hasDom) document.getElementById("actor-btn")?.addEventListener("click", () =
 function updateActorBadge() {
   const lbl = document.getElementById("actor-label");
   if (!lbl) return;
-  const ptc = state.participants.find((p) => p.id === api.demoActor);
-  lbl.textContent = api.demoMode ? `${ptc?.handle || "sylvia"} (demo)` : ptc?.handle || "account";
+  if (api.demoMode) {
+    const ptc = state.participants.find((p) => p.id === api.demoActor);
+    lbl.textContent = `${ptc?.handle || "sylvia"} (demo)`;
+  } else {
+    lbl.textContent = state.me?.handle || state.me?.display || "account";
+  }
 }
 
 function updateApprovalBadges() {
@@ -338,6 +343,13 @@ function handleSseEvent(type, data) {
     return;
   }
 
+  if (type === "participant.created" && data?.id) {
+    if (!state.participants.some((p) => p.id === data.id)) {
+      state.participants.push(data);
+    }
+    return;
+  }
+
   if (type === "session.created" && data?.id) {
     if (!state.sessions.some((s) => s.id === data.id)) {
       state.sessions.unshift(data);
@@ -351,6 +363,10 @@ function handleSseEvent(type, data) {
 
   if (type === "turn.started" && data?.id && data?.session) {
     state.turnToSession.set(data.id, data.session);
+    return;
+  }
+
+  if (type === "turn.ended") {
     return;
   }
 
@@ -489,20 +505,20 @@ if (hasDom) document.getElementById("reconnect-btn")?.addEventListener("click", 
 
 function openAuthPrompt() {
   openModal(
-    "Connect to Ligand Server",
+    "Sign in to Ligand",
     `
       <form id="auth-prompt-form" style="display:flex;flex-direction:column;gap:12px;">
         <p style="margin:0;color:var(--text-secondary);font-size:13.5px;">
-          Ligand server is online and requires a participant key (<code>lgk_...</code> from <code>add-participant</code>).
+          Enter your participant bearer key (<code>lgk_...</code>). This sets an <code>HttpOnly</code> session cookie for live SSE updates.
         </p>
         <div class="form-field">
-          <label for="ap-key">Participant bearer key</label>
+          <label for="ap-key">Participant key</label>
           <input id="ap-key" type="password" class="form-input" placeholder="lgk_..." required>
         </div>
         <div id="ap-err" class="notice-row warn hidden"></div>
         <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <button type="button" class="secondary-btn" id="ap-use-demo">Preview offline demo fixtures</button>
-          <button type="submit" class="primary-btn">Connect</button>
+          <button type="submit" class="primary-btn">Sign in</button>
         </div>
       </form>
     `
@@ -510,6 +526,7 @@ function openAuthPrompt() {
   document.getElementById("ap-use-demo")?.addEventListener("click", async () => {
     api.demoMode = true;
     const bootInfo = await api.bootstrap();
+    state.me = bootInfo.me;
     state.participants = bootInfo.participants;
     state.models = bootInfo.models;
     updateActorBadge();
@@ -521,7 +538,7 @@ function openAuthPrompt() {
   document.getElementById("auth-prompt-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const key = document.getElementById("ap-key").value.trim();
-    api.setToken(key);
+    await api.setToken(key);
     const bootInfo = await api.bootstrap();
     if (bootInfo.needsAuth) {
       const errEl = document.getElementById("ap-err");
@@ -531,14 +548,7 @@ function openAuthPrompt() {
       }
       return;
     }
-    state.participants = bootInfo.participants;
-    state.models = bootInfo.models;
-    updateActorBadge();
-    updateConnPill("live");
-    closeModal();
-    await fullSync();
-    api.connectEvents({ onStatus: (st) => updateConnPill(st), onEvent: handleSseEvent });
-    await renderCurrentRoute();
+    location.reload();
   });
 }
 
@@ -554,6 +564,7 @@ async function boot() {
     openAuthPrompt();
     return;
   }
+  state.me = bootInfo.me;
   state.participants = bootInfo.participants;
   state.models = bootInfo.models;
   updateActorBadge();

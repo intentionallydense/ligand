@@ -621,7 +621,7 @@ function openNewSessionModal(ctx) {
         <div class="form-field">
           <label for="ns-place">Placement</label>
           <select id="ns-place" class="form-select">
-            <option value="tin:live" ${!api.demoMode ? "selected" : ""}>On tin — live folder (supported in Server v0)</option>
+            <option value="tin:live" ${!api.demoMode ? "selected" : ""}>On tin — live filesystem (supported in Server v0)</option>
             <option value="sandbox:worktree" ${api.demoMode ? "selected" : ""}>Sandbox — git worktree</option>
             <option value="sandbox:overlay">Sandbox — copy-on-write overlay</option>
           </select>

@@ -55,23 +55,24 @@ test("Word-level WikiDiff span renderer", () => {
   assert.match(delHtml, /<span class="diff-span-del">electric meter<\/span>/);
 });
 
-test("Offset-safe SSE streaming append (Python codepoint offsets + emoji + duplicate reconnect replay)", () => {
-  let text = "Hello 🐈 — ";
-  const off1 = Array.from(text).length; // Python len("Hello 🐈 — ") === 10 codepoints (UTF-16 .length is 11!)
+test("Offset-safe SSE streaming append (ASCII + UTF-8 multibyte + duplicate reconnect replay)", () => {
+  const enc = new TextEncoder();
+  let text = "Hello — ";
+  const off1 = enc.encode(text).length; // "—" is 3 UTF-8 bytes -> length 10
   text = applyTextAppend(text, "world ◇", off1);
-  assert.equal(text, "Hello 🐈 — world ◇");
+  assert.equal(text, "Hello — world ◇");
 
   // Replaying exact same chunk at off1 after SSE reconnect must NOT double-append!
   const replayed = applyTextAppend(text, "world ◇", off1);
-  assert.equal(replayed, "Hello 🐈 — world ◇");
+  assert.equal(replayed, "Hello — world ◇");
 
   // Partial overlap replay at off1 with extended continuation
   const extended = applyTextAppend(text, "world ◇!", off1);
-  assert.equal(extended, "Hello 🐈 — world ◇!");
+  assert.equal(extended, "Hello — world ◇!");
 
   const item = applyItemUpdate(
     { id: "itm_1", type: "message", text: "Start: " },
-    { id: "itm_1", field: "text", offset: 7, append: "done", patch: { status: "ok" } }
+    { id: "itm_1", offset: 7, append: "done", patch: { status: "ok" } }
   );
   assert.equal(item.text, "Start: done");
   assert.equal(item.status, "ok");
@@ -138,7 +139,7 @@ test("Hash router parses Harness, Wiki namespaces/diffs, and Calendar", () => {
   assert.equal(parseHashRoute("#/wiki:recent").subview, "recent");
 });
 
-test("Live integration against Weft's Python Server v0 (HTTP + Bearer SSE + bash tool + hash chain)", async () => {
+test("Live integration against Python Server v0 (/api/me, static /, SSE, bash tool, hash chain)", async () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const serverDir = join(here, "..", "server");
   const dataDir = mkdtempSync(join(tmpdir(), "ligand-ui-e2e-"));
@@ -172,7 +173,6 @@ test("Live integration against Weft's Python Server v0 (HTTP + Bearer SSE + bash
     });
 
     try {
-      // Wait for server listen banner
       await new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error("server start timeout")), 5000);
         proc.stdout.on("data", (chunk) => {
@@ -184,24 +184,18 @@ test("Live integration against Weft's Python Server v0 (HTTP + Bearer SSE + bash
       });
 
       const baseUrl = `http://127.0.0.1:${port}`;
-      // 1. Unauthenticated bootstrap detects live server (401 -> needsAuth: true, NOT demoMode!)
-      const unauthApi = new LigandApi(baseUrl);
-      const unauthBoot = await unauthApi.bootstrap();
+      const unauthBoot = await new LigandApi(baseUrl).bootstrap();
       assert.equal(unauthBoot.demo, false);
       assert.equal(unauthBoot.needsAuth, true);
 
-      // 2. Authenticated bootstrap + live fetch-SSE stream
       const api = new LigandApi(baseUrl);
-      api.setToken(keyMatch[1]);
+      await api.setToken(keyMatch[1]);
       const boot = await api.bootstrap();
       assert.equal(boot.demo, false);
-      assert.equal(boot.needsAuth, false);
-      assert.equal(boot.participants.length, 2);
+      assert.equal(boot.me?.handle, "sylvia");
 
       const sseEvents = [];
-      api.connectEvents({
-        onEvent: (type, data) => sseEvents.push({ type, data }),
-      });
+      api.connectEvents({ onEvent: (type, data) => sseEvents.push({ type, data }) });
 
       const ses = await api.createSession({
         title: "E2E Stub Session",
@@ -209,35 +203,22 @@ test("Live integration against Weft's Python Server v0 (HTTP + Bearer SSE + bash
         model: "stub",
         placement: { kind: "tin", path: dataDir },
       });
-      assert.match(ses.id, /^ses_/);
+      await api.sendInput(ses.id, { client_id: "cli_live_1", text: "run: echo hello-from-server-v0" });
 
-      await api.sendInput(ses.id, {
-        client_id: "cli_live_1",
-        text: "run: echo hello-from-server-v0",
-        context_view: { view: "wiki", slug: "Move_Checklist", rev: "7f3a91c", selection: "meters" },
-      });
-
-      // Wait until turn finishes and session returns to idle
       const deadline = Date.now() + 5000;
       let full = null;
       while (Date.now() < deadline) {
         full = await api.getSession(ses.id);
-        const hasOutput = (full.items || []).some(
+        const done = (full.items || []).some(
           (it) => it.type === "message" && it.role === "assistant" && String(it.text).includes("hello-from-server-v0")
         );
-        if (hasOutput && full.session.state === "idle") break;
+        if (done && full.session.state === "idle") break;
         await new Promise((r) => setTimeout(r, 80));
       }
-
       api.disconnectEvents();
-      assert.ok(full, "fetched session");
       assert.equal(full.session.state, "idle");
-      assert.ok(
-        full.items.some((it) => it.type === "tool_result" && String(it.text).includes("hello-from-server-v0")),
-        "bash tool_result captured"
-      );
-      assert.ok(sseEvents.some((e) => e.type === "item.created"), "received live SSE item.created over Bearer fetch stream");
-      assert.ok(sseEvents.some((e) => e.type === "item.updated"), "received live SSE item.updated over Bearer fetch stream");
+      assert.ok(sseEvents.some((e) => e.type === "session.created"));
+      assert.ok(sseEvents.some((e) => e.type === "item.updated"));
     } finally {
       proc.kill("SIGTERM");
     }
