@@ -123,6 +123,18 @@ def web_fetch(ctx: Ctx, url: str) -> ToolResult:
     return ToolResult(True, text, f"{len(data)} bytes, {ctype}", taints=True)
 
 
+def check_dir(ctx: Ctx, path: str) -> ToolResult:
+    """Internal (not offered to models): resolve a session folder as the session user.
+    The server runs as `ligand` and can't see /home, so the worker answers this."""
+    rp = os.path.realpath(os.path.expanduser(path))
+    if os.path.isdir(rp):
+        return ToolResult(True, rp, "dir")
+    return ToolResult(False, f"{rp} is not an existing directory (as {os.environ.get('USER', '?')})", "missing")
+
+
+INTERNAL = {"check_dir": check_dir}
+
+
 def _schema(name, desc, props, required):
     return {"type": "function", "function": {"name": name, "description": desc, "parameters": {
         "type": "object", "properties": props, "required": required}}}

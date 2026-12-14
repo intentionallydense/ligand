@@ -46,6 +46,11 @@ class W(unittest.TestCase):
         r = ex("bash", {"command": "echo no"}, T.Ctx(cwd=d))
         self.assertFalse(r.ok)
 
+    def test_check_dir(self):
+        ex, d = self.start({os.getuid()})
+        self.assertEqual(ex("check_dir", {"path": d}, T.Ctx(cwd="/")).text, os.path.realpath(d))
+        self.assertFalse(ex("check_dir", {"path": d + "/nope"}, T.Ctx(cwd="/")).ok)
+
     def test_local_timeout(self):
         r = T.bash(T.Ctx(cwd="/tmp", timeout=0.5), "sleep 5")
         self.assertIn("killed after", r.text)

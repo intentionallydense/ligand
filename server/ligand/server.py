@@ -65,9 +65,14 @@ class Api:
         if model not in {m["id"] for m in self.models}:
             return 400, {"error": f"unknown model {model}"}
         pl = body.get("placement") or {}
-        path = os.path.realpath(os.path.expanduser(pl.get("path", "")))
-        if pl.get("kind") != "tin" or not os.path.isdir(path):
-            return 400, {"error": "v0 supports placement {kind:'tin', path:<existing dir>} only"}
+        if pl.get("kind") != "tin":
+            return 400, {"error": "sandboxes aren't built yet: choose \"on tin\" for now"}
+        # the folder is checked by the worker, as the session user (the server can't see /home)
+        from .tools import Ctx
+        chk = self.runner.executor("check_dir", {"path": pl.get("path") or "~"}, Ctx(cwd="/"))
+        if not chk.ok:
+            return 400, {"error": chk.text}
+        path = chk.text
         t = now()
         s = {"id": new_id("ses"), "title": body.get("title") or "untitled", "owner": me["id"],
              "participants": sorted({me["id"], agent["id"]}), "agent": agent["id"], "model": model,

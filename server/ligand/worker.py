@@ -35,7 +35,7 @@ def make_server(path: str, allow_uids: set[int], mode: int = 0o660):
             try:
                 req = json.loads(line)
                 name, args, cwd = req["tool"], req.get("args") or {}, req["cwd"]
-                fn = T.TOOLS[name][1]
+                fn = T.TOOLS[name][1] if name in T.TOOLS else T.INTERNAL[name]
             except (ValueError, KeyError) as e:
                 return self._reply(T.ToolResult(False, f"bad request: {e}", "bad request"))
             cancelled = threading.Event()
@@ -113,7 +113,8 @@ class RemoteExecutor:
 
 
 def local_executor(name: str, args: dict, ctx: T.Ctx) -> T.ToolResult:
-    return T.TOOLS[name][1](ctx, **args)
+    fn = T.TOOLS[name][1] if name in T.TOOLS else T.INTERNAL[name]
+    return fn(ctx, **args)
 
 
 def main(argv=None):
