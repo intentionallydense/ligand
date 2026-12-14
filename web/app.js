@@ -1,0 +1,490 @@
+import { LigandApi, applyItemUpdate } from "./api.js";
+import { escapeHtml, normalizeSlug, slugToTitle } from "./markdown.js";
+import { renderHarnessView } from "./harness.js";
+import { renderWikiView } from "./wiki.js";
+import { renderCalendarView } from "./calendar.js";
+
+const api = new LigandApi();
+const now = new Date();
+
+const state = {
+  participants: [],
+  models: [],
+  sessions: [],
+  activeSessionId: null,
+  itemsBySession: new Map(),
+  knownWikiSlugs: new Set(),
+  wikiSummaryCache: new Map(),
+  currentWikiPage: null,
+  presence: new Map(),
+  composerContext: null,
+  composerDraft: "",
+  pendingInputClientId: null,
+  pendingAttachments: [],
+  stepsExpanded: true,
+  mobileSidebarOpen: false,
+  calYear: now.getUTCFullYear(),
+  calMonth: now.getUTCMonth(),
+};
+
+const hasDom = typeof document !== "undefined";
+const mainView = hasDom ? document.getElementById("main-view") : null;
+const connPill = hasDom ? document.getElementById("conn-pill") : null;
+const demoBanner = hasDom ? document.getElementById("demo-banner") : null;
+const modalBackdrop = hasDom ? document.getElementById("modal-backdrop") : null;
+const modalTitle = hasDom ? document.getElementById("modal-title") : null;
+const modalBody = hasDom ? document.getElementById("modal-body") : null;
+const selectionBtn = hasDom ? document.getElementById("selection-ask-btn") : null;
+
+// --- Theme ---
+function initTheme() {
+  const saved = localStorage.getItem("ligand_theme");
+  if (saved === "light" || saved === "dark") {
+    document.documentElement.setAttribute("data-theme", saved);
+  }
+  document.getElementById("theme-btn")?.addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme");
+    const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+    const next = cur ? (cur === "dark" ? "light" : "dark") : prefersDark ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    localStorage.setItem("ligand_theme", next);
+  });
+}
+
+// --- Modal helpers ---
+function openModal(title, html) {
+  modalTitle.textContent = title;
+  modalBody.innerHTML = html;
+  modalBackdrop.classList.remove("hidden");
+}
+
+function closeModal() {
+  modalBackdrop.classList.add("hidden");
+  modalBody.innerHTML = "";
+}
+
+if (hasDom) {
+  document.getElementById("modal-close")?.addEventListener("click", closeModal);
+  modalBackdrop?.addEventListener("click", (e) => {
+    if (e.target === modalBackdrop) closeModal();
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !modalBackdrop.classList.contains("hidden")) closeModal();
+  });
+}
+
+// --- Redlink Sheet ("Create" or "Ask Harness to draft") ---
+function askHarnessToDraft(slug) {
+  closeModal();
+  const cleanSlug = normalizeSlug(slug);
+  state.composerContext = {
+    view: "wiki",
+    slug: cleanSlug,
+    rev: "",
+    selection: `Redlink stub request for [[${cleanSlug}]]`,
+  };
+  state.composerDraft = `Please draft a concise Wikipedia-style stub for [[${cleanSlug}]] using what we already know in the wiki and calendar.`;
+  state.pendingInputClientId = null;
+  navigate("#/harness");
+}
+
+function openRedlinkSheet(slug) {
+  const cleanSlug = normalizeSlug(slug);
+  const title = slugToTitle(cleanSlug);
+  openModal(
+    `Missing Page: ${title}`,
+    `
+      <p style="margin:0;color:var(--text-secondary);">
+        <code>[[${escapeHtml(cleanSlug)}]]</code> does not exist yet. Would you like to create it directly or ask the Harness to draft it?
+      </p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end;margin-top:6px;">
+        <button type="button" class="secondary-btn" id="rl-create">Create manually</button>
+        <button type="button" class="primary-btn" id="rl-draft">Ask Harness to draft [[${escapeHtml(cleanSlug)}]]</button>
+      </div>
+    `
+  );
+  document.getElementById("rl-create")?.addEventListener("click", () => {
+    closeModal();
+    navigate(`#/wiki:create?slug=${encodeURIComponent(cleanSlug)}`);
+  });
+  document.getElementById("rl-draft")?.addEventListener("click", () => {
+    askHarnessToDraft(cleanSlug);
+  });
+}
+
+// --- Participant & Connection Modal ---
+if (hasDom) document.getElementById("actor-btn")?.addEventListener("click", () => {
+  const actorOpts = (state.participants || [])
+    .map(
+      (p) =>
+        `<option value="${escapeHtml(p.id)}" ${p.id === api.demoActor ? "selected" : ""}>${escapeHtml(p.display)} (${escapeHtml(p.id)})</option>`
+    )
+    .join("");
+
+  openModal(
+    "Participant & Connection",
+    `
+      <form id="conn-settings-form" style="display:flex;flex-direction:column;gap:12px;">
+        ${
+          api.demoMode
+            ? `
+              <div class="form-field">
+                <label for="cs-demo-actor">Demo viewer identity (test page owner locks & approvals)</label>
+                <select id="cs-demo-actor" class="form-select">${actorOpts}</select>
+              </div>
+            `
+            : ""
+        }
+        <div class="form-field">
+          <label for="cs-token">Bearer token (optional — sliding cookie auth is used by default on tin)</label>
+          <input id="cs-token" type="password" class="form-input" value="${escapeHtml(api.token)}" placeholder="ptc_... bearer key">
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button type="button" class="secondary-btn" id="cs-cancel">Cancel</button>
+          <button type="submit" class="primary-btn">Save</button>
+        </div>
+      </form>
+    `
+  );
+  document.getElementById("cs-cancel")?.addEventListener("click", closeModal);
+  document.getElementById("conn-settings-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const demoSel = document.getElementById("cs-demo-actor");
+    if (demoSel) {
+      api.setDemoActor(demoSel.value);
+    }
+    const tokEl = document.getElementById("cs-token");
+    if (tokEl) {
+      api.setToken(tokEl.value);
+    }
+    updateActorBadge();
+    closeModal();
+    await renderCurrentRoute();
+  });
+});
+
+function updateActorBadge() {
+  const lbl = document.getElementById("actor-label");
+  if (!lbl) return;
+  const ptc = state.participants.find((p) => p.id === api.demoActor);
+  lbl.textContent = api.demoMode ? `${ptc?.handle || "sylvia"} (demo)` : ptc?.handle || "account";
+}
+
+function updateApprovalBadges() {
+  let pendingCount = 0;
+  for (const s of state.sessions) {
+    if (s.state === "awaiting_approval") pendingCount += 1;
+  }
+  for (const items of state.itemsBySession.values()) {
+    for (const it of items) {
+      if (it.type === "approval" && !it.decision) {
+        pendingCount = Math.max(pendingCount, 1);
+      }
+    }
+  }
+  for (const id of ["nav-approval-badge", "mob-approval-badge"]) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.textContent = String(pendingCount);
+    el.classList.toggle("hidden", pendingCount === 0);
+  }
+}
+
+function updateConnPill(mode) {
+  if (!connPill) return;
+  if (mode === "live") {
+    connPill.textContent = "● live";
+    connPill.className = "status-pill live";
+    demoBanner?.classList.add("hidden");
+  } else if (mode === "demo") {
+    connPill.textContent = "◇ demo fixtures";
+    connPill.className = "status-pill warn";
+    demoBanner?.classList.remove("hidden");
+  } else if (mode === "reconnecting") {
+    connPill.textContent = "↻ reconnecting…";
+    connPill.className = "status-pill warn";
+  } else {
+    connPill.textContent = "offline";
+    connPill.className = "status-pill bad";
+  }
+}
+
+// --- Route Parsing ---
+export function parseHashRoute(hashStr) {
+  const raw = (hashStr || "#/harness").replace(/^#/, "");
+  const [pathPart, qsPart = ""] = raw.split("?");
+  const params = new URLSearchParams(qsPart);
+
+  if (pathPart.startsWith("/calendar")) {
+    return { tab: "calendar" };
+  }
+  if (pathPart.startsWith("/wiki:index")) {
+    return { tab: "wiki", subview: "index", query: params.get("q") || "" };
+  }
+  if (pathPart.startsWith("/wiki:recent")) {
+    return { tab: "wiki", subview: "recent" };
+  }
+  if (pathPart.startsWith("/wiki:create")) {
+    return { tab: "wiki", subview: "create", querySlug: params.get("slug") || "" };
+  }
+  if (pathPart.startsWith("/wiki")) {
+    const segs = pathPart.split("/").filter(Boolean); // ["wiki", slug?, sub?]
+    const slug = segs[1] ? decodeURIComponent(segs[1]) : "Move_Checklist";
+    const subview = segs[2] || "article";
+    return {
+      tab: "wiki",
+      slug,
+      subview,
+      rev: params.get("rev") || "",
+      fromRev: params.get("from") || "",
+      toRev: params.get("to") || "",
+    };
+  }
+  return { tab: "harness" };
+}
+
+function navigate(hash) {
+  if (window.location.hash === hash) {
+    renderCurrentRoute();
+  } else {
+    window.location.hash = hash;
+  }
+}
+
+function setContextPill(pill) {
+  state.composerContext = pill;
+}
+
+async function refreshSession(sessionId) {
+  if (!sessionId) return;
+  const data = await api.getSession(sessionId);
+  const ses = data.session || data;
+  const items = data.items || [];
+  if (data.pending_approval && !items.some((i) => i.type === "approval" && i.id === data.pending_approval.id)) {
+    items.push({ type: "approval", ...data.pending_approval });
+  }
+  const idx = state.sessions.findIndex((s) => s.id === ses.id);
+  if (idx >= 0) state.sessions[idx] = ses;
+  else state.sessions.unshift(ses);
+  state.itemsBySession.set(ses.id, items);
+  updateApprovalBadges();
+  if (parseHashRoute(window.location.hash).tab === "harness") {
+    renderHarnessView(mainView, buildCtx());
+  }
+}
+
+async function fullSync() {
+  const [sessions, wikiIdx] = await Promise.all([
+    api.listSessions().catch(() => []),
+    api.listWikiIndex().catch(() => []),
+  ]);
+  state.sessions = Array.isArray(sessions) ? sessions : sessions?.sessions || [];
+  for (const pg of Array.isArray(wikiIdx) ? wikiIdx : wikiIdx?.pages || []) {
+    if (pg.slug) state.knownWikiSlugs.add(pg.slug);
+    if (pg.slug && pg.summary) state.wikiSummaryCache.set(pg.slug, pg.summary);
+  }
+  if (!state.activeSessionId && state.sessions[0]) {
+    state.activeSessionId = state.sessions[0].id;
+  }
+  if (state.activeSessionId) {
+    await refreshSession(state.activeSessionId).catch(() => {});
+  }
+  updateApprovalBadges();
+}
+
+function buildCtx() {
+  return {
+    state,
+    api,
+    openModal,
+    closeModal,
+    navigate,
+    refreshSession,
+    setContextPill,
+    openRedlinkSheet,
+    askHarnessToDraft,
+  };
+}
+
+async function renderCurrentRoute() {
+  document.getElementById("wiki-popover")?.classList.add("hidden");
+  selectionBtn?.classList.add("hidden");
+
+  const route = parseHashRoute(window.location.hash);
+  document.querySelectorAll("[data-nav]").forEach((el) => {
+    el.classList.toggle("active", el.getAttribute("data-nav") === route.tab);
+  });
+
+  const ctx = buildCtx();
+  if (route.tab === "wiki") {
+    await renderWikiView(mainView, ctx, route);
+  } else if (route.tab === "calendar") {
+    await renderCalendarView(mainView, ctx);
+  } else {
+    renderHarnessView(mainView, ctx);
+  }
+}
+
+// --- Live SSE Handling (docs/wire.md) ---
+function handleSseEvent(type, data) {
+  if (type === "stream.resync") {
+    // Cursor fell off ring buffer -> clean full state resync
+    fullSync().then(() => renderCurrentRoute());
+    return;
+  }
+
+  if (type === "session.updated" && data?.id) {
+    const ses = state.sessions.find((s) => s.id === data.id);
+    if (ses && data.patch) {
+      Object.assign(ses, data.patch);
+      updateApprovalBadges();
+      if (parseHashRoute(window.location.hash).tab === "harness" && state.activeSessionId === ses.id) {
+        renderHarnessView(mainView, buildCtx());
+      }
+    }
+    return;
+  }
+
+  if (type === "item.created" && data?.id) {
+    const sid = data.session || state.activeSessionId;
+    if (!sid) return;
+    const list = state.itemsBySession.get(sid) || [];
+    if (!list.some((x) => x.id === data.id)) {
+      list.push(data);
+      state.itemsBySession.set(sid, list);
+      if (parseHashRoute(window.location.hash).tab === "harness" && state.activeSessionId === sid) {
+        renderHarnessView(mainView, buildCtx());
+      }
+    }
+    return;
+  }
+
+  if (type === "item.updated" && data?.id) {
+    for (const [sid, list] of state.itemsBySession.entries()) {
+      const idx = list.findIndex((x) => x.id === data.id);
+      if (idx >= 0) {
+        list[idx] = applyItemUpdate(list[idx], data);
+        if (parseHashRoute(window.location.hash).tab === "harness" && state.activeSessionId === sid) {
+          renderHarnessView(mainView, buildCtx());
+        }
+        break;
+      }
+    }
+    return;
+  }
+
+  if ((type === "approval.requested" || type === "approval.resolved") && data?.id) {
+    const sid = data.session || state.activeSessionId;
+    if (sid) {
+      const list = state.itemsBySession.get(sid) || [];
+      const idx = list.findIndex((x) => x.type === "approval" && x.id === data.id);
+      const item = { type: "approval", ...data };
+      if (idx >= 0) list[idx] = item;
+      else list.push(item);
+      state.itemsBySession.set(sid, list);
+    }
+    updateApprovalBadges();
+    if (parseHashRoute(window.location.hash).tab === "harness") {
+      renderHarnessView(mainView, buildCtx());
+    }
+    return;
+  }
+
+  if (type === "wiki.edited" && data?.slug) {
+    state.knownWikiSlugs.add(data.slug);
+    state.wikiSummaryCache.delete(data.slug);
+    const route = parseHashRoute(window.location.hash);
+    if (route.tab === "wiki" && (route.subview === "recent" || route.slug === data.slug)) {
+      renderCurrentRoute();
+    }
+    return;
+  }
+
+  if (type === "presence" && data?.participant) {
+    state.presence.set(data.participant, data);
+    renderPresenceStrip();
+  }
+}
+
+function renderPresenceStrip() {
+  const strip = document.getElementById("presence-strip");
+  if (!strip) return;
+  const pMap = new Map(state.participants.map((p) => [p.id, p]));
+  strip.innerHTML = Array.from(state.presence.values())
+    .slice(0, 4)
+    .map((pr) => {
+      const pt = pMap.get(pr.participant);
+      return `<span class="presence-dot" title="Viewing ${escapeHtml(pr.viewing || "harness")}">● ${escapeHtml(
+        pt?.display || pr.participant
+      )}</span>`;
+    })
+    .join("");
+}
+
+// --- Floating Selection Helper inside Wiki Articles ---
+if (hasDom) document.addEventListener("selectionchange", () => {
+  if (!selectionBtn) return;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed) {
+    selectionBtn.classList.add("hidden");
+    return;
+  }
+  const text = sel.toString().trim();
+  const articleEl = document.getElementById("wiki-article-body");
+  if (!text || !articleEl || !articleEl.contains(sel.anchorNode)) {
+    selectionBtn.classList.add("hidden");
+    return;
+  }
+  const rect = sel.getRangeAt(0).getBoundingClientRect();
+  selectionBtn.style.left = `${Math.max(12, Math.min(window.innerWidth - 220, rect.left))}px`;
+  selectionBtn.style.top = `${Math.max(56, rect.top - 38)}px`;
+  selectionBtn.classList.remove("hidden");
+  selectionBtn.onclick = () => {
+    setContextPill({
+      view: "wiki",
+      slug: articleEl.getAttribute("data-slug") || "",
+      rev: articleEl.getAttribute("data-rev") || "",
+      selection: text.slice(0, 280),
+    });
+    sel.removeAllRanges();
+    selectionBtn.classList.add("hidden");
+    navigate("#/harness");
+  };
+});
+
+// --- Reconnect button ---
+if (hasDom) document.getElementById("reconnect-btn")?.addEventListener("click", async () => {
+  const boot = await api.retryLive();
+  state.participants = boot.participants;
+  state.models = boot.models;
+  updateConnPill(boot.demo ? "demo" : "live");
+  api.connectEvents({
+    onStatus: (st) => updateConnPill(st),
+    onEvent: handleSseEvent,
+  });
+  await fullSync();
+  await renderCurrentRoute();
+});
+
+// --- Boot ---
+async function boot() {
+  initTheme();
+  const bootInfo = await api.bootstrap();
+  state.participants = bootInfo.participants;
+  state.models = bootInfo.models;
+  updateActorBadge();
+  updateConnPill(bootInfo.demo ? "demo" : "live");
+
+  await fullSync();
+  api.connectEvents({
+    onStatus: (st) => updateConnPill(st),
+    onEvent: handleSseEvent,
+  });
+
+  window.addEventListener("hashchange", () => renderCurrentRoute());
+  await renderCurrentRoute();
+}
+
+if (typeof window !== "undefined" && document.getElementById("main-view")) {
+  boot();
+}

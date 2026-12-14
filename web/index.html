@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Ligand</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar" role="banner">
+      <div class="topbar-brand">
+        <a href="#/harness" class="brand-link" aria-label="Ligand home">
+          <span class="brand-glyph" aria-hidden="true">◇</span>
+          <span class="brand-title">ligand</span>
+        </a>
+        <span id="conn-pill" class="status-pill" title="Live event stream status">connecting…</span>
+      </div>
+
+      <nav class="topnav" aria-label="Primary views">
+        <a href="#/harness" class="nav-tab" data-nav="harness">
+          <span class="nav-label">Harness</span>
+          <span id="nav-approval-badge" class="nav-badge hidden" aria-label="Pending approvals">0</span>
+        </a>
+        <a href="#/wiki" class="nav-tab" data-nav="wiki">
+          <span class="nav-label">Wiki</span>
+        </a>
+        <a href="#/calendar" class="nav-tab" data-nav="calendar">
+          <span class="nav-label">Calendar</span>
+        </a>
+      </nav>
+
+      <div class="topbar-right">
+        <div id="presence-strip" class="presence-strip" aria-label="Active participants"></div>
+        <button id="actor-btn" type="button" class="ghost-btn compact-btn" title="Current participant & connection settings">
+          <span id="actor-label">sylvia</span>
+        </button>
+        <button id="theme-btn" type="button" class="ghost-btn icon-btn" title="Toggle light/dark theme" aria-label="Toggle light/dark theme">◐</button>
+      </div>
+    </header>
+
+    <div id="demo-banner" class="sys-banner warn-banner hidden" role="status">
+      <span id="demo-banner-text">Showing offline demo fixtures while <code>/api</code> is unreachable.</span>
+      <div class="banner-actions">
+        <button id="reconnect-btn" type="button" class="small-btn">Retry live API</button>
+      </div>
+    </div>
+
+    <main id="main-view" class="main-view" role="main"></main>
+
+    <nav class="bottomnav" aria-label="Mobile navigation">
+      <a href="#/harness" class="bottom-tab" data-nav="harness">
+        <span>Harness</span>
+        <span id="mob-approval-badge" class="nav-badge hidden">0</span>
+      </a>
+      <a href="#/wiki" class="bottom-tab" data-nav="wiki">
+        <span>Wiki</span>
+      </a>
+      <a href="#/calendar" class="bottom-tab" data-nav="calendar">
+        <span>Calendar</span>
+      </a>
+    </nav>
+  </div>
+
+  <!-- Shared modal overlay (New Session, Sandbox Diff, Grants, Redlink sheet, Auth token) -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="modal-title" class="modal-title">Modal</h2>
+        <button id="modal-close" type="button" class="ghost-btn icon-btn" aria-label="Close">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Hover summary popover for [[WikiLinks]] -->
+  <div id="wiki-popover" class="wiki-popover hidden" role="tooltip"></div>
+
+  <!-- Floating selection helper inside Wiki articles -->
+  <button id="selection-ask-btn" type="button" class="selection-ask-btn hidden">
+    Ask Harness about selection →
+  </button>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

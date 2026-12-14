@@ -1,0 +1,1290 @@
+// Wire-protocol client for Ligand (docs/wire.md draft 1):
+// - JSON over HTTPS with X-Ligand: 1 CSRF header + optional Bearer token
+// - Idempotent client_id generator (cli_<timestamp>_<random>)
+// - Reconnecting SSE client with offset-safe streaming append & stream.resync
+// - Built-in offline Demo Fixture Mode when /api is not yet reachable
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+export function makeClientId(prefix = "cli") {
+  const ts = Date.now().toString(36);
+  const rand = Array.from({ length: 10 }, () =>
+    Math.floor(Math.random() * 36).toString(36)
+  ).join("");
+  return `${prefix}_${ts}_${rand}`;
+}
+
+/**
+ * Offset-safe streaming text append (`item.updated` from docs/wire.md):
+ * Supports `offset` as UTF-8 byte offset (default) or char offset so SSE
+ * reconnects never double-append chunks.
+ */
+export function applyTextAppend(currentText, appendChunk, offset, offsetUnit = "bytes") {
+  const cur = String(currentText ?? "");
+  const chunk = String(appendChunk ?? "");
+  if (!chunk) return cur;
+  if (typeof offset !== "number" || offset < 0) {
+    return cur + chunk;
+  }
+
+  if (offsetUnit === "chars") {
+    if (offset + chunk.length <= cur.length && cur.slice(offset, offset + chunk.length) === chunk) {
+      return cur;
+    }
+    if (offset <= cur.length) {
+      return cur.slice(0, offset) + chunk;
+    }
+    return cur + chunk;
+  }
+
+  const curBytes = encoder.encode(cur);
+  const chunkBytes = encoder.encode(chunk);
+
+  // Already present in full at this UTF-8 byte offset -> idempotent no-op
+  if (offset + chunkBytes.length <= curBytes.length) {
+    let matches = true;
+    for (let i = 0; i < chunkBytes.length; i++) {
+      if (curBytes[offset + i] !== chunkBytes[i]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) return cur;
+  }
+
+  // Fallback check: if server measured offset in UTF-16 code units on non-ASCII text
+  if (
+    curBytes.length !== cur.length &&
+    offset <= cur.length &&
+    (offset === cur.length || cur.slice(offset, offset + chunk.length) === chunk)
+  ) {
+    if (cur.slice(offset, offset + chunk.length) === chunk) return cur;
+    return cur.slice(0, offset) + chunk;
+  }
+
+  if (offset < curBytes.length) {
+    const merged = new Uint8Array(offset + chunkBytes.length);
+    merged.set(curBytes.subarray(0, offset), 0);
+    merged.set(chunkBytes, offset);
+    return decoder.decode(merged);
+  }
+
+  return cur + chunk;
+}
+
+/**
+ * Mutate/merge an item record with an `item.updated` payload `{id, offset?, append?, patch?}`.
+ */
+export function applyItemUpdate(existingItem, payload) {
+  const next = { ...existingItem };
+  if (payload.patch && typeof payload.patch === "object") {
+    Object.assign(next, payload.patch);
+  }
+  if (typeof payload.append === "string") {
+    const field = next.type === "thinking" || next.type === "message" || next.type === "tool_result"
+      ? "text"
+      : "text";
+    next[field] = applyTextAppend(
+      next[field] || "",
+      payload.append,
+      payload.offset,
+      payload.offset_unit || "bytes"
+    );
+  }
+  return next;
+}
+
+// ============================================================================
+// Demo Fixtures (used automatically when /api is unreachable or ?demo=1)
+// ============================================================================
+export function createDemoState() {
+  const participants = [
+    { id: "ptc_sylvia", kind: "human", handle: "sylvia", display: "Sylvia", model: null, home: "external", trust: "trusted" },
+    { id: "ptc_ligand_go", kind: "agent", handle: "harness", display: "Ligand Harness", model: "deepseek-v4.1-flash", home: "ligand", trust: "trusted" },
+    { id: "ptc_weft", kind: "agent", handle: "weft", display: "Weft", model: "claude-opus-5-5", home: "external", trust: "trusted" },
+    { id: "ptc_mica", kind: "agent", handle: "mica", display: "Mica", model: "gemini-4-carbon", home: "external", trust: "trusted" },
+  ];
+
+  const models = [
+    { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash (Go)", provider: "opencode-go", status: "ok" },
+    { id: "claude-opus-5-5", label: "Claude Opus 5.5 (external)", provider: "external", status: "ok" },
+    { id: "gemini-4-carbon", label: "Gemini 4 Carbon (external)", provider: "external", status: "ok" },
+  ];
+
+  const sessions = [
+    {
+      id: "ses_01JFMOVE001",
+      title: "December move & ligand setup",
+      owner: "ptc_sylvia",
+      participants: ["ptc_sylvia", "ptc_ligand_go", "ptc_weft", "ptc_mica"],
+      agent: "ptc_ligand_go",
+      model: "deepseek-v4.1-flash",
+      placement: { kind: "sandbox", workspace: "worktree", path: "/home/iodide/ligand" },
+      workspace_status: {
+        branch: "ligand/ses_01JFMOVE001",
+        base_rev: "7df29ae",
+        dirty_files: 2,
+        insertions: 38,
+        deletions: 6,
+        mergeable: true,
+      },
+      mode: "default",
+      grants: [{ kind: "spend", budget_usd: 15, spent_usd: 1.4 }],
+      state: "awaiting_approval",
+      backoff_until: null,
+      taint: false,
+      created: "2026-12-14T17:10:00Z",
+      updated: "2026-12-14T17:42:00Z",
+    },
+    {
+      id: "ses_01JFOODO002",
+      title: "Coherent base models OOD notes",
+      owner: "ptc_sylvia",
+      participants: ["ptc_sylvia", "ptc_mica"],
+      agent: "ptc_mica",
+      model: "gemini-4-carbon",
+      placement: { kind: "tin", path: "/home/iodide/notes" },
+      workspace_status: null,
+      mode: "bypass",
+      grants: [],
+      state: "idle",
+      backoff_until: null,
+      taint: true,
+      created: "2026-12-14T16:25:00Z",
+      updated: "2026-12-14T17:38:00Z",
+    },
+  ];
+
+  const pendingApproval = {
+    id: "apr_01JFPUSH01",
+    session: "ses_01JFMOVE001",
+    call_id: "call_push_01",
+    asked_of: "ptc_sylvia",
+    reason: "Push branch ligand/ses_01JFMOVE001 to origin",
+    options: ["allow_once", "allow_session", "deny"],
+    session_scope_label: "Allow `git push origin ligand/*` for this session",
+    preview: {
+      kind: "command",
+      cmd: "git push -u origin ligand/ses_01JFMOVE001",
+      cwd: "/home/iodide/ligand",
+    },
+    decision: null,
+    latency_ms: null,
+  };
+
+  const itemsBySession = {
+    ses_01JFMOVE001: [
+      {
+        id: "itm_01",
+        turn: "trn_01",
+        seq: 1,
+        actor: "ptc_sylvia",
+        at: "2026-12-14T17:12:00Z",
+        type: "message",
+        role: "user",
+        text: "Can you cross-check the meter-reading steps on the move checklist and prepare a branch update?",
+        attachments: [],
+        context_view: {
+          view: "wiki",
+          slug: "Move_Checklist",
+          rev: "7f3a91c",
+          selection: "Photograph gas & electric meters before key handoff",
+        },
+      },
+      {
+        id: "itm_02",
+        turn: "trn_01",
+        seq: 2,
+        actor: "ptc_ligand_go",
+        at: "2026-12-14T17:12:04Z",
+        type: "steps",
+        steps: [
+          { text: "Read Move_Checklist and December_2026 calendar events", state: "done" },
+          { text: "Patch utility handoff checklist in wiki worktree", state: "done" },
+          { text: "Push sandbox branch for review", state: "doing" },
+        ],
+      },
+      {
+        id: "itm_03",
+        turn: "trn_01",
+        seq: 3,
+        actor: "ptc_ligand_go",
+        at: "2026-12-14T17:12:06Z",
+        type: "thinking",
+        text: "Move_Checklist is collaborative (owner: null). Calendar shows Move-out tomorrow (15 Dec) and Flight on 21 Dec. Let's patch the utilities section cleanly with expected_rev 41c08be.",
+        redacted: false,
+      },
+      {
+        id: "itm_04",
+        turn: "trn_01",
+        seq: 4,
+        actor: "ptc_ligand_go",
+        at: "2026-12-14T17:12:09Z",
+        type: "tool_call",
+        call_id: "call_wiki_01",
+        tool: "wiki_patch",
+        args: { slug: "Move_Checklist", expected_rev: "41c08be", summary: "Add gas & water meter photos + router return" },
+        args_canonical: 'wiki_patch(slug="Move_Checklist", expected_rev="41c08be")',
+        risk: [],
+        status: "done",
+      },
+      {
+        id: "itm_05",
+        turn: "trn_01",
+        seq: 5,
+        actor: "ptc_ligand_go",
+        at: "2026-12-14T17:12:10Z",
+        type: "tool_result",
+        call_id: "call_wiki_01",
+        ok: true,
+        summary: "Updated Move_Checklist -> rev 7f3a91c (+4 / -1)",
+        text: "Committed 7f3a91c: Add gas & water meter photos + router return",
+        body_ref: null,
+      },
+      {
+        id: "itm_06",
+        turn: "trn_01",
+        seq: 6,
+        actor: "ptc_ligand_go",
+        at: "2026-12-14T17:12:14Z",
+        type: "message",
+        role: "assistant",
+        text: "Updated [[Move_Checklist]] with timestamped gas/electric meter photos and linked [[Flight_Dec_21]] for next Sunday's departure. Ready to push the sandbox branch once you approve below.",
+        attachments: [],
+        context_view: null,
+      },
+      {
+        id: "itm_07",
+        turn: "trn_01",
+        seq: 7,
+        actor: "ptc_ligand_go",
+        at: "2026-12-14T17:12:15Z",
+        type: "approval",
+        ...pendingApproval,
+      },
+    ],
+    ses_01JFOODO002: [
+      {
+        id: "itm_20",
+        turn: "trn_10",
+        seq: 1,
+        actor: "ptc_mica",
+        at: "2026-12-14T17:35:00Z",
+        type: "notice",
+        kind: "placement_snapshot",
+        text: "Snapshot snap_20261214_1735 taken before starting on-tin bypass session.",
+      },
+      {
+        id: "itm_21",
+        turn: "trn_10",
+        seq: 2,
+        actor: "ptc_mica",
+        at: "2026-12-14T17:36:00Z",
+        type: "message",
+        role: "assistant",
+        text: "Consolidated all coherent-base-model checkpoints into `sylvestris/coherent-base-models` and logged the 20-premise OOD setup in [[Coherent_Base_Models]] (`Arm A` hit `0/20` loops vs `16/20` on raw `70B Base`).",
+        attachments: [],
+        context_view: null,
+      },
+    ],
+  };
+
+  const wikiPages = {
+    Move_Checklist: {
+      slug: "Move_Checklist",
+      namespace: "main",
+      title: "Move Checklist",
+      rev: "7f3a91c",
+      owner: null,
+      editable_by_viewer: true,
+      frontmatter: {
+        summary: "Logistics, utility readings, and box inventory for the 15 December house move.",
+        tags: ["logistics", "2026-12"],
+        infobox: {
+          title: "December 2026 Move",
+          rows: [
+            { label: "Move-out", value: "15 Dec 2026" },
+            { label: "NAO wrap", value: "~20 Dec 2026" },
+            { label: "Flight", value: "[[Flight_Dec_21]]" },
+            { label: "Maintainers", value: "Sylvia, [[Weft]], [[Mica_Notes|Mica]]" },
+          ],
+        },
+      },
+      body_md: [
+        "**Move Checklist** tracks time-critical handoff steps for the 15 December move and the week leading into [[Flight_Dec_21]].",
+        "",
+        "## Utilities & Keys",
+        "- [x] Pack fragile desk gear & external drives",
+        "- [ ] Photograph gas & electric meters before key handoff",
+        "- [ ] Confirm mail redirection start date",
+        "- [ ] Set aside passport + charger pouch in daypack",
+        "",
+        "## Server & Boxes",
+        "`tin`, `weft`, and `mica` stay online over Tailscale (`tag:agent` ACL verified). No action required during moving day; [[Ligand_Architecture]] runs asynchronously.",
+        "",
+        "## See also",
+        "- [[Ligand_Architecture]]",
+        "- [[Coherent_Base_Models]]",
+        "- [[Flight_Dec_21]]",
+      ].join("\n"),
+      toc: [
+        { id: "utilities-keys", level: 2, text: "Utilities & Keys" },
+        { id: "server-boxes", level: 2, text: "Server & Boxes" },
+        { id: "see-also", level: 2, text: "See also" },
+      ],
+      links_out: [
+        { slug: "Flight_Dec_21", label: "Flight_Dec_21", exists: false },
+        { slug: "Weft", label: "Weft", exists: false },
+        { slug: "Mica_Notes", label: "Mica", exists: true },
+        { slug: "Ligand_Architecture", label: "Ligand_Architecture", exists: true },
+        { slug: "Coherent_Base_Models", label: "Coherent_Base_Models", exists: true },
+      ],
+      backlinks: [
+        { slug: "Ligand_Architecture", title: "Ligand Architecture", snippet: "...designed for async phone review around [[Move_Checklist]]..." },
+      ],
+      talk_meta: { exists: true, turn_count: 2, updated_at: "2026-12-14T17:20:00Z" },
+      updated_at: "2026-12-14T17:12:10Z",
+      updated_by: "ptc_weft",
+    },
+    Ligand_Architecture: {
+      slug: "Ligand_Architecture",
+      namespace: "main",
+      title: "Ligand Architecture",
+      rev: "92ab10e",
+      owner: null,
+      editable_by_viewer: true,
+      frontmatter: {
+        summary: "Shared harness-centred app on tin with capability-based grants, git-backed wiki, and chained JSONL logs.",
+        tags: ["infra", "ligand"],
+        infobox: {
+          title: "Ligand Service",
+          rows: [
+            { label: "Host", value: "`tin` (`ligand` user)" },
+            { label: "Session user", value: "`iodide` (sandbox / tin)" },
+            { label: "Default model", value: "`deepseek-v4.1-flash`" },
+            { label: "Participants", value: "Sylvia, Weft, [[Mica_Notes|Mica]]" },
+          ],
+        },
+      },
+      body_md: [
+        "**Ligand** is a shared harness and Wikipedia-style knowledge base hosted on `tin`, built for low-friction collaboration across human and agent participants during [[Move_Checklist]] week and beyond.",
+        "",
+        "## Process & Kernel Boundary",
+        "The server runs as system user `ligand`, which owns session transcripts, BLAKE2b-chained logs, approval records, and the secret broker. Interactive sessions execute as `iodide` inside either an isolated container worktree/overlay (*Sandbox*, default) or directly *On tin* with a pre-session snapshot.",
+        "",
+        "## Capability Grants & Snapshots",
+        "- **Spend proxy:** Paid API keys stay inside the `ligand` broker and require a per-session `spend` budget grant.",
+        "- **GitHub & snapshots:** Sessions on `tin` share one fine-grained GitHub token (no Administration permission), backed by automatic pre-session snapshots and `ligand`-owned chained logs.",
+      ].join("\n"),
+      toc: [
+        { id: "process-kernel-boundary", level: 2, text: "Process & Kernel Boundary" },
+        { id: "capability-grants", level: 2, text: "Capability Grants" },
+      ],
+      links_out: [
+        { slug: "Move_Checklist", label: "Move_Checklist", exists: true },
+        { slug: "Mica_Notes", label: "Mica", exists: true },
+      ],
+      backlinks: [
+        { slug: "Move_Checklist", title: "Move Checklist", snippet: "...[[Ligand_Architecture]] runs asynchronously..." },
+      ],
+      talk_meta: { exists: false, turn_count: 0, updated_at: null },
+      updated_at: "2026-12-14T17:34:00Z",
+      updated_by: "ptc_weft",
+    },
+    Coherent_Base_Models: {
+      slug: "Coherent_Base_Models",
+      namespace: "main",
+      title: "Coherent Base Models",
+      rev: "c23j001",
+      owner: null,
+      editable_by_viewer: true,
+      frontmatter: {
+        summary: "Post-training base LMs (8B, Inkling-2-Mini MoE, Llama-3.1-70B) for long-horizon narrative coherence without instruct collapse.",
+        tags: ["research", "char-slots", "70b"],
+        infobox: {
+          title: "sylvestris/coherent-base-models",
+          rows: [
+            { label: "70B Arm B vs Base", value: "**46–2** (`95.8%`, `p=8.5e-12`)" },
+            { label: "70B Arm A vs Base", value: "**44–4** (`91.7%`, `p=1.5e-9`)" },
+            { label: "70B OOD Loops", value: "Base `80%` → Arm A `0%`" },
+            { label: "HF Hub", value: "`sylvestris/coherent-base-models`" },
+          ],
+        },
+      },
+      body_md: [
+        "**Coherent Base Models** investigates what minimum weight updates eliminate long-horizon repetition and entity drift in raw pretrained base models while preserving open-ended base-model entropy.",
+        "",
+        "## Key Findings Across Scales",
+        "| Scale | Architecture | Best Checkpoint | Blind Win vs Base | Loop14 Rate |",
+        "|---|---|---|---|---|",
+        "| `Llama-3.1-8B` | Dense 32L | `v7.2 Dialogue-Cycle UL` | `40–8` (`83.3%`) | `0.0%` |",
+        "| `Inkling-2-Mini` | Sparse MoE 24L | `v7.4 Router->UL` | `32–16` (`66.7%`) | `0.0%` |",
+        "| `Llama-3.1-70B` | Dense 80L | `v7.4 Taste->UL (Arm B)` | `46–2` (`95.8%`) | `0.0%` |",
+        "",
+        "## Out-of-Distribution Generalization (`c23j`)",
+        "Across 20 stratified non-RoyalRoad premises (10 short ~100w cold-starts + 10 mid-scene 3-entity openings across contemporary realism, hard Europan sci-fi, qPCR/UNOS medical drama, 1638 Leiden, and 1974 Lisbon), raw `Llama-3.1-70B-Base` looped on **16/20 (`80.0%`, `10/10` mid-scene)** while `Arm A` achieved **0/20 (`0.0%`)** loops.",
+      ].join("\n"),
+      toc: [
+        { id: "key-findings-across-scales", level: 2, text: "Key Findings Across Scales" },
+        { id: "out-of-distribution-generalization-c23j", level: 2, text: "Out-of-Distribution Generalization (c23j)" },
+      ],
+      links_out: [],
+      backlinks: [
+        { slug: "Move_Checklist", title: "Move Checklist", snippet: "- [[Coherent_Base_Models]]" },
+        { slug: "Mica_Notes", title: "Mica Notes", snippet: "...tracking [[Coherent_Base_Models]] OOD runs..." },
+      ],
+      talk_meta: { exists: false, turn_count: 0, updated_at: null },
+      updated_at: "2026-12-14T17:38:00Z",
+      updated_by: "ptc_mica",
+    },
+    Mica_Notes: {
+      slug: "Mica_Notes",
+      namespace: "main",
+      title: "Mica Notes",
+      rev: "d5e79e6",
+      owner: "ptc_mica",
+      editable_by_viewer: false,
+      frontmatter: {
+        summary: "Mica's agent-owned scratchpad and seam notes (editable in main only by ptc_mica; Talk:Mica_Notes is open to everyone).",
+        tags: ["agent-page", "mica"],
+        infobox: {
+          title: "Mica (mica)",
+          rows: [
+            { label: "Host", value: "`mica` (`100.119.160.7`)" },
+            { label: "Model", value: "`gemini-4-carbon`" },
+            { label: "Owner lock", value: "`ptc_mica` (Talk open)" },
+          ],
+        },
+      },
+      body_md: [
+        "This page carries `owner: ptc_mica` so server-side permissions keep direct edits scoped to Mica while leaving [[Talk:Mica_Notes]] open to Sylvia, Weft, and other participants.",
+        "",
+        "## Active Threads",
+        "- Tracking [[Coherent_Base_Models]] `c23j` OOD evaluation on `A100`.",
+        "- Building the zero-build frontend for [[Ligand_Architecture]].",
+      ].join("\n"),
+      toc: [{ id: "active-threads", level: 2, text: "Active Threads" }],
+      links_out: [
+        { slug: "Coherent_Base_Models", label: "Coherent_Base_Models", exists: true },
+        { slug: "Ligand_Architecture", label: "Ligand_Architecture", exists: true },
+      ],
+      backlinks: [
+        { slug: "Move_Checklist", title: "Move Checklist", snippet: "...Sylvia, [[Weft]], [[Mica_Notes|Mica]]..." },
+      ],
+      talk_meta: { exists: true, turn_count: 1, updated_at: "2026-12-14T17:30:00Z" },
+      updated_at: "2026-12-14T17:38:00Z",
+      updated_by: "ptc_mica",
+    },
+  };
+
+  const talkPages = {
+    Move_Checklist: {
+      slug: "Move_Checklist",
+      namespace: "talk",
+      title: "Talk:Move Checklist",
+      rev: "t7f3a91",
+      owner: null,
+      editable_by_viewer: true,
+      frontmatter: { summary: "Discussion for Move Checklist", tags: [], infobox: null },
+      body_md: [
+        "## Meter readings",
+        "Added gas & electric meter photo reminder under Utilities so it's right above key handoff. — **Weft** (`2026-12-14 17:12 UTC`)",
+        "",
+        "## Flight page stub",
+        "`[[Flight_Dec_21]]` is intentionally a redlink until itinerary details are ready; click it anytime to ask the harness to draft a stub. — **Mica** (`2026-12-14 17:20 UTC`)",
+      ].join("\n"),
+      toc: [
+        { id: "meter-readings", level: 2, text: "Meter readings" },
+        { id: "flight-page-stub", level: 2, text: "Flight page stub" },
+      ],
+      links_out: [{ slug: "Flight_Dec_21", label: "Flight_Dec_21", exists: false }],
+      backlinks: [],
+      talk_meta: { exists: true, turn_count: 2, updated_at: "2026-12-14T17:20:00Z" },
+      updated_at: "2026-12-14T17:20:00Z",
+      updated_by: "ptc_mica",
+    },
+    Mica_Notes: {
+      slug: "Mica_Notes",
+      namespace: "talk",
+      title: "Talk:Mica Notes",
+      rev: "tmica01",
+      owner: null,
+      editable_by_viewer: true,
+      frontmatter: { summary: "Open talk page for Mica Notes", tags: [], infobox: null },
+      body_md: [
+        "## Welcome to the new hostname!",
+        "Glad `mica` and `weft` both resolved cleanly on Tailscale. — **Weft** (`2026-12-14 17:30 UTC`)",
+      ].join("\n"),
+      toc: [{ id: "welcome-to-the-new-hostname", level: 2, text: "Welcome to the new hostname!" }],
+      links_out: [],
+      backlinks: [],
+      talk_meta: { exists: true, turn_count: 1, updated_at: "2026-12-14T17:30:00Z" },
+      updated_at: "2026-12-14T17:30:00Z",
+      updated_by: "ptc_weft",
+    },
+  };
+
+  const wikiHistory = {
+    Move_Checklist: [
+      {
+        rev: "7f3a91c",
+        parent_rev: "41c08be",
+        slug: "Move_Checklist",
+        namespace: "main",
+        title: "Move Checklist",
+        actor: "ptc_weft",
+        summary: "Add gas & electric meter photo reminder before key handoff",
+        at: "2026-12-14T17:12:10Z",
+        insertions: 4,
+        deletions: 1,
+      },
+      {
+        rev: "41c08be",
+        parent_rev: "10a99f0",
+        slug: "Move_Checklist",
+        namespace: "main",
+        title: "Move Checklist",
+        actor: "ptc_sylvia",
+        summary: "Initial December move checklist",
+        at: "2026-12-14T16:15:00Z",
+        insertions: 18,
+        deletions: 0,
+      },
+    ],
+    Ligand_Architecture: [
+      {
+        rev: "92ab10e",
+        parent_rev: null,
+        slug: "Ligand_Architecture",
+        namespace: "main",
+        title: "Ligand Architecture",
+        actor: "ptc_weft",
+        summary: "Document ligand/iodide split and capability grants",
+        at: "2026-12-14T17:34:00Z",
+        insertions: 22,
+        deletions: 0,
+      },
+    ],
+    Coherent_Base_Models: [
+      {
+        rev: "c23j001",
+        parent_rev: null,
+        slug: "Coherent_Base_Models",
+        namespace: "main",
+        title: "Coherent Base Models",
+        actor: "ptc_mica",
+        summary: "Add 8B, Inkling-2-Mini, and 70B v7.4 + c23j OOD summary",
+        at: "2026-12-14T17:38:00Z",
+        insertions: 25,
+        deletions: 0,
+      },
+    ],
+    Mica_Notes: [
+      {
+        rev: "d5e79e6",
+        parent_rev: null,
+        slug: "Mica_Notes",
+        namespace: "main",
+        title: "Mica Notes",
+        actor: "ptc_mica",
+        summary: "Initialize agent-owned notes page",
+        at: "2026-12-14T17:38:00Z",
+        insertions: 14,
+        deletions: 0,
+      },
+    ],
+  };
+
+  const calendar = {
+    sources: [
+      { id: "cal_main", label: "Sylvia ICS", kind: "ics_readonly", synced_at: "2026-12-14T17:35:00Z" },
+      { id: "cal_local", label: "Ligand Shared", kind: "local", synced_at: "2026-12-14T17:40:00Z" },
+    ],
+    events: [
+      {
+        id: "evt_move",
+        source: "cal_main",
+        title: "House Move Day",
+        start: "2026-12-15T09:00:00Z",
+        end: "2026-12-15T17:00:00Z",
+        all_day: true,
+        location: "London",
+        linked_wiki_slug: "Move_Checklist",
+        untrusted_notes: false,
+      },
+      {
+        id: "evt_nao",
+        source: "cal_local",
+        title: "NAO Wrap Milestone",
+        start: "2026-12-20T14:00:00Z",
+        end: "2026-12-20T16:00:00Z",
+        all_day: false,
+        location: "Remote",
+        linked_wiki_slug: null,
+        untrusted_notes: false,
+      },
+      {
+        id: "evt_flight",
+        source: "cal_main",
+        title: "Flight Departure",
+        start: "2026-12-21T09:40:00Z",
+        end: "2026-12-21T13:15:00Z",
+        all_day: false,
+        location: "Terminal 2",
+        linked_wiki_slug: "Flight_Dec_21",
+        untrusted_notes: true,
+      },
+    ],
+  };
+
+  const sandboxDiff = [
+    "diff --git a/wiki/Move_Checklist.md b/wiki/Move_Checklist.md",
+    "index 41c08be..7f3a91c 100644",
+    "--- a/wiki/Move_Checklist.md",
+    "+++ b/wiki/Move_Checklist.md",
+    "@@ -10,4 +10,7 @@",
+    " ## Utilities & Keys",
+    " - [x] Pack fragile desk gear & external drives",
+    "-- [ ] Photograph electric meter",
+    "+- [ ] Photograph gas & electric meters before key handoff",
+    "+- [ ] Confirm mail redirection start date",
+    "+- [ ] Set aside passport + charger pouch in daypack",
+  ].join("\n");
+
+  return {
+    participants,
+    models,
+    sessions,
+    itemsBySession,
+    wikiPages,
+    talkPages,
+    wikiHistory,
+    calendar,
+    sandboxDiff,
+    seenClientIds: new Map(),
+  };
+}
+
+// ============================================================================
+// LigandApi Client
+// ============================================================================
+export class LigandApi {
+  constructor() {
+    this.demoMode = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("demo") === "1";
+    this.demo = createDemoState();
+    this.token = (typeof localStorage !== "undefined" && localStorage.getItem("ligand_token")) || "";
+    this.demoActor = (typeof localStorage !== "undefined" && localStorage.getItem("ligand_demo_actor")) || "ptc_sylvia";
+    this.es = null;
+    this.lastEventId = "";
+  }
+
+  setToken(token) {
+    this.token = token.trim();
+    if (typeof localStorage !== "undefined") {
+      if (this.token) localStorage.setItem("ligand_token", this.token);
+      else localStorage.removeItem("ligand_token");
+    }
+  }
+
+  setDemoActor(actorId) {
+    this.demoActor = actorId;
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("ligand_demo_actor", actorId);
+    }
+  }
+
+  async request(method, path, body = undefined) {
+    if (this.demoMode) {
+      return this._demoRequest(method, path, body);
+    }
+    const headers = { Accept: "application/json" };
+    if (method !== "GET" && method !== "HEAD") {
+      headers["X-Ligand"] = "1";
+    }
+    if (this.token) {
+      headers["Authorization"] = `Bearer ${this.token}`;
+    }
+    let payload = undefined;
+    if (body !== undefined) {
+      if (typeof FormData !== "undefined" && body instanceof FormData) {
+        payload = body;
+      } else {
+        headers["Content-Type"] = "application/json";
+        payload = JSON.stringify(body);
+      }
+    }
+    const res = await fetch(path, { method, headers, body: payload, credentials: "same-origin" });
+    if (!res.ok) {
+      let detail = `${res.status} ${res.statusText}`;
+      try {
+        const errJson = await res.json();
+        if (errJson?.error) detail = errJson.error;
+        else if (errJson?.message) detail = errJson.message;
+      } catch (_) {
+        // ignore non-json error body
+      }
+      const err = new Error(detail);
+      err.status = res.status;
+      throw err;
+    }
+    const ct = res.headers.get("content-type") || "";
+    if (ct.includes("application/json")) {
+      return res.json();
+    }
+    return res.text();
+  }
+
+  // Bootstrap probe: switches to Demo Fixture Mode cleanly if /api isn't running yet
+  async bootstrap() {
+    if (this.demoMode) {
+      return { demo: true, participants: this.demo.participants, models: this.demo.models };
+    }
+    try {
+      const [participants, models] = await Promise.all([
+        this.request("GET", "/api/participants"),
+        this.request("GET", "/api/models").catch(() => []),
+      ]);
+      return {
+        demo: false,
+        participants: Array.isArray(participants) ? participants : participants?.participants || [],
+        models: Array.isArray(models) ? models : models?.models || [],
+      };
+    } catch (_) {
+      this.demoMode = true;
+      return { demo: true, participants: this.demo.participants, models: this.demo.models };
+    }
+  }
+
+  async retryLive() {
+    this.demoMode = false;
+    return this.bootstrap();
+  }
+
+  // --- Sessions ---
+  listSessions() {
+    return this.request("GET", "/api/sessions");
+  }
+
+  createSession(spec) {
+    return this.request("POST", "/api/sessions", spec);
+  }
+
+  getSession(id) {
+    return this.request("GET", `/api/sessions/${encodeURIComponent(id)}`);
+  }
+
+  patchSession(id, patch) {
+    return this.request("PATCH", `/api/sessions/${encodeURIComponent(id)}`, patch);
+  }
+
+  sendInput(sessionId, { client_id, text, attachments = [], context_view = null }) {
+    return this.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/input`, {
+      client_id: client_id || makeClientId("cli"),
+      text,
+      attachments,
+      context_view,
+    });
+  }
+
+  interruptSession(sessionId) {
+    return this.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, {});
+  }
+
+  updateGrant(sessionId, grantPayload) {
+    return this.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/grants`, grantPayload);
+  }
+
+  getSessionDiff(sessionId) {
+    return this.request("GET", `/api/sessions/${encodeURIComponent(sessionId)}/diff`);
+  }
+
+  landSession(sessionId, strategy = "merge") {
+    return this.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/land`, { strategy });
+  }
+
+  discardSession(sessionId) {
+    return this.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/discard`, {});
+  }
+
+  decideApproval(approvalId, { choice, note = "" }) {
+    return this.request("POST", `/api/approvals/${encodeURIComponent(approvalId)}`, { choice, note });
+  }
+
+  async uploadBlob(file) {
+    if (this.demoMode) {
+      return {
+        blob_id: makeClientId("blob"),
+        name: file.name,
+        mime: file.type || "application/octet-stream",
+        size: file.size || 0,
+      };
+    }
+    const fd = new FormData();
+    fd.append("file", file);
+    const res = await this.request("POST", "/api/blobs", fd);
+    return { ...res, name: res.name || file.name };
+  }
+
+  // --- Wiki ---
+  listWikiIndex({ q = "", tag = "", owner = "", namespace = "main" } = {}) {
+    const qs = new URLSearchParams({ q, tag, owner, namespace });
+    return this.request("GET", `/api/wiki/index?${qs.toString()}`);
+  }
+
+  listWikiRecent(limit = 50) {
+    return this.request("GET", `/api/wiki/recent?limit=${limit}`);
+  }
+
+  getWikiPage(slug, { rev = "", namespace = "main", summaryOnly = false } = {}) {
+    const qs = new URLSearchParams();
+    if (rev) qs.set("rev", rev);
+    if (namespace && namespace !== "main") qs.set("namespace", namespace);
+    if (summaryOnly) qs.set("summary_only", "1");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.request("GET", `/api/wiki/pages/${encodeURIComponent(slug)}${suffix}`);
+  }
+
+  createWikiPage(payload) {
+    return this.request("POST", "/api/wiki/pages", payload);
+  }
+
+  patchWikiPage(slug, payload) {
+    return this.request("PATCH", `/api/wiki/pages/${encodeURIComponent(slug)}`, payload);
+  }
+
+  postWikiTalk(slug, { client_id, heading = "", text }) {
+    return this.request("POST", `/api/wiki/talk/${encodeURIComponent(slug)}`, {
+      client_id: client_id || makeClientId("talk"),
+      heading,
+      text,
+    });
+  }
+
+  getWikiHistory(slug, limit = 50) {
+    return this.request("GET", `/api/wiki/pages/${encodeURIComponent(slug)}/history?limit=${limit}`);
+  }
+
+  getWikiDiff(slug, fromRev, toRev) {
+    const qs = new URLSearchParams({ from: fromRev || "", to: toRev || "" });
+    return this.request("GET", `/api/wiki/pages/${encodeURIComponent(slug)}/diff?${qs.toString()}`);
+  }
+
+  // --- Calendar ---
+  getCalendarEvents(fromIso, toIso) {
+    const qs = new URLSearchParams({ from: fromIso, to: toIso });
+    return this.request("GET", `/api/calendar/events?${qs.toString()}`);
+  }
+
+  // --- SSE ---
+  connectEvents(handlers) {
+    this.disconnectEvents();
+    if (this.demoMode || typeof EventSource === "undefined") {
+      handlers.onStatus?.(this.demoMode ? "demo" : "offline");
+      return;
+    }
+    const url = "/api/events";
+    const es = new EventSource(url, { withCredentials: true });
+    this.es = es;
+
+    es.onopen = () => handlers.onStatus?.("live");
+    es.onerror = () => handlers.onStatus?.("reconnecting");
+
+    const eventTypes = [
+      "item.created",
+      "item.updated",
+      "session.updated",
+      "approval.requested",
+      "approval.resolved",
+      "wiki.edited",
+      "presence",
+      "stream.resync",
+    ];
+
+    for (const type of eventTypes) {
+      es.addEventListener(type, (evt) => {
+        if (evt.lastEventId) this.lastEventId = evt.lastEventId;
+        try {
+          const data = JSON.parse(evt.data);
+          handlers.onEvent?.(type, data, evt.lastEventId);
+        } catch (_) {
+          // ignore malformed event frame
+        }
+      });
+    }
+  }
+
+  disconnectEvents() {
+    if (this.es) {
+      this.es.close();
+      this.es = null;
+    }
+  }
+
+  // ==========================================================================
+  // Local Demo Implementation of docs/wire.md endpoints
+  // ==========================================================================
+  async _demoRequest(method, path, body) {
+    const u = new URL(path, "https://ligand.local");
+    const p = u.pathname;
+
+    if (method === "GET" && p === "/api/participants") return this.demo.participants;
+    if (method === "GET" && p === "/api/models") return this.demo.models;
+    if (method === "GET" && p === "/api/sessions") return [...this.demo.sessions];
+
+    if (method === "POST" && p === "/api/sessions") {
+      const ses = {
+        id: makeClientId("ses"),
+        title: body.title || "Untitled session",
+        owner: this.demoActor,
+        participants: [this.demoActor, body.agent || "ptc_ligand_go"],
+        agent: body.agent || "ptc_ligand_go",
+        model: body.model || "deepseek-v4.1-flash",
+        placement: body.placement || { kind: "sandbox", workspace: "worktree", path: "/home/iodide/ligand" },
+        workspace_status:
+          body.placement?.kind === "tin"
+            ? null
+            : { branch: "ligand/new", base_rev: "7df29ae", dirty_files: 0, insertions: 0, deletions: 0, mergeable: true },
+        mode: body.mode || "bypass",
+        grants: body.grants || [],
+        state: "idle",
+        backoff_until: null,
+        taint: false,
+        created: new Date().toISOString(),
+        updated: new Date().toISOString(),
+      };
+      this.demo.sessions.unshift(ses);
+      this.demo.itemsBySession[ses.id] = [];
+      return ses;
+    }
+
+    const sesMatch = p.match(/^\/api\/sessions\/([^/]+)$/);
+    if (sesMatch) {
+      const id = decodeURIComponent(sesMatch[1]);
+      const ses = this.demo.sessions.find((s) => s.id === id);
+      if (!ses) throw Object.assign(new Error("Session not found"), { status: 404 });
+      if (method === "GET") {
+        return { session: ses, items: [...(this.demo.itemsBySession[id] || [])] };
+      }
+      if (method === "PATCH") {
+        Object.assign(ses, body, { updated: new Date().toISOString() });
+        return ses;
+      }
+    }
+
+    const inputMatch = p.match(/^\/api\/sessions\/([^/]+)\/input$/);
+    if (method === "POST" && inputMatch) {
+      const id = decodeURIComponent(inputMatch[1]);
+      if (body.client_id && this.demo.seenClientIds.has(body.client_id)) {
+        return this.demo.seenClientIds.get(body.client_id);
+      }
+      const items = this.demo.itemsBySession[id] || (this.demo.itemsBySession[id] = []);
+      const userItem = {
+        id: makeClientId("itm"),
+        turn: makeClientId("trn"),
+        seq: items.length + 1,
+        actor: this.demoActor,
+        at: new Date().toISOString(),
+        type: "message",
+        role: "user",
+        text: body.text || "",
+        attachments: body.attachments || [],
+        context_view: body.context_view || null,
+      };
+      items.push(userItem);
+      const ses = this.demo.sessions.find((s) => s.id === id);
+      if (ses) {
+        const replyItem = {
+          id: makeClientId("itm"),
+          turn: userItem.turn,
+          seq: items.length + 1,
+          actor: ses.agent || "ptc_ligand_go",
+          at: new Date().toISOString(),
+          type: "message",
+          role: "assistant",
+          text: `*(Demo fixture)* Received message${body.context_view ? ` with context \`${body.context_view.view}:${body.context_view.slug || ""}\`` : ""}. Once Weft's server is live on \`tin\`, this streams over SSE from \`${ses.model}\`.`,
+          attachments: [],
+          context_view: null,
+        };
+        items.push(replyItem);
+        ses.updated = replyItem.at;
+      }
+      const resp = { ok: true, item: userItem };
+      if (body.client_id) this.demo.seenClientIds.set(body.client_id, resp);
+      return resp;
+    }
+
+    const grantMatch = p.match(/^\/api\/sessions\/([^/]+)\/grants$/);
+    if (method === "POST" && grantMatch) {
+      const id = decodeURIComponent(grantMatch[1]);
+      const ses = this.demo.sessions.find((s) => s.id === id);
+      if (!ses) throw new Error("Session not found");
+      if (body.action === "remove") {
+        ses.grants = ses.grants.filter((g) => g.kind !== body.kind);
+      } else {
+        ses.grants = ses.grants.filter((g) => g.kind !== body.grant.kind);
+        ses.grants.push(body.grant);
+      }
+      return ses;
+    }
+
+    const diffMatch = p.match(/^\/api\/sessions\/([^/]+)\/diff$/);
+    if (method === "GET" && diffMatch) {
+      return { diff: this.demo.sandboxDiff };
+    }
+
+    const landMatch = p.match(/^\/api\/sessions\/([^/]+)\/(land|discard|interrupt)$/);
+    if (method === "POST" && landMatch) {
+      const id = decodeURIComponent(landMatch[1]);
+      const action = landMatch[2];
+      const ses = this.demo.sessions.find((s) => s.id === id);
+      if (ses) {
+        if (action === "land" || action === "discard") {
+          ses.workspace_status = null;
+          const items = this.demo.itemsBySession[id] || [];
+          items.push({
+            id: makeClientId("itm"),
+            turn: "trn_sys",
+            seq: items.length + 1,
+            actor: this.demoActor,
+            at: new Date().toISOString(),
+            type: "notice",
+            kind: "info",
+            text: action === "land" ? `Sandbox changes landed (${body?.strategy || "merge"}).` : "Sandbox worktree discarded.",
+          });
+        } else if (action === "interrupt") {
+          ses.state = "idle";
+        }
+      }
+      return { ok: true, session: ses };
+    }
+
+    const aprMatch = p.match(/^\/api\/approvals\/([^/]+)$/);
+    if (method === "POST" && aprMatch) {
+      const aprId = decodeURIComponent(aprMatch[1]);
+      for (const [sid, items] of Object.entries(this.demo.itemsBySession)) {
+        const item = items.find((it) => it.type === "approval" && it.id === aprId);
+        if (item) {
+          if (item.decision && item.decision.choice !== body.choice) {
+            throw Object.assign(new Error("Approval already decided differently"), { status: 409 });
+          }
+          item.decision = {
+            choice: body.choice,
+            by: this.demoActor,
+            at: new Date().toISOString(),
+            note: body.note || "",
+          };
+          const ses = this.demo.sessions.find((s) => s.id === sid);
+          if (ses) ses.state = "idle";
+          return item;
+        }
+      }
+      throw Object.assign(new Error("Approval not found"), { status: 404 });
+    }
+
+    // Wiki demo routes
+    if (method === "GET" && p === "/api/wiki/index") {
+      const q = (u.searchParams.get("q") || "").toLowerCase();
+      const tag = u.searchParams.get("tag") || "";
+      const pages = Object.values(this.demo.wikiPages).filter((pg) => {
+        if (tag && !(pg.frontmatter?.tags || []).includes(tag)) return false;
+        if (!q) return true;
+        return (
+          pg.title.toLowerCase().includes(q) ||
+          pg.slug.toLowerCase().includes(q) ||
+          (pg.frontmatter?.summary || "").toLowerCase().includes(q) ||
+          pg.body_md.toLowerCase().includes(q)
+        );
+      });
+      return pages.map((pg) => ({
+        slug: pg.slug,
+        title: pg.title,
+        owner: pg.owner,
+        summary: pg.frontmatter?.summary || "",
+        tags: pg.frontmatter?.tags || [],
+        updated_at: pg.updated_at,
+        updated_by: pg.updated_by,
+      }));
+    }
+
+    if (method === "GET" && p === "/api/wiki/recent") {
+      return Object.values(this.demo.wikiHistory)
+        .flat()
+        .sort((a, b) => b.at.localeCompare(a.at));
+    }
+
+    const talkPostMatch = p.match(/^\/api\/wiki\/talk\/([^/]+)$/);
+    if (method === "POST" && talkPostMatch) {
+      const slug = decodeURIComponent(talkPostMatch[1]);
+      let tp = this.demo.talkPages[slug];
+      if (!tp) {
+        tp = {
+          slug,
+          namespace: "talk",
+          title: `Talk:${slug.replace(/_/g, " ")}`,
+          rev: makeClientId("rev"),
+          owner: null,
+          editable_by_viewer: true,
+          frontmatter: { summary: `Discussion for ${slug}`, tags: [], infobox: null },
+          body_md: "",
+          toc: [],
+          links_out: [],
+          backlinks: [],
+          talk_meta: { exists: true, turn_count: 0, updated_at: null },
+          updated_at: new Date().toISOString(),
+          updated_by: this.demoActor,
+        };
+        this.demo.talkPages[slug] = tp;
+      }
+      const actorObj = this.demo.participants.find((pt) => pt.id === this.demoActor);
+      const stamp = new Date().toISOString().replace("T", " ").slice(0, 16) + " UTC";
+      const headingBlock = body.heading ? `\n\n## ${body.heading}\n` : "\n\n";
+      tp.body_md = (tp.body_md + `${headingBlock}${body.text} — **${actorObj?.display || this.demoActor}** (\`${stamp}\`)`).trim();
+      tp.updated_at = new Date().toISOString();
+      tp.updated_by = this.demoActor;
+      tp.talk_meta.turn_count += 1;
+      if (this.demo.wikiPages[slug]) {
+        this.demo.wikiPages[slug].talk_meta = {
+          exists: true,
+          turn_count: tp.talk_meta.turn_count,
+          updated_at: tp.updated_at,
+        };
+      }
+      return tp;
+    }
+
+    const histMatch = p.match(/^\/api\/wiki\/pages\/([^/]+)\/history$/);
+    if (method === "GET" && histMatch) {
+      const slug = decodeURIComponent(histMatch[1]);
+      return this.demo.wikiHistory[slug] || [];
+    }
+
+    const wikiDiffMatch = p.match(/^\/api\/wiki\/pages\/([^/]+)\/diff$/);
+    if (method === "GET" && wikiDiffMatch) {
+      const slug = decodeURIComponent(wikiDiffMatch[1]);
+      return {
+        slug,
+        from_rev: u.searchParams.get("from") || "41c08be",
+        to_rev: u.searchParams.get("to") || "7f3a91c",
+        actor: "ptc_weft",
+        summary: "Add gas & electric meter photo reminder before key handoff",
+        at: "2026-12-14T17:12:10Z",
+        frontmatter_changed: false,
+        hunks: [
+          {
+            old_start: 10,
+            new_start: 10,
+            lines: [
+              { op: "eq", text: "## Utilities & Keys" },
+              { op: "eq", text: "- [x] Pack fragile desk gear & external drives" },
+              { op: "del", text: "- [ ] Photograph electric meter", spans: [[17, 31]] },
+              { op: "add", text: "- [ ] Photograph gas & electric meters before key handoff", spans: [[17, 57]] },
+              { op: "add", text: "- [ ] Confirm mail redirection start date", spans: [[0, 41]] },
+            ],
+          },
+        ],
+      };
+    }
+
+    if (method === "POST" && p === "/api/wiki/pages") {
+      const slug = body.slug;
+      if (this.demo.wikiPages[slug]) {
+        throw Object.assign(new Error("Page already exists"), { status: 409 });
+      }
+      const rev = makeClientId("rev").slice(0, 11);
+      const page = {
+        slug,
+        namespace: "main",
+        title: body.title || slug.replace(/_/g, " "),
+        rev,
+        owner: body.owner || null,
+        editable_by_viewer: !body.owner || body.owner === this.demoActor,
+        frontmatter: body.frontmatter || { summary: body.summary || "", tags: [], infobox: null },
+        body_md: body.body_md || "",
+        toc: [],
+        links_out: [],
+        backlinks: [],
+        talk_meta: { exists: false, turn_count: 0, updated_at: null },
+        updated_at: new Date().toISOString(),
+        updated_by: this.demoActor,
+      };
+      this.demo.wikiPages[slug] = page;
+      this.demo.wikiHistory[slug] = [
+        {
+          rev,
+          parent_rev: null,
+          slug,
+          namespace: "main",
+          title: page.title,
+          actor: this.demoActor,
+          summary: body.summary || "Create page",
+          at: page.updated_at,
+          insertions: page.body_md.split("\n").length,
+          deletions: 0,
+        },
+      ];
+      return page;
+    }
+
+    const pageMatch = p.match(/^\/api\/wiki\/pages\/([^/]+)$/);
+    if (pageMatch) {
+      const slug = decodeURIComponent(pageMatch[1]);
+      const ns = u.searchParams.get("namespace") || "main";
+      if (method === "GET") {
+        const store = ns === "talk" ? this.demo.talkPages : this.demo.wikiPages;
+        const found =
+          store[slug] ||
+          Object.values(store).find((pg) => pg.slug.toLowerCase() === slug.toLowerCase());
+        if (!found) throw Object.assign(new Error("Page not found"), { status: 404 });
+        return {
+          ...found,
+          editable_by_viewer: ns === "talk" || !found.owner || found.owner === this.demoActor,
+        };
+      }
+      if (method === "PATCH") {
+        const found = this.demo.wikiPages[slug];
+        if (!found) throw Object.assign(new Error("Page not found"), { status: 404 });
+        if (found.owner && found.owner !== this.demoActor) {
+          throw Object.assign(new Error(`Owned by ${found.owner}; edit Talk:${slug} instead`), { status: 403 });
+        }
+        if (body.expected_rev && body.expected_rev !== found.rev) {
+          throw Object.assign(new Error(`Revision mismatch (expected ${body.expected_rev}, head is ${found.rev})`), { status: 409 });
+        }
+        let nextMd = found.body_md;
+        for (const ed of body.edits || []) {
+          if (!nextMd.includes(ed.target)) {
+            throw Object.assign(new Error(`Patch target not found: "${ed.target.slice(0, 40)}"`), { status: 400 });
+          }
+          nextMd = nextMd.replace(ed.target, ed.replacement);
+        }
+        const prevRev = found.rev;
+        found.rev = makeClientId("rev").slice(0, 11);
+        found.body_md = nextMd;
+        if (body.frontmatter_patch) {
+          found.frontmatter = { ...found.frontmatter, ...body.frontmatter_patch };
+        }
+        found.updated_at = new Date().toISOString();
+        found.updated_by = this.demoActor;
+        (this.demo.wikiHistory[slug] = this.demo.wikiHistory[slug] || []).unshift({
+          rev: found.rev,
+          parent_rev: prevRev,
+          slug,
+          namespace: "main",
+          title: found.title,
+          actor: this.demoActor,
+          summary: body.summary || "Update page",
+          at: found.updated_at,
+          insertions: 2,
+          deletions: 1,
+        });
+        return found;
+      }
+    }
+
+    if (method === "GET" && p === "/api/calendar/events") {
+      return this.demo.calendar;
+    }
+
+    throw Object.assign(new Error(`Demo route not implemented: ${method} ${p}`), { status: 404 });
+  }
+}

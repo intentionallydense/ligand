@@ -24,7 +24,7 @@ auth credential, never trusted from request body).
     "branch": "ligand/ses_...", "base_rev": "a1b2c3d",
     "dirty_files": 3, "insertions": 42, "deletions": 11, "mergeable": true },
   "mode": "bypass" | "default",
-  "grants": [ { "kind": "spend", "budget_usd": 20, "spent_usd": 3.1 }, { "kind": "force_push" } ],
+  "grants": [ { "kind": "spend", "budget_usd": 20, "spent_usd": 3.1 } ],
   "state": "idle" | "running" | "awaiting_approval" | "rate_limited" | "ended",
   "backoff_until": null | "2026-12-14T18:00:12Z",   // OpenCode Go / provider rate-limit countdown for UI banner
   "taint": false,                         // set after web_fetch / external ICS / untrusted reads
