@@ -105,6 +105,17 @@ def split_doc(raw: str) -> tuple[dict, str]:
     return {}, raw
 
 
+def _moved_from(fm: dict) -> list[dict]:
+    """Earlier names of a page as [{slug, rev}] (rev = that name's last revision before the move).
+    Anything malformed (hand edits) is ignored rather than trusted."""
+    raw = fm.get("moved_from")
+    if not isinstance(raw, list):
+        return []
+    return [m for m in raw if isinstance(m, dict) and isinstance(m.get("slug"), str)
+            and SLUG_RE.match(m["slug"]) and ".." not in m["slug"]
+            and isinstance(m.get("rev"), str) and REV_RE.fullmatch(m["rev"])][-20:]
+
+
 def join_doc(fm: dict, body: str) -> str:
     clean = {k: fm.get(k) for k in FM_KEYS if fm.get(k) is not None}
     return "---\n" + json.dumps(clean, ensure_ascii=False, indent=1) + "\n---\n" + body.rstrip("\n") + "\n"
@@ -290,9 +301,10 @@ class Wiki:
                         "updated_by": actor.group(1) if actor else None})
         return out
 
-    def _log(self, paths: list[str], limit: int) -> list[dict]:
+    def _log(self, paths: list[str], limit: int, until: str | None = None) -> list[dict]:
         fmt = "%x1e%H%x00%P%x00%aI%x00%B%x00"
-        raw = self._git("log", f"-n{int(limit)}", f"--format={fmt}", "--numstat", "--", *paths)
+        rng = ["--end-of-options", check_rev(until)] if until else []
+        raw = self._git("log", f"-n{int(limit)}", f"--format={fmt}", "--numstat", *rng, "--", *paths)
         out = []
         for rec in raw.split("\x1e")[1:]:
             h, parents, at, body, rest = rec.split("\x00", 4)
@@ -329,13 +341,19 @@ class Wiki:
         found = self._resolve(ns, slug)
         if not found:
             raise WikiError(404, f"no page {slug}")
-        paths = [self._path(ns, found)]
-        if ns == "main":   # a moved page keeps the history it had under its earlier names
+        limit = min(max(limit, 1), 500)
+        out = self._log([self._path(ns, found)], limit)
+        if ns == "main":   # a moved page keeps the history it had under earlier names, up to each move
             fm, _ = split_doc(self._read(ns, found))
-            for prev in fm.get("moved_from") or []:
-                if isinstance(prev, str) and SLUG_RE.match(prev) and ".." not in prev:
-                    paths.append(self._path(ns, prev))
-        return self._log(paths, min(max(limit, 1), 500))
+            for prev in _moved_from(fm):
+                out += self._log([self._path(ns, prev["slug"])], limit, until=prev["rev"])
+            seen, merged = set(), []
+            for e in sorted(out, key=lambda e: e["at"], reverse=True):
+                if e["rev"] not in seen:
+                    seen.add(e["rev"])
+                    merged.append(e)
+            out = merged[:limit]
+        return out
 
     def diff(self, slug: str, frm: str, to: str, ns: str = "main") -> dict:
         found = self._resolve(ns, slug)
@@ -402,6 +420,8 @@ class Wiki:
             fm, body = split_doc(self._read("main", found))
             if not self.can_edit(actor, "main", fm.get("owner"), fm.get("_unparsed", False)):
                 raise WikiError(403, f"{found} is owned by {fm.get('owner')}; use Talk:{found} instead")
+            if fm.get("_unparsed"):
+                raise WikiError(400, f"{found} has frontmatter ligand can't read; fix it by hand first")
             for i, ed in enumerate(edits or []):
                 if not isinstance(ed, dict) or not isinstance(ed.get("target", ""), str) \
                         or not isinstance(ed.get("replacement", ""), str):
@@ -436,8 +456,14 @@ class Wiki:
             found = self._resolve("main", slug)
             if not found:
                 raise WikiError(404, f"no page {slug}")
-            if self._resolve("main", new_slug):
-                raise WikiError(409, f"{new_slug} already exists")
+            if found == new_slug:
+                raise WikiError(400, "that is already the page's name")
+            target = self._resolve("main", new_slug)
+            if target and target != found:
+                # allowed only onto a redirect back to this page (undoing a move)
+                m = REDIRECT_RE.match(split_doc(self._read("main", target))[1])
+                if not (m and self._resolve("main", m.group(1)) == found):
+                    raise WikiError(409, f"{new_slug} already exists")
             old_rel, new_rel = self._path("main", found), self._path("main", new_slug)
             head = self._rev(old_rel)
             if not expected_rev or not head.startswith(expected_rev) or len(expected_rev) < 7:
@@ -445,16 +471,20 @@ class Wiki:
             fm, body = split_doc(self._read("main", found))
             if not self.can_edit(actor, "main", fm.get("owner"), fm.get("_unparsed", False)):
                 raise WikiError(403, f"{found} is owned by {fm.get('owner')}; use Talk:{found} instead")
+            if fm.get("_unparsed"):
+                raise WikiError(400, f"{found} has frontmatter ligand can't read; fix it by hand before moving")
             if REDIRECT_RE.match(body):
                 raise WikiError(400, f"{found} is a redirect; move the page it points to instead")
             if fm.get("title") in (None, "", title_of(found)):
                 fm["title"] = title_of(new_slug)   # default titles follow the name; custom titles stay
-            fm["moved_from"] = [*(fm.get("moved_from") or []), found][-20:]
-            writes = {new_rel: join_doc(fm, body),
-                      old_rel: join_doc({}, f"#REDIRECT [[{new_slug}]]\n")}
+            fm["moved_from"] = [*_moved_from(fm), {"slug": found, "rev": head}][-20:]
+            writes = {new_rel: join_doc(fm, body),   # the stub keeps the owner, so nobody can retarget it
+                      old_rel: join_doc({"owner": fm.get("owner")}, f"#REDIRECT [[{new_slug}]]\n")}
             old_talk, new_talk = self._resolve("talk", found), self._resolve("talk", new_slug)
+            if old_talk and new_talk and new_talk != old_talk:
+                raise WikiError(409, f"Talk:{new_slug} already exists; can't move Talk:{found} onto it")
             removes = []
-            if old_talk and not new_talk:
+            if old_talk and old_talk != new_slug:
                 t_old, t_new = self._path("talk", old_talk), self._path("talk", new_slug)
                 writes[t_new] = self._read("talk", old_talk)
                 removes.append(t_old)

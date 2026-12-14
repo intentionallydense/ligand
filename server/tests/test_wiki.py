@@ -270,5 +270,80 @@ class Move(unittest.TestCase):
         self.assertTrue(r.ok, r.text)
 
 
+
+class MoveReview(unittest.TestCase):
+    """Regressions from the 12-14 review of wiki move."""
+    def setUp(self):
+        import tempfile
+        self.w = Wiki(tempfile.mkdtemp())
+        self.a = {"id": "p1", "kind": "agent", "display": "T", "handle": "t"}
+        self.h = {"id": "h1", "kind": "human", "display": "S", "handle": "s"}
+
+    def rev(self, slug):
+        return self.w.page(slug, viewer=self.h, follow_redirect=False)["rev"]
+
+    def test_stub_keeps_owner(self):
+        w = self.w
+        w.create(self.h, "Policy", "x", owner="h1", summary="c")
+        w.move(self.h, "Policy", "House_Policy", self.rev("Policy"))
+        with self.assertRaises(WikiError) as e:
+            w.patch(self.a, "Policy", self.rev("Policy"), [{"target": "House_Policy", "replacement": "Evil"}])
+        self.assertEqual(e.exception.status, 403)
+
+    def test_talk_conflict_refused(self):
+        w, a = self.w, self.a
+        w.create(a, "P", "x", summary="c")
+        w.talk(a, "P", "about P")
+        w.talk(a, "Q", "orphan")
+        with self.assertRaises(WikiError) as e:
+            w.move(a, "P", "Q", self.rev("P"))
+        self.assertEqual(e.exception.status, 409)
+
+    def test_history_stops_at_move(self):
+        w, a = self.w, self.a
+        w.create(a, "A", "x", summary="createA")
+        w.move(a, "A", "B", self.rev("A"))
+        w.patch(a, "A", self.rev("A"), [{"target": "#REDIRECT [[B]]", "replacement": "new page"}], "reuse A")
+        sums = [e["summary"] for e in w.history("B")]
+        self.assertNotIn("reuse A", sums)
+        self.assertIn("createA", sums)
+
+    def test_bad_moved_from_ignored(self):
+        w = self.w
+        for bad in ('"Foo"', "5", '[{"slug": "../x", "rev": "abcdef1"}]'):
+            slug = f"M{len(bad)}"
+            w.create(self.h, slug, "x", summary="c")
+            p = os.path.join(w.root, "main", slug + ".md")
+            raw = open(p).read().replace('"title"', f'"moved_from": {bad},\n "title"', 1)
+            open(p, "w").write(raw)
+            w._git("commit", "-qam", "hand edit\n\nLigand-Actor: h1")
+            self.assertEqual(len(w.history(slug)), 2)
+            w.move(self.h, slug, slug + "x", self.rev(slug))
+
+    def test_unparsed_frontmatter_refused(self):
+        w = self.w
+        w.create(self.h, "Y", "x", summary="c")
+        p = os.path.join(w.root, "main", "Y.md")
+        open(p, "w").write("---\ntitle: Y\nowner: h1\n---\nbody\n")
+        w._git("commit", "-qam", "yaml\n\nLigand-Actor: h1")
+        for fn in (lambda: w.move(self.h, "Y", "Z", self.rev("Y")),
+                   lambda: w.patch(self.h, "Y", self.rev("Y"), [{"target": "body", "replacement": "b"}])):
+            with self.assertRaises(WikiError) as e:
+                fn()
+            self.assertEqual(e.exception.status, 400)
+
+    def test_move_back_and_case_fix(self):
+        w, a = self.w, self.a
+        w.create(a, "A", "x", summary="c")
+        w.move(a, "A", "B", self.rev("A"))
+        self.assertEqual(w.move(a, "B", "A", self.rev("B"))["slug"], "A")
+        self.assertEqual(w.page("B", viewer=a)["slug"], "A")
+        os.rename(os.path.join(w.root, "main", "A.md"), os.path.join(w.root, "main", "foo.md"))
+        w._git("add", "-A"); w._git("commit", "-qm", "lower\n\nLigand-Actor: h1")
+        self.assertEqual(w.move(a, "foo", "Foo", self.rev("foo"))["slug"], "Foo")
+        with self.assertRaises(WikiError):
+            w.move(a, "Foo", "Foo", self.rev("Foo"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
