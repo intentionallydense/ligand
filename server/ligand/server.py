@@ -196,7 +196,8 @@ class Api:
         s = self.store.session(sid)
         if not s or not self._visible(me, s):
             return 404, {"error": "no such session"}
-        return 200, {"session": s, "items": self.store.items(sid)[-200:]}
+        # event_seq: the event-log head at this snapshot; connect SSE with ?after=event_seq to get exactly what follows
+        return 200, {"session": s, "items": self.store.items(sid)[-200:], "event_seq": self.store.last_seq}
 
     def patch_session(self, me, body, q, sid):
         s = self.store.session(sid)
