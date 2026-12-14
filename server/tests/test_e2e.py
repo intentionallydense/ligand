@@ -203,6 +203,50 @@ class E2E(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(pr[0]["path"], os.path.realpath(self.work))
 
+    def test_queue_and_steer(self):
+        s = self.new_session()
+        sid = s["id"]
+        self.req("POST", f"/api/sessions/{sid}/input", {"client_id": "q0", "text": "run: sleep 1.5; echo first"})
+        time.sleep(0.3)
+        code, r1 = self.req("POST", f"/api/sessions/{sid}/input", {"client_id": "q1", "text": "queued one"})
+        self.assertEqual((code, r1["queued"]), (202, True))
+        code, r2 = self.req("POST", f"/api/sessions/{sid}/input", {"client_id": "q2", "text": "queued two"})
+        code, r3 = self.req("POST", f"/api/sessions/{sid}/input", {"client_id": "q3", "text": "never mind"})
+        items = self.req("GET", f"/api/sessions/{sid}/items")[1]["items"]
+        cancel_id = [i for i in items if i.get("text") == "never mind"][0]["id"]
+        self.assertEqual(self.req("DELETE", f"/api/sessions/{sid}/queued/{cancel_id}")[0], 200)
+        code, st = self.req("POST", f"/api/sessions/{sid}/input", {"client_id": "s1", "text": "steer note", "delivery": "steer"})
+        self.assertEqual((code, st["queued"]), (202, False))
+        self.assertEqual(self.req("POST", f"/api/sessions/{sid}/input", {"client_id": "s1", "text": "steer note", "delivery": "steer"})[1].get("duplicate"), True)
+        t0 = time.time()
+        while time.time() - t0 < 10:
+            items = self.req("GET", f"/api/sessions/{sid}/items")[1]["items"]
+            if not self.runner.busy(sid) and not any(i.get("queued") for i in items) and \
+                    any(i.get("text", "").startswith("You said: queued two") for i in items):
+                break
+            time.sleep(0.1)
+        texts = [(i["type"], i.get("role"), i.get("text", "")[:30]) for i in items]
+        user_msgs = [t for t in texts if t[1] == "user"]
+        self.assertEqual([t[2] for t in user_msgs][-4:], ["queued one", "queued two", "never mind", "steer note"])
+        self.assertTrue([i for i in items if i.get("text") == "never mind"][0]["cancelled"])
+        msgs = self.runner.messages(self.store.session(sid))
+        self.assertNotIn("never mind", [m.get("content") for m in msgs])
+        self.assertEqual(self.req("DELETE", f"/api/sessions/{sid}/queued/{cancel_id}")[0], 404)
+
+    def test_late_steer_answered(self):
+        s = self.new_session()
+        sid = s["id"]
+        self.req("POST", f"/api/sessions/{sid}/input", {"client_id": "l0", "text": "run: sleep 1"})
+        time.sleep(0.3)  # the stub's only model call is done; the bash call is running
+        self.req("POST", f"/api/sessions/{sid}/input", {"client_id": "l1", "text": "late steer", "delivery": "steer"})
+        t0 = time.time()
+        while time.time() - t0 < 10:
+            items = self.store.items(sid)
+            if not self.runner.busy(sid) and items[-1]["type"] == "message" and items[-1]["role"] == "assistant":
+                break
+            time.sleep(0.1)
+        self.assertIn("late steer", self.store.items(sid)[-1]["text"])
+
     def test_zz_chain(self):
         ok, n, _ = self.store.verify_chain()
         self.assertTrue(ok)

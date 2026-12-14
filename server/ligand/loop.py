@@ -85,7 +85,9 @@ class Runner:
         self.providers = providers          # name -> provider object
         self.models = models                # model id -> provider name
         self.active: dict[str, threading.Event] = {}  # session id -> cancel flag
-        self.lock = threading.Lock()
+        self.active_turn: dict[str, str] = {}         # session id -> running turn id
+        self.queue: dict[str, list] = {}              # session id -> [(turn, item id)] waiting for the turn to end
+        self.lock = threading.RLock()
 
     # ---- models ------------------------------------------------------------------------------
     def model_list(self) -> list[dict]:
@@ -115,6 +117,7 @@ class Runner:
                 return False
             cancel = threading.Event()
             self.active[sid] = cancel
+            self.active_turn[sid] = turn["id"]
         threading.Thread(target=self._run, args=(sid, turn, cancel), daemon=True, name=f"turn-{sid}").start()
         return True
 
@@ -160,6 +163,8 @@ class Runner:
         open_asst = None   # assistant message that tool calls of the current step attach to
         tool_msgs: dict[str, dict] = {}
         for it in self.store.items(session["id"]):
+            if it.get("queued") or it.get("cancelled"):
+                continue   # not sent yet (or withdrawn)
             if it["type"] == "message" and it["role"] == "user":
                 msgs.append({"role": "user", "content": it["text"]})
                 open_asst = None
@@ -210,8 +215,29 @@ class Runner:
             s = st.session(sid)
             if s["state"] != "rate_limited":
                 st.update_session(sid, {"state": "idle"})
+            nxt = None
             with self.lock:
                 self.active.pop(sid, None)
+                self.active_turn.pop(sid, None)
+                queued = self.queue.pop(sid, [])
+                if queued:
+                    # all queued messages go to the model together, as one turn (the first one's)
+                    nxt = queued[0][0]
+                    for t, iid in queued:
+                        st.update_item(sid, iid, patch={"queued": False})
+                        if t["id"] != nxt["id"]:
+                            st.end_turn(t["id"])
+                    self.start_turn(sid, nxt)
+                else:
+                    # a steer that arrived after the model's last call would go unanswered: answer it now
+                    live = [i for i in st.items(sid) if not i.get("queued") and not i.get("cancelled")
+                            and i["type"] in ("message", "tool_call", "tool_result")]
+                    if live and live[-1]["type"] == "message" and live[-1]["role"] == "user" \
+                            and live[-1].get("steered") and not cancel.is_set():
+                        from .store import new_id, now as _now
+                        t = st.create_turn({"id": new_id("trn"), "session": sid, "actor": live[-1]["actor"],
+                                            "client_id": None, "started": _now(), "ended": None})
+                        self.start_turn(sid, t)
 
     def _step(self, session: dict, turn: dict, cancel: threading.Event) -> bool:
         st, sid, agent = self.store, session["id"], session["agent"]

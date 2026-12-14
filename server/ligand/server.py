@@ -41,6 +41,7 @@ class Api:
             ("GET", r"/api/sessions/(ses_\w+)/items", self.get_items),
             ("POST", r"/api/sessions/(ses_\w+)/input", self.post_input),
             ("POST", r"/api/sessions/(ses_\w+)/interrupt", self.post_interrupt),
+            ("DELETE", r"/api/sessions/(ses_\w+)/queued/(itm_\w+)", self.delete_queued),
             ("GET", r"/api/fs/dirs", self.fs_dirs),
             ("GET", r"/api/projects", self.projects),
             ("GET", r"/api/wiki/index", self.wiki_index),
@@ -211,18 +212,45 @@ class Api:
         prior = self.store.turn_by_client_id(sid, cid)
         if prior:
             return 200, {"turn": prior, "duplicate": True}
-        if self.runner.busy(sid):
-            return 409, {"error": "a turn is already running"}
-        turn = self.store.create_turn({"id": new_id("trn"), "session": sid, "actor": me["id"], "client_id": cid,
-                                       "started": now(), "ended": None})
-        self.store.add_item(sid, turn["id"], me["id"], "message",
-                            {"role": "user", "text": text, "attachments": [],
-                             "context_view": body.get("context_view")})
+        delivery = body.get("delivery") or "queue"
+        if delivery not in ("queue", "steer"):
+            return 400, {"error": "delivery must be queue or steer"}
+        msg = {"role": "user", "text": text, "attachments": [], "context_view": body.get("context_view")}
+        with self.runner.lock:   # decide atomically against the loop finishing a turn
+            running = self.runner.active_turn.get(sid)
+            if running and delivery == "steer":
+                # recorded as its own (already ended) turn for client_id dedupe; the item joins the running turn,
+                # and the loop sees it on its next model call because history is rebuilt every step
+                t = self.store.create_turn({"id": new_id("trn"), "session": sid, "actor": me["id"],
+                                            "client_id": cid, "started": now(), "ended": now(), "steer": True})
+                self.store.add_item(sid, running, me["id"], "message", {**msg, "steered": True})
+                return 202, {"turn": t, "queued": False}
+            turn = self.store.create_turn({"id": new_id("trn"), "session": sid, "actor": me["id"], "client_id": cid,
+                                           "started": now(), "ended": None})
+            if running:
+                it = self.store.add_item(sid, turn["id"], me["id"], "message", {**msg, "queued": True})
+                self.runner.queue.setdefault(sid, []).append((turn, it["id"]))
+                return 202, {"turn": turn, "queued": True}
+            self.store.add_item(sid, turn["id"], me["id"], "message", msg)
         if me["id"] != s["agent"]:
             self.runner.start_turn(sid, turn)
         if s["title"] in (UNTITLED, "untitled", ""):
             self.runner.auto_title(sid, text)
-        return 202, {"turn": turn}
+        return 202, {"turn": turn, "queued": False}
+
+    def delete_queued(self, me, body, q, sid, iid):
+        s = self.store.session(sid)
+        if not s or not self._visible(me, s):
+            return 404, {"error": "no such session"}
+        with self.runner.lock:
+            qd = self.runner.queue.get(sid, [])
+            hit = [x for x in qd if x[1] == iid]
+            if not hit:
+                return 404, {"error": "not a queued message (already sent?)"}
+            qd.remove(hit[0])
+            self.store.update_item(sid, iid, patch={"cancelled": True, "queued": False})
+            self.store.end_turn(hit[0][0]["id"])
+        return 200, {"cancelled": iid}
 
     def post_interrupt(self, me, body, q, sid):
         s = self.store.session(sid)
