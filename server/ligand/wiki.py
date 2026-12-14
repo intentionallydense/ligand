@@ -7,9 +7,10 @@ Layout: <dir>/main/<Slug>.md, <dir>/talk/<Slug>.md. Each file starts with a JSON
     ---
     body markdown with [[Wiki_Links]]
 
-A page's `rev` is the oid of the last commit that touched its file. Every write is one commit whose author is
-the acting participant, with an `Ligand-Actor:` trailer; the server also emits a `wiki.edited` event into the
-hash-chained log. Writes go through this module only (agents use the wiki_* tools), never the filesystem.
+A page's `rev` is the oid of the last commit that touched its file. Every write is one commit with a
+`Ligand-Actor: <participant id>` trailer; edits made from an agent session also carry `Ligand-Session: <session id>`
+and are authored as the session's handle (e.g. flash-amber-finch), otherwise the author is the participant. Ownership
+stays per participant. The server also emits a `wiki.edited` event into the hash-chained log. Writes go through this module only (agents use the wiki_* tools), never the filesystem.
 """
 from __future__ import annotations
 
@@ -121,13 +122,50 @@ def join_doc(fm: dict, body: str) -> str:
     return "---\n" + json.dumps(clean, ensure_ascii=False, indent=1) + "\n---\n" + body.rstrip("\n") + "\n"
 
 
-def _actor(body: str):
-    """The Ligand-Actor trailer (last one). Summaries are single-line, so a summary can't add its own."""
-    ms = re.findall(r"^Ligand-Actor: (\S+)$", body or "", re.M)
-    class M:
-        def __init__(self, v): self.v = v
-        def group(self, i): return self.v
-    return M(ms[-1]) if ms else None
+def _trailers(body: str) -> dict:
+    """Ligand-* trailers from the commit message's last paragraph (last one of each key wins). The summary is
+    the single-line first paragraph, so it can't add a trailer, even on commits that have no real one."""
+    paras = (body or "").strip().split("\n\n")
+    if len(paras) < 2:
+        return {}
+    return dict(re.findall(r"^(Ligand-[A-Za-z]+): (\S+)$", paras[-1], re.M))
+
+
+def _by(body: str, author: str) -> dict:
+    """Who made a commit: participant id, and the session + its handle (the author name) if it came from one."""
+    t = _trailers(body)
+    ses = t.get("Ligand-Session")
+    return {"actor": t.get("Ligand-Actor"), "session": ses, "session_handle": (author or None) if ses else None}
+
+
+def _summary(body: str) -> str:
+    return (body or "").split("\n\nLigand-Actor:")[0].strip()
+
+
+def _session_of(actor: dict) -> tuple[str, str] | None:
+    """(session id, handle) when the actor is acting for a session; both must be well-formed, so the trailer,
+    the author name and the signature always agree."""
+    ses, h = actor.get("session"), actor.get("session_handle")
+    if isinstance(ses, str) and isinstance(h, str) and re.fullmatch(r"[A-Za-z0-9_\-]{1,80}", ses) \
+            and re.fullmatch(r"[a-z0-9][a-z0-9\-]{0,79}", h):
+        return ses, h
+    return None
+
+
+def _commit_msg(summary: str, actor: dict) -> str:
+    msg = f"{summary}\n\nLigand-Actor: {actor['id']}"
+    ses = _session_of(actor)
+    return msg + f"\nLigand-Session: {ses[0]}" if ses else msg
+
+
+def _name(actor: dict) -> str:
+    """Who to show: the session handle when acting for a session, else the participant's display name."""
+    ses = _session_of(actor)
+    return ses[1] if ses else one_line(actor.get("display") or actor["handle"], 60)
+
+
+def _author(actor: dict) -> tuple[str, str]:
+    return _name(actor), f"{actor['handle']}@ligand"
 
 
 def now() -> str:
@@ -194,15 +232,14 @@ class Wiki:
         """Write + commit as one step: if the commit fails, the file is restored, so nothing unrecorded is served."""
         if len(content.encode()) > MAX_BODY:
             raise WikiError(413, f"page too large (max {MAX_BODY} bytes)")
-        msg = (one_line(summary) or "edit") + f"\n\nLigand-Actor: {actor['id']}"
+        msg = _commit_msg(one_line(summary) or "edit", actor)
         path = os.path.join(self.root, rel)
         existed = os.path.exists(path)
         with open(path, "w", encoding="utf-8") as f:
             f.write(content)
         try:
             self._git("add", "--", rel)
-            self._git("commit", "-q", "-m", msg, "--", rel,
-                      env_author=(one_line(actor.get("display") or actor["handle"], 60), f"{actor['handle']}@ligand"))
+            self._git("commit", "-q", "-m", msg, "--", rel, env_author=_author(actor))
         except Exception:
             if existed:
                 self._git("checkout", "HEAD", "--", rel, check=False)
@@ -232,13 +269,14 @@ class Wiki:
                 p["redirected_from"] = found
                 return p
         rel = self._path(ns, found)
-        last = self._git("log", "-1", "--format=%H%x00%aI%x00%B", "--", rel).split("\x00")
-        actor = _actor(last[2] if len(last) > 2 else "")
+        last = self._git("log", "-1", "--format=%H%x00%aI%x00%an%x00%B", "--", rel).split("\x00")
+        by = _by(last[3] if len(last) > 3 else "", last[2] if len(last) > 2 else "")
         out = {"slug": found, "namespace": ns, "title": fm.get("title") or title_of(found),
                "rev": rev or last[0], "owner": fm.get("owner"),
                "frontmatter": {"summary": fm.get("summary", ""), "tags": fm.get("tags") or [],
                                "infobox": fm.get("infobox")},
-               "updated_at": last[1] if len(last) > 1 else None, "updated_by": actor.group(1) if actor else None}
+               "updated_at": last[1] if len(last) > 1 else None, "updated_by": by["actor"],
+               "updated_by_session": by["session"], "updated_by_session_handle": by["session_handle"]}
         if summary_only:
             return out
         out["editable_by_viewer"] = self.can_edit(viewer, ns, fm.get("owner"), fm.get("_unparsed", False)) if viewer else False
@@ -294,20 +332,21 @@ class Wiki:
             title = fm.get("title") or title_of(s)
             if ql and ql not in title.lower() and ql not in body.lower() and ql not in s.lower():
                 continue
-            last = self._git("log", "-1", "--format=%aI%x00%B", "--", self._path(ns, s)).split("\x00")
-            actor = _actor(last[1] if len(last) > 1 else "")
+            last = self._git("log", "-1", "--format=%aI%x00%an%x00%B", "--", self._path(ns, s)).split("\x00")
+            by = _by(last[2] if len(last) > 2 else "", last[1] if len(last) > 1 else "")
             out.append({"slug": s, "title": title, "owner": fm.get("owner"), "summary": fm.get("summary", ""),
                         "tags": fm.get("tags") or [], "updated_at": last[0] or None,
-                        "updated_by": actor.group(1) if actor else None})
+                        "updated_by": by["actor"], "updated_by_session": by["session"],
+                        "updated_by_session_handle": by["session_handle"]})
         return out
 
     def _log(self, paths: list[str], limit: int, until: str | None = None) -> list[dict]:
-        fmt = "%x1e%H%x00%P%x00%aI%x00%B%x00"
+        fmt = "%x1e%H%x00%P%x00%aI%x00%an%x00%B%x00"
         rng = ["--end-of-options", check_rev(until)] if until else []
         raw = self._git("log", f"-n{int(limit)}", f"--format={fmt}", "--numstat", *rng, "--", *paths)
         out = []
         for rec in raw.split("\x1e")[1:]:
-            h, parents, at, body, rest = rec.split("\x00", 4)
+            h, parents, at, author, body, rest = rec.split("\x00", 5)
             ins = dels = 0
             rels = []
             for line in rest.strip().splitlines():
@@ -322,11 +361,12 @@ class Wiki:
             rel = next((r for p in paths for r in rels if r == p or r.startswith(p.rstrip("/") + "/")), rels[0])
             ns, fname = rel.split("/", 1)
             slug = fname[:-3]
-            actor = _actor(body)
+            by = _by(body, author)
             out.append({"rev": h, "parent_rev": self._file_parent(h, rel), "slug": slug, "namespace": ns,
-                        "title": title_of(slug), "actor": actor.group(1) if actor else None,
-                        "summary": body.split("\n\nLigand-Actor:")[0].strip(), "at": at,
-                        "insertions": ins, "deletions": dels})
+                        "title": title_of(slug), "actor": by["actor"],
+                        "summary": _summary(body), "at": at,
+                        "insertions": ins, "deletions": dels,
+                        "session": by["session"], "session_handle": by["session_handle"]})
         return out
 
     def _file_parent(self, rev: str, rel: str):
@@ -370,11 +410,12 @@ class Wiki:
         else:
             a_fm, a = {}, ""
         b_fm, b = split_doc(self._read(ns, found, to))
-        meta = self._git("log", "-1", "--format=%aI%x00%B", "--end-of-options", to).split("\x00")
-        actor = _actor(meta[1] if len(meta) > 1 else "")
-        return {"slug": found, "from_rev": frm, "to_rev": to, "actor": actor.group(1) if actor else None,
-                "summary": (meta[1] if len(meta) > 1 else "").split("\n\nLigand-Actor:")[0].strip(), "at": meta[0],
-                "frontmatter_changed": a_fm != b_fm, "hunks": line_diff(a.splitlines(), b.splitlines())}
+        meta = self._git("log", "-1", "--format=%aI%x00%an%x00%B", "--end-of-options", to).split("\x00")
+        by = _by(meta[2] if len(meta) > 2 else "", meta[1] if len(meta) > 1 else "")
+        return {"slug": found, "from_rev": frm, "to_rev": to, "actor": by["actor"],
+                "summary": _summary(meta[2] if len(meta) > 2 else ""), "at": meta[0],
+                "frontmatter_changed": a_fm != b_fm, "hunks": line_diff(a.splitlines(), b.splitlines()),
+                "session": by["session"], "session_handle": by["session_handle"]}
 
     # ---- writes -------------------------------------------------------------------------------
     @staticmethod
@@ -491,8 +532,7 @@ class Wiki:
             if any(len(c.encode()) > MAX_BODY for c in writes.values()):
                 raise WikiError(413, f"page too large (max {MAX_BODY} bytes)")
             touched = [*writes, *removes]
-            msg = (one_line(summary) or f"Move {title_of(found)} to {title_of(new_slug)}") \
-                + f"\n\nLigand-Actor: {actor['id']}"
+            msg = _commit_msg(one_line(summary) or f"Move {title_of(found)} to {title_of(new_slug)}", actor)
             created = [r for r in writes if not os.path.exists(os.path.join(self.root, r))]
             try:
                 for rel, content in writes.items():
@@ -501,8 +541,7 @@ class Wiki:
                 for rel in removes:
                     os.unlink(os.path.join(self.root, rel))
                 self._git("add", "-A", "--", *touched)
-                self._git("commit", "-q", "-m", msg, "--", *touched,
-                          env_author=(one_line(actor.get("display") or actor["handle"], 60), f"{actor['handle']}@ligand"))
+                self._git("commit", "-q", "-m", msg, "--", *touched, env_author=_author(actor))
             except Exception:
                 self._git("reset", "-q", "HEAD", "--", *touched, check=False)
                 for rel in created:
@@ -518,7 +557,9 @@ class Wiki:
         slug = norm_slug(slug)
         if not isinstance(text, str) or not text.strip():
             raise WikiError(400, "empty comment")
-        cid = re.sub(r"[^A-Za-z0-9_\-]", "", str(client_id or ""))[:80] or re.sub(r"\W", "", now())
+        # without a client id, two sessions of one agent posting in the same second must not look like a retry
+        cid = re.sub(r"[^A-Za-z0-9_\-]", "", str(client_id or ""))[:80] \
+            or re.sub(r"[^A-Za-z0-9_\-]", "", f"{now()}-{(_session_of(actor) or [''])[0]}")[:80].rstrip("-")
         # neutralise anything that could pose as a marker or a signature
         text = text.strip().replace("<!--", "&lt;!--")
         text = re.sub(r"^(\s*)— ", r"\1\\— ", text, flags=re.M)
@@ -535,7 +576,7 @@ class Wiki:
             block = ""
             if heading:
                 block += f"\n## {heading}\n"
-            sig = f"— {one_line(actor.get('display') or actor['handle'], 60)}, {now()[:16].replace('T', ' ')} UTC"
+            sig = f"— {_name(actor)}, {now()[:16].replace('T', ' ')} UTC"
             block += f"\n{marker}\n{text}\n\n{sig}\n"
             self._commit(rel, join_doc(fm, body.rstrip("\n") + "\n" + block), actor,
                          f"Talk: {heading or 'comment'}")

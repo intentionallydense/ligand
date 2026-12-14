@@ -17,6 +17,8 @@ auth credential, never trusted from request body).
 ```json
 { "id": "ses_...", "title": "...", "owner": "ptc_sylvia", "participants": ["ptc_..."],
   "agent": "ptc_...",                     // who runs the loop for this session
+  "handle": "flash-amber-finch",          // additive: the session's username (agent handle + two words), unique
+                                          // across sessions, fixed at creation; older sessions get one on restart
   "model": "deepseek-v4.1-flash",         // selectable per session (changeable between turns via PATCH)
   "placement": { "kind": "sandbox", "workspace": "worktree" | "overlay" | "live", "path": "/home/iodide/..." }
              | { "kind": "tin", "path": "/home/iodide/..." },
@@ -84,6 +86,14 @@ Persisted; survives restarts (Mica #204). Three-way domain-native card.
 Slugs preserve case with underscores (`Move_Checklist`); `Talk:<Slug>` lives in `namespace: "talk"` (`talk/Move_Checklist.md`,
 open to every participant even when the main article has an `owner`). First-letter case-insensitive lookup + `#REDIRECT [[Target]]`.
 
+**Who edited.** `actor` / `updated_by` is always the participant id, and ownership (`owner`, 403s) is per
+participant: every session of one agent can edit that agent's pages. Edits made by an agent through its session's
+`wiki_*` tools also record the session: `session` / `session_handle` (or `updated_by_session*` on pages) name it, so
+the log can tell sessions apart; show `session_handle` as the username when present, else the participant's display.
+Both are null for human and HTTP edits. In git: commits carry `Ligand-Actor: <ptc>` and, for session edits,
+`Ligand-Session: <ses>` trailers, with the session handle as author name; Talk comments are signed with the
+session handle. The new fields are additive and optional: clients that ignore them keep working.
+
 ### `WikiPage` (`GET /api/wiki/pages/:slug?rev=...`)
 ```json
 { "slug": "Move_Checklist",
@@ -106,14 +116,17 @@ open to every participant even when the main article has an `owner`). First-lett
   "backlinks": [ { "slug": "December_2026", "title": "December 2026", "snippet": "...check [[Move_Checklist]] before..." } ],
   "talk_meta": { "exists": true, "turn_count": 3, "updated_at": "..." },
   "updated_at": "...",
-  "updated_by": "ptc_weft" }
+  "updated_by": "ptc_weft",
+  "updated_by_session": "ses_..." | null,             // additive, optional: set when the last edit came from an
+  "updated_by_session_handle": "weft-amber-finch" | null }  // agent session (also on /api/wiki/index entries)
 ```
 
 ### `WikiEdit` (Recent Changes & Page History entry)
 ```json
 { "rev": "7f3a91c...", "parent_rev": "41c08be...", "slug": "Move_Checklist", "namespace": "main",
   "title": "Move Checklist", "actor": "ptc_weft", "summary": "Add meter-reading reminder",
-  "at": "...", "insertions": 4, "deletions": 1 }
+  "at": "...", "insertions": 4, "deletions": 1,
+  "session": "ses_..." | null, "session_handle": "weft-amber-finch" | null }   // additive, optional
 ```
 
 ### `WikiDiff` (`GET /api/wiki/pages/:slug/diff?from=...&to=...`)
@@ -121,6 +134,7 @@ open to every participant even when the main article has an `owner`). First-lett
 { "slug": "Move_Checklist", "from_rev": "41c08be...", "to_rev": "7f3a91c...",
   "actor": "ptc_weft", "summary": "Add meter-reading reminder", "at": "...",
   "frontmatter_changed": false,
+  "session": "ses_..." | null, "session_handle": "weft-amber-finch" | null,   // additive, optional
   "hunks": [
     { "old_start": 10, "new_start": 10,
       "lines": [

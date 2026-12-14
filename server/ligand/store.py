@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -38,6 +39,24 @@ def key_hash(key: str) -> str:
 
 
 GENESIS = "0" * 64
+
+# Session handles: "<agent handle>-<adjective>-<noun>", e.g. flash-amber-finch (docs/wire.md, Session).
+HANDLE_ADJ = ("amber", "azure", "brisk", "calm", "cedar", "clear", "copper", "coral", "crisp", "dawn", "deft",
+              "dusky", "eager", "early", "fern", "frost", "gentle", "gilded", "glad", "golden", "hazel", "honest",
+              "ivory", "jade", "keen", "kind", "lilac", "lively", "lucid", "lunar", "mellow", "misty", "mossy",
+              "nimble", "noble", "ochre", "olive", "pale", "plucky", "polar", "quiet", "rapid", "rosy", "russet",
+              "sage", "silver", "sleek", "solar", "spry", "steady", "stout", "sunny", "swift", "tawny", "tidy",
+              "true", "velvet", "vivid", "warm", "wary", "willow", "witty", "young", "zesty")
+HANDLE_NOUN = ("badger", "bear", "beetle", "bison", "crane", "crow", "curlew", "deer", "dove", "eagle", "egret",
+               "falcon", "ferret", "finch", "fox", "gecko", "gull", "hare", "hawk", "heron", "ibis", "jay",
+               "kestrel", "kite", "lark", "lemur", "lynx", "marten", "merlin", "mole", "moth", "newt", "otter",
+               "owl", "panda", "pika", "plover", "puffin", "quail", "raven", "robin", "salmon", "seal", "shrew",
+               "skink", "sparrow", "stoat", "stork", "swallow", "swan", "swift", "tern", "thrush", "toad", "trout",
+               "vole", "wagtail", "weasel", "whale", "wolf", "wren", "yak", "zebra", "osprey")
+
+
+def _handle_base(handle: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", (handle or "").lower()).strip("-")[:40] or "agent"
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -152,8 +171,29 @@ class Store:
             return [json.loads(r[0]) for r in self.db.execute("SELECT data FROM participants ORDER BY handle")]
 
     # ---- sessions --------------------------------------------------------------------------
+    def _session_handles(self) -> set[str]:
+        """Names a new session handle must not equal: other sessions' handles, and participant handles and
+        display names (so a session can't read as a different participant)."""
+        taken = {json.loads(r[0]).get("handle") for r in self.db.execute("SELECT data FROM sessions")}
+        for p in self.participants():
+            taken |= {_handle_base(p.get("handle")), _handle_base(p.get("display"))}
+        return taken
+
+    def _new_session_handle(self, agent: str | None, taken: set[str]) -> str:
+        """A readable handle unique across all sessions. Caller holds self.lock."""
+        p = self.participant(agent) if agent else None
+        base = _handle_base(p["handle"] if p else "")
+        for i in range(200):
+            h = f"{base}-{secrets.choice(HANDLE_ADJ)}-{secrets.choice(HANDLE_NOUN)}"
+            if i >= 100:   # the two-word space for this agent is crowded: add a number
+                h += f"-{secrets.randbelow(10000)}"
+            if h not in taken:
+                return h
+        raise RuntimeError("could not find a free session handle")
+
     def create_session(self, s: dict, actor: str) -> dict:
         with self.lock:
+            s = {**s, "handle": self._new_session_handle(s.get("agent"), self._session_handles())}
             self.db.execute("BEGIN IMMEDIATE")
             self.db.execute("INSERT INTO sessions VALUES(?,?,?)", (s["id"], canon(s), s["updated"]))
             self._append("session.created", s, session=s["id"], actor=actor)
@@ -247,8 +287,45 @@ class Store:
             return [json.loads(r[0]) for r in self.db.execute(
                 "SELECT data FROM items WHERE session=? AND seq>? ORDER BY seq LIMIT ?", (sid, after, limit))]
 
+    def backfill_session_handles(self) -> int:
+        """Give sessions created before handles existed one. `updated` is left alone so list order holds."""
+        n = 0
+        with self.lock:
+            rows = [json.loads(r[0]) for r in self.db.execute("SELECT data FROM sessions")]
+            taken = self._session_handles()
+            todo = [s for s in rows if not s.get("handle")]
+            if not todo:
+                return 0
+            head = (self.last_seq, self.last_hash)
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                for s in todo:
+                    s["handle"] = self._new_session_handle(s.get("agent"), taken)
+                    taken.add(s["handle"])
+                    self.db.execute("UPDATE sessions SET data=? WHERE id=?", (canon(s), s["id"]))
+                    self._append("session.updated", {"id": s["id"], "patch": {"handle": s["handle"]}},
+                                 session=s["id"])
+                    n += 1
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                self.last_seq, self.last_hash = head
+                raise
+            self.cv.notify_all()
+        return n
+
+    def session_handle(self, sid: str) -> str | None:
+        """The session's handle, assigning one first if it predates handles."""
+        s = self.session(sid)
+        if s and not s.get("handle"):
+            self.backfill_session_handles()
+            s = self.session(sid)
+        return s.get("handle") if s else None
+
     def recover(self) -> int:
-        """After a restart nothing is running: close open turns, set running sessions idle. Returns count."""
+        """After a restart nothing is running: close open turns, set running sessions idle. Returns count.
+        Also gives older sessions a handle."""
+        self.backfill_session_handles()
         with self.lock:
             open_turns = [json.loads(r[0]) for r in self.db.execute("SELECT data FROM turns")]
             open_turns = [t for t in open_turns if not t.get("ended")]

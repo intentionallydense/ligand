@@ -464,6 +464,13 @@ class Runner:
             "risk": T.risk_flags(name, args), "status": "pending"})
         return item, args, bad
 
+    def _wiki_actor(self, session) -> dict | None:
+        """The agent participant (its id/kind decide ownership), plus this session for attribution."""
+        p = self.store.participant(session["agent"])
+        if not p:
+            return None
+        return {**p, "session": session["id"], "session_handle": self.store.session_handle(session["id"])}
+
     def _exec_call(self, session, turn, item, args, bad, cancel):
         st, sid, agent = self.store, session["id"], session["agent"]
         call_id, name = item["call_id"], item["tool"]
@@ -478,7 +485,7 @@ class Runner:
             if name in SESSION_TOOLS:
                 res = SESSION_TOOLS[name][1](self, session, **args)
             elif name in WIKI_TOOLS:
-                res = WIKI_TOOLS[name][1](self.wiki, self.store.participant(agent), **args)
+                res = WIKI_TOOLS[name][1](self.wiki, self._wiki_actor(session), **args)
             else:
                 res = self.executor(name, args, ctx)
         except TypeError as e:

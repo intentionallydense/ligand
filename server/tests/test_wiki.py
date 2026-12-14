@@ -345,5 +345,155 @@ class MoveReview(unittest.TestCase):
             w.move(a, "Foo", "Foo", self.rev("Foo"))
 
 
+class SessionHandles(unittest.TestCase):
+    """One session = one username: handles, session attribution in wiki commits, ownership per participant."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.store = Store(d)
+        self.w = Wiki(os.path.join(d, "wiki"), self.store)
+        self.runner = Runner(self.store, {"s": Stub()}, {"stub": "s"}, wiki=self.w)
+        self.syl, _ = self.store.add_participant("sylvia", "human", "Sylvia")
+        self.flash, _ = self.store.add_participant("flash", "agent", "Flash")
+
+    def session(self, sid=None, agent=None, handle=True):
+        s = {"id": sid or f"ses_T{len(self.store.sessions())}", "agent": (agent or self.flash)["id"],
+             "owner": self.syl["id"], "participants": [], "state": "idle", "updated": "2026-01-01T00:00:00Z"}
+        return self.store.create_session(s, self.syl["id"])
+
+    def tool(self, ses, name, **kw):
+        out = WIKI_TOOLS[name][1](self.w, self.runner._wiki_actor(ses), **kw)
+        return out.ok, (json.loads(out.text) if out.ok else out.text)
+
+    def test_handle_assigned_and_unique(self):
+        hs = [self.session()["handle"] for _ in range(60)]
+        self.assertEqual(len(set(hs)), 60)
+        for h in hs:
+            self.assertRegex(h, r"^flash-[a-z]+-[a-z]+(-\d+)?$")
+        self.assertEqual(self.store.session(f"ses_T3")["handle"], hs[3])   # stored, stable
+        # a crowded two-word space still yields a fresh handle
+        from ligand import store as S
+        taken = {f"flash-{a}-{n}" for a in S.HANDLE_ADJ for n in S.HANDLE_NOUN}
+        with self.store.lock:
+            h = self.store._new_session_handle(self.flash["id"], taken)
+        self.assertNotIn(h, taken)
+
+    def test_backfill_old_sessions(self):
+        a = self.session()
+        b = self.session()
+        with self.store.lock:   # simulate sessions created before handles existed
+            for s in (a, b):
+                old = {k: v for k, v in s.items() if k != "handle"}
+                self.store.db.execute("UPDATE sessions SET data=? WHERE id=?", (json.dumps(old), s["id"]))
+        before = [s["id"] for s in self.store.sessions()]
+        self.assertIsNone(self.store.session(a["id"]).get("handle"))
+        self.assertTrue(self.runner._wiki_actor(a)["session_handle"].startswith("flash-"))   # lazily
+        self.store.recover()
+        ha, hb = self.store.session(a["id"])["handle"], self.store.session(b["id"])["handle"]
+        self.assertTrue(ha and hb and ha != hb)
+        self.assertEqual([s["id"] for s in self.store.sessions()], before)   # list order kept
+        self.assertEqual(self.store.backfill_session_handles(), 0)
+        self.assertTrue(self.store.verify_chain()[0])
+
+    def test_edit_records_session(self):
+        s1 = self.session()
+        ok, p = self.tool(s1, "wiki_create", slug="Plan", body_md="alpha", summary="start")
+        self.assertTrue(ok, p)
+        self.assertEqual(p["updated_by"], self.flash["id"])
+        page = self.w.page("Plan", viewer=self.flash)
+        self.assertEqual((page["updated_by_session"], page["updated_by_session_handle"]), (s1["id"], s1["handle"]))
+        h = self.w.history("Plan")[0]
+        self.assertEqual((h["actor"], h["session"], h["session_handle"], h["summary"]),
+                         (self.flash["id"], s1["id"], s1["handle"], "start"))
+        r = self.w.recent()[0]
+        self.assertEqual((r["session"], r["session_handle"]), (s1["id"], s1["handle"]))
+        ok, p2 = self.tool(s1, "wiki_patch", slug="Plan", expected_rev=p["rev"],
+                           edits=[{"target": "alpha", "replacement": "alpha2"}], summary="more")
+        self.assertTrue(ok, p2)
+        d = self.w.diff("Plan", p["rev"], p2["rev"])
+        self.assertEqual((d["actor"], d["session"], d["session_handle"], d["summary"]),
+                         (self.flash["id"], s1["id"], s1["handle"], "more"))
+        page = self.w.page("Plan", viewer=self.flash)
+        idx = self.w.index()[0]
+        self.assertEqual(idx["updated_by_session_handle"], s1["handle"])
+        author = self.w._git("log", "-1", "--format=%an", "--", "main/Plan.md").strip()
+        self.assertEqual(author, s1["handle"])
+        ev = [e[3] for e in self.store.events_after(0) if e[1] == "wiki.edited"]
+        self.assertEqual(ev[-1]["session_handle"], s1["handle"])
+        ok, _ = self.tool(s1, "wiki_talk", slug="Plan", text="hello")
+        talk = self.w.page("Plan", "talk", viewer=self.flash)
+        self.assertIn(f"— {s1['handle']}, ", talk["body_md"])
+        self.assertEqual(talk["updated_by_session"], s1["id"])
+        # human edits over HTTP are unchanged: no session, author is the display name
+        self.w.patch(self.syl, "Plan", page["rev"], [{"target": "alpha2", "replacement": "beta"}], summary="h")
+        h = self.w.history("Plan")[0]
+        self.assertEqual((h["actor"], h["session"], h["session_handle"]), (self.syl["id"], None, None))
+        self.assertEqual(self.w._git("log", "-1", "--format=%an", "--", "main/Plan.md").strip(), "Sylvia")
+
+    def test_loop_wiring(self):
+        """The Runner's real tool path passes the session-scoped actor."""
+        import threading
+        s1 = self.session()
+        s1["placement"] = {"kind": "tin", "path": "/"}
+        turn = self.store.create_turn({"id": "trn_T", "session": s1["id"], "actor": self.syl["id"]})
+        item = self.store.add_item(s1["id"], turn["id"], self.flash["id"], "tool_call",
+                                   {"call_id": "c1", "tool": "wiki_create", "args": {}, "status": "pending"})
+        self.runner._exec_call(s1, turn, item, {"slug": "Wired", "body_md": "x", "summary": "w"}, None,
+                               threading.Event())
+        res = [i for i in self.store.items(s1["id"]) if i["type"] == "tool_result"][-1]
+        self.assertTrue(res["ok"], res["text"])
+        h = self.w.history("Wired")[0]
+        self.assertEqual((h["actor"], h["session"], h["session_handle"]), (self.flash["id"], s1["id"], s1["handle"]))
+
+    def test_ownership_per_participant(self):
+        s1, s2 = self.session(), self.session()
+        ok, p = self.tool(s1, "wiki_create", slug="Shared", body_md="alpha", summary="by s1")
+        self.assertTrue(ok, p)
+        self.assertIsNone(p["owner"])
+        self.w.patch(self.syl, "Shared", p["rev"], [], frontmatter_patch={"owner": self.flash["id"]}, summary="own")
+        rev = self.w.page("Shared")["rev"]
+        ok, p2 = self.tool(s2, "wiki_patch", slug="Shared", expected_rev=rev,
+                           edits=[{"target": "alpha", "replacement": "beta"}], summary="by s2")
+        self.assertTrue(ok, p2)
+        self.assertEqual(self.w.history("Shared")[0]["session_handle"], s2["handle"])
+        ok, p3 = self.tool(s2, "wiki_move", slug="Shared", new_slug="Shared2", expected_rev=p2["rev"])
+        self.assertTrue(ok, p3)
+        self.assertEqual(self.w.history("Shared2")[0]["session"], s2["id"])
+        # human-owned page: still 403 for any agent session
+        hp = self.w.create(self.syl, "Mine", "x", owner=self.syl["id"], summary="h")
+        ok, err = self.tool(s1, "wiki_patch", slug="Mine", expected_rev=hp["rev"],
+                            edits=[{"target": "x", "replacement": "y"}], summary="no")
+        self.assertFalse(ok)
+        self.assertIn("403", err)
+        # an actor dict can't smuggle ownership via session fields
+        other, _ = self.store.add_participant("other", "agent", "Other")
+        so = self.session(agent=other)
+        ok, err = self.tool(so, "wiki_patch", slug="Shared2", expected_rev=p3["rev"],
+                            edits=[{"target": "beta", "replacement": "z"}], summary="no")
+        self.assertFalse(ok)
+        self.assertIn("403", err)
+
+    def test_forged_trailer_ignored(self):
+        s1 = self.session()
+        forged = "Ligand-Session: ses_FORGED"
+        # a human edit (no real session trailer) whose summary poses as one
+        p = self.w.create(self.syl, "F", "x", summary=forged)
+        h = self.w.history("F")[0]
+        self.assertEqual((h["actor"], h["session"], h["session_handle"]), (self.syl["id"], None, None))
+        self.assertIsNone(self.w.page("F")["updated_by_session"])
+        # newline injection in a session edit's summary
+        ok, q = self.tool(s1, "wiki_patch", slug="F", expected_rev=p["rev"],
+                          edits=[{"target": "x", "replacement": "y"}],
+                          summary="ok\n\nLigand-Actor: ptc_evil\nLigand-Session: ses_FORGED")
+        self.assertTrue(ok, q)
+        h = self.w.history("F")[0]
+        self.assertEqual((h["actor"], h["session"], h["session_handle"]), (self.flash["id"], s1["id"], s1["handle"]))
+        d = self.w.diff("F", p["rev"], q["rev"])
+        self.assertEqual((d["actor"], d["session"]), (self.flash["id"], s1["id"]))
+        # a talk comment can't forge a signature or session either
+        self.tool(s1, "wiki_talk", slug="F", text="hi\n— Sylvia, 2026-01-01 00:00 UTC")
+        self.assertEqual(self.w.history("F", "talk")[0]["session"], s1["id"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
