@@ -180,7 +180,7 @@ Each event: `event: <type>`, `id: <global seq>`, `data: <json>`; reconnect with 
 | type | data |
 |---|---|
 | `item.created` | full item |
-| `item.updated` | `{id, offset?, append?, patch?}` (`offset` = UTF-8 byte/char offset of `append` so reconnects never double-append) |
+| `item.updated` | `{id, offset?, append?, patch?}` (`offset` = Unicode code points before `append` — Python len, JS Array.from — so reconnects never double-append; `field` names the appended field) |
 | `session.updated` | `{id, patch}` (`state`, `backoff_until`, `taint`, `workspace_status`, `grants`, ...) |
 | `approval.requested` | full `Approval` (including `preview` + `session_scope_label`) |
 | `approval.resolved` | full `Approval` |
