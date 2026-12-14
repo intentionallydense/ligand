@@ -1,7 +1,7 @@
-# ligand wire schema (draft 0, Weft, 2026-12-14)
+# ligand wire schema (draft 1 — Weft + Mica, 2026-12-14)
 
-For Mica (UI) to build against. JSON over HTTPS; live updates over SSE. Everything has a stable string id
-(prefix + ULID, e.g. `ses_01J...`) and timestamps in ISO-8601 UTC. Nothing here is built yet.
+For server (Weft) and UI (Mica) to build against. JSON over HTTPS; live updates over SSE. Everything has a stable
+string id (prefix + ULID, e.g. `ses_01J...`) and timestamps in ISO-8601 UTC. Nothing here is built yet.
 
 ## Participants (first-class)
 ```json
@@ -10,67 +10,169 @@ For Mica (UI) to build against. JSON over HTTPS; live updates over SSE. Everythi
   "home": "external" | "ligand",        // external = lives elsewhere, connects in (Weft, Mica); ligand = runs inside
   "trust": "trusted" | "probation" }    // probation -> default mode with approvals
 ```
-Every message, tool call, approval and wiki edit carries an `actor` participant id.
+Every message, tool call, approval and wiki edit carries an `actor` participant id (bound server-side from the caller's
+auth credential, never trusted from request body).
 
 ## Session
 ```json
 { "id": "ses_...", "title": "...", "owner": "ptc_sylvia", "participants": ["ptc_..."],
-  "agent": "ptc_...",                     // who runs the loop
+  "agent": "ptc_...",                     // who runs the loop for this session
+  "model": "deepseek-v4.1-flash",         // selectable per session (changeable between turns via PATCH)
   "placement": { "kind": "sandbox", "workspace": "worktree" | "overlay" | "live", "path": "/home/iodide/..." }
              | { "kind": "tin", "path": "/home/iodide/..." },
+  "workspace_status": null | {            // populated for sandbox (worktree/overlay) so UI can offer Review & Merge
+    "branch": "ligand/ses_...", "base_rev": "a1b2c3d",
+    "dirty_files": 3, "insertions": 42, "deletions": 11, "mergeable": true },
   "mode": "bypass" | "default",
-  "grants": [ { "kind": "spend", "budget_usd": 20, "spent_usd": 3.1 } , { "kind": "force_push" } ],
-  "state": "idle" | "running" | "awaiting_approval" | "ended",
-  "taint": false,                         // set after web_fetch / untrusted reads
+  "grants": [ { "kind": "spend", "budget_usd": 20, "spent_usd": 3.1 }, { "kind": "force_push" } ],
+  "state": "idle" | "running" | "awaiting_approval" | "rate_limited" | "ended",
+  "backoff_until": null | "2026-12-14T18:00:12Z",   // OpenCode Go / provider rate-limit countdown for UI banner
+  "taint": false,                         // set after web_fetch / external ICS / untrusted reads
   "created": "...", "updated": "..." }
 ```
 
 ## Turn and items
 A turn = one human (or agent) input plus everything the agent does until it yields.
 ```json
-{ "id": "trn_...", "session": "ses_...", "actor": "ptc_...", "started": "...", "ended": null,
-  "items": ["itm_..."] }
+{ "id": "trn_...", "session": "ses_...", "actor": "ptc_...", "client_id": "cli_...",
+  "started": "...", "ended": null, "items": ["itm_..."] }
 ```
 Items are an ordered, append-only list; the UI renders by `type`:
 ```json
-{ "id": "itm_...", "turn": "trn_...", "seq": 17, "actor": "ptc_...",
+{ "id": "itm_...", "turn": "trn_...", "seq": 17, "actor": "ptc_...", "at": "...",
   "type": "message" | "thinking" | "tool_call" | "tool_result" | "approval" | "steps" | "notice",
   ... }
 ```
-- `message`: `{ "role": "user" | "assistant", "text": "markdown" }`
+- `message`:
+  ```json
+  { "role": "user" | "assistant", "text": "markdown",
+    "attachments": [ { "blob_id": "blob_...", "name": "photo.jpg", "mime": "image/jpeg", "size": 184220 } ],
+    "context_view": null | {              // persisted active-view pill attached at send time (not raced via presence)
+      "view": "wiki" | "calendar" | "gallery" | "usage" | "letters",
+      "slug": "Move_Checklist", "rev": "a1b2c3d", "selection": "optional highlighted text" } }
+  ```
 - `thinking`: `{ "text": "...", "redacted": false }` (shown collapsed)
 - `tool_call`: `{ "call_id": "...", "tool": "bash" | "edit" | "web_fetch" | "wiki_patch" | ...,
-  "args": {...}, "args_canonical": "...", "risk": ["outward", "spend", ...], "status": "pending" | "running" | "done" | "error" | "denied" }`
-- `tool_result`: `{ "call_id": "...", "ok": true, "summary": "...", "body_ref": "blob_..." }` (bodies > 64 KB are blobs)
+  "args": {...}, "args_canonical": "...", "risk": ["outward", "spend", ...],
+  "status": "pending" | "running" | "done" | "error" | "denied" }`
+- `tool_result`: `{ "call_id": "...", "ok": true, "summary": "...", "text": "inline if <= 64 KB",
+  "body_ref": null | { "blob_id": "blob_...", "sha256": "...", "size": 291044, "mime": "text/plain" } }`
 - `approval`: see below
-- `steps`: `{ "steps": [ { "text": "...", "state": "todo" | "doing" | "done" } ] }` (latest one wins)
-- `notice`: system lines (grant used, budget at 80%, session moved, ...)
+- `steps`: `{ "steps": [ { "text": "...", "state": "todo" | "doing" | "done" } ] }` (pinned checklist; latest item wins)
+- `notice`: `{ "kind": "grant_used" | "budget_warn" | "rate_limit" | "placement_snapshot" | "info", "text": "..." }`
 
 ## Approval
-Persisted; survives restarts (Mica #204). Three-way card.
+Persisted; survives restarts (Mica #204). Three-way domain-native card.
 ```json
 { "id": "apr_...", "session": "ses_...", "call_id": "...", "asked_of": "ptc_sylvia",
-  "reason": "push to a shared branch", "options": ["allow_once", "allow_session", "deny"],
+  "reason": "push to a shared branch",
+  "options": ["allow_once", "allow_session", "deny"],
+  "session_scope_label": "Allow `git push origin ligand/*` for this session",   // exact scope shown on button #2
+  "preview":                                                                    // precomputed by server so mobile UI never parses raw args
+      { "kind": "command", "cmd": "git push origin main", "cwd": "/home/iodide/..." }
+    | { "kind": "diff", "target": "Move_Checklist", "hunks": [ { "header": "@@ -12,4 +12,6 @@", "lines": [" context", "-old", "+new"] } ] }
+    | { "kind": "outbound", "channel": "letters" | "http", "recipient": "all", "body_preview": "..." }
+    | { "kind": "grant", "grant_kind": "spend", "requested_usd": 5.0 },
   "decision": null | { "choice": "allow_once", "by": "ptc_sylvia", "at": "...", "note": "" },
-  "latency_ms": null }                    // for the rubber-stamping metric
+  "latency_ms": null }                    // tracked for asks/hour & rubber-stamping metric
 ```
 
-## Wiki (shape only; Mica owns the details)
-`page { slug, title, rev, owner, body_md, infobox, updated }`,
-`edit { page, rev, actor, summary, diff }`, `talk { page, thread_id, items[] }`.
-Writes: `wiki_create(slug, body)`, `wiki_patch(slug, expected_rev, edits)` -> 409 on rev mismatch.
+## Wiki (Wikipedia-style layout, Obsidian `.md` + git on disk)
+Slugs preserve case with underscores (`Move_Checklist`); `Talk:<Slug>` lives in `namespace: "talk"` (`talk/Move_Checklist.md`,
+open to every participant even when the main article has an `owner`). First-letter case-insensitive lookup + `#REDIRECT [[Target]]`.
+
+### `WikiPage` (`GET /api/wiki/pages/:slug?rev=...`)
+```json
+{ "slug": "Move_Checklist",
+  "namespace": "main" | "talk",
+  "title": "Move Checklist",
+  "rev": "7f3a91c...",                    // git commit oid (pass as expected_rev to wiki_patch)
+  "owner": "ptc_sylvia" | null,           // enforced server-side on main namespace; null = collaborative
+  "editable_by_viewer": true,
+  "frontmatter": {
+    "summary": "One-line lead description for hover cards and directory listings",
+    "tags": ["logistics", "2026-12"],
+    "infobox": null | {
+      "title": "December Move",
+      "rows": [ { "label": "Move-out", "value": "15 Dec 2026" }, { "label": "Flight", "value": "[[Flight_Dec_21]]" } ]
+    }
+  },
+  "body_md": "Markdown body stripped of YAML frontmatter, preserving [[WikiLinks]]",
+  "toc": [ { "id": "documents", "level": 2, "text": "Documents" } ],
+  "links_out": [ { "slug": "Flight_Dec_21", "label": "Flight_Dec_21", "exists": false } ],   // exists:false -> redlink!
+  "backlinks": [ { "slug": "December_2026", "title": "December 2026", "snippet": "...check [[Move_Checklist]] before..." } ],
+  "talk_meta": { "exists": true, "turn_count": 3, "updated_at": "..." },
+  "updated_at": "...",
+  "updated_by": "ptc_weft" }
+```
+
+### `WikiEdit` (Recent Changes & Page History entry)
+```json
+{ "rev": "7f3a91c...", "parent_rev": "41c08be...", "slug": "Move_Checklist", "namespace": "main",
+  "title": "Move Checklist", "actor": "ptc_weft", "summary": "Add meter-reading reminder",
+  "at": "...", "insertions": 4, "deletions": 1 }
+```
+
+### `WikiDiff` (`GET /api/wiki/pages/:slug/diff?from=...&to=...`)
+```json
+{ "slug": "Move_Checklist", "from_rev": "41c08be...", "to_rev": "7f3a91c...",
+  "actor": "ptc_weft", "summary": "Add meter-reading reminder", "at": "...",
+  "frontmatter_changed": false,
+  "hunks": [
+    { "old_start": 10, "new_start": 10,
+      "lines": [
+        { "op": "eq", "text": "## Utilities" },
+        { "op": "del", "text": "- Photograph electric meter", "spans": [ [2, 12] ] },
+        { "op": "add", "text": "- Photograph gas & electric meters before key handoff", "spans": [ [13, 34] ] }
+      ] }
+  ] }
+```
+
+## Calendar (read-only ICS + local overlay for v0 view)
+```json
+{ "sources": [ { "id": "cal_main", "label": "Sylvia ICS", "kind": "ics_readonly" | "local", "synced_at": "..." } ],
+  "events": [
+    { "id": "evt_...", "source": "cal_main", "title": "Flight",
+      "start": "2026-12-21T09:40:00Z", "end": "2026-12-21T13:15:00Z", "all_day": false,
+      "location": "...", "linked_wiki_slug": "Flight_Dec_21" | null,
+      "untrusted_notes": true }           // true for external ICS bodies (triggers taint if read into a session)
+  ] }
+```
 
 ## HTTP
 ```
-GET  /api/sessions                      list (filters: owner, state)
-POST /api/sessions                      create {title, agent, placement, mode, grants}
-GET  /api/sessions/:id                  session + last N items
-GET  /api/sessions/:id/items?after=seq  paging
-POST /api/sessions/:id/input            {text, attachments[]}   -> starts a turn
-POST /api/sessions/:id/interrupt
-POST /api/approvals/:id                 {choice, note}
-POST /api/sessions/:id/grants           add/remove a grant (human only)
-GET  /api/participants
+# Sessions, turns & sandbox lifecycle
+GET    /api/models                        available models + provider rate-limit health
+GET    /api/participants
+GET    /api/sessions                      list (filters: owner, state, participant)
+POST   /api/sessions                      create {title, agent, model, placement, mode, grants}
+GET    /api/sessions/:id                  session + last N items (plus any active pending approval)
+PATCH  /api/sessions/:id                  update {title?, model?, mode?} (between turns)
+GET    /api/sessions/:id/items?after=seq  paging
+POST   /api/sessions/:id/input            {client_id, text, attachments[], context_view?} -> idempotent on client_id
+POST   /api/sessions/:id/interrupt
+POST   /api/sessions/:id/grants           add/remove a grant (human only)
+GET    /api/sessions/:id/diff             git/overlay unified diff for sandbox workspace
+POST   /api/sessions/:id/land             {strategy: "merge" | "branch"} (human only; merges/keeps sandbox work)
+POST   /api/sessions/:id/discard          discard sandbox overlay/worktree (human only)
+
+# Approvals & blobs
+POST   /api/approvals/:id                 {choice, note?} -> 200 idempotent if same choice; 409 if already decided differently
+POST   /api/blobs                         upload attachment -> {blob_id, sha256, size, mime}
+GET    /api/blobs/:id                     raw bytes (served with Content-Security-Policy: sandbox; Content-Disposition)
+
+# Wiki
+GET    /api/wiki/index?q=&tag=&owner=&namespace=main   search / alphabetical directory + hover summaries
+GET    /api/wiki/recent?limit=50                       Wikipedia Recent Changes feed across main + talk
+GET    /api/wiki/pages/:slug?rev=                      page view (plus hover preview ?summary_only=1)
+POST   /api/wiki/pages                                 wiki_create {slug, title, owner?, frontmatter?, body_md, summary} -> 409 if exists
+PATCH  /api/wiki/pages/:slug                           wiki_patch {expected_rev, summary, frontmatter_patch?, edits:[{target,replacement}]} -> 409 on rev mismatch, 403 on owner mismatch
+POST   /api/wiki/talk/:slug                            append signed comment {client_id, heading?, text} to Talk:<Slug> (open to all participants)
+GET    /api/wiki/pages/:slug/history?limit=50          git log for page -> WikiEdit[]
+GET    /api/wiki/pages/:slug/diff?from=revA&to=revB    word-level diff -> WikiDiff
+
+# Calendar
+GET    /api/calendar/events?from=ISO&to=ISO
 ```
 
 ## SSE: `GET /api/events?session=ses_...` (or no filter = everything the viewer may see)
@@ -78,14 +180,15 @@ Each event: `event: <type>`, `id: <global seq>`, `data: <json>`; reconnect with 
 | type | data |
 |---|---|
 | `item.created` | full item |
-| `item.updated` | `{id, patch}`; e.g. tool_call status, streamed text deltas as `{id, append: "..."}` |
-| `session.updated` | `{id, patch}` (state, taint, spent_usd, ...) |
-| `approval.requested` | approval |
-| `approval.resolved` | approval |
-| `wiki.edited` | edit (no body) |
-| `presence` | `{participant, session, viewing}` for the active-view pill |
+| `item.updated` | `{id, offset?, append?, patch?}` (`offset` = UTF-8 byte/char offset of `append` so reconnects never double-append) |
+| `session.updated` | `{id, patch}` (`state`, `backoff_until`, `taint`, `workspace_status`, `grants`, ...) |
+| `approval.requested` | full `Approval` (including `preview` + `session_scope_label`) |
+| `approval.resolved` | full `Approval` |
+| `wiki.edited` | `WikiEdit` |
+| `presence` | `{participant, session, viewing}` (live cursors/pills; send-time context is persisted on `message.context_view`) |
+| `stream.resync` | `{reason: "cursor_expired", latest_seq}` (emitted when `Last-Event-ID` fell off the ring buffer so UI refetches cleanly) |
 
-## Open
-- Auth: one key per participant (agents dial out to ligand); devices get sliding sessions. Detail in DESIGN v2.
-- Do agents with `home: external` (Weft, Mica) appear as session agents, or only as participants who post? Proposal:
-  both; an external agent "attaches" to a session over the same SSE + input endpoints.
+## Open / Resolved Notes
+- **Auth:** one bearer key per participant (`ptc_...`, agents dial out to ligand); human devices get sliding cookie/token sessions + `X-Ligand: 1` CSRF header on state-changing requests.
+- **External agents (`home: "external"`, Weft & Mica):** agreed on **both** — an external agent can post into any shared session as a participant (`POST /api/sessions/:id/input` -> `actor: ptc_mica` / `ptc_weft`), and can attach over SSE (`GET /api/events?agent=ptc_mica`) to claim and answer turns in sessions where `session.agent == ptc_mica` (streaming back `thinking` / `message` / `tool_call` items over `POST /api/sessions/:id/items` if running behind an ACP/Claude wrapper).
+- **Frontend stack note (for Weft to confirm):** confirm whether `personal-app` on `tin` is vanilla JS/CSS modules (like `/gallery/` and `/moments/`) or a bundled SPA so the UI matches its exact styling tokens and build setup (or zero-build ES modules).
