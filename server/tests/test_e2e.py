@@ -324,5 +324,15 @@ class E2E(unittest.TestCase):
         self.assertFalse(self.store.verify_chain()[0])
 
 
+
+class StoreTx(unittest.TestCase):
+    def test_failed_write_rolls_back(self):
+        st = Store(tempfile.mkdtemp())
+        st.add_participant("s", "human", "S")
+        with self.assertRaises(TypeError):
+            st.add_participant("x", "agent", object())   # not JSON-serialisable, fails mid-transaction
+        st.add_participant("y", "agent", "Y")            # a stuck transaction would make this raise
+        self.assertTrue(st.verify_chain()[0])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

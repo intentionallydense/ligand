@@ -7,6 +7,7 @@ their own tables for fast reads; the event table is the record. SSE replays from
 from __future__ import annotations
 
 import hashlib
+import contextlib
 import json
 import os
 import re
@@ -101,14 +102,30 @@ class Store:
         self.last_seq, self.last_hash = cur.lastrowid, h
         return cur.lastrowid
 
+    @contextlib.contextmanager
+    def _tx(self):
+        """One write transaction (caller holds self.lock). On any error: roll back and restore the in-memory
+        chain head, so a failed write can neither leave a transaction open nor fork the hash chain."""
+        head = (self.last_seq, self.last_hash)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            self.last_seq, self.last_hash = head
+            raise
+
     def emit(self, type_: str, data: dict, session: str | None = None, actor: str | None = None) -> int:
         with self.lock:
+            head = (self.last_seq, self.last_hash)
             self.db.execute("BEGIN IMMEDIATE")
             try:
                 seq = self._append(type_, data, session, actor)
                 self.db.execute("COMMIT")
-            except Exception:
+            except BaseException:
                 self.db.execute("ROLLBACK")
+                self.last_seq, self.last_hash = head   # keep the in-memory chain head in step with the DB
                 raise
             self.cv.notify_all()
             return seq
@@ -149,10 +166,9 @@ class Store:
         p = {"id": new_id("ptc"), "kind": kind, "handle": handle, "display": display, "model": model,
              "home": home, "trust": trust}
         with self.lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            self.db.execute("INSERT INTO participants VALUES(?,?,?,?)", (p["id"], handle, canon(p), key_hash(key)))
-            self._append("participant.created", p, actor=None)
-            self.db.execute("COMMIT")
+            with self._tx():
+                self.db.execute("INSERT INTO participants VALUES(?,?,?,?)", (p["id"], handle, canon(p), key_hash(key)))
+                self._append("participant.created", p, actor=None)
             self.cv.notify_all()
         return p, key
 
@@ -194,10 +210,9 @@ class Store:
     def create_session(self, s: dict, actor: str) -> dict:
         with self.lock:
             s = {**s, "handle": self._new_session_handle(s.get("agent"), self._session_handles())}
-            self.db.execute("BEGIN IMMEDIATE")
-            self.db.execute("INSERT INTO sessions VALUES(?,?,?)", (s["id"], canon(s), s["updated"]))
-            self._append("session.created", s, session=s["id"], actor=actor)
-            self.db.execute("COMMIT")
+            with self._tx():
+                self.db.execute("INSERT INTO sessions VALUES(?,?,?)", (s["id"], canon(s), s["updated"]))
+                self._append("session.created", s, session=s["id"], actor=actor)
             self.cv.notify_all()
         return s
 
@@ -216,10 +231,9 @@ class Store:
             s = self.session(sid)
             s.update(patch)
             s["updated"] = now()
-            self.db.execute("BEGIN IMMEDIATE")
-            self.db.execute("UPDATE sessions SET data=?, updated=? WHERE id=?", (canon(s), s["updated"], sid))
-            self._append("session.updated", {"id": sid, "patch": patch}, session=sid, actor=actor)
-            self.db.execute("COMMIT")
+            with self._tx():
+                self.db.execute("UPDATE sessions SET data=?, updated=? WHERE id=?", (canon(s), s["updated"], sid))
+                self._append("session.updated", {"id": sid, "patch": patch}, session=sid, actor=actor)
             self.cv.notify_all()
         return s
 
@@ -231,10 +245,9 @@ class Store:
 
     def create_turn(self, t: dict) -> dict:
         with self.lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            self.db.execute("INSERT INTO turns VALUES(?,?,?,?)", (t["id"], t["session"], t.get("client_id"), canon(t)))
-            self._append("turn.started", t, session=t["session"], actor=t["actor"])
-            self.db.execute("COMMIT")
+            with self._tx():
+                self.db.execute("INSERT INTO turns VALUES(?,?,?,?)", (t["id"], t["session"], t.get("client_id"), canon(t)))
+                self._append("turn.started", t, session=t["session"], actor=t["actor"])
             self.cv.notify_all()
         return t
 
@@ -243,10 +256,9 @@ class Store:
             r = self.db.execute("SELECT data FROM turns WHERE id=?", (tid,)).fetchone()
             t = json.loads(r[0])
             t["ended"] = now()
-            self.db.execute("BEGIN IMMEDIATE")
-            self.db.execute("UPDATE turns SET data=? WHERE id=?", (canon(t), tid))
-            self._append("turn.ended", {"id": tid, "ended": t["ended"]}, session=t["session"])
-            self.db.execute("COMMIT")
+            with self._tx():
+                self.db.execute("UPDATE turns SET data=? WHERE id=?", (canon(t), tid))
+                self._append("turn.ended", {"id": tid, "ended": t["ended"]}, session=t["session"])
             self.cv.notify_all()
 
     def add_item(self, sid: str, turn: str, actor: str, type_: str, body: dict) -> dict:
@@ -254,10 +266,9 @@ class Store:
             r = self.db.execute("SELECT COALESCE(MAX(seq),0) FROM items WHERE session=?", (sid,)).fetchone()
             it = {"id": new_id("itm"), "session": sid, "turn": turn, "seq": r[0] + 1, "actor": actor, "at": now(), "type": type_,
                   **body}
-            self.db.execute("BEGIN IMMEDIATE")
-            self.db.execute("INSERT INTO items VALUES(?,?,?,?)", (it["id"], sid, it["seq"], canon(it)))
-            self._append("item.created", it, session=sid, actor=actor)
-            self.db.execute("COMMIT")
+            with self._tx():
+                self.db.execute("INSERT INTO items VALUES(?,?,?,?)", (it["id"], sid, it["seq"], canon(it)))
+                self._append("item.created", it, session=sid, actor=actor)
             self.cv.notify_all()
         return it
 
@@ -274,10 +285,9 @@ class Store:
             if patch:
                 it.update(patch)
                 ev["patch"] = patch
-            self.db.execute("BEGIN IMMEDIATE")
-            self.db.execute("UPDATE items SET data=? WHERE id=?", (canon(it), iid))
-            self._append("item.updated", ev, session=sid)
-            self.db.execute("COMMIT")
+            with self._tx():
+                self.db.execute("UPDATE items SET data=? WHERE id=?", (canon(it), iid))
+                self._append("item.updated", ev, session=sid)
             self.cv.notify_all()
         return it
 
