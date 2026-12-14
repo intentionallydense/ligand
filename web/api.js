@@ -1527,6 +1527,9 @@ export class LigandApi {
         found.rev = makeClientId("rev").slice(0, 11);
         found.body_md = nextMd;
         if (body.frontmatter_patch) {
+          if (typeof body.frontmatter_patch.title === "string" && body.frontmatter_patch.title.trim()) {
+            found.title = body.frontmatter_patch.title.trim();
+          }
           found.frontmatter = { ...found.frontmatter, ...body.frontmatter_patch };
         }
         found.updated_at = new Date().toISOString();

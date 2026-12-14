@@ -392,6 +392,10 @@ export async function renderWikiView(container, ctx, route) {
         </div>
         <form id="wiki-edit-form" style="display:flex;flex-direction:column;gap:12px;">
           <div class="form-field">
+            <label for="we-title-fm">Title</label>
+            <input id="we-title-fm" class="form-input" type="text" value="${escapeHtml(page.title || slugToTitle(page.slug))}" required>
+          </div>
+          <div class="form-field">
             <label for="we-summary-fm">Lead summary</label>
             <input id="we-summary-fm" class="form-input" type="text" value="${escapeHtml(page.frontmatter?.summary || "")}">
           </div>
@@ -413,14 +417,17 @@ export async function renderWikiView(container, ctx, route) {
 
     contentEl.querySelector("#wiki-edit-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
+      const newTitle = contentEl.querySelector("#we-title-fm").value.trim();
       const newBody = contentEl.querySelector("#we-body").value;
       const newLead = contentEl.querySelector("#we-summary-fm").value.trim();
       const commitSummary = contentEl.querySelector("#we-commit").value.trim();
+      const fmPatch = { summary: newLead };
+      if (newTitle && newTitle !== page.title) fmPatch.title = newTitle;
       try {
         await api.patchWikiPage(page.slug, {
           expected_rev: page.rev,
           summary: commitSummary,
-          frontmatter_patch: { summary: newLead },
+          frontmatter_patch: fmPatch,
           edits: newBody !== page.body_md ? [{ target: page.body_md, replacement: newBody }] : [],
         });
         navigate(`#/wiki/${encodeURIComponent(page.slug)}${route.noRedirect ? "?redirect=no" : ""}`);
