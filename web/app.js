@@ -69,6 +69,9 @@ const state = {
   streamPinnedToBottom: true,
   inspectorOpen: loadInspectorOpen(),
   mobileSidebarOpen: false,
+  notesEditingSessionId: null,
+  notesDraft: "",
+  notesBaseValue: "",
   calYear: now.getUTCFullYear(),
   calMonth: now.getUTCMonth(),
 };

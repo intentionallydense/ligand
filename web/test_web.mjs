@@ -461,6 +461,12 @@ test("Demo queue, steer, and cancelQueuedInput while session is running", async 
     () => api.cancelQueuedInput(created.id, "itm_does_not_exist"),
     (err) => err.status === 404
   );
+
+  // PATCH {notes} is allowed even while running, while title/model PATCH returns 409 while running, and >6000 chars returns 400
+  const withNotes = await api.updateSession(created.id, { notes: "## Working Goal\n- Keep notes concise" });
+  assert.equal(withNotes.notes, "## Working Goal\n- Keep notes concise");
+  await assert.rejects(() => api.updateSession(created.id, { title: "Blocked while running" }), (err) => err.status === 409);
+  await assert.rejects(() => api.updateSession(created.id, { notes: "x".repeat(6001) }), (err) => err.status === 400);
 });
 
 test("Live integration against Python Server v0 (/api/me, static /, SSE, bash tool, hash chain)", async () => {
@@ -754,8 +760,24 @@ test("Live server: queue (Enter) vs steer (⌘↵) while running, cancel queued 
       await assert.rejects(() => api.cancelQueuedInput(ses.id, queuedItem.id), (err) => err.status === 404);
       await assert.rejects(() => api.cancelQueuedInput(ses.id, steerItem.id), (err) => err.status === 404);
 
+      // Mid-turn PATCH /api/sessions/:id {notes} succeeds even while session is running
+      const midNotes = await api.updateSession(ses.id, { notes: "Goal: verify live notes & spill" });
+      assert.equal(midNotes.notes, "Goal: verify live notes & spill");
+      await assert.rejects(() => api.updateSession(ses.id, { notes: "z".repeat(6001) }), (err) => err.status === 400);
+
       await waitFor(async () => (await api.getSession(ses.id)).session.state === "idle", 6000);
+
+      // Tool output > 2 KB populates tool_result.spill and tool_result.bytes
+      await api.sendInput(ses.id, { client_id: "cli_qs_spill", text: "run: python3 -c \"print('S' * 2400)\"" });
+      await waitFor(async () => {
+        const cur = await api.getSession(ses.id);
+        return cur.session.state === "idle" && cur.items.some((i) => i.type === "tool_result" && (i.bytes || 0) >= 2400);
+      }, 6000);
+
       items = (await api.getSession(ses.id)).items;
+      const spillRes = items.find((i) => i.type === "tool_result" && (i.bytes || 0) >= 2400);
+      assert.ok(spillRes?.spill, "expected tool_result.spill path for >2KB output");
+      assert.ok(spillRes.bytes >= 2400);
       const after = items.find((i) => i.id === queuedItem.id);
       assert.equal(after.cancelled, true);
       assert.equal(after.queued, false);
@@ -771,6 +793,7 @@ test("Live server: queue (Enter) vs steer (⌘↵) while running, cancel queued 
       assert.ok(cancelEvt, "expected item.updated {patch:{cancelled:true}}");
       assert.equal(applyItemUpdate(queuedItem, cancelEvt.data).queued, false);
       assert.ok(sse.some((e) => e.type === "session.updated" && e.data?.id === ses.id && e.data.patch?.state === "running"));
+      assert.ok(sse.some((e) => e.type === "session.updated" && e.data?.id === ses.id && e.data.patch?.notes === "Goal: verify live notes & spill"));
       assert.ok(sse.some((e) => e.type === "session.updated" && e.data?.id === ses.id && e.data.patch?.state === "idle"));
     } finally {
       proc.kill("SIGTERM");

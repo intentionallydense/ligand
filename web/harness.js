@@ -11,6 +11,13 @@ function formatClock(iso) {
   }
 }
 
+function formatBytes(n) {
+  const b = Number(n || 0);
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 function renderApprovalPreview(preview) {
   if (!preview || typeof preview !== "object") {
     return `<div class="approval-preview">No preview attached.</div>`;
@@ -301,24 +308,44 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
       : "";
     const args = it.args && typeof it.args === "object" ? it.args : {};
     const cmdText = String(args.command || args.cmd || "").replace(/\s+/g, " ").trim();
+    const recallQuery = typeof args.query === "string" ? args.query.trim() : "";
     const targetHint = cmdText
       ? `$ ${cmdText.length > 78 ? cmdText.slice(0, 75) + "…" : cmdText}`
+      : it.tool === "notes_update" && typeof args.notes === "string"
+      ? `${args.notes.length} chars`
+      : it.tool === "session_recall"
+      ? recallQuery
+        ? `"${recallQuery.length > 48 ? recallQuery.slice(0, 45) + "…" : recallQuery}"`
+        : args.call_id || ""
       : args.slug && args.new_slug
       ? `[[${args.slug}]] → [[${args.new_slug}]]`
       : args.slug
       ? `[[${args.slug}]]`
       : args.path || args.file || "";
+    const bytesChipHtml =
+      typeof res?.bytes === "number" && res.bytes >= 2048
+        ? `<span class="chip" title="${res.bytes} bytes">${escapeHtml(formatBytes(res.bytes))}</span>`
+        : "";
+    const spillHtml = res?.spill
+      ? `<div class="tool-spill-meta">Full output (${escapeHtml(formatBytes(res.bytes || 0))}) saved at <code>${escapeHtml(res.spill)}</code></div>`
+      : "";
+    const toolBodyText = cmdText
+      ? `$ ${args.command || args.cmd}`
+      : it.tool === "notes_update" && typeof args.notes === "string"
+      ? args.notes
+      : it.args_canonical || JSON.stringify(args, null, 2);
     const detailKey = `tool:${it.id}`;
     const isOpen = openDetails?.has(detailKey);
     return `
       <details class="tool-box" data-item-id="${escapeHtml(it.id)}" data-call-id="${escapeHtml(it.call_id || "")}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
         <summary>
           <span class="tool-summary-title"><code>${escapeHtml(it.tool || "tool")}</code>${targetHint ? ` <code style="color:var(--text-secondary);font-weight:400;">${escapeHtml(targetHint)}</code>` : ""}${res?.summary && !cmdText ? ` — ${escapeHtml(res.summary)}` : ""}</span>
-          <span style="display:inline-flex;gap:6px;align-items:center;flex-shrink:0;">${riskHtml}<span class="chip ${statusCls}">${escapeHtml(status)}</span></span>
+          <span style="display:inline-flex;gap:6px;align-items:center;flex-shrink:0;">${riskHtml}${bytesChipHtml}<span class="chip ${statusCls}">${escapeHtml(status)}</span></span>
         </summary>
-        <div class="tool-content">${escapeHtml(cmdText ? `$ ${args.command || args.cmd}` : it.args_canonical || JSON.stringify(args, null, 2))}${
+        <div class="tool-content">${escapeHtml(toolBodyText)}${
       res ? `\n\n--- output ---\n${escapeHtml(res.text || res.summary || "")}` : ""
     }</div>
+        ${spillHtml}
         ${blobHtml}
       </details>
     `;
@@ -430,11 +457,51 @@ function extractActivityEntries(items, toolResultsByCallId) {
   return Array.from(dedup.values()).reverse().slice(0, 25);
 }
 
-function renderInspectorHtml(active, items, latestSteps, toolResultsByCallId) {
-  if (!active) {
-    return `<div class="inspector-empty">Select a session to inspect steps, files, and queue.</div>`;
+function renderInspectorNotesHtml(active, state) {
+  if (!active) return "";
+  const notesText = typeof active.notes === "string" ? active.notes : "";
+  const isEditing = state?.notesEditingSessionId === active.id;
+  if (isEditing) {
+    const draft = typeof state.notesDraft === "string" ? state.notesDraft : notesText;
+    const remoteChanged = notesText !== (state.notesBaseValue ?? notesText);
+    return `
+      <div class="inspector-heading">
+        <span>Notes</span>
+        <span id="notes-char-count" class="chip ${draft.length > 6000 ? "bad" : ""}">${draft.length}/6000</span>
+      </div>
+      <div id="notes-remote-notice" class="notice-row warn ${remoteChanged ? "" : "hidden"}" style="font-size:11.5px;padding:6px 8px;">
+        <span>Agent updated notes —</span>
+        <button type="button" class="ghost-btn compact-btn" id="btn-reload-remote-notes">Load latest</button>
+      </div>
+      <textarea id="inspector-notes-textarea" class="form-textarea inspector-notes-textarea" rows="8" maxlength="6000" placeholder="Working summary: goal, key decisions, current state, next steps (Markdown, ≤ 6000 chars)…">${escapeHtml(draft)}</textarea>
+      <div id="notes-save-error" class="notice-row warn hidden" style="font-size:11.5px;padding:6px 8px;"></div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+        <span style="font-size:11px;color:var(--muted);">⌘↵ save · Esc cancel</span>
+        <div style="display:inline-flex;gap:6px;">
+          <button type="button" class="secondary-btn compact-btn" id="btn-cancel-session-notes">Cancel</button>
+          <button type="button" class="primary-btn compact-btn" id="btn-save-session-notes">Save</button>
+        </div>
+      </div>
+    `;
   }
 
+  const bodyHtml = notesText.trim()
+    ? `<div class="inspector-notes-body">${renderMarkdown(notesText, { knownSlugs: state?.knownWikiSlugs })}</div>`
+    : `<div class="inspector-empty">Agent working notes (<code>notes_update</code>). Click <strong>+ Add</strong> to seed or edit any time.</div>`;
+
+  return `
+    <div class="inspector-heading">
+      <span>Notes</span>
+      <span style="display:inline-flex;align-items:center;gap:6px;">
+        ${notesText.trim() ? `<span class="chip" title="${notesText.length} / 6000 chars">${notesText.length}c</span>` : ""}
+        <button type="button" class="ghost-btn compact-btn" id="btn-edit-session-notes">${notesText.trim() ? "Edit" : "+ Add"}</button>
+      </span>
+    </div>
+    ${bodyHtml}
+  `;
+}
+
+function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId) {
   const place = active.placement || { kind: "sandbox", workspace: "worktree", path: "" };
   const isTin = place.kind === "tin";
 
@@ -575,6 +642,20 @@ function renderInspectorHtml(active, items, latestSteps, toolResultsByCallId) {
         </div>
       </dl>
       ${queuedHtml}
+    </div>
+  `;
+}
+
+function renderInspectorHtml(active, items, latestSteps, toolResultsByCallId, state) {
+  if (!active) {
+    return `<div class="inspector-empty">Select a session to inspect notes, steps, files, and queue.</div>`;
+  }
+  return `
+    <div class="inspector-section" id="inspector-notes-slot">
+      ${renderInspectorNotesHtml(active, state)}
+    </div>
+    <div class="inspector-live-slot" id="inspector-live-slot">
+      ${renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId)}
     </div>
   `;
 }
@@ -868,12 +949,144 @@ function createSubmitComposer(container, ctx) {
   };
 }
 
+function wireInspectorNotes(container, ctx, active) {
+  if (!container || !active) return;
+  const { state, api } = ctx;
+  const slot = container.querySelector("#inspector-notes-slot");
+  if (!slot) return;
+
+  const rerenderSlot = () => {
+    slot.innerHTML = renderInspectorNotesHtml(active, state);
+    wireInspectorNotes(container, ctx, active);
+    wireItemSubtree(slot, container, ctx, active);
+  };
+
+  const editBtn = slot.querySelector("#btn-edit-session-notes");
+  if (editBtn && !editBtn._ligandWired) {
+    editBtn._ligandWired = true;
+    editBtn.addEventListener("click", () => {
+      state.notesEditingSessionId = active.id;
+      state.notesDraft = typeof active.notes === "string" ? active.notes : "";
+      state.notesBaseValue = state.notesDraft;
+      rerenderSlot();
+      const ta = slot.querySelector("#inspector-notes-textarea");
+      ta?.focus();
+    });
+  }
+
+  const ta = slot.querySelector("#inspector-notes-textarea");
+  const countEl = slot.querySelector("#notes-char-count");
+  const errEl = slot.querySelector("#notes-save-error");
+  const saveBtn = slot.querySelector("#btn-save-session-notes");
+  const cancelBtn = slot.querySelector("#btn-cancel-session-notes");
+  const reloadBtn = slot.querySelector("#btn-reload-remote-notes");
+
+  const cancelEdit = () => {
+    state.notesEditingSessionId = null;
+    state.notesDraft = "";
+    state.notesBaseValue = "";
+    rerenderSlot();
+  };
+
+  const saveEdit = async () => {
+    if (!ta) return;
+    const nextNotes = ta.value;
+    if (nextNotes.length > 6000) {
+      if (errEl) {
+        errEl.textContent = `Notes are ${nextNotes.length} chars (max 6000).`;
+        errEl.classList.remove("hidden");
+      }
+      return;
+    }
+    errEl?.classList.add("hidden");
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const updated = await api.updateSession(active.id, { notes: nextNotes });
+      active.notes = typeof updated?.notes === "string" ? updated.notes : nextNotes;
+      state.notesEditingSessionId = null;
+      state.notesDraft = "";
+      state.notesBaseValue = "";
+      rerenderSlot();
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message || "Could not save notes.";
+        errEl.classList.remove("hidden");
+      }
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  };
+
+  if (ta && !ta._ligandWired) {
+    ta._ligandWired = true;
+    ta.addEventListener("input", () => {
+      state.notesDraft = ta.value;
+      if (countEl) {
+        countEl.textContent = `${ta.value.length}/6000`;
+        countEl.classList.toggle("bad", ta.value.length > 6000);
+      }
+    });
+    ta.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        saveEdit();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        cancelEdit();
+      }
+    });
+  }
+
+  if (cancelBtn && !cancelBtn._ligandWired) {
+    cancelBtn._ligandWired = true;
+    cancelBtn.addEventListener("click", cancelEdit);
+  }
+  if (saveBtn && !saveBtn._ligandWired) {
+    saveBtn._ligandWired = true;
+    saveBtn.addEventListener("click", saveEdit);
+  }
+  if (reloadBtn && !reloadBtn._ligandWired) {
+    reloadBtn._ligandWired = true;
+    reloadBtn.addEventListener("click", () => {
+      const fresh = typeof active.notes === "string" ? active.notes : "";
+      state.notesDraft = fresh;
+      state.notesBaseValue = fresh;
+      if (ta) ta.value = fresh;
+      if (countEl) {
+        countEl.textContent = `${fresh.length}/6000`;
+        countEl.classList.toggle("bad", fresh.length > 6000);
+      }
+      slot.querySelector("#notes-remote-notice")?.classList.add("hidden");
+    });
+  }
+}
+
 function updateInspectorDom(container, ctx, active, items) {
   const inspectorEl = container.querySelector("#harness-inspector");
   const { latestSteps, toolResultsByCallId } = getLatestStepsAndToolResults(items);
-  if (inspectorEl) {
-    inspectorEl.innerHTML = renderInspectorHtml(active, items, latestSteps, toolResultsByCallId);
-    wireItemSubtree(inspectorEl, container, ctx, active);
+  if (inspectorEl && active) {
+    const liveSlot = inspectorEl.querySelector("#inspector-live-slot");
+    const notesSlot = inspectorEl.querySelector("#inspector-notes-slot");
+    if (liveSlot && notesSlot) {
+      liveSlot.innerHTML = renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId);
+      wireItemSubtree(liveSlot, container, ctx, active);
+      const isEditingActiveNotes =
+        ctx.state.notesEditingSessionId === active.id && Boolean(notesSlot.querySelector("#inspector-notes-textarea"));
+      if (isEditingActiveNotes) {
+        const remoteChanged = (active.notes || "") !== (ctx.state.notesBaseValue ?? "");
+        notesSlot.querySelector("#notes-remote-notice")?.classList.toggle("hidden", !remoteChanged);
+      } else {
+        notesSlot.innerHTML = renderInspectorNotesHtml(active, ctx.state);
+        wireInspectorNotes(container, ctx, active);
+        wireItemSubtree(notesSlot, container, ctx, active);
+      }
+    } else {
+      inspectorEl.innerHTML = renderInspectorHtml(active, items, latestSteps, toolResultsByCallId, ctx.state);
+      wireInspectorNotes(container, ctx, active);
+      wireItemSubtree(inspectorEl, container, ctx, active);
+    }
+  } else if (inspectorEl) {
+    inspectorEl.innerHTML = renderInspectorHtml(active, items, latestSteps, toolResultsByCallId, ctx.state);
   }
   const stepsSlot = container.querySelector("#compact-steps-slot");
   if (stepsSlot) {
@@ -1357,10 +1570,10 @@ export function renderHarnessView(container, ctx) {
     `;
   }
 
-  const inspectorHtml = renderInspectorHtml(active, items, latestSteps, toolResultsByCallId);
+  const inspectorHtml = renderInspectorHtml(active, items, latestSteps, toolResultsByCallId, state);
 
   // A full re-render (refreshSession after an approval, rename, mode change…) must not jump the
-  // stream or steal the composer's focus/caret when it stays on the same session.
+  // stream or steal the composer's or notes editor's focus/caret when it stays on the same session.
   const prevLayout = container.querySelector(".harness-layout");
   const sameSession = Boolean(active && prevLayout && prevLayout.getAttribute("data-session") === active.id);
   const prevStream = sameSession ? container.querySelector("#turn-stream") : null;
@@ -1368,6 +1581,9 @@ export function renderHarnessView(container, ctx) {
   const prevTa = sameSession ? container.querySelector("#composer-input") : null;
   const taHadFocus = Boolean(prevTa && typeof document !== "undefined" && document.activeElement === prevTa);
   const taSel = taHadFocus ? [prevTa.selectionStart, prevTa.selectionEnd] : null;
+  const prevNotesTa = sameSession ? container.querySelector("#inspector-notes-textarea") : null;
+  const notesHadFocus = Boolean(prevNotesTa && typeof document !== "undefined" && document.activeElement === prevNotesTa);
+  const notesSel = notesHadFocus ? [prevNotesTa.selectionStart, prevNotesTa.selectionEnd] : null;
 
   container.innerHTML = `
     <div class="harness-layout ${state.inspectorOpen ? "" : "inspector-collapsed"}" data-session="${escapeHtml(active?.id || "")}">
@@ -1460,8 +1676,20 @@ export function renderHarnessView(container, ctx) {
     scrollStreamToBottom(container.querySelector("#turn-stream"), container, state, true);
   });
 
-  // Wire details, approvals, queued cancellations, and wikilinks across main & inspector
+  // Wire details, approvals, queued cancellations, notes editor, and wikilinks across main & inspector
+  wireInspectorNotes(container, ctx, active);
   wireItemSubtree(container, container, ctx, active);
+  if (notesHadFocus) {
+    const nextNotesTa = container.querySelector("#inspector-notes-textarea");
+    if (nextNotesTa) {
+      nextNotesTa.focus();
+      if (notesSel) {
+        try {
+          nextNotesTa.setSelectionRange(notesSel[0], notesSel[1]);
+        } catch (_) {}
+      }
+    }
+  }
 
   // Mobile sidebar & inspector toggles
   container.querySelector("#btn-mob-sessions")?.addEventListener("click", () => {

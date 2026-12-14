@@ -1128,6 +1128,56 @@ button:disabled {
   padding-bottom: 0;
 }
 
+.inspector-live-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.inspector-notes-body {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  max-height: 240px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.inspector-notes-body > *:first-child {
+  margin-top: 0;
+}
+
+.inspector-notes-body > *:last-child {
+  margin-bottom: 0;
+}
+
+.inspector-notes-body ul,
+.inspector-notes-body ol {
+  padding-left: 18px;
+  margin: 4px 0;
+}
+
+.inspector-notes-textarea {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.45;
+  min-height: 132px;
+  resize: vertical;
+}
+
+.tool-spill-meta {
+  margin-top: 6px;
+  padding: 4px 10px 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+  border-top: 1px dashed var(--line);
+  overflow-wrap: anywhere;
+}
+
 .inspector-heading {
   display: flex;
   align-items: center;

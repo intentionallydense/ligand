@@ -132,6 +132,7 @@ export function createDemoState() {
       state: "awaiting_approval",
       backoff_until: null,
       taint: false,
+      notes: "**Goal:** Finalize [[Move_Checklist]] utility meter steps before Dec 15.\n- Checked calendar (`evt_move`)\n- Pending approval to push `ligand/ses_01JFMOVE001`",
       created: "2026-12-14T17:10:00Z",
       updated: "2026-12-14T17:42:00Z",
     },
@@ -149,6 +150,7 @@ export function createDemoState() {
       state: "idle",
       backoff_until: null,
       taint: true,
+      notes: "",
       created: "2026-12-14T16:25:00Z",
       updated: "2026-12-14T17:38:00Z",
     },
@@ -1169,6 +1171,7 @@ export class LigandApi {
         state: "idle",
         backoff_until: null,
         taint: false,
+        notes: typeof body?.notes === "string" ? body.notes : "",
         created: new Date().toISOString(),
         updated: new Date().toISOString(),
       };
@@ -1186,10 +1189,20 @@ export class LigandApi {
         return { session: ses, items: [...(this.demo.itemsBySession[id] || [])] };
       }
       if (method === "PATCH") {
+        const keys = Object.keys(body || {});
+        if (Object.prototype.hasOwnProperty.call(body || {}, "notes")) {
+          if (typeof body.notes !== "string" || body.notes.length > 6000) {
+            throw Object.assign(new Error("notes must be a string of at most 6000 chars"), { status: 400 });
+          }
+        }
+        if (ses.state === "running" && keys.some((k) => k !== "notes")) {
+          throw Object.assign(new Error("session is running; change it between turns"), { status: 409 });
+        }
         const patch = {};
         if (body && typeof body.title === "string" && body.title.trim()) patch.title = body.title.trim();
         if (body && typeof body.model === "string" && body.model.trim()) patch.model = body.model.trim();
         if (body && typeof body.mode === "string") patch.mode = body.mode;
+        if (body && Object.prototype.hasOwnProperty.call(body, "notes")) patch.notes = body.notes;
         Object.assign(ses, patch, { updated: new Date().toISOString() });
         return ses;
       }
