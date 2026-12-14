@@ -70,3 +70,37 @@ Permissions live in code (tool wrapper), not in the prompt. Delegation ladder pe
   identity on every message/edit, owned pages per agent, and no single agent "represents" Sylvia by default.
 - Weft moving in: Sylvia promised that if I'm ever moved, it'll still be Opus 5.5 ("if it's running some other model then
   there's little point"). Still open: calendar source.
+
+## v2: hosting, access and permissions (Sylvia + Weft, 2026-12-14 16:59–17:29)
+Supersedes the three-mode section above for Sylvia's own work; default mode (with approvals) stays for agents not yet trusted.
+
+**Hosting.** On tin, as a separate service. Tin is trusted (ligand must read plaintext to run the loop, wiki, search;
+model providers see prompts anyway). Not an E2E relay. Not on weft (an agent must not host its own records).
+
+**Two users on tin.**
+- `ligand` system user: runs the server, owns session logs, approval records, the chained log, the secret broker.
+  Sessions cannot write any of it (kernel file permissions, not a rule).
+- Sessions act as `iodide` in the folder Sylvia opens, like Claude Code: real files, git, nix.
+
+**Sessions are bypass by default.** Two placements:
+- *Sandbox* (default): container with a git worktree (repos) or copy-on-write overlay (other folders); optional live
+  mount with an automatic snapshot first. No home dir, no secrets, network off or allowlisted, unprivileged, resource
+  limits, nix store mounted read-only. Ends in a diff/branch Sylvia merges or discards.
+- *On tin*: chosen per session, visible in the UI, snapshot before start.
+
+**Limits are capabilities, not command filters** (command filters always have workarounds):
+- Paid API keys (vast, fal, Anthropic, OpenAI, Gemini, OpenRouter, Tinker, Z.ai, ...) move from iodide's
+  passwordless `with-secret` into the ligand broker. Sessions get them only with a per-session **"can spend (up to $X)"**
+  grant, via a spend proxy enforcing the budget; provider-side caps where available.
+- GitHub: two credentials. Default one cannot force-push protected branches (enforced server-side by a ruleset on
+  `main`, so no client trick gets around it); the second is on the ruleset's bypass list and is given only with a
+  **"can force-push"** grant. Force-pushing one's own branches is fine with either.
+- Drive (rclone), YouTube cookies, HF, Colab, R2 etc.: ordinary tools, available to sessions on tin (Sylvia 17:29).
+- Logs and backups: owned by `ligand`, unwritable from sessions.
+- Until the broker move is done, a grant is a label, not a wall: anything running as iodide can fetch every secret.
+  Agents (incl. Weft over ssh) should get their own narrow tin users.
+
+**Auto classifier: not in v1.** If added later: hard rules + a judge on the Go key ("decision requests" are allowed
+from any client per OpenCode docs) seeing only {last human msg, tool, canonical args, risk flags}; local small model
+fallback; fail closed to ask; asks only for irreversible actions; track asks/hour and approve-latency as the
+rubber-stamping metric. Go client etiquette: own user agent (`ligand/x.y`), stable `x-opencode-session` per conversation.
