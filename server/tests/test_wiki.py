@@ -188,10 +188,12 @@ class WikiHttp(unittest.TestCase):
         self.assertEqual(req("GET", "/api/wiki/pages/Talk%3AMove_Checklist?namespace=talk")[0], 200)
         self.assertEqual(req("GET", "/api/wiki/pages/Nope")[0], 404)
         self.assertEqual(req("GET", "/api/wiki/pages/..%2Fetc")[0], 400)
+        cur = req("GET", "/api/wiki/pages/Move_Checklist")[1]["rev"]
+        code, m = req("POST", "/api/wiki/pages/Move_Checklist/move", {"new_slug": "Moving_Out", "expected_rev": cur})
+        self.assertEqual((code, m["slug"]), (200, "Moving_Out"), m)
+        self.assertEqual(req("GET", "/api/wiki/pages/Move_Checklist")[1].get("redirected_from"), "Move_Checklist")
+        self.assertEqual(len(req("GET", "/api/wiki/pages/Moving_Out/history")[1]), 3)
 
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
 
 
 class ToolTitlePatch(unittest.TestCase):
@@ -205,3 +207,68 @@ class ToolTitlePatch(unittest.TestCase):
         r = loop.WIKI_TOOLS["wiki_patch"][1](w, a, slug="T_Page", expected_rev=rev, edits=[], summary="t", title="A & B")
         self.assertTrue(r.ok)
         self.assertEqual(w.page("T_Page", "main", viewer=a)["title"], "A & B")
+
+
+class Move(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.w = Wiki(tempfile.mkdtemp())
+        self.a = {"id": "p1", "kind": "agent", "display": "T", "handle": "t"}
+        self.h = {"id": "h1", "kind": "human", "display": "S", "handle": "s"}
+
+    def test_move_redirects_and_keeps_history(self):
+        w, a = self.w, self.a
+        w.create(a, "Old_Name", "# Old\n\nbody", summary="create")
+        w.talk(a, "Old_Name", "hello", "Hi")
+        rev = w.page("Old_Name", viewer=a)["rev"]
+        p = w.move(a, "Old_Name", "New name", rev[:7])
+        self.assertEqual(p["slug"], "New_name")
+        self.assertEqual(p["title"], "New name")          # default title follows the name
+        self.assertIn("body", p["body_md"])
+        self.assertTrue(p["talk_meta"]["exists"])
+        r = w.page("Old_Name", viewer=a)                  # old name redirects
+        self.assertEqual((r["slug"], r["redirected_from"]), ("New_name", "Old_Name"))
+        hist = w.history("New_name")
+        self.assertEqual(len(hist), 2)                    # create + move
+        self.assertTrue(any(e["summary"] == "create" for e in hist))
+        self.assertEqual((hist[0]["slug"], hist[0]["namespace"]), ("New_name", "main"))
+        self.assertEqual(w.recent(1)[0]["namespace"], "main")
+
+    def test_custom_title_kept_and_conflicts(self):
+        w, a = self.w, self.a
+        w.create(a, "A", "x", title="Custom", summary="c")
+        w.create(a, "B", "y", summary="c")
+        rev = w.page("A", viewer=a)["rev"]
+        with self.assertRaises(WikiError) as e:
+            w.move(a, "A", "B", rev)
+        self.assertEqual(e.exception.status, 409)
+        with self.assertRaises(WikiError) as e:
+            w.move(a, "A", "C", "0000000")
+        self.assertEqual(e.exception.status, 409)
+        with self.assertRaises(WikiError):
+            w.move(a, "A", "../etc", rev)
+        self.assertEqual(w.move(a, "A", "C", rev)["title"], "Custom")
+        with self.assertRaises(WikiError) as e:          # can't move the redirect itself
+            w.move(a, "A", "D", w.page("A", viewer=a, follow_redirect=False)["rev"])
+        self.assertEqual(e.exception.status, 400)
+
+    def test_owned_page_agent_forbidden(self):
+        w = self.w
+        w.create(self.h, "Mine", "x", owner="h1", summary="c")
+        rev = w.page("Mine", viewer=self.h)["rev"]
+        with self.assertRaises(WikiError) as e:
+            w.move(self.a, "Mine", "Theirs", rev)
+        self.assertEqual(e.exception.status, 403)
+        self.assertEqual(w.move(self.h, "Mine", "Theirs", rev)["slug"], "Theirs")
+
+    def test_tool(self):
+        from ligand import loop
+        w, a = self.w, self.a
+        w.create(a, "T1", "x", summary="c")
+        r = loop.WIKI_TOOLS["wiki_move"][1](w, a, slug="T1", new_slug="T2",
+                                            expected_rev=w.page("T1", viewer=a)["rev"])
+        self.assertTrue(r.ok, r.text)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

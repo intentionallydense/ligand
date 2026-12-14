@@ -51,6 +51,7 @@ class Api:
             ("GET", r"/api/wiki/pages/([^/]+)/diff", self.wiki_diff),
             ("GET", r"/api/wiki/pages/([^/]+)", self.wiki_page),
             ("PATCH", r"/api/wiki/pages/([^/]+)", self.wiki_patch),
+            ("POST", r"/api/wiki/pages/([^/]+)/move", self.wiki_move),
             ("POST", r"/api/wiki/talk/([^/]+)", self.wiki_talk),
         ]
 
@@ -128,6 +129,10 @@ class Api:
     def wiki_patch(self, me, body, q, slug):
         return 200, self.wiki.patch(me, unquote(slug), body.get("expected_rev", ""), body.get("edits") or [],
                                     body.get("summary", ""), body.get("frontmatter_patch"))
+
+    def wiki_move(self, me, body, q, slug):
+        return 200, self.wiki.move(me, unquote(slug), body.get("new_slug", ""), body.get("expected_rev", ""),
+                                   body.get("summary", ""))
 
     def wiki_talk(self, me, body, q, slug):
         return 200, self.wiki.talk(me, unquote(slug), body.get("text", ""), body.get("heading", ""),

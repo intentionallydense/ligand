@@ -26,7 +26,7 @@ SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-.()',]{0,120}$")
 LINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
 REDIRECT_RE = re.compile(r"^\s*#REDIRECT\s*\[\[([^\]|#]+)", re.I)
 HEADING_RE = re.compile(r"^(#{2,4})\s+(.+?)\s*#*\s*$")
-FM_KEYS = ("title", "owner", "summary", "tags", "infobox")
+FM_KEYS = ("title", "owner", "summary", "tags", "infobox", "moved_from")
 REV_RE = re.compile(r"[0-9a-f]{7,40}")
 MAX_BODY = 500_000
 WORD_DIFF_MAX = 2000   # longer lines are marked whole (SequenceMatcher is quadratic)
@@ -297,15 +297,17 @@ class Wiki:
         for rec in raw.split("\x1e")[1:]:
             h, parents, at, body, rest = rec.split("\x00", 4)
             ins = dels = 0
-            rel = None
+            rels = []
             for line in rest.strip().splitlines():
                 parts = line.split("\t")
                 if len(parts) == 3:
                     ins += int(parts[0]) if parts[0].isdigit() else 0
                     dels += int(parts[1]) if parts[1].isdigit() else 0
-                    rel = parts[2]
-            if not rel:
+                    rels.append(parts[2])
+            if not rels:
                 continue
+            # a move touches several files: label the entry with the first requested path it touched
+            rel = next((r for p in paths for r in rels if r == p or r.startswith(p.rstrip("/") + "/")), rels[0])
             ns, fname = rel.split("/", 1)
             slug = fname[:-3]
             actor = _actor(body)
@@ -327,7 +329,13 @@ class Wiki:
         found = self._resolve(ns, slug)
         if not found:
             raise WikiError(404, f"no page {slug}")
-        return self._log([self._path(ns, found)], min(max(limit, 1), 500))
+        paths = [self._path(ns, found)]
+        if ns == "main":   # a moved page keeps the history it had under its earlier names
+            fm, _ = split_doc(self._read(ns, found))
+            for prev in fm.get("moved_from") or []:
+                if isinstance(prev, str) and SLUG_RE.match(prev) and ".." not in prev:
+                    paths.append(self._path(ns, prev))
+        return self._log(paths, min(max(limit, 1), 500))
 
     def diff(self, slug: str, frm: str, to: str, ns: str = "main") -> dict:
         found = self._resolve(ns, slug)
@@ -419,6 +427,62 @@ class Wiki:
             edit = self._log([rel], 1)[0]
         self._emit(edit, actor)
         return self.page(found, viewer=actor, follow_redirect=False)
+
+    def move(self, actor: dict, slug: str, new_slug: str, expected_rev: str, summary: str = "") -> dict:
+        """Rename a page (and its Talk page). The old name becomes a redirect, so links keep working;
+        history() follows the page through its earlier names. One commit."""
+        new_slug = norm_slug(new_slug)
+        with self.lock:
+            found = self._resolve("main", slug)
+            if not found:
+                raise WikiError(404, f"no page {slug}")
+            if self._resolve("main", new_slug):
+                raise WikiError(409, f"{new_slug} already exists")
+            old_rel, new_rel = self._path("main", found), self._path("main", new_slug)
+            head = self._rev(old_rel)
+            if not expected_rev or not head.startswith(expected_rev) or len(expected_rev) < 7:
+                raise WikiError(409, f"revision mismatch: page is at {head[:7]}; re-read it and retry")
+            fm, body = split_doc(self._read("main", found))
+            if not self.can_edit(actor, "main", fm.get("owner"), fm.get("_unparsed", False)):
+                raise WikiError(403, f"{found} is owned by {fm.get('owner')}; use Talk:{found} instead")
+            if REDIRECT_RE.match(body):
+                raise WikiError(400, f"{found} is a redirect; move the page it points to instead")
+            if fm.get("title") in (None, "", title_of(found)):
+                fm["title"] = title_of(new_slug)   # default titles follow the name; custom titles stay
+            fm["moved_from"] = [*(fm.get("moved_from") or []), found][-20:]
+            writes = {new_rel: join_doc(fm, body),
+                      old_rel: join_doc({}, f"#REDIRECT [[{new_slug}]]\n")}
+            old_talk, new_talk = self._resolve("talk", found), self._resolve("talk", new_slug)
+            removes = []
+            if old_talk and not new_talk:
+                t_old, t_new = self._path("talk", old_talk), self._path("talk", new_slug)
+                writes[t_new] = self._read("talk", old_talk)
+                removes.append(t_old)
+            if any(len(c.encode()) > MAX_BODY for c in writes.values()):
+                raise WikiError(413, f"page too large (max {MAX_BODY} bytes)")
+            touched = [*writes, *removes]
+            msg = (one_line(summary) or f"Move {title_of(found)} to {title_of(new_slug)}") \
+                + f"\n\nLigand-Actor: {actor['id']}"
+            created = [r for r in writes if not os.path.exists(os.path.join(self.root, r))]
+            try:
+                for rel, content in writes.items():
+                    with open(os.path.join(self.root, rel), "w", encoding="utf-8") as f:
+                        f.write(content)
+                for rel in removes:
+                    os.unlink(os.path.join(self.root, rel))
+                self._git("add", "-A", "--", *touched)
+                self._git("commit", "-q", "-m", msg, "--", *touched,
+                          env_author=(one_line(actor.get("display") or actor["handle"], 60), f"{actor['handle']}@ligand"))
+            except Exception:
+                self._git("reset", "-q", "HEAD", "--", *touched, check=False)
+                for rel in created:
+                    if os.path.exists(os.path.join(self.root, rel)):
+                        os.unlink(os.path.join(self.root, rel))
+                self._git("checkout", "HEAD", "--", *[r for r in touched if r not in created], check=False)
+                raise
+            edit = self._log([new_rel], 1)[0]
+        self._emit(edit, actor)
+        return self.page(new_slug, viewer=actor, follow_redirect=False)
 
     def talk(self, actor: dict, slug: str, text: str, heading: str = "", client_id: str = "") -> dict:
         slug = norm_slug(slug)

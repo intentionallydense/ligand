@@ -167,6 +167,7 @@ GET    /api/wiki/recent?limit=50                       Wikipedia Recent Changes 
 GET    /api/wiki/pages/:slug?rev=                      page view (plus hover preview ?summary_only=1)
 POST   /api/wiki/pages                                 wiki_create {slug, title, owner?, frontmatter?, body_md, summary} -> 409 if exists
 PATCH  /api/wiki/pages/:slug                           wiki_patch {expected_rev, summary, frontmatter_patch?, edits:[{target,replacement}]} -> 409 on rev mismatch, 403 on owner mismatch
+POST   /api/wiki/pages/:slug/move                      rename {new_slug, expected_rev, summary?}; old slug becomes a #REDIRECT, Talk moves too, frontmatter.moved_from lists earlier names, history follows them; 409 if new_slug exists or rev stale
 POST   /api/wiki/talk/:slug                            append signed comment {client_id, heading?, text} to Talk:<Slug> (open to all participants)
 GET    /api/wiki/pages/:slug/history?limit=50          git log for page -> WikiEdit[]
 GET    /api/wiki/pages/:slug/diff?from=revA&to=revB    word-level diff -> WikiDiff

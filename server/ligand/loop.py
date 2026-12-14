@@ -64,6 +64,14 @@ WIKI_TOOLS = {
                    _wiki_call(lambda w, a, slug, expected_rev, edits, summary, title=None:
                               _brief_page(w.patch(a, slug, expected_rev, edits, summary,
                                                   {"title": title} if title else None)))),
+    "wiki_move": (T._schema("wiki_move", "Rename a wiki page to a new slug (its Talk page moves too). The old name "
+                            "becomes a redirect so [[links]] keep working. Pass expected_rev from wiki_read. "
+                            "To change only the display title, use wiki_patch with title.",
+                            {"slug": {"type": "string"}, "new_slug": {"type": "string"},
+                             "expected_rev": {"type": "string"}, "summary": {"type": "string"}},
+                            ["slug", "new_slug", "expected_rev"]),
+                  _wiki_call(lambda w, a, slug, new_slug, expected_rev, summary="":
+                             _brief_page(w.move(a, slug, new_slug, expected_rev, summary)))),
     "wiki_talk": (T._schema("wiki_talk", "Add a signed comment to a page's Talk page (open to everyone).",
                             {"slug": {"type": "string"}, "text": {"type": "string"},
                              "heading": {"type": "string"}}, ["slug", "text"]),
