@@ -14,6 +14,8 @@ import time
 import urllib.request
 from dataclasses import dataclass, field
 
+from .htmlmd import html_to_markdown
+
 INLINE_LIMIT = 64 * 1024
 
 
@@ -116,10 +118,8 @@ def web_fetch(ctx: Ctx, url: str) -> ToolResult:
         return ToolResult(False, f"fetch failed: {e}", "error", taints=True)
     text = data.decode("utf-8", errors="replace")
     if "html" in ctype:
-        text = re.sub(r"(?is)<(script|style).*?</\1>", "", text)
-        text = re.sub(r"(?s)<[^>]+>", " ", text)
-        text = re.sub(r"[ \t]+", " ", text)
-        text = re.sub(r"\n\s*\n+", "\n\n", text)
+        # full markdown, no truncation here: loop.py caps inline output and spills the rest to a file
+        text = html_to_markdown(text, url)
     return ToolResult(True, text, f"{len(data)} bytes, {ctype}", taints=True)
 
 
@@ -202,7 +202,7 @@ TOOLS = {
     "edit_file": (_schema("edit_file", "Replace exact text in a file. `old` must be unique unless replace_all.",
                           {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"},
                            "replace_all": {"type": "boolean"}}, ["path", "old", "new"]), edit_file),
-    "web_fetch": (_schema("web_fetch", "Fetch a URL and return its text. Marks the session as tainted.",
+    "web_fetch": (_schema("web_fetch", "Fetch a URL and return its text (HTML pages as Markdown of the main content). Marks the session as tainted.",
                           {"url": {"type": "string"}}, ["url"]), web_fetch),
 }
 
