@@ -7,6 +7,7 @@ Invariants (Mica #204):
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -85,26 +86,36 @@ KEEP_TURNS = 3          # tool outputs from the last N user turns are always sen
 ELIDE_BATCH = 4         # the elision boundary moves in steps of N turns, so the prompt prefix stays cacheable
 ELIDE_MIN = 1024        # outputs shorter than this are never elided
 SPILL_DIR = "~/.cache/ligand/sessions"
+RECALL_BLOB_MAX = 4_000_000   # chars of one stored output that session_recall will read
 
 
 def _safe(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", s or "")[:80] or "x"
 
 
+def _spill_name(call_id: str) -> str:
+    """Distinct ids must never share a file (sanitising alone maps 'a:0' and 'a_0' together)."""
+    return f"{_safe(call_id)[:60]}-{hashlib.sha1(call_id.encode()).hexdigest()[:8]}"
+
+
 def _session_recall(runner, session: dict, query: str = "", call_id: str = "", offset: int = 0,
                     limit: int = 8000) -> T.ToolResult:
     """Search this session's full history (nothing is ever deleted), or fetch one tool output in full."""
-    items = runner.store.items(session["id"])
+    items = [it for it in runner.store.items(session["id"]) if not (it.get("queued") or it.get("cancelled"))]
+    recall_ids = {it.get("call_id") for it in items if it["type"] == "tool_call" and it.get("tool") == "session_recall"}
+
+    def full_text(it) -> str:
+        ref = it.get("body_ref") or {}
+        bp = runner.store.blob_path(ref["blob_id"]) if ref.get("blob_id") else None
+        if bp:
+            with open(bp, encoding="utf-8", errors="replace") as f:
+                return f.read(RECALL_BLOB_MAX)
+        return it.get("text") or ""
     offset, limit = max(int(offset or 0), 0), min(max(int(limit or 8000), 200), 20000)
     if call_id:
         for it in items:
             if it["type"] == "tool_result" and it.get("call_id") == call_id:
-                text = it.get("text") or ""
-                ref = it.get("body_ref") or {}
-                bp = runner.store.blob_path(ref["blob_id"]) if ref.get("blob_id") else None
-                if bp:
-                    with open(bp, encoding="utf-8", errors="replace") as f:
-                        text = f.read()
+                text = full_text(it)
                 part = text[offset:offset + limit]
                 more = f"\n[... {len(text) - offset - len(part)} more chars; call again with offset={offset + len(part)}]" \
                     if offset + len(part) < len(text) else ""
@@ -113,14 +124,17 @@ def _session_recall(runner, session: dict, query: str = "", call_id: str = "", o
     if not query:
         return T.ToolResult(False, "give a query (text to search for) or a call_id", "bad arguments")
     q, hits = query.lower(), []
-    turn_no, n = {}, 0
+    n = 0
     for it in items:
         if it["type"] == "message" and it.get("role") == "user":
             n += 1
-        turn_no[it["id"]] = n
+        if it.get("call_id") in recall_ids:
+            continue   # don't find our own searches
         if it["type"] == "tool_call":
             hay = f"{it.get('tool')} {json.dumps(it.get('args'), ensure_ascii=False)}"
-        elif it["type"] in ("message", "tool_result", "notice"):
+        elif it["type"] == "tool_result":
+            hay = full_text(it)
+        elif it["type"] in ("message", "notice"):
             hay = it.get("text") or ""
         else:
             continue
@@ -265,10 +279,10 @@ class Runner:
                      "function": {"name": it["tool"], "arguments": json.dumps(it["args"])}})
             elif it["type"] == "tool_result":
                 content = it.get("text") or it.get("summary") or ""
-                if seen_user <= cut and len(content) > ELIDE_MIN:
+                if cut and seen_user <= cut and len(content) > ELIDE_MIN:
                     where = f"full output in {it['spill']} (read_file / grep it) or " if it.get("spill") else ""
                     content = (f"[ligand: older output elided to save context: {it.get('summary') or 'output'}, "
-                               f"{len(content)} chars. {where}session_recall(call_id={it['call_id']!r})]")
+                               f"{it.get('bytes') or len(content)} bytes. {where}session_recall(call_id={it['call_id']!r})]")
                 tool_msgs[it["call_id"]] = {"role": "tool", "tool_call_id": it["call_id"], "content": content}
         # each assistant message is followed directly by its tool results; dangling calls get closed
         out: list = []
@@ -382,14 +396,15 @@ class Runner:
         flush(force=True)
         if not calls or cancel.is_set():
             return False
-        recorded = [self._record_call(session, turn, c) for c in calls]
+        used = {it.get("call_id") for it in st.items(sid) if it["type"] == "tool_call"}
+        recorded = [self._record_call(session, turn, c, used) for c in calls]
         for item, args, bad in recorded:
             if cancel.is_set():
                 break
             self._exec_call(session, turn, item, args, bad, cancel)
         return True
 
-    def _record_call(self, session: dict, turn: dict, c: dict):
+    def _record_call(self, session: dict, turn: dict, c: dict, used: set | None = None):
         st, sid, agent = self.store, session["id"], session["agent"]
         name = c["name"]
         try:
@@ -403,12 +418,15 @@ class Runner:
                 else f"unknown tool {name!r}"
         # some providers reuse ids across turns (call_0, functions.x:0); history pairs results by id, so keep ours unique
         call_id = c["id"] or f"call_{time.time_ns()}"
-        used = {it.get("call_id") for it in st.items(sid) if it["type"] == "tool_call"}
-        if call_id in used:
-            k = 2
-            while f"{call_id}x{k}" in used:
+        if used is None:
+            used = {it.get("call_id") for it in st.items(sid) if it["type"] == "tool_call"}
+        if call_id in used:   # renumber in the provider's own format (Kimi expects functions.<name>:<n>)
+            m = re.fullmatch(r"(.*?)(\d+)", call_id)
+            stem, k = (m.group(1), int(m.group(2)) + 1) if m else (call_id + "x", 2)
+            while f"{stem}{k}" in used:
                 k += 1
-            call_id = f"{call_id}x{k}"
+            call_id = f"{stem}{k}"
+        used.add(call_id)
         c["id"] = call_id
         item = st.add_item(sid, turn["id"], agent, "tool_call", {
             "call_id": call_id, "tool": name, "args": args,
@@ -439,8 +457,8 @@ class Runner:
             res = T.ToolResult(False, f"{type(e).__name__}: {e}", "error")
         body_ref, text, spill = None, res.text, None
         raw = res.text.encode()
-        if len(raw) > SPILL_MIN and name != "session_recall":
-            spill = f"{SPILL_DIR}/{_safe(sid)}/{_safe(call_id)}.txt"
+        if SPILL_MIN < len(raw) < 3_500_000 and name not in SESSION_TOOLS and name not in WIKI_TOOLS:  # worker line cap 4 MB
+            spill = f"{SPILL_DIR}/{_safe(sid)}/{_spill_name(call_id)}.txt"
             try:
                 w = self.executor("write_file", {"path": spill, "content": res.text}, T.Ctx(cwd=ctx.cwd))
                 if not w.ok:

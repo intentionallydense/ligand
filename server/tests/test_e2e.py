@@ -281,6 +281,20 @@ class E2E(unittest.TestCase):
         self.assertIn("more chars", r.text)
         r = loop.SESSION_TOOLS["session_recall"][1](self.runner, sess, call_id=res[2]["call_id"], offset=2900)
         self.assertIn("MARK2", r.text)
+        # review fixes: recall must not find its own query; spill names stay distinct; ids keep provider format
+        self.req("POST", f"/api/sessions/{s['id']}/input", {"client_id": "kz", "text": "hello"})
+        self.wait_idle(s["id"])
+        self.store.add_item(s["id"], self.store.items(s["id"])[-1]["turn"], s["agent"], "tool_call",
+                            {"call_id": "rc1", "tool": "session_recall", "args": {"query": "zzz-nothing"}, "status": "done"})
+        r = loop.SESSION_TOOLS["session_recall"][1](self.runner, sess, query="zzz-nothing")
+        self.assertIn("no matches", r.text)
+        self.assertNotEqual(loop._spill_name("functions.bash:0"), loop._spill_name("functions.bash_0"))
+        self.assertEqual(len({c["id"] for m in msgs for c in (m.get("tool_calls") or [])}), 8)
+        used = {"functions.bash:0"}
+        c = {"id": "functions.bash:0", "name": "bash", "arguments": "{}"}
+        turn = {"id": self.store.items(s["id"])[-1]["turn"]}
+        it, _, _ = self.runner._record_call(sess, turn, c, used)
+        self.assertEqual(it["call_id"], "functions.bash:1")
 
     def test_zz_chain(self):
         ok, n, _ = self.store.verify_chain()

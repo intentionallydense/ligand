@@ -91,7 +91,8 @@ class RemoteExecutor:
         except OSError as e:
             return T.ToolResult(False, f"ligand-worker unavailable: {e}", "worker unavailable")
         try:
-            s.sendall((json.dumps({"tool": name, "args": args, "cwd": ctx.cwd, "timeout": ctx.timeout}) + "\n").encode())
+            s.sendall((json.dumps({"tool": name, "args": args, "cwd": ctx.cwd, "timeout": ctx.timeout},
+                                  ensure_ascii=False) + "\n").encode())
             buf = b""
             while not buf.endswith(b"\n"):
                 if ctx.cancelled():
