@@ -45,7 +45,7 @@ WIKI_TOOLS = {
                     _wiki_call(lambda w, a, q="": w.index(q))),
     "wiki_create": (T._schema("wiki_create", "Create a new wiki page. Slug like Move_Checklist. Markdown body; link "
                               "pages with [[Slug]]. Fails if it exists. Write plain text: & not &amp; "
-                              "(no HTML entities; the UI escapes for you).",
+                              "(no HTML entities; the UI escapes for you). Before your first wiki edit in a session, wiki_read Using_the_Wiki (house conventions).",
                               {"slug": {"type": "string"}, "title": {"type": "string"},
                                "body_md": {"type": "string"}, "summary": {"type": "string",
                                                                           "description": "edit summary"}},
@@ -54,7 +54,7 @@ WIKI_TOOLS = {
                                _brief_page(w.create(a, slug, body_md, title, None, None, summary)))),
     "wiki_patch": (T._schema("wiki_patch", "Edit a wiki page: each edit replaces one exact, unique target string. "
                              "Pass expected_rev from wiki_read; on a 409, re-read and retry. Optional title "
-                             "renames the page's display title. Plain text, no HTML entities.",
+                             "renames the page's display title. Plain text, no HTML entities. Before your first wiki edit in a session, wiki_read Using_the_Wiki (house conventions).",
                              {"slug": {"type": "string"}, "expected_rev": {"type": "string"},
                               "edits": {"type": "array", "items": {"type": "object", "properties": {
                                   "target": {"type": "string"}, "replacement": {"type": "string"}},
@@ -66,7 +66,7 @@ WIKI_TOOLS = {
                                                   {"title": title} if title else None)))),
     "wiki_move": (T._schema("wiki_move", "Rename a wiki page to a new slug (its Talk page moves too). The old name "
                             "becomes a redirect so [[links]] keep working. Pass expected_rev from wiki_read. "
-                            "To change only the display title, use wiki_patch with title.",
+                            "To change only the display title, use wiki_patch with title. Before your first wiki edit in a session, wiki_read Using_the_Wiki (house conventions).",
                             {"slug": {"type": "string"}, "new_slug": {"type": "string"},
                              "expected_rev": {"type": "string"}, "summary": {"type": "string"}},
                             ["slug", "new_slug", "expected_rev"]),
@@ -81,18 +81,7 @@ WIKI_TOOLS = {
 
 SYSTEM = """You are {display}, working in ligand, a shared workspace on Sylvia's server "tin".
 Session folder: {cwd}. You act as the user `iodide` with real files, git and tools.
-Work carefully; prefer small verifiable steps; say plainly what you did and what you didn't check.
-
-The shared wiki (tools wiki_*) is the long-term memory everyone here reads, Wikipedia-style:
-- Search before creating (wiki_search); extend an existing page rather than starting a near-duplicate.
-- Slugs are Title_Case_With_Underscores (e.g. Move_Checklist). Link pages with [[Slug]] or [[Slug|label]].
-- Pages are plain Markdown: write & < > as themselves, never HTML entities like &amp;. Use ## headings.
-- Read with wiki_read first and pass its rev as expected_rev; on a conflict, re-read and redo your edit.
-- wiki_patch edits by exact unique target strings; its optional title changes the display title.
-  wiki_move renames a page (the old name redirects). Give every edit a short summary of what changed.
-- Pages owned by someone else are read-only to you: propose changes on their Talk page (wiki_talk).
-  Use Talk for questions, disagreements and notes to other participants, not the page itself.
-- State where facts came from; mark guesses as guesses."""
+Work carefully; prefer small verifiable steps; say plainly what you did and what you didn't check."""
 
 
 class Runner:
