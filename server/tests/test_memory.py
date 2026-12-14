@@ -16,12 +16,18 @@ class Scribe:
     def __init__(self):
         self.calls = []
         self.fail = False
+        self.empty = 0   # number of empty replies to give before answering
 
     def stream(self, model, messages, tools, session_id=None):
         self.calls.append(messages)
         if self.fail:
             raise RuntimeError("provider down")
         last = messages[-1]["content"]
+        if self.empty and "[ligand memory]" in last:
+            self.empty -= 1
+            yield ("reasoning", "thinking only")
+            yield ("done", {"finish": "stop", "usage": None})
+            return
         if "[ligand memory]" in last:
             seen = [m["content"] for m in messages if m["role"] == "user" and m["content"].startswith("fact ")]
             yield ("text", f"I remember: {'; '.join(seen) or 'merged'} ({last[:40]})")
@@ -48,7 +54,7 @@ class Memory(unittest.TestCase):
         for k, v in self.saved.items():
             setattr(M, k, v)
 
-    def turn(self, i, size=500, tool=False):
+    def turn(self, i, size=500, tool=False, out=300):
         t = self.store.create_turn({"id": new_id("trn"), "session": self.sid, "actor": self.human["id"],
                                     "client_id": f"c{i}", "started": now(), "ended": None})
         st, ag = self.store, self.agent["id"]
@@ -56,7 +62,7 @@ class Memory(unittest.TestCase):
         if tool:
             st.add_item(self.sid, t["id"], ag, "tool_call", {"call_id": f"k{i}", "tool": "bash", "args": {"command": "x"}})
             st.add_item(self.sid, t["id"], ag, "tool_result", {"call_id": f"k{i}", "ok": True, "summary": "s",
-                                                               "text": "o" * 300})
+                                                               "text": "o" * out})
         st.add_item(self.sid, t["id"], ag, "message", {"role": "assistant", "text": f"answer {i}"})
         st.end_turn(t["id"])
 
@@ -131,6 +137,95 @@ class Memory(unittest.TestCase):
         while time.time() - t0 < 5 and not [it for it in self.store.items(self.sid) if it["type"] == "recall"]:
             time.sleep(0.05)
         self.assertTrue([it for it in self.store.items(self.sid) if it["type"] == "recall"])
+
+    def long_turn(self, steps, size=600):
+        """One user message, then many tool steps (an autonomous agent)."""
+        t = self.store.create_turn({"id": new_id("trn"), "session": self.sid, "actor": self.human["id"],
+                                    "client_id": "long", "started": now(), "ended": None})
+        st, ag = self.store, self.agent["id"]
+        st.add_item(self.sid, t["id"], self.human["id"], "message", {"role": "user", "text": "fact L: do the big job"})
+        for k in range(steps):
+            st.add_item(self.sid, t["id"], ag, "message", {"role": "assistant", "text": f"step {k}"})
+            st.add_item(self.sid, t["id"], ag, "tool_call", {"call_id": f"L{k}", "tool": "bash", "args": {"command": "x"}})
+            st.add_item(self.sid, t["id"], ag, "tool_result", {"call_id": f"L{k}", "ok": True, "summary": "s",
+                                                               "text": "o" * size})
+        st.end_turn(t["id"])
+
+    def check_valid(self, msgs):
+        roles = [m["role"] for m in msgs]
+        self.assertEqual(roles[0], "system")
+        for a, b in zip(roles[1:], roles[2:]):
+            self.assertFalse(a == b and a in ("user", "assistant"), roles)
+        for i, m in enumerate(msgs):
+            for j, c in enumerate(m.get("tool_calls") or []):
+                self.assertEqual(msgs[i + 1 + j].get("tool_call_id"), c["id"])
+
+    def test_dangling_call_does_not_block_folding(self):
+        t = self.store.create_turn({"id": new_id("trn"), "session": self.sid, "actor": self.human["id"],
+                                    "client_id": "x", "started": now(), "ended": None})
+        self.store.add_item(self.sid, t["id"], self.human["id"], "message", {"role": "user", "text": "fact X"})
+        self.store.add_item(self.sid, t["id"], self.agent["id"], "tool_call",
+                            {"call_id": "dangle", "tool": "bash", "args": {"command": "sleep 99"}})
+        self.store.end_turn(t["id"])   # interrupted: no result ever
+        for i in range(20):
+            self.turn(i)
+        self.assertGreater(self.fold_all(), 1)
+        self.check_valid(self.runner.messages(self.store.session(self.sid)))
+
+    def test_long_autonomous_turn_folds_mid_turn(self):
+        self.long_turn(30)
+        self.assertGreater(self.fold_all(), 0)
+        msgs = self.runner.messages(self.store.session(self.sid))
+        self.check_valid(msgs)
+        flat = json.dumps(msgs)
+        self.assertIn("continuing user turn 1", flat)     # the request is restated before the mid-turn tail
+        self.assertIn("fact L: do the big job", flat)      # verbatim
+        # the fold request itself also starts from the user's words
+        self.assertTrue(any("fact L" in json.dumps(c) for c in self.scribe.calls))
+
+    def test_empty_reply_retried_then_error(self):
+        for i in range(10):
+            self.turn(i)
+        self.scribe.empty = 1
+        self.assertTrue(self.runner.folder.fold_once(self.sid))   # retried once, then succeeded
+        self.scribe.empty = 2
+        with self.assertRaises(M.FoldError):
+            while self.runner.folder.fold_once(self.sid):
+                pass
+
+    def test_ledger_keeps_user_words(self):
+        for i in range(12):
+            self.turn(i)
+        self.fold_all()
+        msgs = self.runner.messages(self.store.session(self.sid))
+        first_q = msgs[1]["content"]
+        self.assertIn("verbatim", first_q)
+        self.assertIn("fact 0: ", first_q)
+        self.check_valid(msgs)
+
+    def test_elision_stable_across_fold(self):
+        from ligand import loop
+        for i in range(19):
+            self.turn(i, size=100, tool=True, out=1500)
+        before = self.runner.messages(self.store.session(self.sid))
+        full_before = {m["tool_call_id"] for m in before if m["role"] == "tool" and "elided" not in m["content"]}
+        self.runner.folder.fold_once(self.sid)
+        after = self.runner.messages(self.store.session(self.sid))
+        full_after = {m["tool_call_id"] for m in after if m["role"] == "tool" and "elided" not in m["content"]}
+        self.assertTrue(any(m["role"] == "tool" and "elided" in m["content"] for m in before))
+        self.assertTrue([it for it in self.store.items(self.sid) if it["type"] == "recall"])
+        self.assertTrue(full_after <= full_before, (full_before, full_after))
+
+    def test_hard_cap(self):
+        saved = M.HARD_CHARS
+        M.HARD_CHARS = 5000
+        self.addCleanup(setattr, M, "HARD_CHARS", saved)
+        for i in range(30):
+            self.turn(i)
+        msgs = self.runner.messages(self.store.session(self.sid))   # nothing folded yet
+        self.assertIn("aren't folded into memory yet", json.dumps(msgs))
+        self.assertLess(sum(len(m.get("content") or "") for m in msgs), 9000)
+        self.check_valid(msgs)
 
 
 if __name__ == "__main__":

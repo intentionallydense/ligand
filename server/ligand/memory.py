@@ -16,13 +16,18 @@ waits; it never falls back to another model. session_recall can always reach the
 from __future__ import annotations
 
 import json
+import re
 import threading
 
 RAW_KEEP_CHARS = 100_000   # newest raw history kept verbatim (~25k tokens)
 CHUNK_CHARS = 16_000       # raw history folded per level-1 recall (~4k tokens)
 FANOUT = 6                 # recalls of one level merged into one of the next
 KEEP_FINE = 2              # newest recalls of each level that are never merged
-MAX_UNITS = 3              # fold work done per idle period
+MAX_UNITS = 3              # fold work done per idle period (more when far over budget)
+CATCHUP_UNITS = 12         # ... up to this many when the raw tail is over HARD_CHARS
+HARD_CHARS = 300_000       # never send more raw history than this: older unfolded turns become a stub
+LEDGER_PER_RECALL = 6_000  # verbatim user words carried with each recall (the user's requests never fade)
+LEDGER_ITEM = 1_500
 RESULT_CAP = 4_000         # a tool output counts (and is shown to the folding model) at most this long
 RECALL_WORDS = {1: 350, 2: 500, 3: 600}
 
@@ -58,23 +63,72 @@ def select(recalls: list[dict]) -> list[dict]:
     return sorted(keep, key=lambda r: r["from_seq"])
 
 
-def exchange(r: dict) -> list[dict]:
-    return [{"role": "user", "content": f"[ligand memory] What do you remember from earlier in this session "
-                                        f"(user turns {r['from_turn']}-{r['to_turn']})?"},
-            {"role": "assistant", "content": r["text"]}]
+def exchange(r: dict, items: list[dict] | None = None) -> list[dict]:
+    q = f"[ligand memory] What do you remember from earlier in this session (user turns {r['from_turn']}-{r['to_turn']})?"
+    said = ledger(r, items) if items else ""
+    if said:
+        q += "\n(What the user wrote in those turns, verbatim, for reference:)\n" + said
+    return [{"role": "user", "content": q}, {"role": "assistant", "content": r["text"]}]
+
+
+def ledger(r: dict, items: list[dict]) -> str:
+    """The user's own words in a recall's range, verbatim but capped: first and latest kept, middle elided."""
+    tn = turn_numbers(items)
+    us = [it for it in items if it["type"] == "message" and it.get("role") == "user"
+          and r["from_seq"] <= it["seq"] <= r["to_seq"]]
+    lines = []
+    for it in us:
+        t = it.get("text") or ""
+        lines.append(f"- (turn {tn[it['seq']]}) " + (t if len(t) <= LEDGER_ITEM else t[:LEDGER_ITEM] + " [...]"))
+    out = "\n".join(lines)
+    if len(out) <= LEDGER_PER_RECALL:
+        return out
+    head, tail, size = [lines[0]], [], len(lines[0])
+    for ln in reversed(lines[1:]):
+        if size + len(ln) > LEDGER_PER_RECALL:
+            break
+        tail.insert(0, ln)
+        size += len(ln)
+    return "\n".join(head + [f"- [... {len(lines) - 1 - len(tail)} more messages; session_recall finds them]"] + tail)
 
 
 def boundaries(items: list[dict]) -> list[int]:
-    """Indexes of user messages where history can be cut: every earlier tool call already has its result."""
+    """Indexes where history can be cut: before a user message, or between steps of a long turn (before an
+    assistant message or a new tool call), wherever every earlier tool call already has its result. A call
+    that never got a result (interrupted, crashed) counts as closed: render() closes it the same way."""
+    answered = {it["call_id"] for it in items if it["type"] == "tool_result"}
     out, pending = [], set()
     for i, it in enumerate(items):
-        if it["type"] == "message" and it.get("role") == "user" and not pending and i > 0:
+        if i > 0 and not pending and (it["type"] == "message" or
+                                      (it["type"] == "tool_call" and items[i - 1]["type"] != "tool_call")):
             out.append(i)
-        if it["type"] == "tool_call":
+        if it["type"] == "tool_call" and it["call_id"] in answered:
             pending.add(it["call_id"])
         elif it["type"] == "tool_result":
             pending.discard(it["call_id"])
     return out
+
+
+def last_user_before(items: list[dict], seq: int) -> dict | None:
+    u = None
+    for it in items:
+        if it["seq"] >= seq:
+            break
+        if it["type"] == "message" and it.get("role") == "user":
+            u = it
+    return u
+
+
+def continuing(items: list[dict], first: dict, tn: dict) -> dict | None:
+    """When a stretch starts mid-turn, the user message it continues (as a synthetic, verbatim reminder)."""
+    if first["type"] == "message" and first.get("role") == "user":
+        return None
+    u = last_user_before(items, first["seq"])
+    text = (u or {}).get("text", "")
+    if len(text) > LEDGER_ITEM * 2:
+        text = text[:LEDGER_ITEM * 2] + " [...]"
+    return {"role": "user", "content": f"[ligand memory] (continuing user turn {tn.get(first['seq'], '?')}; "
+                                       f"the request was, verbatim:)\n{text}"}
 
 
 def split(items: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -95,6 +149,16 @@ def turn_numbers(items: list[dict]) -> dict:
     return out
 
 
+class FoldError(Exception):
+    pass
+
+
+def raw_chars(runner, raw: list[dict], cut: int | None, offset: int = 0) -> int:
+    """Size of the raw tail as it is actually sent (after elision), not as stored."""
+    return sum(len(m.get("content") or "") + len(json.dumps(m.get("tool_calls") or ""))
+               for m in runner.render(raw, cut, offset=offset))
+
+
 class Folder:
     def __init__(self, runner):
         self.runner = runner
@@ -102,7 +166,7 @@ class Folder:
         self.lock = threading.Lock()
 
     def kick(self, sid: str) -> None:
-        """Run up to MAX_UNITS of folding for this session in the background (one folder per session)."""
+        """Fold this session in the background: a few units, more when far over budget. One folder per session."""
         with self.lock:
             if sid in self.busy:
                 return
@@ -110,8 +174,12 @@ class Folder:
 
         def run():
             try:
-                for _ in range(MAX_UNITS):
-                    if self.runner.busy(sid) or not self.fold_once(sid):
+                for i in range(CATCHUP_UNITS):
+                    if self.runner.busy(sid):
+                        break
+                    if i >= MAX_UNITS and not self.over_hard(sid):
+                        break
+                    if not self.fold_once(sid):
                         break
             except Exception as e:  # noqa: BLE001 - folding is best-effort; the raw history is still there
                 self.runner.store.emit("memory.error", {"session": sid, "error": str(e)[:300]}, session=sid)
@@ -120,17 +188,22 @@ class Folder:
                     self.busy.discard(sid)
         threading.Thread(target=run, daemon=True, name=f"fold-{sid}").start()
 
-    # one unit of work: fold the oldest raw chunk, else merge the oldest run of same-level recalls
+    def over_hard(self, sid: str) -> bool:
+        items = live(self.runner.store.items(sid))
+        _, raw = split(items)
+        return sum(_size(it) for it in raw) > HARD_CHARS
+
+    # one unit of work: fold the oldest raw stretch, else merge the oldest run of same-level recalls
     def fold_once(self, sid: str) -> bool:
         st = self.runner.store
         session = st.session(sid)
-        items = [it for it in st.items(sid) if not (it.get("queued") or it.get("cancelled"))]
+        items = live(st.items(sid))
         sel, raw = split(items)
         tn = turn_numbers(items)
-        if sum(_size(it) for it in raw) > RAW_KEEP_CHARS + CHUNK_CHARS:
-            cuts, acc, end = boundaries(raw), 0, None
-            sizes = [_size(it) for it in raw]
-            for b in cuts:
+        sizes = [_size(it) for it in raw]
+        if sum(sizes) > RAW_KEEP_CHARS + CHUNK_CHARS:
+            end, acc = None, 0
+            for b in boundaries(raw):   # the first cut past CHUNK_CHARS, so chunks stay bounded
                 acc = sum(sizes[:b])
                 if acc >= CHUNK_CHARS:
                     end = b
@@ -138,11 +211,11 @@ class Folder:
             if end is not None and sum(sizes[end:]) >= RAW_KEEP_CHARS:
                 chunk = raw[:end]
                 a, b = tn[chunk[0]["seq"]], tn[chunk[-1]["seq"]]
-                text = self._write(session, sel, chunk, L1_PROMPT.format(a=a, b=b, w=RECALL_WORDS[1]))
-                if text:
-                    self._store(session, 1, chunk[0]["seq"], chunk[-1]["seq"], a, b, text)
-                    return True
-                return False
+                lead = continuing(items, chunk[0], tn)
+                msgs = ([lead] if lead else []) \
+                    + self.runner.render(chunk, cut=None, result_cap=RESULT_CAP)
+                text = self._call(session, sel, items, msgs, L1_PROMPT.format(a=a, b=b, w=RECALL_WORDS[1]))
+                return self._store(sid, 1, chunk[0]["seq"], chunk[-1]["seq"], a, b, text, expect_first=chunk[0]["seq"])
         for level in sorted({r["level"] for r in sel}):
             run: list[dict] = []
             for r in sel:   # oldest consecutive run of this level
@@ -156,37 +229,46 @@ class Folder:
                 before = [r for r in sel if r["to_seq"] < group[0]["from_seq"]]
                 msgs = [m for r in group for m in exchange(r)]
                 prompt = LN_PROMPT.format(n=len(group), a=a, b=b, w=RECALL_WORDS.get(level + 1, 600))
-                text = self._call(session, before, msgs, prompt)
-                if text:
-                    self._store(session, level + 1, group[0]["from_seq"], group[-1]["to_seq"], a, b, text)
-                    return True
-                return False
+                text = self._call(session, before, items, msgs, prompt)
+                return self._store(sid, level + 1, group[0]["from_seq"], group[-1]["to_seq"], a, b, text,
+                                   expect_group=[r["id"] for r in group])
         return False
 
-    def _write(self, session, before, chunk, prompt) -> str:
-        msgs = self.runner.render(chunk, cut=None, result_cap=RESULT_CAP)
-        return self._call(session, before, msgs, prompt)
-
-    def _call(self, session, before, msgs, prompt) -> str:
-        """The session's own model, its own system prompt and earlier memories, then the passage + request."""
+    def _call(self, session, before, items, msgs, prompt) -> str:
+        """The session's own model, its own system prompt and earlier memories, then the passage + request.
+        (No session notes here: they describe the present and would leak later facts into an older memory.)"""
         r = self.runner
-        convo = [r.system_message(session)] + [m for x in before for m in exchange(x)] + msgs
-        notes = (session.get("notes") or "").strip()
-        if notes:
-            prompt = f"(Your current session notes, for reference:\n{notes}\n)\n\n" + prompt
+        convo = [r.system_message(session)] + [m for x in before for m in exchange(x, items)] + msgs
         if convo[-1]["role"] == "user":   # keep roles alternating for strict chat templates
             convo.append({"role": "assistant", "content": "(continuing)"})
-        convo.append({"role": "user", "content": prompt})
         prov = r.providers[r.models[session["model"]]]
-        out = ""
-        for kind, val in prov.stream(session["model"], convo, [], session_id=session["id"] + "-memory"):
-            if kind == "text":
-                out += val
-        return out.strip()
+        for attempt in range(2):
+            ask = prompt if attempt == 0 else prompt + " Reply with the memory as plain text only."
+            out = ""
+            for kind, val in prov.stream(session["model"], convo + [{"role": "user", "content": ask}], [],
+                                         session_id=session["id"] + "-memory"):
+                if kind == "text":
+                    out += val
+            out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
+            if out:
+                return out
+        raise FoldError("the model returned an empty memory twice")
 
-    def _store(self, session, level, from_seq, to_seq, a, b, text):
+    def _store(self, sid, level, from_seq, to_seq, a, b, text, expect_first=None, expect_group=None) -> bool:
+        """Store a recall if the history it was made from is still the current one (no double folds)."""
         st = self.runner.store
-        turn = st.items(session["id"])[-1]["turn"]
-        st.add_item(session["id"], turn, session["agent"], "recall",
+        items = live(st.items(sid))
+        sel, raw = split(items)
+        if expect_first is not None and (not raw or raw[0]["seq"] != expect_first):
+            return False
+        if expect_group is not None and not set(expect_group) <= {r["id"] for r in sel}:
+            return False
+        ended = [it for it in items if it["type"] != "recall"]
+        st.add_item(sid, ended[-1]["turn"], st.session(sid)["agent"], "recall",
                     {"level": level, "from_seq": from_seq, "to_seq": to_seq, "from_turn": a, "to_turn": b,
-                     "text": text, "model": session["model"]})
+                     "text": text, "model": st.session(sid)["model"]})
+        return True
+
+
+def live(items: list[dict]) -> list[dict]:
+    return [it for it in items if not (it.get("queued") or it.get("cancelled"))]

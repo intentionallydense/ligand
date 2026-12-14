@@ -186,7 +186,8 @@ SESSION_TOOLS = {
 SYSTEM = """You are {display}, working in ligand, a shared workspace on Sylvia's server "tin".
 Session folder: {cwd}. You act as the user `iodide` with real files, git and tools.
 Work carefully; prefer small verifiable steps; say plainly what you did and what you didn't check.
-Older parts of this conversation may be condensed to save space. Keep your session notes current with
+Older parts of this conversation may be condensed into your own memories ("[ligand memory]" turns are
+written by ligand, not the user). Keep your session notes current with
 notes_update; they always stay with you. session_recall searches everything earlier."""
 
 
@@ -279,22 +280,29 @@ class Runner:
         agent = self.store.participant(session["agent"]) or {"display": "Agent"}
         return {"role": "system", "content": SYSTEM.format(display=agent["display"], cwd=session["placement"]["path"])}
 
-    def render(self, items: list[dict], cut: int | None, result_cap: int | None = None) -> list:
+    def render(self, items: list[dict], cut: int | None, result_cap: int | None = None, offset: int = 0) -> list:
         """Items -> provider messages. Outputs from user turns <= `cut` (counted within `items`) are elided to a
         pointer; `result_cap` truncates every output instead. Each assistant message is followed directly by
         its tool results; calls without one are closed as interrupted."""
         msgs: list = []
         open_asst = None   # assistant message that tool calls of the current step attach to
         tool_msgs: dict[str, dict] = {}
-        seen_user = 0
+        seen_user = offset   # user turns before `items` (already folded), so `cut` stays absolute
         for it in items:
             if it["type"] == "message" and it.get("role") == "user":
                 seen_user += 1
-                msgs.append({"role": "user", "content": it["text"]})
+                if msgs and msgs[-1]["role"] == "user":   # several queued messages, or a turn that errored
+                    msgs[-1]["content"] += "\n\n" + it["text"]
+                else:
+                    msgs.append({"role": "user", "content": it["text"]})
                 open_asst = None
             elif it["type"] == "message":
-                open_asst = {"role": "assistant", "content": it["text"]}
-                msgs.append(open_asst)
+                if msgs and msgs[-1]["role"] == "assistant" and not msgs[-1].get("tool_calls"):
+                    msgs[-1]["content"] = ((msgs[-1]["content"] or "") + "\n\n" + it["text"]).strip()
+                    open_asst = msgs[-1]
+                else:
+                    open_asst = {"role": "assistant", "content": it["text"]}
+                    msgs.append(open_asst)
             elif it["type"] == "tool_call":
                 if open_asst is None or any(c["id"] in tool_msgs for c in open_asst.get("tool_calls", [])):
                     open_asst = {"role": "assistant", "content": None}
@@ -320,12 +328,34 @@ class Runner:
         return out
 
     def messages(self, session: dict) -> list:
-        items = [it for it in self.store.items(session["id"]) if not (it.get("queued") or it.get("cancelled"))]
+        items = M.live(self.store.items(session["id"]))
+        turn = self.active_turn.get(session["id"])
+        if turn:   # a memory finished mid-turn waits for the next turn, so the prompt prefix stays stable
+            first = min((it["seq"] for it in items if it.get("turn") == turn), default=None)
+            if first is not None:
+                items = [it for it in items if not (it["type"] == "recall" and it["seq"] > first)]
         recalls, raw = M.split(items)
-        n_user = sum(1 for it in raw if it["type"] == "message" and it.get("role") == "user")
-        # outputs before user turn number `cut` are elided; cut moves in batches so the prefix stays stable
-        cut = max(0, (n_user - KEEP_TURNS) // ELIDE_BATCH * ELIDE_BATCH)
-        out = [self.system_message(session)] + [m for r in recalls for m in M.exchange(r)] + self.render(raw, cut)
+        tn = M.turn_numbers(items)
+        all_users = sum(1 for it in items if it["type"] == "message" and it.get("role") == "user")
+        folded_users = all_users - sum(1 for it in raw if it["type"] == "message" and it.get("role") == "user")
+        # outputs before absolute user turn `cut` are elided; cut moves in batches so the prefix stays stable
+        cut = max(0, (all_users - KEEP_TURNS) // ELIDE_BATCH * ELIDE_BATCH)
+        out = [self.system_message(session)] + [m for r in recalls for m in M.exchange(r, items)]
+        if raw:
+            sizes = [M._size(it) for it in raw]
+            if sum(sizes) > M.HARD_CHARS:   # folding fell behind: never send more than the hard cap
+                cuts = [b for b in M.boundaries(raw) if sum(sizes[b:]) <= M.HARD_CHARS]
+                if cuts:
+                    skipped, raw = raw[:cuts[0]], raw[cuts[0]:]
+                    folded_users += sum(1 for it in skipped if it["type"] == "message" and it.get("role") == "user")
+                    out += [{"role": "user", "content": f"[ligand memory] (User turns {tn[skipped[0]['seq']]}-"
+                                                        f"{tn[skipped[-1]['seq']]} aren't folded into memory yet. "
+                                                        "session_recall can search them.)"},
+                            {"role": "assistant", "content": "(noted)"}]
+            lead = M.continuing(items, raw[0], tn)
+            if lead:   # raw starts mid-turn (assistant or tool call), so a user message goes first
+                out.append(lead)
+            out += self.render(raw, cut, offset=folded_users)
         notes = (session.get("notes") or "").strip()
         if notes:   # carried on the latest user message, so earlier history (and the provider's cache) is untouched
             for m in reversed(out):
@@ -383,7 +413,7 @@ class Runner:
                         t = st.create_turn({"id": new_id("trn"), "session": sid, "actor": live[-1]["actor"],
                                             "client_id": None, "started": _now(), "ended": None})
                         self.start_turn(sid, t)
-                    else:
+                    elif st.session(sid).get("state") != "rate_limited":
                         self.folder.kick(sid)   # idle: fold older history into memories, a few units at a time
 
     def _step(self, session: dict, turn: dict, cancel: threading.Event) -> bool:
