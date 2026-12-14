@@ -49,7 +49,9 @@ def title_of(slug: str) -> str:
 
 
 def anchor(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "section"
+    """Same as web/wiki.js: [[Slug|label]] -> label (or Slug), then lowercase, non-alnum runs -> '-'."""
+    t = re.sub(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]", lambda m: m.group(2) or m.group(1), text.lower())
+    return re.sub(r"[^a-z0-9]+", "-", t).strip("-") or "section"
 
 
 def split_doc(raw: str) -> tuple[dict, str]:
