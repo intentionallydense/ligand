@@ -1,6 +1,6 @@
 import { LigandApi, applyItemUpdate } from "./api.js";
 import { escapeHtml, normalizeSlug, slugToTitle } from "./markdown.js";
-import { renderHarnessView } from "./harness.js";
+import { renderHarnessView, patchHarnessStream } from "./harness.js";
 import { renderWikiView } from "./wiki.js";
 import { renderCalendarView } from "./calendar.js";
 
@@ -28,6 +28,22 @@ function loadPinnedProjects() {
   }
 }
 
+function loadInspectorOpen() {
+  try {
+    if (typeof localStorage !== "undefined") {
+      const raw = localStorage.getItem("ligand_inspector_open");
+      if (raw === "0" || raw === "false") return false;
+      if (raw === "1" || raw === "true") return true;
+    }
+    if (typeof window !== "undefined" && typeof window.innerWidth === "number") {
+      return window.innerWidth >= 1160;
+    }
+    return true;
+  } catch (_) {
+    return true;
+  }
+}
+
 const state = {
   me: null,
   participants: [],
@@ -49,10 +65,22 @@ const state = {
   pendingInputClientId: null,
   pendingAttachments: [],
   stepsExpanded: true,
+  openDetails: new Set(["steps-pinned"]),
+  streamPinnedToBottom: true,
+  inspectorOpen: loadInspectorOpen(),
   mobileSidebarOpen: false,
   calYear: now.getUTCFullYear(),
   calMonth: now.getUTCMonth(),
 };
+
+function setInspectorOpen(open) {
+  state.inspectorOpen = Boolean(open);
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("ligand_inspector_open", state.inspectorOpen ? "1" : "0");
+    }
+  } catch (_) {}
+}
 
 function setPreferredModel(modelId) {
   const val = String(modelId || "").trim();
@@ -384,6 +412,7 @@ function buildCtx() {
     refreshSession,
     setContextPill,
     setPreferredModel,
+    setInspectorOpen,
     pinProject,
     openRedlinkSheet,
     askHarnessToDraft,
@@ -398,6 +427,9 @@ async function renderCurrentRoute() {
   document.querySelectorAll("[data-nav]").forEach((el) => {
     el.classList.toggle("active", el.getAttribute("data-nav") === route.tab);
   });
+
+  // Viewport-locked shell only for the harness (its panes scroll internally); wiki/calendar use window scroll.
+  document.getElementById("app")?.classList.toggle("route-harness", route.tab === "harness");
 
   const ctx = buildCtx();
   if (route.tab === "wiki") {
@@ -428,7 +460,10 @@ function handleSseEvent(type, data) {
       state.sessions.unshift(data);
       if (!state.activeSessionId) state.activeSessionId = data.id;
       if (parseHashRoute(window.location.hash).tab === "harness") {
-        renderHarnessView(mainView, buildCtx());
+        const ctx = buildCtx();
+        if (!patchHarnessStream(mainView, ctx, { kind: "session.created", data })) {
+          renderHarnessView(mainView, ctx);
+        }
       }
     }
     return;
@@ -449,11 +484,11 @@ function handleSseEvent(type, data) {
       Object.assign(ses, data.patch);
       updateApprovalBadges();
       if (parseHashRoute(window.location.hash).tab === "harness") {
-        if (state.activeSessionId === ses.id) {
-          renderHarnessView(mainView, buildCtx());
-        } else if (data.patch.title && mainView) {
-          const btn = mainView.querySelector(`[data-select-session="${CSS.escape(ses.id)}"] .session-item-title > span`);
-          if (btn) btn.textContent = ses.title;
+        const ctx = buildCtx();
+        if (!patchHarnessStream(mainView, ctx, { kind: "session.updated", session: ses, patch: data.patch })) {
+          if (state.activeSessionId === ses.id) {
+            renderHarnessView(mainView, ctx);
+          }
         }
       }
     }
@@ -468,7 +503,10 @@ function handleSseEvent(type, data) {
       list.push(data);
       state.itemsBySession.set(sid, list);
       if (parseHashRoute(window.location.hash).tab === "harness" && state.activeSessionId === sid) {
-        renderHarnessView(mainView, buildCtx());
+        const ctx = buildCtx();
+        if (!patchHarnessStream(mainView, ctx, { kind: "item.created", item: data })) {
+          renderHarnessView(mainView, ctx);
+        }
       }
     }
     return;
@@ -480,7 +518,10 @@ function handleSseEvent(type, data) {
       if (idx >= 0) {
         list[idx] = applyItemUpdate(list[idx], data);
         if (parseHashRoute(window.location.hash).tab === "harness" && state.activeSessionId === sid) {
-          renderHarnessView(mainView, buildCtx());
+          const ctx = buildCtx();
+          if (!patchHarnessStream(mainView, ctx, { kind: "item.updated", item: list[idx], payload: data })) {
+            renderHarnessView(mainView, ctx);
+          }
         }
         break;
       }
@@ -490,17 +531,21 @@ function handleSseEvent(type, data) {
 
   if ((type === "approval.requested" || type === "approval.resolved") && data?.id) {
     const sid = data.session || state.activeSessionId;
+    let item = null;
     if (sid) {
       const list = state.itemsBySession.get(sid) || [];
       const idx = list.findIndex((x) => x.type === "approval" && x.id === data.id);
-      const item = { type: "approval", ...data };
+      item = { type: "approval", ...data };
       if (idx >= 0) list[idx] = item;
       else list.push(item);
       state.itemsBySession.set(sid, list);
     }
     updateApprovalBadges();
-    if (parseHashRoute(window.location.hash).tab === "harness") {
-      renderHarnessView(mainView, buildCtx());
+    if (parseHashRoute(window.location.hash).tab === "harness" && state.activeSessionId === sid) {
+      const ctx = buildCtx();
+      if (!patchHarnessStream(mainView, ctx, { kind: "approval", item })) {
+        renderHarnessView(mainView, ctx);
+      }
     }
     return;
   }

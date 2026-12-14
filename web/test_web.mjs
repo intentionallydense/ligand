@@ -18,6 +18,7 @@ import {
   applyItemUpdate,
 } from "./api.js";
 import { parseHashRoute } from "./app.js";
+import { patchHarnessStream } from "./harness.js";
 
 test("XSS-safe markdown + WikiLinks + redlinks + Talk links", () => {
   const knownSlugs = new Set(["Move_Checklist", "Mica_Notes"]);
@@ -304,6 +305,76 @@ test("Markdown parser edge cases: info-string spaces, bare headings, and null-by
   assert.doesNotMatch(html, /<x>/);
 });
 
+test("Demo queue, steer, and cancelQueuedInput while session is running", async () => {
+  assert.equal(typeof patchHarnessStream, "function");
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  const created = await api.createSession({
+    agent: "ptc_ligand_go",
+    model: "deepseek-v4.1-flash",
+    placement: { kind: "sandbox", workspace: "worktree", path: "/home/iodide/ligand" },
+    mode: "bypass",
+  });
+
+  // Put session into running state to test mid-turn queue & steer delivery
+  const ses = api.demo.sessions.find((s) => s.id === created.id);
+  ses.state = "running";
+
+  // 1. delivery: "queue" (default) while running -> queued: true, item.queued === true
+  const qRes = await api.sendInput(created.id, {
+    client_id: "cli_queue_1",
+    text: "Follow-up task after current turn",
+    delivery: "queue",
+  });
+  assert.equal(qRes.queued, true);
+  assert.equal(qRes.steered, false);
+  assert.equal(qRes.item.queued, true);
+  assert.equal(qRes.item.cancelled, false);
+  assert.equal(qRes.item.delivery, "queue");
+
+  // Idempotent retry on same client_id returns identical queued response
+  const qResDup = await api.sendInput(created.id, {
+    client_id: "cli_queue_1",
+    text: "Follow-up task after current turn",
+    delivery: "queue",
+  });
+  assert.equal(qResDup.item.id, qRes.item.id);
+
+  // 2. delivery: "steer" while running -> queued: false, steered: true
+  const sRes = await api.sendInput(created.id, {
+    client_id: "cli_steer_1",
+    text: "Actually check server/app.py first",
+    delivery: "steer",
+  });
+  assert.equal(sRes.queued, false);
+  assert.equal(sRes.steered, true);
+  assert.equal(sRes.item.queued, false);
+  assert.equal(sRes.item.delivery, "steer");
+
+  // 3. DELETE /api/sessions/:id/queued/:item_id cancels queued message
+  const cancelRes = await api.cancelQueuedInput(created.id, qRes.item.id);
+  assert.equal(cancelRes.ok, true);
+  assert.equal(cancelRes.item.queued, false);
+  assert.equal(cancelRes.item.cancelled, true);
+
+  // Re-cancelling an already-cancelled item or cancelling a non-queued steer item returns 409
+  await assert.rejects(
+    () => api.cancelQueuedInput(created.id, qRes.item.id),
+    (err) => err.status === 409
+  );
+  await assert.rejects(
+    () => api.cancelQueuedInput(created.id, sRes.item.id),
+    (err) => err.status === 409
+  );
+
+  // Unknown item returns 404
+  await assert.rejects(
+    () => api.cancelQueuedInput(created.id, "itm_does_not_exist"),
+    (err) => err.status === 404
+  );
+});
+
 test("Live integration against Python Server v0 (/api/me, static /, SSE, bash tool, hash chain)", async () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const serverDir = join(here, "..", "server");
@@ -477,6 +548,112 @@ test("Live integration against Python Server v0 (/api/me, static /, SSE, bash to
       encoding: "utf8",
     });
     assert.match(verifyOut, /^ok:/);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("Live server: queue (Enter) vs steer (⌘↵) while running, cancel queued via DELETE, SSE patches", async () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const serverDir = join(here, "..", "server");
+  const dataDir = mkdtempSync(join(tmpdir(), "ligand-ui-qs-"));
+  const port = 19800 + Math.floor(Math.random() * 1000);
+  try {
+    execFileSync("python3", ["-m", "ligand", "init", dataDir], { cwd: serverDir });
+    const cfgPath = join(dataDir, "config.json");
+    const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+    cfg.port = port;
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+    const outHuman = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "sylvia", "--kind", "human", "--display", "Sylvia"],
+      { cwd: serverDir, encoding: "utf8" }
+    );
+    const key = outHuman.match(/key \(shown once\): (lgk_\S+)/)[1];
+    const outAgent = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "harness", "--kind", "agent", "--display", "Harness", "--home", "ligand"],
+      { cwd: serverDir, encoding: "utf8" }
+    );
+    const agentObj = JSON.parse(outAgent.split("\n")[0]);
+
+    const proc = spawn("python3", ["-m", "ligand", "serve", dataDir], { cwd: serverDir, stdio: ["ignore", "pipe", "pipe"] });
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("server start timeout")), 5000);
+        proc.stdout.on("data", (chunk) => {
+          if (String(chunk).includes("ligand on http://")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+      const api = new LigandApi(`http://127.0.0.1:${port}`);
+      await api.setToken(key);
+      await api.bootstrap();
+      const sse = [];
+      api.connectEvents({ onEvent: (type, data) => sse.push({ type, data }) });
+
+      const ses = await api.createSession({ agent: agentObj.id, model: "stub", placement: { kind: "tin", path: dataDir } });
+      // Long-running tool call keeps the turn active so follow-ups land mid-turn
+      await api.sendInput(ses.id, { client_id: "cli_qs_run", text: "run: sleep 1.5" });
+
+      const waitFor = async (pred, ms = 4000) => {
+        const deadline = Date.now() + ms;
+        while (Date.now() < deadline) {
+          const v = await pred();
+          if (v) return v;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error("waitFor timeout");
+      };
+      await waitFor(async () => (await api.getSession(ses.id)).session.state === "running");
+
+      // Enter -> delivery "queue": parked until the running turn ends
+      const q = await api.sendInput(ses.id, { client_id: "cli_qs_queue", text: "queued follow-up", delivery: "queue" });
+      assert.equal(q.queued, true);
+      // Ctrl/⌘+Enter -> delivery "steer": joins the running turn immediately, never queued
+      const st = await api.sendInput(ses.id, { client_id: "cli_qs_steer", text: "steer note", delivery: "steer" });
+      assert.equal(st.queued, false);
+      // Idempotent retry of the queued client_id is a duplicate, not a second queue entry
+      const dup = await api.sendInput(ses.id, { client_id: "cli_qs_queue", text: "queued follow-up", delivery: "queue" });
+      assert.equal(dup.duplicate, true);
+
+      let items = (await api.getSession(ses.id)).items;
+      const queuedItem = items.find((i) => i.type === "message" && i.text === "queued follow-up");
+      const steerItem = items.find((i) => i.type === "message" && i.text === "steer note");
+      assert.equal(queuedItem.queued, true);
+      assert.equal(steerItem.steered, true);
+      assert.ok(!steerItem.queued);
+      assert.equal(items.filter((i) => i.text === "queued follow-up").length, 1);
+
+      // ✕ Cancel -> DELETE /api/sessions/:id/queued/:item_id
+      const c = await api.cancelQueuedInput(ses.id, queuedItem.id);
+      assert.equal(c.cancelled, queuedItem.id);
+      await assert.rejects(() => api.cancelQueuedInput(ses.id, queuedItem.id), (err) => err.status === 404);
+      await assert.rejects(() => api.cancelQueuedInput(ses.id, steerItem.id), (err) => err.status === 404);
+
+      await waitFor(async () => (await api.getSession(ses.id)).session.state === "idle", 6000);
+      items = (await api.getSession(ses.id)).items;
+      const after = items.find((i) => i.id === queuedItem.id);
+      assert.equal(after.cancelled, true);
+      assert.equal(after.queued, false);
+      // Cancelled message never started a turn of its own: no assistant reply echoing it
+      assert.ok(!items.some((i) => i.role === "assistant" && String(i.text).includes("queued follow-up")));
+
+      // SSE carried the item.created flags + cancel patch the UI patches in place (no full re-render)
+      await new Promise((r) => setTimeout(r, 80));
+      api.disconnectEvents();
+      assert.ok(sse.some((e) => e.type === "item.created" && e.data?.id === queuedItem.id && e.data.queued === true));
+      assert.ok(sse.some((e) => e.type === "item.created" && e.data?.id === steerItem.id && e.data.steered === true));
+      const cancelEvt = sse.find((e) => e.type === "item.updated" && e.data?.id === queuedItem.id && e.data.patch?.cancelled === true);
+      assert.ok(cancelEvt, "expected item.updated {patch:{cancelled:true}}");
+      assert.equal(applyItemUpdate(queuedItem, cancelEvt.data).queued, false);
+      assert.ok(sse.some((e) => e.type === "session.updated" && e.data?.id === ses.id && e.data.patch?.state === "running"));
+      assert.ok(sse.some((e) => e.type === "session.updated" && e.data?.id === ses.id && e.data.patch?.state === "idle"));
+    } finally {
+      proc.kill("SIGTERM");
+    }
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }

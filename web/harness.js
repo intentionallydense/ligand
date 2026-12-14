@@ -135,27 +135,26 @@ async function quickCreateSessionInPath(rawPath, container, ctx) {
   container.querySelector("#composer-input")?.focus();
 }
 
-export function renderHarnessView(container, ctx) {
-  const { state, api, openModal, closeModal, navigate, refreshSession, setContextPill } = ctx;
-  const sessions = state.sessions || [];
-  const active = sessions.find((s) => s.id === state.activeSessionId) || sessions[0] || null;
-  if (active && state.activeSessionId !== active.id) {
-    state.activeSessionId = active.id;
-  }
-  const items = active ? state.itemsBySession.get(active.id) || [] : [];
-  const participantById = new Map((state.participants || []).map((p) => [p.id, p]));
-  const knownSlugs = state.knownWikiSlugs;
+function cssEsc(s) {
+  const str = String(s ?? "");
+  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(str)
+    : str.replace(/["\\]/g, "\\$&");
+}
 
-  // Latest pinned steps item wins
+function getLatestStepsAndToolResults(items) {
   let latestSteps = null;
   const toolResultsByCallId = new Map();
   for (const it of items) {
     if (it.type === "steps" && Array.isArray(it.steps)) latestSteps = it;
     if (it.type === "tool_result" && it.call_id) toolResultsByCallId.set(it.call_id, it);
   }
+  return { latestSteps, toolResultsByCallId };
+}
 
+function renderSidebarGroupsHtml(state, active) {
   const projectGroups = buildProjectGroups(state);
-  const sidebarItemsHtml = projectGroups
+  return projectGroups
     .map((proj) => {
       const collapsed = state.collapsedProjects?.has(proj.path);
       const chevron = collapsed ? "▸" : "▾";
@@ -176,12 +175,12 @@ export function renderHarnessView(container, ctx) {
                 <button type="button" class="session-item ${isAct ? "active" : ""}" data-select-session="${escapeHtml(s.id)}">
                   <div class="session-item-title">
                     <span class="session-item-name">${escapeHtml(s.title || s.id)}</span>
-                    ${stateBadge}
+                    <span class="session-item-badge">${stateBadge}</span>
                   </div>
                   <div class="session-item-meta">
                     <span>${escapeHtml(placeTag)}</span>
                     <span>·</span>
-                    <span>${escapeHtml(s.model || "")}</span>
+                    <span class="session-item-model">${escapeHtml(s.model || "")}</span>
                   </div>
                 </button>
               `;
@@ -205,6 +204,968 @@ export function renderHarnessView(container, ctx) {
       `;
     })
     .join("");
+}
+
+function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCallId, openDetails }) {
+  if (!it) return "";
+  if (it.type === "steps") return ""; // shown in inspector & compact steps bar
+  if (it.type === "tool_result" && it.call_id) return ""; // paired inside tool_call card
+
+  const actor = participantById.get(it.actor);
+  const actorName = actor ? actor.display : it.actor || "system";
+  const actorKind = actor ? (actor.kind === "agent" ? actor.model || "agent" : "human") : "";
+
+  if (it.type === "message") {
+    const isQueued = Boolean(it.queued && !it.cancelled);
+    const isCancelled = Boolean(it.cancelled);
+    const isSteer = it.role === "user" && Boolean(it.steered || it.delivery === "steer") && !isQueued && !isCancelled;
+    const cv = it.context_view;
+    const cvHtml = cv
+      ? `
+        <div>
+          <a href="${cv.view === "wiki" && cv.slug ? `#/wiki/${encodeURIComponent(cv.slug)}` : `#/${encodeURIComponent(cv.view || "wiki")}`}" class="context-pill">
+            <span>📎 ${escapeHtml(cv.view)}${cv.slug ? `: ${escapeHtml(cv.slug.replace(/_/g, " "))}` : ""}${cv.rev ? ` @ ${escapeHtml(cv.rev.slice(0, 7))}` : ""}</span>
+            ${cv.selection ? `<span class="context-pill-quote">“${escapeHtml(cv.selection)}”</span>` : ""}
+          </a>
+        </div>
+      `
+      : "";
+    const attHtml = (it.attachments || []).length
+      ? `<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">${it.attachments
+          .map(
+            (a) =>
+              `<a class="chip" href="/api/blobs/${encodeURIComponent(a.blob_id)}" target="_blank" rel="noopener noreferrer">📎 ${escapeHtml(a.name || a.blob_id)}</a>`
+          )
+          .join("")}</div>`
+      : "";
+    const statusChips = [
+      isQueued ? `<span class="chip accent queued-pill">queued</span>` : "",
+      isCancelled ? `<span class="chip muted-chip">cancelled</span>` : "",
+      isSteer ? `<span class="chip warn">steer</span>` : "",
+    ]
+      .filter(Boolean)
+      .join("");
+    const cancelBtn = isQueued
+      ? `<button type="button" class="ghost-btn compact-btn cancel-queued-btn" data-cancel-queued="${escapeHtml(it.id)}" title="Cancel queued message">✕ Cancel</button>`
+      : "";
+    const cardClasses = [
+      "msg-card",
+      `role-${escapeHtml(it.role || "assistant")}`,
+      isQueued ? "msg-queued" : "",
+      isCancelled ? "msg-cancelled" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    return `
+      <article class="${cardClasses}" data-item-id="${escapeHtml(it.id)}">
+        <div class="msg-head">
+          <span class="actor-badge">
+            ${escapeHtml(actorName)}
+            ${actorKind ? `<span class="actor-kind">${escapeHtml(actorKind)}</span>` : ""}
+            ${statusChips}
+          </span>
+          <span class="msg-head-right">
+            ${cancelBtn}
+            <span>${escapeHtml(formatClock(it.at))}</span>
+          </span>
+        </div>
+        ${cvHtml}
+        <div class="msg-body">${renderMarkdown(it.text || "", { knownSlugs })}</div>
+        ${attHtml}
+      </article>
+    `;
+  }
+
+  if (it.type === "thinking") {
+    const detailKey = `think:${it.id}`;
+    const isOpen = openDetails?.has(detailKey);
+    return `
+      <details class="thinking-box" data-item-id="${escapeHtml(it.id)}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
+        <summary>
+          <span>💭 ${escapeHtml(actorName)} thinking${it.redacted ? " (redacted)" : ""}</span>
+          <span>${escapeHtml(formatClock(it.at))}</span>
+        </summary>
+        <div class="thinking-content">${it.redacted ? "Thinking content redacted by provider." : escapeHtml(it.text || "")}</div>
+      </details>
+    `;
+  }
+
+  if (it.type === "tool_call") {
+    const res = toolResultsByCallId.get(it.call_id);
+    const status = res ? (res.ok ? "done" : "error") : it.status || "running";
+    const statusCls = status === "done" ? "good" : status === "error" || status === "denied" ? "bad" : "warn";
+    const riskHtml = (it.risk || []).map((r) => `<span class="chip warn">${escapeHtml(r)}</span>`).join(" ");
+    const blobHtml = res?.body_ref
+      ? `<div style="margin-top:6px;"><a href="/api/blobs/${encodeURIComponent(res.body_ref.blob_id)}" target="_blank" rel="noopener noreferrer">Download full output (${Math.round((res.body_ref.size || 0) / 1024)} KB)</a></div>`
+      : "";
+    const detailKey = `tool:${it.id}`;
+    const isOpen = openDetails?.has(detailKey);
+    return `
+      <details class="tool-box" data-item-id="${escapeHtml(it.id)}" data-call-id="${escapeHtml(it.call_id || "")}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
+        <summary>
+          <span class="tool-summary-title">⚙ <code>${escapeHtml(it.tool || "tool")}</code> ${res?.summary ? `— ${escapeHtml(res.summary)}` : ""}</span>
+          <span style="display:inline-flex;gap:6px;align-items:center;">${riskHtml}<span class="chip ${statusCls}">${escapeHtml(status)}</span></span>
+        </summary>
+        <div class="tool-content">${escapeHtml(it.args_canonical || JSON.stringify(it.args || {}, null, 2))}${
+      res ? `\n\n--- result ---\n${escapeHtml(res.text || res.summary || "")}` : ""
+    }</div>
+        ${blobHtml}
+      </details>
+    `;
+  }
+
+  if (it.type === "notice") {
+    const isWarn = it.kind === "budget_warn" || it.kind === "rate_limit";
+    return `<div class="notice-row ${isWarn ? "warn" : ""}" data-item-id="${escapeHtml(it.id)}"><span>ℹ ${escapeHtml(it.text || "")}</span></div>`;
+  }
+
+  if (it.type === "approval") {
+    const decided = Boolean(it.decision);
+    const scopeLabel = it.session_scope_label || "Allow similar calls for this session";
+    return `
+      <section class="approval-card ${decided ? "resolved" : ""}" data-item-id="${escapeHtml(it.id)}" data-approval-id="${escapeHtml(it.id)}">
+        <div class="approval-head">
+          <div class="approval-title">
+            <span>${decided ? "✓ Approval resolved" : "🔒 Approval requested"}</span>
+            <span style="font-weight:400;color:var(--text-secondary);">— ${escapeHtml(it.reason || "")}</span>
+          </div>
+          <span class="chip ${decided ? "good" : "warn"}">${decided ? escapeHtml(it.decision.choice) : "awaiting decision"}</span>
+        </div>
+        ${renderApprovalPreview(it.preview)}
+        ${
+          decided
+            ? `<div style="font-size:12.5px;color:var(--muted);">Decided <strong>${escapeHtml(it.decision.choice)}</strong> by ${escapeHtml(
+                participantById.get(it.decision.by)?.display || it.decision.by || ""
+              )}${it.decision.note ? ` — “${escapeHtml(it.decision.note)}”` : ""}</div>`
+            : `
+              <div class="approval-actions">
+                <button type="button" class="good-btn" data-apr-choice="allow_once" data-apr-id="${escapeHtml(it.id)}">Approve once</button>
+                <button type="button" class="primary-btn" data-apr-choice="allow_session" data-apr-id="${escapeHtml(it.id)}">${escapeHtml(scopeLabel)}</button>
+                <button type="button" class="danger-btn" data-apr-toggle-steer="${escapeHtml(it.id)}">Deny / Steer…</button>
+              </div>
+              <div class="approval-steer-row hidden" id="steer-row-${escapeHtml(it.id)}">
+                <input type="text" class="approval-steer-input" id="steer-note-${escapeHtml(it.id)}" placeholder="Optional redirect note (e.g. 'Don't push yet — add router return first')">
+                <button type="button" class="danger-btn" data-apr-choice="deny" data-apr-id="${escapeHtml(it.id)}">Send Deny</button>
+              </div>
+            `
+        }
+      </section>
+    `;
+  }
+
+  return "";
+}
+
+function renderCompactStepsHtml(latestSteps, state) {
+  if (!latestSteps || !latestSteps.steps?.length) return "";
+  const doneCount = latestSteps.steps.filter((s) => s.state === "done").length;
+  const doing = latestSteps.steps.find((s) => s.state === "doing");
+  const isOpen = state.openDetails ? state.openDetails.has("steps-pinned") : Boolean(state.stepsExpanded);
+  const rows = latestSteps.steps
+    .map((st) => {
+      const icon = st.state === "done" ? "✓" : st.state === "doing" ? "▸" : "○";
+      return `<li class="step-row ${escapeHtml(st.state)}"><span>${icon}</span><span>${escapeHtml(st.text)}</span></li>`;
+    })
+    .join("");
+  return `
+    <details class="steps-pinned" data-detail-key="steps-pinned" ${isOpen ? "open" : ""}>
+      <summary class="steps-summary">
+        <span>Steps (${doneCount}/${latestSteps.steps.length})${doing ? ` — ${escapeHtml(doing.text)}` : ""}</span>
+        <span style="font-size:11.5px;color:var(--muted);">toggle</span>
+      </summary>
+      <ul class="steps-list">${rows}</ul>
+    </details>
+  `;
+}
+
+function extractActivityEntries(items, toolResultsByCallId) {
+  const dedup = new Map();
+  for (const it of items) {
+    if (it.type !== "tool_call") continue;
+    const args = it.args && typeof it.args === "object" ? it.args : {};
+    const tool = String(it.tool || "tool");
+    const res = toolResultsByCallId.get(it.call_id);
+    const status = res ? (res.ok ? "done" : "error") : it.status || "running";
+    let kind = "tool";
+    let label = tool;
+    let href = "";
+    let title = it.args_canonical || tool;
+
+    const filePath = args.path || args.file || args.file_path || args.target;
+    if (tool.startsWith("wiki_") && args.slug) {
+      kind = "wiki";
+      label = String(args.slug).replace(/_/g, " ");
+      href = `#/wiki/${encodeURIComponent(args.slug)}`;
+      title = `${tool}(${args.slug})`;
+    } else if (typeof filePath === "string" && filePath.trim()) {
+      kind = "file";
+      label = filePath.trim();
+      title = `${tool}: ${label}`;
+    } else if (tool === "bash" || typeof args.command === "string" || typeof args.cmd === "string") {
+      kind = "cmd";
+      const rawCmd = String(args.command || args.cmd || "").trim().split("\n")[0];
+      label = rawCmd.length > 58 ? `${rawCmd.slice(0, 58)}…` : rawCmd || tool;
+      title = rawCmd || tool;
+    }
+
+    const key = `${kind}:${label}`;
+    dedup.delete(key);
+    dedup.set(key, { kind, label, href, title, status, tool });
+  }
+  return Array.from(dedup.values()).reverse().slice(0, 25);
+}
+
+function renderInspectorHtml(active, items, latestSteps, toolResultsByCallId) {
+  if (!active) {
+    return `<div class="inspector-empty">Select a session to inspect steps, files, and queue.</div>`;
+  }
+
+  const place = active.placement || { kind: "sandbox", workspace: "worktree", path: "" };
+  const isTin = place.kind === "tin";
+
+  // 1. Steps section
+  let stepsBody = `<div class="inspector-empty">No active checklist yet.</div>`;
+  let stepsBadge = "";
+  if (latestSteps && latestSteps.steps?.length) {
+    const doneCount = latestSteps.steps.filter((s) => s.state === "done").length;
+    stepsBadge = `<span class="chip">${doneCount}/${latestSteps.steps.length}</span>`;
+    stepsBody = `
+      <ul class="steps-list inspector-steps-list">
+        ${latestSteps.steps
+          .map((st) => {
+            const icon = st.state === "done" ? "✓" : st.state === "doing" ? "▸" : "○";
+            return `<li class="step-row ${escapeHtml(st.state)}"><span>${icon}</span><span>${escapeHtml(st.text)}</span></li>`;
+          })
+          .join("")}
+      </ul>
+    `;
+  }
+
+  // 2. Activity / Files & Commands Touched
+  const activities = extractActivityEntries(items, toolResultsByCallId);
+  const activityBody = activities.length
+    ? `
+      <ul class="activity-list">
+        ${activities
+          .map((act) => {
+            const icon = act.kind === "file" ? "📄" : act.kind === "wiki" ? "📖" : act.kind === "cmd" ? "⌘" : "⚙";
+            const dotCls = act.status === "done" ? "good" : act.status === "error" || act.status === "denied" ? "bad" : "warn";
+            const labelHtml = act.href
+              ? `<a href="${act.href}" class="activity-label">${escapeHtml(act.label)}</a>`
+              : `<span class="activity-label ${act.kind === "cmd" || act.kind === "file" ? "mono" : ""}">${escapeHtml(act.label)}</span>`;
+            return `
+              <li class="activity-row" title="${escapeHtml(act.title)}">
+                <span class="activity-icon" aria-hidden="true">${icon}</span>
+                ${labelHtml}
+                <span class="activity-dot ${dotCls}" title="${escapeHtml(act.status)}"></span>
+              </li>
+            `;
+          })
+          .join("")}
+      </ul>
+    `
+    : `<div class="inspector-empty">No files or commands touched yet.</div>`;
+
+  // 3. Session & Queue Info
+  const queuedItems = items.filter((it) => it.type === "message" && it.queued && !it.cancelled);
+  const grantsHtml = (active.grants || []).length
+    ? (active.grants || [])
+        .map((g) => {
+          if (g.kind === "spend") {
+            return `<span class="chip good">spend $${Number(g.spent_usd || 0).toFixed(2)} / $${Number(g.budget_usd || 0).toFixed(2)}</span>`;
+          }
+          return `<span class="chip warn">${escapeHtml(g.kind)}</span>`;
+        })
+        .join(" ")
+    : `<span class="inspector-muted">none</span>`;
+
+  const queuedHtml = queuedItems.length
+    ? `
+      <div class="inspector-subsection">
+        <div class="inspector-subheading">
+          <span>Queued Messages</span>
+          <span class="chip accent">${queuedItems.length}</span>
+        </div>
+        <ul class="inspector-queue-list">
+          ${queuedItems
+            .map((q) => {
+              const snippet = String(q.text || "").trim().replace(/\s+/g, " ");
+              const short = snippet.length > 72 ? `${snippet.slice(0, 72)}…` : snippet || "(attachment)";
+              return `
+                <li class="inspector-queue-item">
+                  <span class="inspector-queue-text" title="${escapeHtml(snippet)}">${escapeHtml(short)}</span>
+                  <button type="button" class="ghost-btn compact-btn cancel-queued-btn" data-cancel-queued="${escapeHtml(q.id)}" title="Cancel queued message" aria-label="Cancel queued message">✕</button>
+                </li>
+              `;
+            })
+            .join("")}
+        </ul>
+      </div>
+    `
+    : "";
+
+  const stateChipCls =
+    active.state === "running"
+      ? "accent"
+      : active.state === "awaiting_approval" || active.state === "rate_limited"
+      ? "warn"
+      : "good";
+
+  return `
+    <div class="inspector-section">
+      <div class="inspector-heading">
+        <span>Steps</span>
+        ${stepsBadge}
+      </div>
+      ${stepsBody}
+    </div>
+
+    <div class="inspector-section">
+      <div class="inspector-heading">
+        <span>Activity</span>
+        ${activities.length ? `<span class="chip">${activities.length}</span>` : ""}
+      </div>
+      ${activityBody}
+    </div>
+
+    <div class="inspector-section">
+      <div class="inspector-heading">
+        <span>Session</span>
+        <span class="chip ${stateChipCls}">${escapeHtml(active.state || "idle")}</span>
+      </div>
+      <dl class="inspector-kv">
+        <div class="inspector-kv-row">
+          <dt>Workspace</dt>
+          <dd><code class="inspector-path-pill" title="${escapeHtml(place.path || "")}">${escapeHtml(place.path || "/home/iodide")}</code></dd>
+        </div>
+        <div class="inspector-kv-row">
+          <dt>Placement</dt>
+          <dd><span class="chip ${isTin ? "warn" : ""}">${isTin ? "on tin" : `sandbox · ${escapeHtml(place.workspace || "worktree")}`}</span></dd>
+        </div>
+        <div class="inspector-kv-row">
+          <dt>Model</dt>
+          <dd><code>${escapeHtml(active.model || "—")}</code></dd>
+        </div>
+        <div class="inspector-kv-row">
+          <dt>Mode</dt>
+          <dd><span class="chip ${active.mode === "bypass" ? "warn" : ""}">${escapeHtml(active.mode || "default")}</span></dd>
+        </div>
+        <div class="inspector-kv-row">
+          <dt>Grants</dt>
+          <dd class="inspector-grants-dd">${grantsHtml}</dd>
+        </div>
+        <div class="inspector-kv-row">
+          <dt>Items</dt>
+          <dd>${items.length}</dd>
+        </div>
+      </dl>
+      ${queuedHtml}
+    </div>
+  `;
+}
+
+function renderComposerActionsHtml(active) {
+  if (active?.state === "running") {
+    return `
+      <button type="button" class="danger-btn" id="btn-interrupt" title="Stop current turn">Stop</button>
+      <button type="button" class="secondary-btn" id="btn-queue" data-delivery="queue" title="Queue after the current turn (Enter)">Queue ↵</button>
+      <button type="button" class="primary-btn" id="btn-steer" data-delivery="steer" title="Inject before the agent's next model call">Steer ⌘↵</button>
+    `;
+  }
+  return `<button type="submit" class="primary-btn" id="btn-send" data-delivery="queue">Send ↵</button>`;
+}
+
+function composerPlaceholder(active, participantById) {
+  if (active?.state === "running") {
+    return "Type to queue (Enter) or steer (⌘↵ / Ctrl+↵) while running…";
+  }
+  const agentName = participantById.get(active?.agent)?.display || active?.model || "harness";
+  return `Message ${agentName}… (Enter to send, Shift+Enter for newline)`;
+}
+
+function updateJumpButtonVisibility(container, show) {
+  const btn = container?.querySelector("#jump-bottom-btn");
+  if (!btn) return;
+  btn.classList.toggle("hidden", !show);
+}
+
+function scrollStreamToBottom(streamEl, container, state, smooth = false) {
+  if (!streamEl) return;
+  streamEl._programmaticScroll = true;
+  if (smooth && typeof streamEl.scrollTo === "function") {
+    // Intermediate smooth-scroll frames are >56px from bottom; don't treat them as the user unpinning.
+    streamEl._smoothScrolling = true;
+    streamEl.scrollTo({ top: streamEl.scrollHeight, behavior: "smooth" });
+  } else {
+    streamEl.scrollTop = streamEl.scrollHeight;
+  }
+  state.streamPinnedToBottom = true;
+  updateJumpButtonVisibility(container, false);
+  const clearFlag = () => {
+    streamEl._programmaticScroll = false;
+  };
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(clearFlag);
+  } else {
+    setTimeout(clearFlag, 0);
+  }
+}
+
+function wireDetailsInRoot(root, state) {
+  if (!root) return;
+  const attach = (det) => {
+    if (!det || det._ligandToggleWired) return;
+    det._ligandToggleWired = true;
+    det.addEventListener("toggle", () => {
+      const key = det.getAttribute("data-detail-key");
+      if (!key) return;
+      if (!state.openDetails) state.openDetails = new Set();
+      if (det.open) state.openDetails.add(key);
+      else state.openDetails.delete(key);
+      if (key === "steps-pinned") state.stepsExpanded = det.open;
+    });
+  };
+  if (typeof root.matches === "function" && root.matches("details[data-detail-key]")) {
+    attach(root);
+  }
+  root.querySelectorAll?.("details[data-detail-key]").forEach(attach);
+}
+
+function wireItemSubtree(root, container, ctx, active) {
+  if (!root) return;
+  const { state, api, refreshSession } = ctx;
+  wireDetailsInRoot(root, state);
+
+  // Cancel queued message buttons
+  root.querySelectorAll?.("[data-cancel-queued]").forEach((btn) => {
+    if (btn._ligandCancelWired) return;
+    btn._ligandCancelWired = true;
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (!active) return;
+      const itemId = btn.getAttribute("data-cancel-queued");
+      if (!itemId) return;
+      btn.disabled = true;
+      try {
+        await api.cancelQueuedInput(active.id, itemId);
+        const list = state.itemsBySession.get(active.id) || [];
+        const target = list.find((x) => x.id === itemId);
+        if (target) {
+          target.queued = false;
+          target.cancelled = true;
+          patchHarnessStream(container, ctx, {
+            kind: "item.updated",
+            item: target,
+            payload: { id: itemId, patch: { queued: false, cancelled: true } },
+          });
+        } else if (api.demoMode) {
+          await refreshSession(active.id);
+        }
+      } catch (err) {
+        window.alert(`Cancel queued message failed: ${err.message}`);
+        btn.disabled = false;
+      }
+    });
+  });
+
+  // Approval steer toggle & choice buttons
+  root.querySelectorAll?.("[data-apr-toggle-steer]").forEach((btn) => {
+    if (btn._ligandAprWired) return;
+    btn._ligandAprWired = true;
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-apr-toggle-steer");
+      const row = container.querySelector(`#steer-row-${cssEsc(id)}`);
+      row?.classList.toggle("hidden");
+      container.querySelector(`#steer-note-${cssEsc(id)}`)?.focus();
+    });
+  });
+
+  root.querySelectorAll?.("[data-apr-choice]").forEach((btn) => {
+    if (btn._ligandAprChoiceWired) return;
+    btn._ligandAprChoiceWired = true;
+    btn.addEventListener("click", async () => {
+      const aprId = btn.getAttribute("data-apr-id");
+      const choice = btn.getAttribute("data-apr-choice");
+      const noteEl = container.querySelector(`#steer-note-${cssEsc(aprId)}`);
+      const note = choice === "deny" && noteEl ? noteEl.value.trim() : "";
+      btn.disabled = true;
+      try {
+        await api.decideApproval(aprId, { choice, note });
+        if (active) await refreshSession(active.id);
+      } catch (err) {
+        window.alert(`Approval failed: ${err.message}`);
+        btn.disabled = false;
+      }
+    });
+  });
+
+  // Intercept internal [[WikiLinks]] inside messages
+  root.querySelectorAll?.("a[data-wikilink]").forEach((a) => {
+    if (a._ligandWikiWired) return;
+    a._ligandWikiWired = true;
+    a.addEventListener("click", (e) => {
+      const exists = a.getAttribute("data-exists") === "1";
+      const slug = a.getAttribute("data-wikilink");
+      if (!exists) {
+        e.preventDefault();
+        ctx.openRedlinkSheet(slug);
+      }
+    });
+  });
+}
+
+function wireSidebarEvents(container, ctx) {
+  const { state, refreshSession } = ctx;
+  container.querySelectorAll("[data-toggle-project]").forEach((btn) => {
+    if (btn._ligandWired) return;
+    btn._ligandWired = true;
+    btn.addEventListener("click", () => {
+      const path = btn.getAttribute("data-toggle-project");
+      if (!path) return;
+      if (state.collapsedProjects.has(path)) state.collapsedProjects.delete(path);
+      else state.collapsedProjects.add(path);
+      const listEl = container.querySelector(".session-list");
+      const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
+      if (listEl) {
+        listEl.innerHTML =
+          renderSidebarGroupsHtml(state, active) ||
+          `<div style="padding:16px 10px;color:var(--muted);font-size:13px;">No projects yet. Click <strong>+ Folder…</strong> to pick one.</div>`;
+        wireSidebarEvents(container, ctx);
+      } else {
+        renderHarnessView(container, ctx);
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-new-in-project]").forEach((btn) => {
+    if (btn._ligandWired) return;
+    btn._ligandWired = true;
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const path = btn.getAttribute("data-new-in-project");
+      if (!path) return;
+      btn.disabled = true;
+      try {
+        state.streamPinnedToBottom = true;
+        await quickCreateSessionInPath(path, container, ctx);
+      } catch (err) {
+        window.alert(`Could not create session: ${err.message}`);
+        btn.disabled = false;
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-select-session]").forEach((btn) => {
+    if (btn._ligandWired) return;
+    btn._ligandWired = true;
+    btn.addEventListener("click", async () => {
+      const sid = btn.getAttribute("data-select-session");
+      state.activeSessionId = sid;
+      state.mobileSidebarOpen = false;
+      state.streamPinnedToBottom = true;
+      await refreshSession(sid);
+    });
+  });
+}
+
+function wireComposerActions(container, ctx, active, submitComposer) {
+  const { api, refreshSession } = ctx;
+  container.querySelector("#btn-interrupt")?.addEventListener("click", async () => {
+    if (!active) return;
+    const btn = container.querySelector("#btn-interrupt");
+    if (btn) btn.disabled = true;
+    try {
+      await api.interruptSession(active.id);
+      if (api.demoMode) await refreshSession(active.id);
+    } catch (err) {
+      window.alert(`Stop failed: ${err.message}`);
+      if (btn) btn.disabled = false;
+    }
+  });
+  container.querySelector("#btn-queue")?.addEventListener("click", () => {
+    submitComposer("queue");
+  });
+  container.querySelector("#btn-steer")?.addEventListener("click", () => {
+    submitComposer("steer");
+  });
+}
+
+function createSubmitComposer(container, ctx) {
+  return async function submitComposer(deliveryOverride) {
+    const { state, api, refreshSession } = ctx;
+    const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || null;
+    if (!active) return;
+    const ta = container.querySelector("#composer-input");
+    const text = (ta?.value || "").trim();
+    if (!text && !(state.pendingAttachments || []).length) return;
+
+    const delivery =
+      deliveryOverride === "steer" && active.state === "running"
+        ? "steer"
+        : deliveryOverride === "steer"
+        ? "queue"
+        : "queue";
+
+    if (!state.pendingInputClientId) {
+      state.pendingInputClientId = makeClientId("cli");
+    }
+
+    const actionBtns = container.querySelectorAll("#composer-actions button");
+    actionBtns.forEach((b) => {
+      if (b.id !== "btn-interrupt") b.disabled = true;
+    });
+
+    try {
+      const res = await api.sendInput(active.id, {
+        client_id: state.pendingInputClientId,
+        text,
+        attachments: [...(state.pendingAttachments || [])],
+        context_view: state.composerContext || null,
+        delivery,
+      });
+      state.composerDraft = "";
+      if (ta) ta.value = "";
+      state.pendingInputClientId = null;
+      state.pendingAttachments = [];
+      state.composerContext = null;
+      const pillsEl = container.querySelector(".composer-pills");
+      if (pillsEl) pillsEl.remove();
+
+      if (api.demoMode) {
+        await refreshSession(active.id);
+      } else if (res?.item?.id) {
+        const list = state.itemsBySession.get(active.id) || [];
+        if (!list.some((x) => x.id === res.item.id)) {
+          list.push(res.item);
+          state.itemsBySession.set(active.id, list);
+          patchHarnessStream(container, ctx, { kind: "item.created", item: res.item });
+        }
+      }
+      ta?.focus();
+    } catch (err) {
+      window.alert(`Send failed (safe to retry — idempotent client_id kept): ${err.message}`);
+    } finally {
+      const currentBtns = container.querySelectorAll("#composer-actions button");
+      currentBtns.forEach((b) => {
+        if (b.id !== "btn-interrupt") b.disabled = false;
+      });
+    }
+  };
+}
+
+function updateInspectorDom(container, ctx, active, items) {
+  const inspectorEl = container.querySelector("#harness-inspector");
+  const { latestSteps, toolResultsByCallId } = getLatestStepsAndToolResults(items);
+  if (inspectorEl) {
+    inspectorEl.innerHTML = renderInspectorHtml(active, items, latestSteps, toolResultsByCallId);
+    wireItemSubtree(inspectorEl, container, ctx, active);
+  }
+  const stepsSlot = container.querySelector("#compact-steps-slot");
+  if (stepsSlot) {
+    stepsSlot.innerHTML = renderCompactStepsHtml(latestSteps, ctx.state);
+    wireDetailsInRoot(stepsSlot, ctx.state);
+  }
+}
+
+export function patchHarnessStream(container, ctx, evt) {
+  if (!container || !evt) return false;
+  const layoutEl = container.querySelector(".harness-layout");
+  const streamEl = container.querySelector("#turn-stream");
+  const streamInner = streamEl?.querySelector(".stream-inner");
+  if (!layoutEl || !streamEl || !streamInner) return false;
+
+  const { state } = ctx;
+  const sessions = state.sessions || [];
+  const active = sessions.find((s) => s.id === state.activeSessionId) || null;
+  if (!active) return false;
+
+  const items = state.itemsBySession.get(active.id) || [];
+  const participantById = new Map((state.participants || []).map((p) => [p.id, p]));
+  const knownSlugs = state.knownWikiSlugs;
+  const { toolResultsByCallId } = getLatestStepsAndToolResults(items);
+
+  if (evt.kind === "session.created") {
+    const listEl = container.querySelector(".session-list");
+    if (listEl) {
+      listEl.innerHTML =
+        renderSidebarGroupsHtml(state, active) ||
+        `<div style="padding:16px 10px;color:var(--muted);font-size:13px;">No projects yet. Click <strong>+ Folder…</strong> to pick one.</div>`;
+      wireSidebarEvents(container, ctx);
+    }
+    return true;
+  }
+
+  if (evt.kind === "session.updated") {
+    const ses = evt.session;
+    if (!ses) return true;
+    // Update sidebar row in place
+    const row = container.querySelector(`[data-select-session="${cssEsc(ses.id)}"]`);
+    if (row) {
+      const nameEl = row.querySelector(".session-item-name");
+      if (nameEl) nameEl.textContent = ses.title || ses.id;
+      const badgeEl = row.querySelector(".session-item-badge");
+      if (badgeEl) {
+        badgeEl.innerHTML =
+          ses.state === "awaiting_approval"
+            ? `<span class="chip warn">approval</span>`
+            : ses.state === "running"
+            ? `<span class="chip accent">running</span>`
+            : "";
+      }
+      const modelEl = row.querySelector(".session-item-model");
+      if (modelEl) modelEl.textContent = ses.model || "";
+    }
+
+    if (ses.id === active.id) {
+      const titleEl = container.querySelector("#session-title-text");
+      if (titleEl && !container.querySelector("#rename-inline-form")) {
+        titleEl.textContent = active.title || active.id;
+      }
+      const modeSel = container.querySelector("#sel-session-mode");
+      if (modeSel) {
+        modeSel.value = active.mode || "default";
+        modeSel.disabled = active.state === "running";
+      }
+      const modelSel = container.querySelector("#composer-model-select");
+      if (modelSel) {
+        if (active.model && !Array.from(modelSel.options).some((o) => o.value === active.model)) {
+          const opt = document.createElement("option");
+          opt.value = active.model;
+          opt.textContent = active.model;
+          modelSel.insertBefore(opt, modelSel.firstChild);
+        }
+        if (active.model) modelSel.value = active.model;
+        modelSel.disabled = active.state === "running";
+      }
+      const chipsSlot = container.querySelector("#session-dynamic-chips");
+      if (chipsSlot) {
+        const grantsHtml = (active.grants || [])
+          .map((g) => {
+            if (g.kind === "spend") {
+              return `<span class="chip good" title="Per-session broker spend cap">spend $${Number(g.spent_usd || 0).toFixed(2)} / $${Number(g.budget_usd || 0).toFixed(2)}</span>`;
+            }
+            return `<span class="chip warn">${escapeHtml(g.kind)}</span>`;
+          })
+          .join("");
+        const stateChip =
+          active.state === "running"
+            ? `<span class="chip accent">running</span>`
+            : active.state === "awaiting_approval"
+            ? `<span class="chip warn">awaiting approval</span>`
+            : "";
+        chipsSlot.innerHTML = `${stateChip}${active.taint ? `<span class="chip warn" title="Untrusted external content read this turn; outward tools require approval">tainted</span>` : ""}${grantsHtml}`;
+      }
+
+      // Update composer actions & placeholder without touching #composer-input value/focus!
+      const actionsEl = container.querySelector("#composer-actions");
+      const actionsMode = active.state === "running" ? "running" : "idle";
+      if (actionsEl && actionsEl.dataset.mode !== actionsMode) {
+        actionsEl.dataset.mode = actionsMode;
+        actionsEl.innerHTML = renderComposerActionsHtml(active);
+        const submitComposer = createSubmitComposer(container, ctx);
+        wireComposerActions(container, ctx, active, submitComposer);
+      }
+      const ta = container.querySelector("#composer-input");
+      if (ta) {
+        ta.placeholder = composerPlaceholder(active, participantById);
+      }
+      updateInspectorDom(container, ctx, active, items);
+    }
+    return true;
+  }
+
+  if (evt.kind === "item.created") {
+    const it = evt.item;
+    if (!it) return true;
+    if (it.type === "steps") {
+      updateInspectorDom(container, ctx, active, items);
+      return true;
+    }
+    if (it.type === "tool_result" && it.call_id) {
+      const tc = items.find((x) => x.type === "tool_call" && x.call_id === it.call_id);
+      const existingTc = streamInner.querySelector(`[data-call-id="${cssEsc(it.call_id)}"]`);
+      if (tc && existingTc) {
+        const html = renderSingleItemHtml(tc, {
+          participantById,
+          knownSlugs,
+          toolResultsByCallId,
+          openDetails: state.openDetails,
+        });
+        const tpl = document.createElement("template");
+        tpl.innerHTML = html.trim();
+        const nextEl = tpl.content.firstElementChild;
+        if (nextEl) {
+          existingTc.replaceWith(nextEl);
+          wireItemSubtree(nextEl, container, ctx, active);
+        }
+      }
+      updateInspectorDom(container, ctx, active, items);
+      if (state.streamPinnedToBottom) scrollStreamToBottom(streamEl, container, state, false);
+      return true;
+    }
+
+    const emptyEl = streamInner.querySelector(".stream-empty");
+    if (emptyEl) emptyEl.remove();
+
+    const existing = streamInner.querySelector(`[data-item-id="${cssEsc(it.id)}"]`);
+    if (!existing) {
+      const html = renderSingleItemHtml(it, {
+        participantById,
+        knownSlugs,
+        toolResultsByCallId,
+        openDetails: state.openDetails,
+      });
+      if (html) {
+        const tpl = document.createElement("template");
+        tpl.innerHTML = html.trim();
+        const node = tpl.content.firstElementChild;
+        if (node) {
+          streamInner.appendChild(node);
+          wireItemSubtree(node, container, ctx, active);
+        }
+      }
+    }
+    updateInspectorDom(container, ctx, active, items);
+    if (state.streamPinnedToBottom) scrollStreamToBottom(streamEl, container, state, false);
+    return true;
+  }
+
+  if (evt.kind === "item.updated") {
+    const it = evt.item;
+    if (!it) return true;
+    if (it.type === "steps") {
+      updateInspectorDom(container, ctx, active, items);
+      return true;
+    }
+    const existing = streamInner.querySelector(`[data-item-id="${cssEsc(it.id)}"]`);
+    if (existing) {
+      if (it.type === "thinking") {
+        const contentEl = existing.querySelector(".thinking-content");
+        if (contentEl) {
+          contentEl.textContent = it.redacted ? "Thinking content redacted by provider." : it.text || "";
+        }
+      } else if (it.type === "message") {
+        const isQueued = Boolean(it.queued && !it.cancelled);
+        const isCancelled = Boolean(it.cancelled);
+        existing.classList.toggle("msg-queued", isQueued);
+        existing.classList.toggle("msg-cancelled", isCancelled);
+        const bodyEl = existing.querySelector(".msg-body");
+        if (bodyEl) {
+          bodyEl.innerHTML = renderMarkdown(it.text || "", { knownSlugs });
+        }
+        // Refresh header if queued/cancelled status changed
+        if (evt.payload?.patch && ("queued" in evt.payload.patch || "cancelled" in evt.payload.patch)) {
+          const tpl = document.createElement("template");
+          tpl.innerHTML = renderSingleItemHtml(it, {
+            participantById,
+            knownSlugs,
+            toolResultsByCallId,
+            openDetails: state.openDetails,
+          }).trim();
+          const fresh = tpl.content.firstElementChild;
+          if (fresh) {
+            existing.replaceWith(fresh);
+            wireItemSubtree(fresh, container, ctx, active);
+          }
+        } else {
+          wireItemSubtree(existing, container, ctx, active);
+        }
+      } else {
+        const tpl = document.createElement("template");
+        tpl.innerHTML = renderSingleItemHtml(it, {
+          participantById,
+          knownSlugs,
+          toolResultsByCallId,
+          openDetails: state.openDetails,
+        }).trim();
+        const fresh = tpl.content.firstElementChild;
+        if (fresh) {
+          existing.replaceWith(fresh);
+          wireItemSubtree(fresh, container, ctx, active);
+        }
+      }
+    } else {
+      const emptyEl = streamInner.querySelector(".stream-empty");
+      if (emptyEl) emptyEl.remove();
+      const html = renderSingleItemHtml(it, {
+        participantById,
+        knownSlugs,
+        toolResultsByCallId,
+        openDetails: state.openDetails,
+      });
+      if (html) {
+        const tpl = document.createElement("template");
+        tpl.innerHTML = html.trim();
+        const node = tpl.content.firstElementChild;
+        if (node) {
+          streamInner.appendChild(node);
+          wireItemSubtree(node, container, ctx, active);
+        }
+      }
+    }
+
+    if (
+      it.type === "tool_call" ||
+      (it.type === "message" && (!evt.payload || (evt.payload.patch && ("queued" in evt.payload.patch || "cancelled" in evt.payload.patch))))
+    ) {
+      updateInspectorDom(container, ctx, active, items);
+    }
+    if (state.streamPinnedToBottom) scrollStreamToBottom(streamEl, container, state, false);
+    return true;
+  }
+
+  if (evt.kind === "approval" && evt.item) {
+    const it = evt.item;
+    const html = renderSingleItemHtml(it, {
+      participantById,
+      knownSlugs,
+      toolResultsByCallId,
+      openDetails: state.openDetails,
+    });
+    const tpl = document.createElement("template");
+    tpl.innerHTML = html.trim();
+    const fresh = tpl.content.firstElementChild;
+    const existing = streamInner.querySelector(`[data-approval-id="${cssEsc(it.id)}"]`);
+    if (fresh) {
+      if (existing) existing.replaceWith(fresh);
+      else {
+        streamInner.querySelector(".stream-empty")?.remove();
+        streamInner.appendChild(fresh);
+      }
+      wireItemSubtree(fresh, container, ctx, active);
+    }
+    updateInspectorDom(container, ctx, active, items);
+    if (state.streamPinnedToBottom) scrollStreamToBottom(streamEl, container, state, false);
+    return true;
+  }
+
+  return false;
+}
+
+export function renderHarnessView(container, ctx) {
+  const { state, api, openModal, closeModal, refreshSession, setContextPill } = ctx;
+  if (!state.openDetails) {
+    state.openDetails = new Set(state.stepsExpanded === false ? [] : ["steps-pinned"]);
+  }
+  if (typeof state.streamPinnedToBottom !== "boolean") {
+    state.streamPinnedToBottom = true;
+  }
+  if (typeof state.inspectorOpen !== "boolean") {
+    state.inspectorOpen = true;
+  }
+
+  const sessions = state.sessions || [];
+  const active = sessions.find((s) => s.id === state.activeSessionId) || sessions[0] || null;
+  if (active && state.activeSessionId !== active.id) {
+    state.activeSessionId = active.id;
+  }
+  const items = active ? state.itemsBySession.get(active.id) || [] : [];
+  const participantById = new Map((state.participants || []).map((p) => [p.id, p]));
+  const knownSlugs = state.knownWikiSlugs;
+
+  const { latestSteps, toolResultsByCallId } = getLatestStepsAndToolResults(items);
+  const sidebarItemsHtml = renderSidebarGroupsHtml(state, active);
 
   let mainHtml = `<div style="padding:32px;color:var(--muted);">No sessions yet. Create one to start.</div>`;
 
@@ -221,6 +1182,13 @@ export function renderHarnessView(container, ctx) {
         return `<span class="chip warn">${escapeHtml(g.kind)}</span>`;
       })
       .join("");
+
+    const stateChip =
+      active.state === "running"
+        ? `<span class="chip accent">running</span>`
+        : active.state === "awaiting_approval"
+        ? `<span class="chip warn">awaiting approval</span>`
+        : "";
 
     // Safety / rate-limit banners
     const banners = [];
@@ -257,152 +1225,20 @@ export function renderHarnessView(container, ctx) {
       `
       : "";
 
-    // Pinned steps
-    let stepsHtml = "";
-    if (latestSteps && latestSteps.steps.length) {
-      const doneCount = latestSteps.steps.filter((s) => s.state === "done").length;
-      const doing = latestSteps.steps.find((s) => s.state === "doing");
-      const rows = latestSteps.steps
-        .map((st) => {
-          const icon = st.state === "done" ? "✓" : st.state === "doing" ? "▸" : "○";
-          return `<li class="step-row ${escapeHtml(st.state)}"><span>${icon}</span><span>${escapeHtml(st.text)}</span></li>`;
-        })
-        .join("");
-      stepsHtml = `
-        <details class="steps-pinned" ${state.stepsExpanded ? "open" : ""}>
-          <summary class="steps-summary">
-            <span>Steps (${doneCount}/${latestSteps.steps.length})${doing ? ` — ${escapeHtml(doing.text)}` : ""}</span>
-            <span style="font-size:11.5px;color:var(--muted);">toggle</span>
-          </summary>
-          <ul class="steps-list">${rows}</ul>
-        </details>
-      `;
-    }
+    const compactStepsHtml = renderCompactStepsHtml(latestSteps, state);
 
-    // Render ordered items
     const streamItemsHtml = items
-      .map((it) => {
-        if (it.type === "steps") return ""; // shown in pinned header
-        if (it.type === "tool_result" && it.call_id) return ""; // paired inside tool_call card
-
-        const actor = participantById.get(it.actor);
-        const actorName = actor ? actor.display : it.actor || "system";
-        const actorKind = actor ? (actor.kind === "agent" ? actor.model || "agent" : "human") : "";
-
-        if (it.type === "message") {
-          const cv = it.context_view;
-          const cvHtml = cv
-            ? `
-              <div>
-                <a href="${cv.view === "wiki" && cv.slug ? `#/wiki/${encodeURIComponent(cv.slug)}` : `#/${encodeURIComponent(cv.view || "wiki")}`}" class="context-pill">
-                  <span>📎 ${escapeHtml(cv.view)}${cv.slug ? `: ${escapeHtml(cv.slug.replace(/_/g, " "))}` : ""}${cv.rev ? ` @ ${escapeHtml(cv.rev.slice(0, 7))}` : ""}</span>
-                  ${cv.selection ? `<span class="context-pill-quote">“${escapeHtml(cv.selection)}”</span>` : ""}
-                </a>
-              </div>
-            `
-            : "";
-          const attHtml = (it.attachments || []).length
-            ? `<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">${it.attachments
-                .map(
-                  (a) =>
-                    `<a class="chip" href="/api/blobs/${encodeURIComponent(a.blob_id)}" target="_blank" rel="noopener noreferrer">📎 ${escapeHtml(a.name || a.blob_id)}</a>`
-                )
-                .join("")}</div>`
-            : "";
-          return `
-            <article class="msg-card role-${escapeHtml(it.role || "assistant")}">
-              <div class="msg-head">
-                <span class="actor-badge">
-                  ${escapeHtml(actorName)}
-                  ${actorKind ? `<span class="actor-kind">${escapeHtml(actorKind)}</span>` : ""}
-                </span>
-                <span>${escapeHtml(formatClock(it.at))}</span>
-              </div>
-              ${cvHtml}
-              <div class="msg-body">${renderMarkdown(it.text || "", { knownSlugs })}</div>
-              ${attHtml}
-            </article>
-          `;
-        }
-
-        if (it.type === "thinking") {
-          return `
-            <details class="thinking-box">
-              <summary>
-                <span>💭 ${escapeHtml(actorName)} thinking${it.redacted ? " (redacted)" : ""}</span>
-                <span>${escapeHtml(formatClock(it.at))}</span>
-              </summary>
-              <div class="thinking-content">${it.redacted ? "Thinking content redacted by provider." : escapeHtml(it.text || "")}</div>
-            </details>
-          `;
-        }
-
-        if (it.type === "tool_call") {
-          const res = toolResultsByCallId.get(it.call_id);
-          const status = res ? (res.ok ? "done" : "error") : it.status || "running";
-          const statusCls = status === "done" ? "good" : status === "error" || status === "denied" ? "bad" : "warn";
-          const riskHtml = (it.risk || []).map((r) => `<span class="chip warn">${escapeHtml(r)}</span>`).join(" ");
-          const blobHtml = res?.body_ref
-            ? `<div style="margin-top:6px;"><a href="/api/blobs/${encodeURIComponent(res.body_ref.blob_id)}" target="_blank" rel="noopener noreferrer">Download full output (${Math.round((res.body_ref.size || 0) / 1024)} KB)</a></div>`
-            : "";
-          return `
-            <details class="tool-box">
-              <summary>
-                <span>⚙ <code>${escapeHtml(it.tool || "tool")}</code> ${res?.summary ? `— ${escapeHtml(res.summary)}` : ""}</span>
-                <span style="display:inline-flex;gap:6px;align-items:center;">${riskHtml}<span class="chip ${statusCls}">${escapeHtml(status)}</span></span>
-              </summary>
-              <div class="tool-content">${escapeHtml(it.args_canonical || JSON.stringify(it.args || {}, null, 2))}${
-            res ? `\n\n--- result ---\n${escapeHtml(res.text || res.summary || "")}` : ""
-          }</div>
-              ${blobHtml}
-            </details>
-          `;
-        }
-
-        if (it.type === "notice") {
-          const isWarn = it.kind === "budget_warn" || it.kind === "rate_limit";
-          return `<div class="notice-row ${isWarn ? "warn" : ""}"><span>ℹ ${escapeHtml(it.text || "")}</span></div>`;
-        }
-
-        if (it.type === "approval") {
-          const decided = Boolean(it.decision);
-          const scopeLabel = it.session_scope_label || "Allow similar calls for this session";
-          return `
-            <section class="approval-card ${decided ? "resolved" : ""}" data-approval-id="${escapeHtml(it.id)}">
-              <div class="approval-head">
-                <div class="approval-title">
-                  <span>${decided ? "✓ Approval resolved" : "🔒 Approval requested"}</span>
-                  <span style="font-weight:400;color:var(--text-secondary);">— ${escapeHtml(it.reason || "")}</span>
-                </div>
-                <span class="chip ${decided ? "good" : "warn"}">${decided ? escapeHtml(it.decision.choice) : "awaiting decision"}</span>
-              </div>
-              ${renderApprovalPreview(it.preview)}
-              ${
-                decided
-                  ? `<div style="font-size:12.5px;color:var(--muted);">Decided <strong>${escapeHtml(it.decision.choice)}</strong> by ${escapeHtml(
-                      participantById.get(it.decision.by)?.display || it.decision.by || ""
-                    )}${it.decision.note ? ` — “${escapeHtml(it.decision.note)}”` : ""}</div>`
-                  : `
-                    <div class="approval-actions">
-                      <button type="button" class="good-btn" data-apr-choice="allow_once" data-apr-id="${escapeHtml(it.id)}">Approve once</button>
-                      <button type="button" class="primary-btn" data-apr-choice="allow_session" data-apr-id="${escapeHtml(it.id)}">${escapeHtml(scopeLabel)}</button>
-                      <button type="button" class="danger-btn" data-apr-toggle-steer="${escapeHtml(it.id)}">Deny / Steer…</button>
-                    </div>
-                    <div class="approval-steer-row hidden" id="steer-row-${escapeHtml(it.id)}">
-                      <input type="text" class="approval-steer-input" id="steer-note-${escapeHtml(it.id)}" placeholder="Optional redirect note (e.g. 'Don't push yet — add router return first')">
-                      <button type="button" class="danger-btn" data-apr-choice="deny" data-apr-id="${escapeHtml(it.id)}">Send Deny</button>
-                    </div>
-                  `
-              }
-            </section>
-          `;
-        }
-
-        return "";
-      })
+      .map((it) =>
+        renderSingleItemHtml(it, {
+          participantById,
+          knownSlugs,
+          toolResultsByCallId,
+          openDetails: state.openDetails,
+        })
+      )
       .join("");
 
-    // Model list for inline composer picker (include active.model if not in state.models)
+    // Model list for inline composer picker
     const availableModels = state.models?.length ? [...state.models] : [];
     if (active.model && !availableModels.some((m) => m.id === active.model)) {
       availableModels.unshift({ id: active.model, label: active.model });
@@ -442,14 +1278,17 @@ export function renderHarnessView(container, ctx) {
           <div class="session-title-group">
             <button type="button" class="secondary-btn compact-btn mobile-sessions-btn" id="btn-mob-sessions">☰ Projects</button>
             <div class="session-title-wrap" id="session-title-wrap">
-              <h1 class="session-title">${escapeHtml(active.title || active.id)}</h1>
+              <h1 class="session-title" id="session-title-text">${escapeHtml(active.title || active.id)}</h1>
               <button type="button" class="ghost-btn compact-btn rename-btn" id="btn-rename-session" title="Rename session" aria-label="Rename session">✎</button>
             </div>
             <span class="chip ${isTin ? "warn" : ""}" title="${escapeHtml(place.path || "")}">
               ${isTin ? "on tin" : `sandbox · ${escapeHtml(place.workspace || "worktree")}`}
             </span>
-            ${active.taint ? `<span class="chip warn" title="Untrusted external content read this turn; outward tools require approval">tainted</span>` : ""}
-            ${grantsHtml}
+            <span class="session-dynamic-chips" id="session-dynamic-chips">
+              ${stateChip}
+              ${active.taint ? `<span class="chip warn" title="Untrusted external content read this turn; outward tools require approval">tainted</span>` : ""}
+              ${grantsHtml}
+            </span>
           </div>
           <div class="session-controls">
             <select id="sel-session-mode" class="inline-select" aria-label="Permissions mode" ${active.state === "running" ? "disabled" : ""}>
@@ -457,17 +1296,21 @@ export function renderHarnessView(container, ctx) {
               <option value="bypass" ${active.mode === "bypass" ? "selected" : ""}>mode: bypass</option>
             </select>
             <button type="button" class="secondary-btn compact-btn" id="btn-manage-grants">+ Grant</button>
+            <button type="button" class="secondary-btn compact-btn ${state.inspectorOpen ? "active-toggle" : ""}" id="btn-toggle-inspector" aria-pressed="${state.inspectorOpen ? "true" : "false"}" title="Toggle right inspector panel">Inspector</button>
           </div>
         </div>
         ${workspaceBarHtml}
       </div>
 
-      ${stepsHtml}
+      <div class="steps-compact-slot" id="compact-steps-slot">${compactStepsHtml}</div>
 
-      <div class="turn-stream" id="turn-stream">
-        <div class="stream-inner">
-          ${streamItemsHtml || `<div style="color:var(--muted);text-align:center;padding:28px 0;">Empty session — send a message below.</div>`}
+      <div class="stream-stage">
+        <div class="turn-stream" id="turn-stream" tabindex="0" aria-label="Turn stream">
+          <div class="stream-inner">
+            ${streamItemsHtml || `<div class="stream-empty" style="color:var(--muted);text-align:center;padding:28px 0;">Empty session — send a message below.</div>`}
+          </div>
         </div>
+        <button type="button" class="jump-bottom-btn ${state.streamPinnedToBottom ? "hidden" : ""}" id="jump-bottom-btn">↓ Jump to latest</button>
       </div>
 
       <form class="composer-wrap" id="composer-form">
@@ -482,14 +1325,12 @@ export function renderHarnessView(container, ctx) {
               📎
               <input type="file" id="composer-file" class="hidden">
             </label>
-            <textarea id="composer-input" class="composer-textarea" rows="1" placeholder="Message ${escapeHtml(
-              participantById.get(active.agent)?.display || active.model || "harness"
-            )}… (Enter to send, Shift+Enter for newline)">${escapeHtml(state.composerDraft || "")}</textarea>
-            ${
-              active.state === "running"
-                ? `<button type="button" class="danger-btn" id="btn-interrupt">Stop</button>`
-                : `<button type="submit" class="primary-btn" id="btn-send">Send</button>`
-            }
+            <textarea id="composer-input" class="composer-textarea" rows="1" placeholder="${escapeHtml(
+              composerPlaceholder(active, participantById)
+            )}">${escapeHtml(state.composerDraft || "")}</textarea>
+            <div class="composer-actions" id="composer-actions" data-mode="${active.state === "running" ? "running" : "idle"}">
+              ${renderComposerActionsHtml(active)}
+            </div>
           </div>
           <div class="composer-toolbar">
             <select id="composer-model-select" class="inline-select composer-model-select" aria-label="Model" ${active.state === "running" ? "disabled" : ""}>
@@ -502,8 +1343,20 @@ export function renderHarnessView(container, ctx) {
     `;
   }
 
+  const inspectorHtml = renderInspectorHtml(active, items, latestSteps, toolResultsByCallId);
+
+  // A full re-render (refreshSession after an approval, rename, mode change…) must not jump the
+  // stream or steal the composer's focus/caret when it stays on the same session.
+  const prevLayout = container.querySelector(".harness-layout");
+  const sameSession = Boolean(active && prevLayout && prevLayout.getAttribute("data-session") === active.id);
+  const prevStream = sameSession ? container.querySelector("#turn-stream") : null;
+  const prevScrollTop = prevStream ? prevStream.scrollTop : null;
+  const prevTa = sameSession ? container.querySelector("#composer-input") : null;
+  const taHadFocus = Boolean(prevTa && typeof document !== "undefined" && document.activeElement === prevTa);
+  const taSel = taHadFocus ? [prevTa.selectionStart, prevTa.selectionEnd] : null;
+
   container.innerHTML = `
-    <div class="harness-layout">
+    <div class="harness-layout ${state.inspectorOpen ? "" : "inspector-collapsed"}" data-session="${escapeHtml(active?.id || "")}">
       <aside class="session-sidebar ${state.mobileSidebarOpen ? "mobile-open" : ""}" id="session-sidebar">
         <div class="sidebar-head">
           <span class="sidebar-title">Projects</span>
@@ -519,57 +1372,102 @@ export function renderHarnessView(container, ctx) {
       <section class="harness-main">
         ${mainHtml}
       </section>
+      <aside class="harness-inspector ${state.inspectorOpen ? "" : "hidden"}" id="harness-inspector" aria-label="Session Inspector">
+        ${inspectorHtml}
+      </aside>
     </div>
   `;
 
-  // Scroll stream to bottom on initial render
+  // Smart sticky scroll setup on #turn-stream
   const streamEl = container.querySelector("#turn-stream");
-  if (streamEl) streamEl.scrollTop = streamEl.scrollHeight;
+  if (streamEl) {
+    if (state.streamPinnedToBottom) {
+      scrollStreamToBottom(streamEl, container, state, false);
+    } else if (prevScrollTop != null) {
+      streamEl._programmaticScroll = true;
+      streamEl.scrollTop = prevScrollTop;
+      const clear = () => { streamEl._programmaticScroll = false; };
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(clear);
+      else setTimeout(clear, 0);
+    }
+    streamEl.addEventListener(
+      "scroll",
+      () => {
+        if (streamEl._programmaticScroll) return;
+        const distFromBottom = streamEl.scrollHeight - streamEl.scrollTop - streamEl.clientHeight;
+        const pinned = distFromBottom <= 56;
+        if (streamEl._smoothScrolling) {
+          if (!pinned) return;
+          streamEl._smoothScrolling = false;
+        }
+        state.streamPinnedToBottom = pinned;
+        updateJumpButtonVisibility(container, !pinned);
+      },
+      { passive: true }
+    );
+    // While tokens stream, every append re-pins scrollTop before the scroll event can observe the
+    // user's wheel/touch movement, so detect upward intent directly and unpin immediately.
+    const unpinFromUser = () => {
+      if (streamEl.scrollHeight - streamEl.clientHeight <= 1) return;
+      streamEl._programmaticScroll = false;
+      streamEl._smoothScrolling = false;
+      state.streamPinnedToBottom = false;
+      updateJumpButtonVisibility(container, true);
+    };
+    const innerCanScrollUp = (target) => {
+      for (let el = target; el && el !== streamEl; el = el.parentElement) {
+        if (el.scrollTop > 0 && el.scrollHeight > el.clientHeight) return true;
+      }
+      return false;
+    };
+    streamEl.addEventListener(
+      "wheel",
+      (e) => {
+        if (e.deltaY < 0 && !innerCanScrollUp(e.target)) unpinFromUser();
+      },
+      { passive: true }
+    );
+    let touchY = null;
+    streamEl.addEventListener("touchstart", (e) => { touchY = e.touches?.[0]?.clientY ?? null; }, { passive: true });
+    streamEl.addEventListener(
+      "touchmove",
+      (e) => {
+        const y = e.touches?.[0]?.clientY;
+        if (touchY != null && y != null && y - touchY > 6 && !innerCanScrollUp(e.target)) unpinFromUser();
+      },
+      { passive: true }
+    );
+    streamEl.addEventListener("keydown", (e) => {
+      if (["PageUp", "ArrowUp", "Home"].includes(e.key)) unpinFromUser();
+    });
+  }
 
-  // Event wiring
-  const stepsEl = container.querySelector(".steps-pinned");
-  stepsEl?.addEventListener("toggle", () => {
-    state.stepsExpanded = stepsEl.open;
+  container.querySelector("#jump-bottom-btn")?.addEventListener("click", () => {
+    scrollStreamToBottom(container.querySelector("#turn-stream"), container, state, true);
   });
 
+  // Wire details, approvals, queued cancellations, and wikilinks across main & inspector
+  wireItemSubtree(container, container, ctx, active);
+
+  // Mobile sidebar & inspector toggles
   container.querySelector("#btn-mob-sessions")?.addEventListener("click", () => {
     state.mobileSidebarOpen = !state.mobileSidebarOpen;
     container.querySelector("#session-sidebar")?.classList.toggle("mobile-open", state.mobileSidebarOpen);
   });
 
-  container.querySelectorAll("[data-toggle-project]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const path = btn.getAttribute("data-toggle-project");
-      if (!path) return;
-      if (state.collapsedProjects.has(path)) state.collapsedProjects.delete(path);
-      else state.collapsedProjects.add(path);
-      renderHarnessView(container, ctx);
-    });
+  container.querySelector("#btn-toggle-inspector")?.addEventListener("click", () => {
+    state.inspectorOpen = !state.inspectorOpen;
+    ctx.setInspectorOpen?.(state.inspectorOpen);
+    const layout = container.querySelector(".harness-layout");
+    const insp = container.querySelector("#harness-inspector");
+    const btn = container.querySelector("#btn-toggle-inspector");
+    layout?.classList.toggle("inspector-collapsed", !state.inspectorOpen);
+    insp?.classList.toggle("hidden", !state.inspectorOpen);
+    btn?.classList.toggle("active-toggle", state.inspectorOpen);
+    btn?.setAttribute("aria-pressed", state.inspectorOpen ? "true" : "false");
   });
 
-  container.querySelectorAll("[data-new-in-project]").forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      const path = btn.getAttribute("data-new-in-project");
-      if (!path) return;
-      btn.disabled = true;
-      try {
-        await quickCreateSessionInPath(path, container, ctx);
-      } catch (err) {
-        window.alert(`Could not create session: ${err.message}`);
-        btn.disabled = false;
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-select-session]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const sid = btn.getAttribute("data-select-session");
-      state.activeSessionId = sid;
-      state.mobileSidebarOpen = false;
-      await refreshSession(sid);
-    });
-  });
+  wireSidebarEvents(container, ctx);
 
   container.querySelector("#btn-browse-folder")?.addEventListener("click", () => {
     openFolderBrowserModal(ctx, container);
@@ -626,7 +1524,7 @@ export function renderHarnessView(container, ctx) {
     try {
       const updated = await api.updateSession(active.id, { model: newModel });
       Object.assign(active, updated || { model: newModel });
-      renderHarnessView(container, ctx);
+      patchHarnessStream(container, ctx, { kind: "session.updated", session: active });
     } catch (err) {
       window.alert(`Model update failed: ${err.message}`);
       renderHarnessView(container, ctx);
@@ -676,33 +1574,6 @@ export function renderHarnessView(container, ctx) {
     await refreshSession(active.id);
   });
 
-  // Approval buttons
-  container.querySelectorAll("[data-apr-toggle-steer]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = btn.getAttribute("data-apr-toggle-steer");
-      const row = container.querySelector(`#steer-row-${CSS.escape(id)}`);
-      row?.classList.toggle("hidden");
-      container.querySelector(`#steer-note-${CSS.escape(id)}`)?.focus();
-    });
-  });
-
-  container.querySelectorAll("[data-apr-choice]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const aprId = btn.getAttribute("data-apr-id");
-      const choice = btn.getAttribute("data-apr-choice");
-      const noteEl = container.querySelector(`#steer-note-${CSS.escape(aprId)}`);
-      const note = choice === "deny" && noteEl ? noteEl.value.trim() : "";
-      btn.disabled = true;
-      try {
-        await api.decideApproval(aprId, { choice, note });
-        if (active) await refreshSession(active.id);
-      } catch (err) {
-        window.alert(`Approval failed: ${err.message}`);
-        btn.disabled = false;
-      }
-    });
-  });
-
   // Composer context & attachments
   container.querySelector("#btn-clear-ctx")?.addEventListener("click", () => {
     setContextPill(null);
@@ -729,67 +1600,37 @@ export function renderHarnessView(container, ctx) {
     }
   });
 
+  const submitComposer = createSubmitComposer(container, ctx);
+  wireComposerActions(container, ctx, active, submitComposer);
+
   const ta = container.querySelector("#composer-input");
+  if (ta && taHadFocus) {
+    ta.focus();
+    try {
+      ta.setSelectionRange(taSel[0], taSel[1]);
+    } catch (_) {}
+  }
   ta?.addEventListener("input", () => {
     state.composerDraft = ta.value;
-    // Reset retry client_id whenever draft content changes
     state.pendingInputClientId = null;
   });
 
   ta?.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      submitComposer("steer");
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      container.querySelector("#composer-form")?.requestSubmit();
+      submitComposer("queue");
     }
   });
 
-  container.querySelector("#btn-interrupt")?.addEventListener("click", async () => {
-    if (!active) return;
-    await api.interruptSession(active.id);
-    await refreshSession(active.id);
-  });
-
-  container.querySelector("#composer-form")?.addEventListener("submit", async (e) => {
+  container.querySelector("#composer-form")?.addEventListener("submit", (e) => {
     e.preventDefault();
-    if (!active) return;
-    const text = (ta?.value || "").trim();
-    if (!text && !state.pendingAttachments.length) return;
-
-    // Preserve same client_id if retrying after a mobile network blip!
-    if (!state.pendingInputClientId) {
-      state.pendingInputClientId = makeClientId("cli");
-    }
-    const sendBtn = container.querySelector("#btn-send");
-    if (sendBtn) sendBtn.disabled = true;
-
-    try {
-      await api.sendInput(active.id, {
-        client_id: state.pendingInputClientId,
-        text,
-        attachments: [...state.pendingAttachments],
-        context_view: state.composerContext || null,
-      });
-      state.composerDraft = "";
-      state.pendingInputClientId = null;
-      state.pendingAttachments = [];
-      state.composerContext = null;
-      await refreshSession(active.id);
-    } catch (err) {
-      window.alert(`Send failed (safe to retry — idempotent client_id kept): ${err.message}`);
-      if (sendBtn) sendBtn.disabled = false;
-    }
-  });
-
-  // Intercept internal [[WikiLinks]] inside messages
-  container.querySelectorAll("a[data-wikilink]").forEach((a) => {
-    a.addEventListener("click", (e) => {
-      const exists = a.getAttribute("data-exists") === "1";
-      const slug = a.getAttribute("data-wikilink");
-      if (!exists) {
-        e.preventDefault();
-        ctx.openRedlinkSheet(slug);
-      }
-    });
+    submitComposer("queue");
   });
 }
 

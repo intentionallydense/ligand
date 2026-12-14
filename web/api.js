@@ -866,13 +866,21 @@ export class LigandApi {
     return this.updateSession(id, patch);
   }
 
-  sendInput(sessionId, { client_id, text, attachments = [], context_view = null }) {
+  sendInput(sessionId, { client_id, text, attachments = [], context_view = null, delivery = "queue" }) {
     return this.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/input`, {
       client_id: client_id || makeClientId("cli"),
       text,
       attachments,
       context_view,
+      delivery: delivery === "steer" ? "steer" : "queue",
     });
+  }
+
+  cancelQueuedInput(sessionId, itemId) {
+    return this.request(
+      "DELETE",
+      `/api/sessions/${encodeURIComponent(sessionId)}/queued/${encodeURIComponent(itemId)}`
+    );
   }
 
   interruptSession(sessionId) {
@@ -1187,7 +1195,11 @@ export class LigandApi {
       if (body.client_id && this.demo.seenClientIds.has(body.client_id)) {
         return this.demo.seenClientIds.get(body.client_id);
       }
+      const delivery = body.delivery === "steer" ? "steer" : "queue";
       const items = this.demo.itemsBySession[id] || (this.demo.itemsBySession[id] = []);
+      const ses = this.demo.sessions.find((s) => s.id === id);
+      const isRunning = ses?.state === "running";
+      const isQueued = Boolean(isRunning && delivery === "queue");
       const userItem = {
         id: makeClientId("itm"),
         turn: makeClientId("trn"),
@@ -1199,32 +1211,59 @@ export class LigandApi {
         text: body.text || "",
         attachments: body.attachments || [],
         context_view: body.context_view || null,
+        delivery,
+        queued: isQueued,
+        cancelled: false,
       };
       items.push(userItem);
-      const ses = this.demo.sessions.find((s) => s.id === id);
       if (ses) {
         if (ses.title === "New session" && body.text && String(body.text).trim()) {
           const clean = String(body.text).trim().replace(/\s+/g, " ");
           ses.title = clean.length > 48 ? `${clean.slice(0, 48).trimEnd()}…` : clean;
         }
-        const replyItem = {
-          id: makeClientId("itm"),
-          turn: userItem.turn,
-          seq: items.length + 1,
-          actor: ses.agent || "ptc_ligand_go",
-          at: new Date().toISOString(),
-          type: "message",
-          role: "assistant",
-          text: `*(Demo fixture)* Received message${body.context_view ? ` with context \`${body.context_view.view}:${body.context_view.slug || ""}\`` : ""}. Once Weft's server is live on \`tin\`, this streams over SSE from \`${ses.model}\`.`,
-          attachments: [],
-          context_view: null,
-        };
-        items.push(replyItem);
-        ses.updated = replyItem.at;
+        if (!isRunning) {
+          const replyItem = {
+            id: makeClientId("itm"),
+            turn: userItem.turn,
+            seq: items.length + 1,
+            actor: ses.agent || "ptc_ligand_go",
+            at: new Date().toISOString(),
+            type: "message",
+            role: "assistant",
+            text: `*(Demo fixture)* Received message${body.context_view ? ` with context \`${body.context_view.view}:${body.context_view.slug || ""}\`` : ""}. Once Weft's server is live on \`tin\`, this streams over SSE from \`${ses.model}\`.`,
+            attachments: [],
+            context_view: null,
+          };
+          items.push(replyItem);
+          ses.updated = replyItem.at;
+        } else {
+          ses.updated = userItem.at;
+        }
       }
-      const resp = { ok: true, item: userItem };
+      const resp = {
+        ok: true,
+        turn: userItem.turn,
+        queued: isQueued,
+        steered: Boolean(isRunning && delivery === "steer"),
+        item: userItem,
+      };
       if (body.client_id) this.demo.seenClientIds.set(body.client_id, resp);
       return resp;
+    }
+
+    const cancelQueuedMatch = p.match(/^\/api\/sessions\/([^/]+)\/queued\/([^/]+)$/);
+    if (method === "DELETE" && cancelQueuedMatch) {
+      const id = decodeURIComponent(cancelQueuedMatch[1]);
+      const itemId = decodeURIComponent(cancelQueuedMatch[2]);
+      const items = this.demo.itemsBySession[id] || [];
+      const item = items.find((it) => it.id === itemId && it.type === "message");
+      if (!item) throw Object.assign(new Error("Queued item not found"), { status: 404 });
+      if (!item.queued || item.cancelled) {
+        throw Object.assign(new Error("Item is not currently queued"), { status: 409 });
+      }
+      item.queued = false;
+      item.cancelled = true;
+      return { ok: true, item };
     }
 
     const grantMatch = p.match(/^\/api\/sessions\/([^/]+)\/grants$/);
