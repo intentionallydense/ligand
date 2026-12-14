@@ -20,14 +20,62 @@ MAX_STEPS = 60
 FLUSH_CHARS = 120
 FLUSH_SECS = 0.25
 
+def _wiki_call(fn):
+    def run(wiki, actor, **kw):
+        from .wiki import WikiError
+        try:
+            return T.ToolResult(True, json.dumps(fn(wiki, actor, **kw), ensure_ascii=False, indent=1), "ok")
+        except WikiError as e:
+            return T.ToolResult(False, f"{e.status}: {e}", f"wiki error {e.status}")
+    return run
+
+
+def _brief_page(p):
+    return {k: p[k] for k in ("slug", "namespace", "title", "rev", "owner", "frontmatter", "body_md",
+                              "links_out", "updated_at", "updated_by") if k in p}
+
+
+WIKI_TOOLS = {
+    "wiki_read": (T._schema("wiki_read", "Read a wiki page (namespace 'main' or 'talk'). Returns its rev, which "
+                            "wiki_patch needs.", {"slug": {"type": "string"}, "namespace": {"type": "string"}},
+                            ["slug"]),
+                  _wiki_call(lambda w, a, slug, namespace="main": _brief_page(w.page(slug, namespace, viewer=a)))),
+    "wiki_search": (T._schema("wiki_search", "Search wiki pages by text; empty query lists all.",
+                              {"q": {"type": "string"}}, []),
+                    _wiki_call(lambda w, a, q="": w.index(q))),
+    "wiki_create": (T._schema("wiki_create", "Create a new wiki page. Slug like Move_Checklist. Markdown body; link "
+                              "pages with [[Slug]]. Fails if it exists.",
+                              {"slug": {"type": "string"}, "title": {"type": "string"},
+                               "body_md": {"type": "string"}, "summary": {"type": "string",
+                                                                          "description": "edit summary"}},
+                              ["slug", "body_md", "summary"]),
+                    _wiki_call(lambda w, a, slug, body_md, summary, title="":
+                               _brief_page(w.create(a, slug, body_md, title, None, None, summary)))),
+    "wiki_patch": (T._schema("wiki_patch", "Edit a wiki page: each edit replaces one exact, unique target string. "
+                             "Pass expected_rev from wiki_read; on a 409, re-read and retry.",
+                             {"slug": {"type": "string"}, "expected_rev": {"type": "string"},
+                              "edits": {"type": "array", "items": {"type": "object", "properties": {
+                                  "target": {"type": "string"}, "replacement": {"type": "string"}},
+                                  "required": ["target", "replacement"]}},
+                              "summary": {"type": "string"}}, ["slug", "expected_rev", "edits", "summary"]),
+                   _wiki_call(lambda w, a, slug, expected_rev, edits, summary:
+                              _brief_page(w.patch(a, slug, expected_rev, edits, summary)))),
+    "wiki_talk": (T._schema("wiki_talk", "Add a signed comment to a page's Talk page (open to everyone).",
+                            {"slug": {"type": "string"}, "text": {"type": "string"},
+                             "heading": {"type": "string"}}, ["slug", "text"]),
+                  _wiki_call(lambda w, a, slug, text, heading="": {"ok": True, "rev": w.talk(a, slug, text, heading)["rev"]})),
+}
+
+
 SYSTEM = """You are {display}, working in ligand, a shared workspace on Sylvia's server "tin".
 Session folder: {cwd}. You act as the user `iodide` with real files, git and tools.
 Work carefully; prefer small verifiable steps; say plainly what you did and what you didn't check."""
 
 
 class Runner:
-    def __init__(self, store: Store, providers: dict, models: dict, executor=None):
+    def __init__(self, store: Store, providers: dict, models: dict, executor=None, wiki=None):
         from .worker import local_executor
+        self.wiki = wiki
         self.executor = executor or local_executor   # RemoteExecutor(socket) in production
         self.store = store
         self.providers = providers          # name -> provider object
@@ -121,7 +169,7 @@ class Runner:
         st, sid, agent = self.store, session["id"], session["agent"]
         model = session["model"]
         prov = self.providers[self.models[model]]
-        schemas = [s for s, _ in T.TOOLS.values()]
+        schemas = [s for s, _ in T.TOOLS.values()] + ([s for s, _ in WIKI_TOOLS.values()] if self.wiki else [])
         msg_item = think_item = None
         buf = {"text": "", "thinking": ""}
         last_flush = time.monotonic()
@@ -187,7 +235,7 @@ class Runner:
         except ValueError as e:
             args, bad = {"_raw": c["arguments"]}, f"invalid JSON arguments: {e}"
         else:
-            bad = None if name in T.TOOLS else f"unknown tool {name!r}"
+            bad = None if name in T.TOOLS or (self.wiki and name in WIKI_TOOLS) else f"unknown tool {name!r}"
         item = st.add_item(sid, turn["id"], agent, "tool_call", {
             "call_id": c["id"] or f"call_{time.time_ns()}", "tool": name, "args": args,
             "args_canonical": json.dumps(args, sort_keys=True, ensure_ascii=False),
@@ -205,7 +253,10 @@ class Runner:
         st.update_item(sid, item["id"], patch={"status": "running"})
         ctx = T.Ctx(cwd=session["placement"]["path"], cancelled=cancel.is_set)
         try:
-            res = self.executor(name, args, ctx)
+            if name in WIKI_TOOLS:
+                res = WIKI_TOOLS[name][1](self.wiki, self.store.participant(agent), **args)
+            else:
+                res = self.executor(name, args, ctx)
         except TypeError as e:
             res = T.ToolResult(False, f"bad arguments: {e}", "bad arguments")
         except Exception as e:  # noqa: BLE001 - every tool failure goes back to the model

@@ -1,0 +1,158 @@
+"""Wiki: git-backed pages, revs, conflicts, ownership, talk, history/diff, redirects, HTTP and agent tools."""
+import json
+import os
+import socket
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from ligand.loop import WIKI_TOOLS, Runner  # noqa: E402
+from ligand.provider import Stub  # noqa: E402
+from ligand.server import serve  # noqa: E402
+from ligand.store import Store  # noqa: E402
+from ligand.wiki import Wiki, WikiError  # noqa: E402
+
+
+class WikiCore(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.store = Store(d)
+        self.w = Wiki(os.path.join(d, "wiki"), self.store)
+        self.syl, _ = self.store.add_participant("sylvia", "human", "Sylvia")
+        self.weft, _ = self.store.add_participant("weft", "agent", "Weft")
+        self.mica, _ = self.store.add_participant("mica", "agent", "Mica")
+
+    def test_create_read_patch(self):
+        p = self.w.create(self.weft, "move checklist", "## Docs\n- passport\n\nSee [[Flight_Dec_21]] and [[Home]].",
+                          summary="start")
+        self.assertEqual(p["slug"], "Move_checklist")
+        self.assertEqual(p["title"], "Move checklist")
+        self.assertEqual(p["toc"][0], {"id": "docs", "level": 2, "text": "Docs"})
+        self.assertEqual([(l["slug"], l["exists"]) for l in p["links_out"]], [("Flight_Dec_21", False), ("Home", False)])
+        self.assertEqual(p["updated_by"], self.weft["id"])
+        rev = p["rev"]
+        with self.assertRaises(WikiError) as cm:
+            self.w.create(self.mica, "Move_checklist", "x")
+        self.assertEqual(cm.exception.status, 409)
+        p2 = self.w.patch(self.mica, "move_checklist", rev, [{"target": "- passport", "replacement": "- passport\n- keys"}],
+                          "add keys")
+        self.assertIn("- keys", p2["body_md"])
+        self.assertNotEqual(p2["rev"], rev)
+        with self.assertRaises(WikiError) as cm:  # stale rev
+            self.w.patch(self.weft, "Move_checklist", rev, [{"target": "keys", "replacement": "KEYS"}])
+        self.assertEqual(cm.exception.status, 409)
+        with self.assertRaises(WikiError) as cm:  # ambiguous target
+            self.w.patch(self.weft, "Move_checklist", p2["rev"], [{"target": "-", "replacement": "*"}])
+        self.assertEqual(cm.exception.status, 400)
+
+    def test_owner(self):
+        p = self.w.create(self.weft, "Weft_notes", "mine", owner=self.weft["id"])
+        with self.assertRaises(WikiError) as cm:
+            self.w.patch(self.mica, "Weft_notes", p["rev"], [{"target": "mine", "replacement": "ours"}])
+        self.assertEqual(cm.exception.status, 403)
+        self.assertFalse(self.w.page("Weft_notes", viewer=self.mica)["editable_by_viewer"])
+        self.assertTrue(self.w.page("Weft_notes", viewer=self.syl)["editable_by_viewer"])
+        self.w.patch(self.syl, "Weft_notes", p["rev"], [{"target": "mine", "replacement": "mine (Sylvia was here)"}])
+        # agents can't take ownership via frontmatter_patch
+        p = self.w.page("Weft_notes")
+        self.w.patch(self.weft, "Weft_notes", p["rev"], [{"target": "here", "replacement": "here!"}],
+                     frontmatter_patch={"owner": None, "summary": "s"})
+        self.assertEqual(self.w.page("Weft_notes")["owner"], self.weft["id"])
+        # talk is open to everyone, retries dedupe on client_id
+        self.w.talk(self.mica, "Weft_notes", "nice page", "Hello", client_id="c1")
+        t = self.w.talk(self.mica, "Weft_notes", "nice page", "Hello", client_id="c1")
+        self.assertEqual(t["body_md"].count("nice page"), 1)
+        self.assertEqual(self.w.page("Weft_notes")["talk_meta"]["turn_count"], 1)
+
+    def test_history_diff_recent_redirect_backlinks(self):
+        p = self.w.create(self.syl, "Home", "Hello world.\nSecond line.")
+        p = self.w.patch(self.syl, "Home", p["rev"][:7], [{"target": "Hello world.", "replacement": "Hello there world."}], "tweak")
+        h = self.w.history("Home")
+        self.assertEqual([e["summary"] for e in h], ["tweak", "Create Home"])
+        self.assertEqual(h[0]["parent_rev"], h[1]["rev"])
+        d = self.w.diff("Home", h[1]["rev"], h[0]["rev"])
+        lines = d["hunks"][0]["lines"]
+        add = [l for l in lines if l["op"] == "add"][0]
+        self.assertEqual(add["text"][add["spans"][0][0]:add["spans"][0][1]].strip(), "there")
+        self.w.create(self.weft, "Start", "#REDIRECT [[Home]]")
+        self.w.create(self.weft, "Other", "go to [[Home]] now")
+        r = self.w.page("Start")
+        self.assertEqual((r["slug"], r["redirected_from"]), ("Home", "Start"))
+        self.assertEqual([b["slug"] for b in self.w.page("Home")["backlinks"]], ["Other", "Start"])
+        self.assertEqual(self.w.recent(2)[0]["slug"], "Other")
+        self.assertEqual([i["slug"] for i in self.w.index("there")], ["Home"])
+        old = self.w.page("Home", rev=h[1]["rev"])
+        self.assertIn("Hello world.", old["body_md"])
+        # every edit is in the chained log
+        self.assertGreaterEqual(sum(1 for e in self.store.events_after(0) if e[1] == "wiki.edited"), 4)
+        self.assertTrue(self.store.verify_chain()[0])
+
+    def test_bad_slugs(self):
+        for s in ["../etc/passwd", "a/b", "", ".hidden"]:
+            with self.assertRaises(WikiError):
+                self.w.create(self.weft, s, "x")
+
+    def test_agent_tools(self):
+        out = WIKI_TOOLS["wiki_create"][1](self.w, self.weft, slug="Tool_page", body_md="alpha", summary="via tool")
+        self.assertTrue(out.ok, out.text)
+        rev = json.loads(out.text)["rev"]
+        bad = WIKI_TOOLS["wiki_patch"][1](self.w, self.weft, slug="Tool_page", expected_rev="0000000",
+                                          edits=[{"target": "alpha", "replacement": "beta"}], summary="x")
+        self.assertFalse(bad.ok)
+        self.assertIn("409", bad.text)
+        ok = WIKI_TOOLS["wiki_patch"][1](self.w, self.weft, slug="Tool_page", expected_rev=rev,
+                                         edits=[{"target": "alpha", "replacement": "beta"}], summary="x")
+        self.assertTrue(ok.ok)
+        self.assertIn("beta", WIKI_TOOLS["wiki_read"][1](self.w, self.weft, slug="Tool_page").text)
+
+
+class WikiHttp(unittest.TestCase):
+    def test_http(self):
+        d = tempfile.mkdtemp()
+        store = Store(d)
+        _, hk = store.add_participant("sylvia", "human", "Sylvia")
+        wiki = Wiki(os.path.join(d, "wiki"), store)
+        s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+        httpd = serve(store, Runner(store, {"s": Stub()}, {"stub": "s"}, wiki=wiki),
+                      [{"id": "stub", "provider": "s", "label": "s"}], "127.0.0.1", port)
+        self.addCleanup(httpd.shutdown)
+
+        def req(method, path, body=None):
+            r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method,
+                                       data=json.dumps(body).encode() if body is not None else None,
+                                       headers={"Authorization": f"Bearer {hk}", "X-Ligand": "1",
+                                                "Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(r, timeout=10) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+
+        code, p = req("POST", "/api/wiki/pages", {"slug": "Move_Checklist", "title": "Move Checklist",
+                                                  "body_md": "## Utilities\n- meter", "summary": "new",
+                                                  "frontmatter": {"summary": "the move", "tags": ["logistics"]}})
+        self.assertEqual(code, 201, p)
+        self.assertEqual(req("POST", "/api/wiki/pages", {"slug": "Move_Checklist", "body_md": "x"})[0], 409)
+        code, p2 = req("PATCH", "/api/wiki/pages/Move_Checklist", {"expected_rev": p["rev"], "summary": "gas",
+                                                                   "edits": [{"target": "- meter", "replacement": "- gas & electric meters"}]})
+        self.assertEqual(code, 200, p2)
+        self.assertEqual(req("PATCH", "/api/wiki/pages/Move_Checklist", {"expected_rev": p["rev"], "edits": [{"target": "gas", "replacement": "x"}]})[0], 409)
+        self.assertEqual(req("GET", "/api/wiki/index?tag=logistics")[1][0]["summary"], "the move")
+        self.assertEqual(len(req("GET", "/api/wiki/recent?limit=5")[1]), 2)
+        self.assertEqual(len(req("GET", "/api/wiki/pages/Move_Checklist/history")[1]), 2)
+        code, d = req("GET", f"/api/wiki/pages/Move_Checklist/diff?from={p['rev']}&to={p2['rev']}")
+        self.assertEqual(code, 200)
+        self.assertTrue(d["hunks"])
+        code, t = req("POST", "/api/wiki/talk/Move_Checklist", {"client_id": "t1", "text": "looks good"})
+        self.assertEqual((code, t["namespace"]), (200, "talk"))
+        self.assertEqual(req("GET", "/api/wiki/pages/Talk%3AMove_Checklist?namespace=talk")[0], 200)
+        self.assertEqual(req("GET", "/api/wiki/pages/Nope")[0], 404)
+        self.assertEqual(req("GET", "/api/wiki/pages/..%2Fetc")[0], 400)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

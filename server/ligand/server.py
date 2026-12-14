@@ -14,7 +14,10 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+from urllib.parse import unquote
+
 from .loop import Runner
+from .wiki import WikiError
 from .store import Store, new_id, now
 
 SSE_PAGE = 500
@@ -37,7 +40,58 @@ class Api:
             ("GET", r"/api/sessions/(ses_\w+)/items", self.get_items),
             ("POST", r"/api/sessions/(ses_\w+)/input", self.post_input),
             ("POST", r"/api/sessions/(ses_\w+)/interrupt", self.post_interrupt),
+            ("GET", r"/api/wiki/index", self.wiki_index),
+            ("GET", r"/api/wiki/recent", self.wiki_recent),
+            ("POST", r"/api/wiki/pages", self.wiki_create),
+            ("GET", r"/api/wiki/pages/([^/]+)/history", self.wiki_history),
+            ("GET", r"/api/wiki/pages/([^/]+)/diff", self.wiki_diff),
+            ("GET", r"/api/wiki/pages/([^/]+)", self.wiki_page),
+            ("PATCH", r"/api/wiki/pages/([^/]+)", self.wiki_patch),
+            ("POST", r"/api/wiki/talk/([^/]+)", self.wiki_talk),
         ]
+
+    @property
+    def wiki(self):
+        return self.runner.wiki
+
+    @staticmethod
+    def _q(q, k, d=""):
+        return (q.get(k) or [d])[0]
+
+    def wiki_index(self, me, body, q):
+        return 200, self.wiki.index(self._q(q, "q"), self._q(q, "tag"), self._q(q, "owner"),
+                                    self._q(q, "namespace", "main") or "main")
+
+    def wiki_recent(self, me, body, q):
+        return 200, self.wiki.recent(int(self._q(q, "limit", "50") or 50))
+
+    def wiki_page(self, me, body, q, slug):
+        return 200, self.wiki.page(unquote(slug), self._q(q, "namespace", "main") or "main",
+                                   self._q(q, "rev") or None, viewer=me,
+                                   summary_only=self._q(q, "summary_only") == "1")
+
+    def wiki_history(self, me, body, q, slug):
+        return 200, self.wiki.history(unquote(slug), self._q(q, "namespace", "main") or "main",
+                                      int(self._q(q, "limit", "50") or 50))
+
+    def wiki_diff(self, me, body, q, slug):
+        return 200, self.wiki.diff(unquote(slug), self._q(q, "from"), self._q(q, "to"),
+                                   self._q(q, "namespace", "main") or "main")
+
+    def wiki_create(self, me, body, q):
+        owner = body.get("owner")
+        if owner and owner != me["id"] and me["kind"] != "human":
+            return 403, {"error": "agents can only create pages they own or unowned pages"}
+        return 201, self.wiki.create(me, body.get("slug", ""), body.get("body_md", ""), body.get("title", ""),
+                                     owner, body.get("frontmatter"), body.get("summary", ""))
+
+    def wiki_patch(self, me, body, q, slug):
+        return 200, self.wiki.patch(me, unquote(slug), body.get("expected_rev", ""), body.get("edits") or [],
+                                    body.get("summary", ""), body.get("frontmatter_patch"))
+
+    def wiki_talk(self, me, body, q, slug):
+        return 200, self.wiki.talk(me, unquote(slug), body.get("text", ""), body.get("heading", ""),
+                                   body.get("client_id", ""))
 
     # each handler: (me, body, query, *groups) -> (status, json)
     def get_models(self, me, body, q):
@@ -228,7 +282,12 @@ def make_handler(api: Api):
             for m, pat, fn in api.routes:
                 mt = re.fullmatch(pat, u.path)
                 if m == method and mt:
-                    code, obj = fn(me, body, q, *mt.groups())
+                    try:
+                        code, obj = fn(me, body, q, *mt.groups())
+                    except WikiError as e:
+                        code, obj = e.status, {"error": str(e)}
+                    except (ValueError, TypeError) as e:
+                        code, obj = 400, {"error": str(e)}
                     return self._send(code, obj)
             return self._send(404, {"error": "not found"})
 
