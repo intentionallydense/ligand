@@ -130,7 +130,7 @@ def fold_summary(runner: Runner, sid: str) -> bool:
         return False
     tn = M.turn_numbers(items)
     st.add_item(sid, items[-1]["turn"], session["agent"], "recall",
-                {"level": 99, "from_seq": 1, "to_seq": chunk[-1]["seq"], "from_turn": 1,
+                {"level": 99 + sum(it["type"] == "recall" for it in items), "no_ledger": True, "from_seq": 1, "to_seq": chunk[-1]["seq"], "from_turn": 1,
                  "to_turn": tn[chunk[-1]["seq"]], "text": out.strip(), "model": session["model"]})
     return True
 
@@ -150,7 +150,7 @@ def fold_truncate(runner: Runner, sid: str) -> bool:
         return False
     tn = M.turn_numbers(items)
     st.add_item(sid, items[-1]["turn"], st.session(sid)["agent"], "recall",
-                {"level": 99, "from_seq": 1, "to_seq": raw[end - 1]["seq"], "from_turn": 1,
+                {"level": 99 + sum(it["type"] == "recall" for it in items), "no_ledger": True, "from_seq": 1, "to_seq": raw[end - 1]["seq"], "from_turn": 1,
                  "to_turn": tn[raw[end - 1]["seq"]], "text": "(I don't have the earlier part of this conversation.)",
                  "model": "none"})
     return True

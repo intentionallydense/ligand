@@ -103,7 +103,7 @@ def select(recalls: list[dict]) -> list[dict]:
 
 def exchange(r: dict, items: list[dict] | None = None) -> list[dict]:
     q = f"[ligand memory] What do you remember from earlier in this session (user turns {r['from_turn']}-{r['to_turn']})?"
-    said = ledger(r, items) if items else ""
+    said = ledger(r, items) if items and not r.get("no_ledger") else ""
     if said:
         q += "\n(What the user wrote in those turns, verbatim, for reference:)\n" + said
     return [{"role": "user", "content": q}, {"role": "assistant", "content": r["text"]}]
