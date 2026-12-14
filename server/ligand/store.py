@@ -227,7 +227,8 @@ class Store:
             ev: dict = {"id": iid}
             if append:
                 field, text = append
-                ev.update({"field": field, "offset": len(it.get(field, "")), "append": text})
+                # offset in UTF-8 bytes (wire.md default), so JS clients can dedupe exactly
+                ev.update({"field": field, "offset": len(it.get(field, "").encode()), "append": text})
                 it[field] = it.get(field, "") + text
             if patch:
                 it.update(patch)

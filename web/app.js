@@ -154,8 +154,10 @@ if (hasDom) document.getElementById("actor-btn")?.addEventListener("click", () =
       api.setDemoActor(demoSel.value);
     }
     const tokEl = document.getElementById("cs-token");
-    if (tokEl) {
-      api.setToken(tokEl.value);
+    if (tokEl && tokEl.value.trim() !== api.token) {
+      await api.setToken(tokEl.value);  // also sets the HttpOnly cookie SSE needs
+      location.reload();
+      return;
     }
     updateActorBadge();
     closeModal();
@@ -469,6 +471,7 @@ if (hasDom) document.getElementById("reconnect-btn")?.addEventListener("click", 
 // --- Boot ---
 async function boot() {
   initTheme();
+  if (api.token) await api.syncCookie();
   const bootInfo = await api.bootstrap();
   state.participants = bootInfo.participants;
   state.models = bootInfo.models;

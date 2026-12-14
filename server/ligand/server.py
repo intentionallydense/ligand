@@ -6,9 +6,11 @@ State-changing requests also need `X-Ligand: 1` (cheap CSRF guard for browser cl
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
 import re
 import threading
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -16,6 +18,8 @@ from .loop import Runner
 from .store import Store, new_id, now
 
 SSE_PAGE = 500
+WEB_DIR = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "..", "web"))
+COOKIE = "ligand_key"
 HEARTBEAT = 15.0
 
 
@@ -25,6 +29,7 @@ class Api:
         self.routes = [
             ("GET", r"/api/models", self.get_models),
             ("GET", r"/api/participants", self.get_participants),
+            ("GET", r"/api/me", lambda me, body, q: (200, {"participant": me})),
             ("GET", r"/api/sessions", self.list_sessions),
             ("POST", r"/api/sessions", self.create_session),
             ("GET", r"/api/sessions/(ses_\w+)", self.get_session),
@@ -142,14 +147,62 @@ def make_handler(api: Api):
             self.end_headers()
             self.wfile.write(data)
 
-        def _me(self):
+        def _key(self):
             auth = self.headers.get("Authorization", "")
-            if not auth.startswith("Bearer "):
-                return None
-            return store.participant_by_key(auth[7:].strip())
+            if auth.startswith("Bearer "):
+                return auth[7:].strip()
+            c = SimpleCookie(self.headers.get("Cookie", ""))  # EventSource can't send headers
+            return c[COOKIE].value if COOKIE in c else None
+
+        def _me(self):
+            k = self._key()
+            return store.participant_by_key(k) if k else None
+
+        def _static(self, path):
+            rel = "index.html" if path in ("", "/") else path.lstrip("/")
+            fp = os.path.realpath(os.path.join(WEB_DIR, rel))
+            if not fp.startswith(WEB_DIR + os.sep) or not os.path.isfile(fp):
+                return self._send(404, {"error": "not found"})
+            with open(fp, "rb") as f:
+                data = f.read()
+            ctype = mimetypes.guess_type(fp)[0] or "application/octet-stream"
+            if fp.endswith((".js", ".mjs")):
+                ctype = "text/javascript"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype.startswith("text/") else ""))
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _session_cookie(self, method):
+            """POST: Bearer key -> HttpOnly cookie for EventSource. DELETE: clear it."""
+            if method == "DELETE":
+                self.send_response(204)
+                self.send_header("Set-Cookie", f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")
+                self.end_headers()
+                return
+            auth = self.headers.get("Authorization", "")
+            me = store.participant_by_key(auth[7:].strip()) if auth.startswith("Bearer ") else None
+            if not me or self.headers.get("X-Ligand") != "1":
+                return self._send(401, {"error": "need Bearer key and X-Ligand: 1"})
+            secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+            data = json.dumps({"participant": me}).encode()
+            self.send_response(200)
+            self.send_header("Set-Cookie", f"{COOKIE}={auth[7:].strip()}; Path=/; HttpOnly; SameSite=Strict;"
+                                           f" Max-Age=31536000{secure}")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
         def _dispatch(self, method: str):
             u = urlparse(self.path)
+            if method == "GET" and not u.path.startswith("/api/"):
+                return self._static(u.path)
+            if u.path == "/api/auth/session" and method in ("POST", "DELETE"):
+                return self._session_cookie(method)
             me = self._me()
             if not me:
                 return self._send(401, {"error": "unauthorized"})
@@ -182,6 +235,9 @@ def make_handler(api: Api):
 
         def do_PATCH(self):
             self._dispatch("PATCH")
+
+        def do_DELETE(self):
+            self._dispatch("DELETE")
 
         def _sse(self, me, q):
             sid = (q.get("session") or [None])[0]

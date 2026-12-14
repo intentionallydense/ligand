@@ -685,6 +685,16 @@ export class LigandApi {
       if (this.token) localStorage.setItem("ligand_token", this.token);
       else localStorage.removeItem("ligand_token");
     }
+    return this.syncCookie();
+  }
+
+  // EventSource can't send Authorization, so the server mirrors the key into an HttpOnly cookie.
+  syncCookie() {
+    if (typeof fetch === "undefined" || this.demoMode) return Promise.resolve();
+    const opts = this.token
+      ? { method: "POST", headers: { Authorization: `Bearer ${this.token}`, "X-Ligand": "1" } }
+      : { method: "DELETE", headers: { "X-Ligand": "1" } };
+    return fetch("/api/auth/session", { ...opts, credentials: "same-origin" }).catch(() => {});
   }
 
   setDemoActor(actorId) {

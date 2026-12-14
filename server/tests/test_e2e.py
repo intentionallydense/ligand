@@ -150,6 +150,30 @@ class E2E(unittest.TestCase):
         # bash ignores the cancel flag mid-command in v0; interrupt stops the loop before the next step
         self.assertEqual(self.req("POST", f"/api/sessions/{s['id']}/interrupt")[1]["interrupted"], True)
 
+    def test_static_and_cookie(self):
+        base = f"http://127.0.0.1:{self.port}"
+        with urllib.request.urlopen(base + "/") as r:
+            self.assertIn(b"<html", r.read().lower())
+        r = urllib.request.Request(base + "/api/auth/session", method="POST",
+                                   headers={"Authorization": f"Bearer {self.hkey}", "X-Ligand": "1"})
+        with urllib.request.urlopen(r) as resp:
+            cookie = resp.headers["Set-Cookie"].split(";")[0]
+            self.assertIn("HttpOnly", resp.headers["Set-Cookie"])
+        with urllib.request.urlopen(urllib.request.Request(base + "/api/me", headers={"Cookie": cookie})) as resp:
+            self.assertEqual(json.loads(resp.read())["participant"]["handle"], "sylvia")
+        # cookie alone can't change state without the X-Ligand header (CSRF)
+        r = urllib.request.Request(base + "/api/sessions", method="POST", data=b"{}", headers={"Cookie": cookie})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(r)
+        self.assertEqual(cm.exception.code, 403)
+
+    def test_byte_offsets(self):
+        s = self.new_session()
+        it = self.store.add_item(s["id"], "trn_x", self.agent["id"], "message", {"role": "assistant", "text": "ü✓"})
+        self.store.update_item(s["id"], it["id"], append=("text", "x"))
+        ev = self.store.events_after(0, session=s["id"])[-1][3]
+        self.assertEqual(ev["offset"], len("ü✓".encode()))
+
     def test_zz_chain(self):
         ok, n, _ = self.store.verify_chain()
         self.assertTrue(ok)
