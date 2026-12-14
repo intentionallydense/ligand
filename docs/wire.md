@@ -150,7 +150,7 @@ GET    /api/participants
 GET    /api/sessions                      list (filters: owner, state, participant)
 POST   /api/sessions                      create {title, agent, model, placement, mode, grants}
 GET    /api/sessions/:id                  session + last N items (plus any active pending approval)
-PATCH  /api/sessions/:id                  update {title?, model?, mode?} (between turns)
+PATCH  /api/sessions/:id                  update {title?, model?, mode?} (between turns) and/or {notes} (any time; string <= 6000 chars). session.notes = the agent's own working notes (notes_update tool), sent to the model on the latest user message
 GET    /api/sessions/:id/items?after=seq  paging
 POST   /api/sessions/:id/input            {client_id, text, attachments[], context_view?} -> idempotent on client_id
 POST   /api/sessions/:id/interrupt

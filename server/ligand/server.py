@@ -18,6 +18,7 @@ from urllib.parse import unquote
 
 from .loop import Runner
 from .wiki import WikiError
+from .loop import NOTES_MAX
 from .store import Store, new_id, now
 
 SSE_PAGE = 500
@@ -191,9 +192,12 @@ class Api:
         s = self.store.session(sid)
         if not s or not self._visible(me, s):
             return 404, {"error": "no such session"}
-        if self.runner.busy(sid):
+        if "notes" in body:   # the session's notes may be edited any time (the agent re-reads them each step)
+            if not isinstance(body["notes"], str) or len(body["notes"]) > NOTES_MAX:
+                return 400, {"error": f"notes must be a string of at most {NOTES_MAX} chars"}
+        if self.runner.busy(sid) and set(body) - {"notes"}:
             return 409, {"error": "session is running; change it between turns"}
-        patch = {k: body[k] for k in ("title", "model", "mode") if k in body}
+        patch = {k: body[k] for k in ("title", "model", "mode", "notes") if k in body}
         if patch.get("mode") not in (None, "bypass"):
             return 400, {"error": "only bypass mode exists until approvals are built"}
         if "model" in patch and patch["model"] not in {m["id"] for m in self.runner.model_list()}:

@@ -296,6 +296,25 @@ class E2E(unittest.TestCase):
         it, _, _ = self.runner._record_call(sess, turn, c, used)
         self.assertEqual(it["call_id"], "functions.bash:1")
 
+    def test_session_notes(self):
+        from ligand import loop
+        s = self.new_session()
+        for i in range(2):
+            self.req("POST", f"/api/sessions/{s['id']}/input", {"client_id": f"n{i}", "text": f"msg {i}"})
+            self.wait_idle(s["id"])
+        sess = self.store.session(s["id"])
+        r = loop.SESSION_TOOLS["notes_update"][1](self.runner, sess, notes="Goal: test notes.\nNext: check.")
+        self.assertTrue(r.ok)
+        users = [m for m in self.runner.messages(self.store.session(s["id"])) if m["role"] == "user"]
+        self.assertIn("Goal: test notes.", users[-1]["content"])
+        self.assertNotIn("session-notes", users[0]["content"])
+        self.assertTrue(users[-1]["content"].endswith("msg 1"))
+        self.assertFalse(loop.SESSION_TOOLS["notes_update"][1](self.runner, sess, notes="x" * 7000).ok)
+        code, r = self.req("PATCH", f"/api/sessions/{s['id']}", {"notes": "edited by human"})
+        self.assertEqual(code, 200, r)
+        self.assertEqual(self.store.session(s["id"])["notes"], "edited by human")
+        self.assertEqual(self.req("PATCH", f"/api/sessions/{s['id']}", {"notes": 5})[0], 400)
+
     def test_zz_chain(self):
         ok, n, _ = self.store.verify_chain()
         self.assertTrue(ok)

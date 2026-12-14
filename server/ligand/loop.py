@@ -151,6 +151,20 @@ def _session_recall(runner, session: dict, query: str = "", call_id: str = "", o
     return T.ToolResult(True, head + "\n\n" + "\n\n".join(shown), head)
 
 
+NOTES_MAX = 6000
+
+
+def _notes_update(runner, session: dict, notes: str) -> T.ToolResult:
+    if not isinstance(notes, str):
+        return T.ToolResult(False, "notes must be a string", "bad arguments")
+    if len(notes) > NOTES_MAX:
+        return T.ToolResult(False, f"notes are {len(notes)} chars; keep them under {NOTES_MAX} "
+                                   "(condense: they're a working summary, not a log)", "too long")
+    runner.store.update_session(session["id"], {"notes": notes}, actor=session["agent"])
+    session["notes"] = notes
+    return T.ToolResult(True, f"notes saved ({len(notes)} chars)", "notes saved")
+
+
 SESSION_TOOLS = {
     "session_recall": (T._schema(
         "session_recall", "Search this session's full earlier history (messages, tool calls, outputs), including "
@@ -158,12 +172,21 @@ SESSION_TOOLS = {
         {"query": {"type": "string", "description": "case-insensitive text to find"},
          "call_id": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}}, []),
         _session_recall),
+    "notes_update": (T._schema(
+        "notes_update", "Replace this session's notes: your own working summary, shown to you at every step and "
+        "kept intact when older context is condensed. Keep: the goal, what the user asked for and prefers, key "
+        "decisions and why, current state (files, branches, what works), open problems, next steps. Update when "
+        "any of these change; rewrite rather than append, and stay brief. The user can read and edit them.",
+        {"notes": {"type": "string", "description": "the full new notes (Markdown)"}}, ["notes"]),
+        _notes_update),
 }
 
 
 SYSTEM = """You are {display}, working in ligand, a shared workspace on Sylvia's server "tin".
 Session folder: {cwd}. You act as the user `iodide` with real files, git and tools.
-Work carefully; prefer small verifiable steps; say plainly what you did and what you didn't check."""
+Work carefully; prefer small verifiable steps; say plainly what you did and what you didn't check.
+Older parts of this conversation may be condensed to save space. Keep your session notes current with
+notes_update; they always stay with you. session_recall searches everything earlier."""
 
 
 class Runner:
@@ -284,6 +307,13 @@ class Runner:
                     content = (f"[ligand: older output elided to save context: {it.get('summary') or 'output'}, "
                                f"{it.get('bytes') or len(content)} bytes. {where}session_recall(call_id={it['call_id']!r})]")
                 tool_msgs[it["call_id"]] = {"role": "tool", "tool_call_id": it["call_id"], "content": content}
+        notes = (session.get("notes") or "").strip()
+        if notes:   # carried on the latest user message, so earlier history (and the provider's cache) is untouched
+            for m in reversed(msgs):
+                if m["role"] == "user":
+                    m["content"] = (f"<session-notes>\n{notes}\n</session-notes>\n"
+                                    "(Your notes for this session, kept by you with notes_update.)\n\n" + m["content"])
+                    break
         # each assistant message is followed directly by its tool results; dangling calls get closed
         out: list = []
         for m in msgs:
