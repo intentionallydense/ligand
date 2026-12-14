@@ -101,7 +101,7 @@ class E2E(unittest.TestCase):
 
     def test_sse_replay_and_live(self):
         s = self.new_session()
-        url = f"http://127.0.0.1:{self.port}/api/events?session={s['id']}"
+        url = f"http://127.0.0.1:{self.port}/api/events?after=0&session={s["id"]}"
         got = []
 
         def listen():

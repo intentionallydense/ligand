@@ -403,11 +403,13 @@ def make_handler(api: Api):
                 s = store.session(sid)
                 if not s or not api._visible(me, s):
                     return self._send(404, {"error": "no such session"})
-            last = self.headers.get("Last-Event-ID") or (q.get("after") or ["0"])[0]
+            # no cursor = live only (a client loads state with GETs, then resumes from their event_seq);
+            # replaying the whole history on every page load got slower as the log grew
+            last = self.headers.get("Last-Event-ID") or (q.get("after") or [None])[0]
             try:
-                cursor = int(last)
+                cursor = int(last) if last is not None else store.last_seq
             except ValueError:
-                cursor = 0
+                cursor = store.last_seq
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
