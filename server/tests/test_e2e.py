@@ -172,7 +172,16 @@ class E2E(unittest.TestCase):
         it = self.store.add_item(s["id"], "trn_x", self.agent["id"], "message", {"role": "assistant", "text": "ü✓"})
         self.store.update_item(s["id"], it["id"], append=("text", "x"))
         ev = self.store.events_after(0, session=s["id"])[-1][3]
-        self.assertEqual(ev["offset"], len("ü✓".encode()))
+        self.assertEqual(ev["offset"], len("ü✓"))  # code points
+
+    def test_recover(self):
+        s = self.new_session()
+        t = self.store.create_turn({"id": "trn_stuck", "session": s["id"], "actor": self.human["id"],
+                                    "client_id": "stuck", "started": "x", "ended": None})
+        self.store.update_session(s["id"], {"state": "running"})
+        self.assertGreaterEqual(self.store.recover(), 1)
+        self.assertEqual(self.store.session(s["id"])["state"], "idle")
+        self.assertEqual(self.store.items(s["id"])[-1]["type"], "notice")
 
     def test_zz_chain(self):
         ok, n, _ = self.store.verify_chain()

@@ -134,6 +134,7 @@ class Store:
             self.db.execute("INSERT INTO participants VALUES(?,?,?,?)", (p["id"], handle, canon(p), key_hash(key)))
             self._append("participant.created", p, actor=None)
             self.db.execute("COMMIT")
+            self.cv.notify_all()
         return p, key
 
     def participant_by_key(self, key: str) -> dict | None:
@@ -211,7 +212,7 @@ class Store:
     def add_item(self, sid: str, turn: str, actor: str, type_: str, body: dict) -> dict:
         with self.lock:
             r = self.db.execute("SELECT COALESCE(MAX(seq),0) FROM items WHERE session=?", (sid,)).fetchone()
-            it = {"id": new_id("itm"), "turn": turn, "seq": r[0] + 1, "actor": actor, "at": now(), "type": type_,
+            it = {"id": new_id("itm"), "session": sid, "turn": turn, "seq": r[0] + 1, "actor": actor, "at": now(), "type": type_,
                   **body}
             self.db.execute("BEGIN IMMEDIATE")
             self.db.execute("INSERT INTO items VALUES(?,?,?,?)", (it["id"], sid, it["seq"], canon(it)))
@@ -227,8 +228,8 @@ class Store:
             ev: dict = {"id": iid}
             if append:
                 field, text = append
-                # offset in UTF-8 bytes (wire.md default), so JS clients can dedupe exactly
-                ev.update({"field": field, "offset": len(it.get(field, "").encode()), "append": text})
+                # offset in Unicode code points (Python len; JS Array.from(str).length) — agreed with Mica #215
+                ev.update({"field": field, "offset": len(it.get(field, "")), "append": text})
                 it[field] = it.get(field, "") + text
             if patch:
                 it.update(patch)
@@ -240,10 +241,27 @@ class Store:
             self.cv.notify_all()
         return it
 
-    def items(self, sid: str, after: int = 0, limit: int = 1000) -> list[dict]:
+    def items(self, sid: str, after: int = 0, limit: int = -1) -> list[dict]:
+        """All items after `after` in order; limit -1 = no limit (the loop needs the full history)."""
         with self.lock:
             return [json.loads(r[0]) for r in self.db.execute(
                 "SELECT data FROM items WHERE session=? AND seq>? ORDER BY seq LIMIT ?", (sid, after, limit))]
+
+    def recover(self) -> int:
+        """After a restart nothing is running: close open turns, set running sessions idle. Returns count."""
+        with self.lock:
+            open_turns = [json.loads(r[0]) for r in self.db.execute("SELECT data FROM turns")]
+            open_turns = [t for t in open_turns if not t.get("ended")]
+        for t in open_turns:
+            self.add_item(t["session"], t["id"], t["actor"], "notice",
+                          {"kind": "info", "text": "ligand restarted; this turn was cut off"})
+            self.end_turn(t["id"])
+        n = 0
+        for s in self.sessions():
+            if s["state"] in ("running", "awaiting_approval"):
+                self.update_session(s["id"], {"state": "idle"})
+                n += 1
+        return n
 
     # ---- blobs (tool outputs > 64 KB) ------------------------------------------------------
     def put_blob(self, data: bytes, mime: str = "text/plain") -> dict:

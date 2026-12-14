@@ -76,6 +76,9 @@ def main(argv=None):
         print(f"ok: {n} events, head {info}" if ok else f"BROKEN: {info}")
         return 0 if ok else 1
     cfg, provs = load(a.dir)
+    n = store.recover()
+    if n:
+        print(f"recovered {n} session(s) left running by a previous process", flush=True)
     executor = None
     if cfg.get("worker_socket"):
         from .worker import RemoteExecutor

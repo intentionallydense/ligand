@@ -58,6 +58,7 @@ def bash(ctx: Ctx, command: str, timeout: float | None = None) -> ToolResult:
             break
         time.sleep(0.1)
     reader.join(5)
+    p.stdout.close()
     out = b"".join(chunks) + note.encode()
     code = p.returncode
     text = out.decode("utf-8", errors="replace")

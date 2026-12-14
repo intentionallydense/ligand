@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import urllib.error
 import urllib.request
@@ -34,11 +35,13 @@ def _read_key(spec: str) -> str:
         with open(name) as f:
             return f.read().strip()
     if kind == "secret":
-        out = subprocess.run(["with-secret", name, "--", "sh", "-c", f'printf %s "${name}"'],
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ValueError(f"bad secret name {name!r}")
+        out = subprocess.run(["with-secret", name, "--", "printenv", name],
                              capture_output=True, text=True, timeout=20)
         if out.returncode:
             raise ProviderError(f"with-secret {name} failed")
-        return out.stdout
+        return out.stdout.rstrip("\n")
     raise ValueError(f"bad key spec {spec!r}")
 
 
