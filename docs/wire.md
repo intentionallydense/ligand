@@ -56,7 +56,10 @@ Items are an ordered, append-only list; the UI renders by `type`:
   "args": {...}, "args_canonical": "...", "risk": ["outward", "spend", ...],
   "status": "pending" | "running" | "done" | "error" | "denied" }`
 - `tool_result`: `{ "call_id": "...", "ok": true, "summary": "...", "text": "inline if <= 64 KB",
-  "body_ref": null | { "blob_id": "blob_...", "sha256": "...", "size": 291044, "mime": "text/plain" } }`
+  "body_ref": null | { "blob_id": "blob_...", "sha256": "...", "size": 291044, "mime": "text/plain" },
+  "spill": null | "~/.cache/ligand/sessions/<sid>/<call_id>.txt", "bytes": 291044 }`. `spill` is a copy of
+  outputs > 2 KB in the session user's home that agents can reopen; older outputs are elided from the model's
+  context (not from items) with a pointer to it and to the `session_recall` tool. Additive, optional fields.
 - `approval`: see below
 - `steps`: `{ "steps": [ { "text": "...", "state": "todo" | "doing" | "done" } ] }` (pinned checklist; latest item wins)
 - `notice`: `{ "kind": "grant_used" | "budget_warn" | "rate_limit" | "placement_snapshot" | "info", "text": "..." }`

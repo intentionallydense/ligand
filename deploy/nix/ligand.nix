@@ -108,4 +108,8 @@ in
       # It can't reach /var/lib/ligand (0700, owned by ligand).
     };
   };
+
+  # Large tool outputs are also saved here so agents can reopen them (grep/read) after they're elided from
+  # context. Pruned after 30 days; the full copy stays in ligand's records (session_recall still finds it).
+  systemd.tmpfiles.rules = [ "e ${config.users.users.${username}.home}/.cache/ligand/sessions - - - 30d" ];
 }

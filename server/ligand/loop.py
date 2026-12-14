@@ -8,6 +8,7 @@ Invariants (Mica #204):
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -76,6 +77,73 @@ WIKI_TOOLS = {
                             {"slug": {"type": "string"}, "text": {"type": "string"},
                              "heading": {"type": "string"}}, ["slug", "text"]),
                   _wiki_call(lambda w, a, slug, text, heading="": {"ok": True, "rev": w.talk(a, slug, text, heading)["rev"]})),
+}
+
+
+SPILL_MIN = 2048        # tool outputs larger than this are also saved to a file the agent can reopen
+KEEP_TURNS = 3          # tool outputs from the last N user turns are always sent in full
+ELIDE_BATCH = 4         # the elision boundary moves in steps of N turns, so the prompt prefix stays cacheable
+ELIDE_MIN = 1024        # outputs shorter than this are never elided
+SPILL_DIR = "~/.cache/ligand/sessions"
+
+
+def _safe(s: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", s or "")[:80] or "x"
+
+
+def _session_recall(runner, session: dict, query: str = "", call_id: str = "", offset: int = 0,
+                    limit: int = 8000) -> T.ToolResult:
+    """Search this session's full history (nothing is ever deleted), or fetch one tool output in full."""
+    items = runner.store.items(session["id"])
+    offset, limit = max(int(offset or 0), 0), min(max(int(limit or 8000), 200), 20000)
+    if call_id:
+        for it in items:
+            if it["type"] == "tool_result" and it.get("call_id") == call_id:
+                text = it.get("text") or ""
+                ref = it.get("body_ref") or {}
+                bp = runner.store.blob_path(ref["blob_id"]) if ref.get("blob_id") else None
+                if bp:
+                    with open(bp, encoding="utf-8", errors="replace") as f:
+                        text = f.read()
+                part = text[offset:offset + limit]
+                more = f"\n[... {len(text) - offset - len(part)} more chars; call again with offset={offset + len(part)}]" \
+                    if offset + len(part) < len(text) else ""
+                return T.ToolResult(True, part + more, f"output of {call_id} ({len(text)} chars)")
+        return T.ToolResult(False, f"no tool output with call_id {call_id!r}", "not found")
+    if not query:
+        return T.ToolResult(False, "give a query (text to search for) or a call_id", "bad arguments")
+    q, hits = query.lower(), []
+    turn_no, n = {}, 0
+    for it in items:
+        if it["type"] == "message" and it.get("role") == "user":
+            n += 1
+        turn_no[it["id"]] = n
+        if it["type"] == "tool_call":
+            hay = f"{it.get('tool')} {json.dumps(it.get('args'), ensure_ascii=False)}"
+        elif it["type"] in ("message", "tool_result", "notice"):
+            hay = it.get("text") or ""
+        else:
+            continue
+        i = hay.lower().find(q)
+        if i < 0:
+            continue
+        who = it.get("role") or it["type"]
+        ref = f" call_id={it['call_id']}" if it.get("call_id") else ""
+        hits.append(f"[user turn {n}, {who}{ref}] ...{hay[max(0, i - 200):i + len(q) + 300]}...")
+    if not hits:
+        return T.ToolResult(True, f"no matches for {query!r} in this session", "0 matches")
+    shown = hits[-30:]
+    head = f"{len(hits)} matches" + (f" (showing the last {len(shown)})" if len(hits) > len(shown) else "")
+    return T.ToolResult(True, head + "\n\n" + "\n\n".join(shown), head)
+
+
+SESSION_TOOLS = {
+    "session_recall": (T._schema(
+        "session_recall", "Search this session's full earlier history (messages, tool calls, outputs), including "
+        "parts no longer shown to you, or fetch one earlier tool output in full by call_id (page with offset).",
+        {"query": {"type": "string", "description": "case-insensitive text to find"},
+         "call_id": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}}, []),
+        _session_recall),
 }
 
 
@@ -174,9 +242,14 @@ class Runner:
                                                              cwd=session["placement"]["path"])}]
         open_asst = None   # assistant message that tool calls of the current step attach to
         tool_msgs: dict[str, dict] = {}
-        for it in self.store.items(session["id"]):
-            if it.get("queued") or it.get("cancelled"):
-                continue   # not sent yet (or withdrawn)
+        items = [it for it in self.store.items(session["id"]) if not (it.get("queued") or it.get("cancelled"))]
+        n_user = sum(1 for it in items if it["type"] == "message" and it.get("role") == "user")
+        # outputs before user turn number `cut` are elided; cut moves in batches so the prefix stays stable
+        cut = max(0, (n_user - KEEP_TURNS) // ELIDE_BATCH * ELIDE_BATCH)
+        seen_user = 0
+        for it in items:
+            if it["type"] == "message" and it.get("role") == "user":
+                seen_user += 1
             if it["type"] == "message" and it["role"] == "user":
                 msgs.append({"role": "user", "content": it["text"]})
                 open_asst = None
@@ -191,8 +264,12 @@ class Runner:
                     {"id": it["call_id"], "type": "function",
                      "function": {"name": it["tool"], "arguments": json.dumps(it["args"])}})
             elif it["type"] == "tool_result":
-                tool_msgs[it["call_id"]] = {"role": "tool", "tool_call_id": it["call_id"],
-                                            "content": it.get("text") or it.get("summary") or ""}
+                content = it.get("text") or it.get("summary") or ""
+                if seen_user <= cut and len(content) > ELIDE_MIN:
+                    where = f"full output in {it['spill']} (read_file / grep it) or " if it.get("spill") else ""
+                    content = (f"[ligand: older output elided to save context: {it.get('summary') or 'output'}, "
+                               f"{len(content)} chars. {where}session_recall(call_id={it['call_id']!r})]")
+                tool_msgs[it["call_id"]] = {"role": "tool", "tool_call_id": it["call_id"], "content": content}
         # each assistant message is followed directly by its tool results; dangling calls get closed
         out: list = []
         for m in msgs:
@@ -255,7 +332,8 @@ class Runner:
         st, sid, agent = self.store, session["id"], session["agent"]
         model = session["model"]
         prov = self.providers[self.models[model]]
-        schemas = [s for s, _ in T.TOOLS.values()] + ([s for s, _ in WIKI_TOOLS.values()] if self.wiki else [])
+        schemas = [s for s, _ in T.TOOLS.values()] + [s for s, _ in SESSION_TOOLS.values()] \
+            + ([s for s, _ in WIKI_TOOLS.values()] if self.wiki else [])
         msg_item = think_item = None
         buf = {"text": "", "thinking": ""}
         last_flush = time.monotonic()
@@ -321,9 +399,19 @@ class Runner:
         except ValueError as e:
             args, bad = {"_raw": c["arguments"]}, f"invalid JSON arguments: {e}"
         else:
-            bad = None if name in T.TOOLS or (self.wiki and name in WIKI_TOOLS) else f"unknown tool {name!r}"
+            bad = None if name in T.TOOLS or name in SESSION_TOOLS or (self.wiki and name in WIKI_TOOLS) \
+                else f"unknown tool {name!r}"
+        # some providers reuse ids across turns (call_0, functions.x:0); history pairs results by id, so keep ours unique
+        call_id = c["id"] or f"call_{time.time_ns()}"
+        used = {it.get("call_id") for it in st.items(sid) if it["type"] == "tool_call"}
+        if call_id in used:
+            k = 2
+            while f"{call_id}x{k}" in used:
+                k += 1
+            call_id = f"{call_id}x{k}"
+        c["id"] = call_id
         item = st.add_item(sid, turn["id"], agent, "tool_call", {
-            "call_id": c["id"] or f"call_{time.time_ns()}", "tool": name, "args": args,
+            "call_id": call_id, "tool": name, "args": args,
             "args_canonical": json.dumps(args, sort_keys=True, ensure_ascii=False),
             "risk": T.risk_flags(name, args), "status": "pending"})
         return item, args, bad
@@ -339,7 +427,9 @@ class Runner:
         st.update_item(sid, item["id"], patch={"status": "running"})
         ctx = T.Ctx(cwd=session["placement"]["path"], cancelled=cancel.is_set)
         try:
-            if name in WIKI_TOOLS:
+            if name in SESSION_TOOLS:
+                res = SESSION_TOOLS[name][1](self, session, **args)
+            elif name in WIKI_TOOLS:
                 res = WIKI_TOOLS[name][1](self.wiki, self.store.participant(agent), **args)
             else:
                 res = self.executor(name, args, ctx)
@@ -347,14 +437,24 @@ class Runner:
             res = T.ToolResult(False, f"bad arguments: {e}", "bad arguments")
         except Exception as e:  # noqa: BLE001 - every tool failure goes back to the model
             res = T.ToolResult(False, f"{type(e).__name__}: {e}", "error")
-        body_ref, text = None, res.text
+        body_ref, text, spill = None, res.text, None
         raw = res.text.encode()
+        if len(raw) > SPILL_MIN and name != "session_recall":
+            spill = f"{SPILL_DIR}/{_safe(sid)}/{_safe(call_id)}.txt"
+            try:
+                w = self.executor("write_file", {"path": spill, "content": res.text}, T.Ctx(cwd=ctx.cwd))
+                if not w.ok:
+                    spill = None
+            except Exception:  # noqa: BLE001 - a failed spill only costs the file pointer
+                spill = None
         if len(raw) > T.INLINE_LIMIT:
             body_ref = st.put_blob(raw)
-            text = res.text[: T.INLINE_LIMIT // 2] + f"\n[... truncated; full output in {body_ref['blob_id']}]"
+            where = f"the file {spill}" if spill else f"session_recall(call_id={call_id!r}, offset=...)"
+            text = res.text[: T.INLINE_LIMIT // 2] + f"\n[... truncated; full output in {where}]"
         st.update_item(sid, item["id"], patch={"status": "done" if res.ok else "error"})
         st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": res.ok, "summary": res.summary,
-                                                            "text": text, "body_ref": body_ref})
+                                                            "text": text, "body_ref": body_ref, "spill": spill,
+                                                            "bytes": len(raw)})
         if res.taints and not session.get("taint"):
             st.update_session(sid, {"taint": True})
             session["taint"] = True

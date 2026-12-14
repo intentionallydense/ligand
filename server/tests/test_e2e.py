@@ -247,6 +247,41 @@ class E2E(unittest.TestCase):
             time.sleep(0.1)
         self.assertIn("late steer", self.store.items(sid)[-1]["text"])
 
+    def test_context_compaction(self):
+        from ligand import loop
+        old_dir = loop.SPILL_DIR
+        loop.SPILL_DIR = os.path.join(self.tmp, "spill")
+        self.addCleanup(setattr, loop, "SPILL_DIR", old_dir)
+        s = self.new_session()
+        big = "python3 -c \"print('x' * 3000 + ' MARK%d')\""
+        for i in range(8):
+            self.req("POST", f"/api/sessions/{s['id']}/input", {"client_id": f"k{i}", "text": "run: " + big % i})
+            self.wait_idle(s["id"])
+        msgs = self.runner.messages(self.store.session(s["id"]))
+        tools = [m for m in msgs if m["role"] == "tool"]
+        self.assertEqual(len(tools), 8)
+        # same provider call_id every turn: each call must still get its own output
+        ids = [c["id"] for m in msgs for c in (m.get("tool_calls") or [])]
+        self.assertEqual(len(set(ids)), 8, ids)
+        # 8 user turns, keep 3, batch 4 -> turns 1-4 elided, 5-8 in full
+        self.assertTrue(all("elided" in t["content"] for t in tools[:4]), [t["content"][:80] for t in tools[:4]])
+        for i, t in enumerate(tools[4:], 4):
+            self.assertIn(f"MARK{i}", t["content"])
+        # the stub points at a spill file that holds the full output
+        res = [it for it in self.store.items(s["id"]) if it["type"] == "tool_result"]
+        self.assertTrue(res[0]["spill"])
+        self.assertIn(res[0]["spill"], tools[0]["content"])
+        with open(res[0]["spill"]) as f:
+            self.assertIn("MARK0", f.read())
+        # session_recall finds elided text and fetches whole outputs
+        sess = self.store.session(s["id"])
+        r = loop.SESSION_TOOLS["session_recall"][1](self.runner, sess, query="mark1")
+        self.assertIn("MARK1", r.text)
+        r = loop.SESSION_TOOLS["session_recall"][1](self.runner, sess, call_id=res[2]["call_id"], limit=200)
+        self.assertIn("more chars", r.text)
+        r = loop.SESSION_TOOLS["session_recall"][1](self.runner, sess, call_id=res[2]["call_id"], offset=2900)
+        self.assertIn("MARK2", r.text)
+
     def test_zz_chain(self):
         ok, n, _ = self.store.verify_chain()
         self.assertTrue(ok)
