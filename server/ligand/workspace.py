@@ -326,7 +326,7 @@ def _shadow(pl: dict) -> dict:
     return {"gd": pl["shadow"], "wt": pl["root"]}
 
 
-def _probe(pl: dict, args: list) -> str | None:
+def _probe(pl: dict, args: list, timeout: float = 120) -> str | None:
     """git on the clone, run INSIDE the sandbox (bwrap, like the agent's own tools): the clone's .git is the
     sandbox's, so only git confined like the agent may open it. Read-only plumbing; its output is only parsed
     as text (commit ids are checked against the canonical repo before use). None if it fails."""
@@ -342,7 +342,7 @@ def _probe(pl: dict, args: list) -> str | None:
            "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_LITERAL_PATHSPECS": "1", "GIT_CEILING_DIRECTORIES": os.path.dirname(pl["root"])}
     try:
-        r = subprocess.run(argv, cwd=pl["root"], env=env, capture_output=True, timeout=120)
+        r = subprocess.run(argv, cwd=pl["root"], env=env, capture_output=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout.decode(errors="replace") if r.returncode == 0 else None
@@ -363,7 +363,7 @@ MERGED_KEEP = 5           # merges remembered per sandbox (the newest that is in
 
 def _add_merged(gd: str, rec: dict) -> None:
     """Remember a merge: {rev: the commit on the canonical branch, tree: the sandbox's files in it, head: the clone's
-    HEAD then}. Written before the branch moves; a record counts only while rev is in the target's history, so a merge
+    HEAD then, fork: the newest canonical commit the clone had then}. Written before the branch moves; a record counts only while rev is in the target's history, so a merge
     that fails, or that the human undoes, changes nothing."""
     p = os.path.join(gd, "ligand-merged.json")
     with open(p + ".tmp", "w") as f:
@@ -387,24 +387,46 @@ def _last_merged(gd: str, tgt: str, fork: str | None) -> dict | None:
     return None
 
 
+def _merged_base(gd: str, rec: dict, fork: str | None) -> tuple[str, str | None]:
+    """(tree, note): the files the sandbox had at its last merge, plus the canonical commits its clone took in since
+    then (older ones than that merge: else the merge itself is the base). Those are the human's: without them here,
+    one that the human has reverted since would be offered again as the agent's."""
+    old = rec.get("fork")
+    if not old or not fork or fork == old or not _in_canon(gd, old, fork):
+        return rec["tree"], None
+    r = _git(["merge-tree", "--write-tree", "--name-only", "--no-messages", f"--merge-base={old}", rec["tree"], fork],
+             gd=gd, check=False)
+    tree = _sha(r.stdout.split("\n", 1)[0]) if r.returncode == 0 else None
+    return tree or rec["tree"], None if tree else \
+        "the agent took in newer commits of the target branch that overlap its merged work, so the diff can also show " \
+        "changes from those commits, even ones reverted since"
+
+
 def _clone_facts(pl: dict, S: dict, tgt: str) -> dict:
     """What the agent's git says (from inside the sandbox): HEAD, where it forked from the canonical branch, the
     commit subjects since. fork is only ever a canonical commit that is an ancestor of tgt.
     from: what the sandbox's changes are measured from (the 3-way merge base): the files it had at its last merge, or
-    the fork point if it never merged or has moved onto newer canonical commits since. base: the commit of that."""
+    the fork point if it never merged or has moved onto newer canonical commits since. base: the commit of that.
+    note: what the human should know about that choice, or None."""
     lines = (_probe(pl, ["rev-parse", "HEAD", "HEAD^{tree}"]) or "").split("\n")
     head, head_tree = _sha(lines[0] if lines else None), _sha(lines[1] if len(lines) > 1 else None)
     base = _sha(_probe(pl, ["merge-base", "HEAD", tgt])) if head else None
     if not _in_canon(S["gd"], base, tgt):
         base = pl["base_rev"] if _in_canon(S["gd"], pl["base_rev"], tgt) else None
-    last = _last_merged(S["gd"], tgt, base)
+    last, note = _last_merged(S["gd"], tgt, base), None
+    recs = _load(S["gd"], "ligand-merged.json", [])
+    if last:
+        since, note = _merged_base(S["gd"], last, base)
+    elif recs and not _in_canon(S["gd"], recs[-1]["rev"], tgt):
+        note = "the sandbox's last merge isn't in the target branch's history (undone, amended, or another branch), so " \
+               "its changes are offered again"
     subjects = []
     if head:
         log = ["log", "--no-decorate", "--format=%s", "-n", "10000", "HEAD", "--not", tgt]
         out = _probe(pl, [*log, last["head"]]) if last and last["head"] else None   # those of the last merge are in it
         subjects = [ln for ln in (out if out is not None else _probe(pl, log) or "").split("\n") if ln]
     return {"head": head, "head_tree": head_tree, "fork": base, "subjects": subjects,
-            "base": last["rev"] if last else base, "from": last["tree"] if last else base}
+            "base": last["rev"] if last else base, "from": since if last else base, "note": note}
 
 
 # ---- snapshot: ligand's own walk of the clone ------------------------------------------------------------
@@ -491,13 +513,13 @@ def _tree_entries(gd: str, tree: str) -> dict:
     return out
 
 
-def _gc(gd: str) -> None:
-    """Delete the shadow's loose objects except those of the last snapshot tree (refs/ligand/snapshot) and of the
-    merged ones (they are merge bases):
+def _gc(gd: str, base: str) -> None:
+    """Delete the shadow's loose objects except those of `base`, of the last snapshot tree (refs/ligand/snapshot) and of
+    the merged ones (they are merge bases):
     status refreshes leave no garbage (old file versions, trial-merge trees, old commits)."""
     keep = set()
     cur = _git(["rev-parse", "-q", "--verify", "refs/ligand/snapshot"], gd=gd, check=False).stdout.strip()
-    for tree in {cur, *(rec["tree"] for rec in _load(gd, "ligand-merged.json", []))} - {""}:
+    for tree in {cur, base, *(rec["tree"] for rec in _load(gd, "ligand-merged.json", []))} - {""}:
         keep.add(tree)
         keep.update(v[2] for v in _tree_entries(gd, tree).values())
     objs = os.path.join(gd, "objects")
@@ -562,7 +584,7 @@ def _snapshot(pl: dict, S: dict, base: str, left_out: dict | None = None) -> tup
     import time as _time
     gd, root = S["gd"], S["wt"]
     t0 = _time.time()
-    _gc(gd)
+    _gc(gd, base)
     based = _tree_entries(gd, base)
     tracked = {p for p, v in based.items() if v[1] != "tree"}
     tracked_dirs = {p for p, v in based.items() if v[1] == "tree"}
@@ -886,6 +908,7 @@ IN_PROGRESS = (("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_H
                ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"), ("BISECT_LOG", "bisect"))
 NAMES_MAX = 20            # names listed per kind in lost_on_discard
 SUBMODULES_MAX = 20       # submodules looked into (two git calls in the sandbox each)
+LOST_SECONDS = 10         # for all of _lost's git calls together
 
 
 def _unfinished(clone: str) -> str | None:
@@ -897,20 +920,31 @@ def _unfinished(clone: str) -> str | None:
 
 def _lost(pl: dict, left_out: dict) -> dict:
     """What neither a merge nor a discard keeps: {"ignored" | "submodules" | "stashes": {"count", "names"}}. A folder
-    counts once. Submodules: those with commits or edits of their own (or that the agent's git can't tell about)."""
-    subs = []
-    for i, (p, oid) in enumerate(sorted(left_out["submodules"].items())):
-        if i >= SUBMODULES_MAX or _sha(_probe(pl, ["-C", p, "rev-parse", "HEAD"])) != oid or \
-                _probe(pl, ["-C", p, "status", "--porcelain"]) != "":
-            subs.append(p)
+    counts once. Submodules: those with commits or edits of their own, and those that couldn't be checked (over
+    SUBMODULES_MAX or LOST_SECONDS, or their git fails), which are also listed in "unknown"."""
+    end = time.monotonic() + LOST_SECONDS
+
+    def ask(args):
+        left = end - time.monotonic()
+        return _probe(pl, args, timeout=left) if left > 0 else None
     stashes = []
     with _Root(pl["root"]) as R:
         has = R.lstat(".git/refs/stash") is not None or R.lstat(".git/logs/refs/stash") is not None
     if has:
-        out = _probe(pl, ["stash", "list", "--format=%gs"])
+        out = ask(["stash", "list", "--format=%gs"])
         stashes = [ln[:200] for ln in out.split("\n") if ln] if out is not None else ["(couldn't be listed)"]
-    return {k: {"count": len(v), "names": v[:NAMES_MAX]} for k, v in (
+    subs, unknown = [], []
+    for i, (p, oid) in enumerate(sorted(left_out["submodules"].items())):
+        head = ask(["-C", p, "rev-parse", "HEAD"]) if i < SUBMODULES_MAX else None
+        edits = ask(["-C", p, "status", "--porcelain"]) if head is not None and _sha(head) == oid else ""
+        if head is None or edits is None:
+            unknown.append(p)
+        if head is None or _sha(head) != oid or edits != "":
+            subs.append(p)
+    lost = {k: {"count": len(v), "names": v[:NAMES_MAX]} for k, v in (
         ("ignored", sorted(left_out["ignored"])), ("submodules", subs), ("stashes", stashes))}
+    lost["submodules"]["unknown"] = unknown[:NAMES_MAX]
+    return lost
 
 
 def _worktree_status(pl: dict) -> dict:
@@ -926,7 +960,7 @@ def _worktree_status(pl: dict) -> dict:
           "dirty_files": 0, "files": 0, "insertions": 0, "deletions": 0, "pending": False, "mergeable": False,
           "merge_blocker": None, "merge_blocker_code": None, "conflicts": [], "tree": None, "result_tree": None,
           "fingerprint": None, "would_overwrite": [], "base_tree": since, "in_progress": _unfinished(pl["root"]),
-          "lost_on_discard": None}
+          "lost_on_discard": None, "note": facts["note"]}
     if base is None:
         return {**st, "pending": True, "merge_blocker_code": "unrelated",
                 "merge_blocker": f"the sandbox shares no history with {tgt_branch or 'the canonical checkout'}"}
@@ -1053,6 +1087,10 @@ class _Root:
             if e.errno in GONE:
                 return None
             raise
+
+    def where(self, rel: str) -> str:
+        """The path of rel's folder, for messages only."""
+        return os.path.join(self.path, os.path.dirname(rel)).rstrip("/")
 
     def is_dir(self, rel: str) -> bool:
         st = self.lstat(rel) if rel else os.fstat(self.fd)
@@ -1492,7 +1530,7 @@ def _overlay_look(pl: dict) -> tuple[dict, list[dict], str, list[tuple], dict]:
     st = {"state": "active", "workspace": "overlay", "branch": None, "base_rev": None, "target_branch": None,
           "ahead": 0, "behind": 0, "dirty_files": 0, "files": 0, "insertions": 0, "deletions": 0, "pending": True,
           "mergeable": False, "merge_blocker": None, "merge_blocker_code": None, "conflicts": [],
-          "skipped_files": [], "fingerprint": None, "refused": False}
+          "skipped_files": [], "fingerprint": None, "refused": False, "cleanup_error": _cleanup_error(pl)}
     with _Root(pl["upper"]) as U, _Root(pl["root"]) as L:
         try:
             ops, files, skipped = _overlay_plan(U, L)
@@ -1567,8 +1605,8 @@ def _check(d: int, n: str, want: list | None) -> None:
         raise OSError(errno.ESTALE, CHANGED)
 
 
-def _unlink(d: int, n: str, want: list | None) -> None:
-    """Delete the reviewed version of d/n, and no other."""
+def _unlink(d: int, n: str, want: list | None, where: str) -> None:
+    """Delete the reviewed version of d/n, and no other. where: the path of folder d, for the error."""
     _check(d, n, want)
     aside = f".ligand-merge-{secrets.token_hex(8)}"
     try:
@@ -1578,34 +1616,63 @@ def _unlink(d: int, n: str, want: list | None) -> None:
         raise OSError(errno.ESTALE, CHANGED)
     try:
         _check(d, aside, want)
-    except OSError:
-        with contextlib.suppress(FileExistsError):   # saved again meanwhile: then that is the human's latest
+    except OSError as e:
+        try:
             _renameat2(d, aside, n, NOREPLACE)
-            raise
-        os.unlink(aside, dir_fd=d)
+        except OSError:   # saved again meanwhile: that one stays, and this one isn't ours to delete
+            raise _kept(e, where, aside)
         raise
     os.unlink(aside, dir_fd=d)
+
+
+def _kept(e: OSError, where: str, name: str) -> OSError:
+    return OSError(e.errno, f"{e.strerror or e}; another version of it, saved meanwhile, is kept as "
+                            f"{os.path.join(where, name)}")
+
+
+def _mark(d: int, n: str) -> tuple | None:
+    """Which file d/n is, and that nobody wrote to it since: (inode, size, mtime)."""
+    try:
+        st = os.stat(n, dir_fd=d, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return st.st_ino, st.st_size, st.st_mtime_ns
 
 
 def _remove(L: _Root, rel: str, detail, seen: dict) -> None:
     """Delete exactly what was reviewed: each file as it was then, each folder only once that has emptied it."""
     if detail is None:
         with L.at(rel) as (d, n):
-            return _unlink(d, n, seen.get(rel))
+            return _unlink(d, n, seen.get(rel), L.where(rel))
     files, dirs = detail
     now_, now_dirs = L.tree(rel)
     if set(now_) != set(files) or set(now_dirs) != set(dirs):   # nothing is touched then
         raise OSError(errno.ESTALE, "files were added to it or removed from it in the real folder since the diff was made")
     for f in files:
         with L.at(f) as (d, n):
-            _unlink(d, n, seen.get(f))
+            _unlink(d, n, seen.get(f), L.where(f))
     for p in dirs:
         with L.at(p) as (d, n):
             os.rmdir(n, dir_fd=d)   # never more: a file that appeared meanwhile stops it
 
 
-def _put(d: int, tmp: str, n: str, want: list | None) -> None:
-    """Move the finished tmp to its name, over the reviewed version only."""
+def _put(d: int, tmp: str, n: str, want: list | None, where: str) -> None:
+    """Move the finished tmp to its name, over the reviewed version only. If that fails, tmp is deleted only if it is
+    still the file ligand made; after a swap it can be the human's, and is then kept and named in the error."""
+    ours = _mark(d, tmp)
+    try:
+        _swap_in(d, tmp, n, want, ours)
+    except OSError as e:
+        now_ = _mark(d, tmp)
+        if now_ == ours:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=d)
+        elif now_:
+            raise _kept(e, where, tmp)
+        raise
+
+
+def _swap_in(d: int, tmp: str, n: str, want: list | None, ours: tuple) -> None:
     if want is None:
         try:   # atomic: fails if anything is there, whenever it came
             os.link(tmp, n, src_dir_fd=d, dst_dir_fd=d, follow_symlinks=False)
@@ -1616,7 +1683,6 @@ def _put(d: int, tmp: str, n: str, want: list | None) -> None:
             if e.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK):   # no hard links here
                 raise
     _check(d, n, want)
-    ours = os.stat(tmp, dir_fd=d, follow_symlinks=False).st_ino
     try:
         if want is None or not _renameat2(d, tmp, n, EXCHANGE):
             return os.rename(tmp, n, src_dir_fd=d, dst_dir_fd=d)   # replaces a symlink at n, never follows it
@@ -1627,7 +1693,7 @@ def _put(d: int, tmp: str, n: str, want: list | None) -> None:
     except OSError:
         try:
             _renameat2(d, tmp, n, EXCHANGE)
-            if os.stat(tmp, dir_fd=d, follow_symlinks=False).st_ino != ours:   # saved again meanwhile: that one stays
+            if _mark(d, tmp) != ours:   # saved again meanwhile: that one stays
                 _renameat2(d, tmp, n, EXCHANGE)
         except FileNotFoundError:   # n was deleted meanwhile
             _renameat2(d, tmp, n, NOREPLACE)
@@ -1649,7 +1715,7 @@ def _apply_op(U: _Root, L: _Root, op: str, rel: str, detail, seen: dict) -> list
                     return None   # made there meanwhile: it isn't ours to change
                 if not detail[1]:
                     raise OSError(errno.ENOTDIR, "it wasn't there when the diff was made")
-                _unlink(d, n, seen.get(rel))   # a file or symlink replaced by a folder: never written through
+                _unlink(d, n, seen.get(rel), L.where(rel))   # a file or symlink replaced by a folder: never written through
             os.mkdir(n, 0o700, dir_fd=d)
             fd = os.open(n, DIR_FLAGS, dir_fd=d)
             try:
@@ -1676,18 +1742,57 @@ def _apply_op(U: _Root, L: _Root, op: str, rel: str, detail, seen: dict) -> list
                     os.fchmod(out.fileno(), detail[1])
                     os.utime(out.fileno(), ns=(st.st_atime_ns, st.st_mtime_ns))
                     state = [os.fstat(out.fileno()).st_size, st.st_mtime_ns, detail[0]]
-            _put(d, tmp, n, seen.get(rel))
-            return state
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(tmp, dir_fd=d)
             raise
+        _put(d, tmp, n, seen.get(rel), L.where(rel))   # from here on, tmp can be the human's file
+        return state
+
+
+MERGING = "ligand-merging.json"   # in the overlay dir: the real folders a merge may have left a .ligand-merge-* file in
+MERGE_TMP = re.compile(r"\.ligand-merge-[0-9a-f]{16}")
+
+
+def _leftovers(pl: dict) -> list[str]:
+    """The .ligand-merge-* files a merge left in the real folder (it crashed mid-swap, or kept a version saved
+    meanwhile). One may be the only copy of the human's, so they are only ever reported, never deleted."""
+    ov = os.path.dirname(pl["upper"])
+    dirs, found = _load(ov, MERGING, []), []
+    if not dirs:
+        return []
+    with _Root(pl["root"]) as L:
+        for rel in dirs:
+            try:
+                found += [os.path.join(L.path, rel, n) for n, _ in L.list(rel) if MERGE_TMP.fullmatch(n)]
+            except OSError as e:
+                if e.errno not in GONE:
+                    found.append(f"{os.path.join(L.path, rel)} (couldn't be looked into: {e.strerror})")
+    if not found:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(ov, MERGING))
+    return sorted(found)
+
+
+def _cleanup_error(pl: dict) -> str | None:
+    left = _leftovers(pl)
+    return None if not left else (
+        "a merge was cut short and left files in the real folder; each may be the only copy of a version of a file "
+        "next to it, so look at them before you delete them: " + ", ".join(left[:NAMES_MAX]) +
+        (f" and {len(left) - NAMES_MAX} more" if len(left) > NAMES_MAX else ""))
 
 
 def _overlay_apply(pl: dict, ops: list[tuple], seen: dict) -> str | None:
     """Apply the reviewed ops to the real folder, then empty the upper dir. If one fails, stop there and say so:
     the sandbox keeps everything, and what was already applied no longer shows as a change."""
     err, done, base = None, 0, _read_manifest(pl)
+    ov = os.path.dirname(pl["upper"])
+    dirs = {os.path.dirname(p) for op, rel, detail in ops for p in (rel, *(detail[0] if op == "rm" and detail else ()))}
+    with open(os.path.join(ov, MERGING + ".tmp"), "w") as f:   # _leftovers removes it once nothing is left
+        json.dump(sorted(dirs.union(_load(ov, MERGING, []))), f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(os.path.join(ov, MERGING + ".tmp"), os.path.join(ov, MERGING))
     with _Root(pl["upper"]) as U, _Root(pl["root"]) as L:
         for op, rel, detail in ops:
             try:
@@ -1917,7 +2022,7 @@ def _ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str
         commit = _squash(pl, S, st, title, facts["subjects"], "ligand: merge session")
         incoming = f"refs/ligand-incoming/{handle}"
         _fetch(pl, S, commit, incoming)
-        _add_merged(S["gd"], {"rev": commit, "tree": st["tree"], "head": facts["head"]})
+        _add_merged(S["gd"], {"rev": commit, "tree": st["tree"], "head": facts["head"], "fork": facts["fork"]})
         r = None
         try:
             at = _git(["symbolic-ref", "--short", "-q", "HEAD"], **CN, check=False).stdout.strip()
@@ -1979,6 +2084,10 @@ def _ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
             if os.path.isdir(ov):
                 with contextlib.suppress(WsError, OSError):
                     _empty(pl["work"])   # overlayfs's scratch space: nothing of the agent's
+                try:
+                    problems += [e for e in (_cleanup_error(pl),) if e]
+                except OSError as e:
+                    problems.append(f"{pl['root']} couldn't be checked for files of an interrupted merge ({e.strerror})")
                 trash = _to_trash(ov, handle or os.path.basename(ov))
                 disarm(trash)
             return _ok({"discarded": True, "branch_rev": None, "kept_ref": None, "kept_rev": None, "trash": trash,

@@ -1,6 +1,7 @@
 """Sandboxed sessions (docs/wire.md, Sandboxes): git worktree / overlay workspaces, the bwrap argv, status,
 diff, merge, discard, pending merges. bwrap itself needs user namespaces, which this box may lack, so the
 runner is injected: Passthrough (and a marking subclass) runs the real code path without isolation."""
+import errno
 import json
 import os
 import shutil
@@ -2285,6 +2286,56 @@ class SixthReview(FifthReview):
         self.assertEqual(self.paths(d), {"f": "modified", "human.txt": "deleted"})
         self.assertEqual(d["workspace_status"]["behind"], 0)
 
+    def test_s1_a_human_commit_the_agent_took_in_and_the_human_reverted(self):
+        """The clone takes in H (older than its last merge, which didn't have it in the sandbox's files); the human
+        reverts H: it isn't the agent's to offer again."""
+        r, c, sid = self.clone()
+        self.put(r, "h.txt", text="HUMAN\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-q", "-m", "H")
+        h = git(r, "rev-parse", "HEAD")
+        git(c, "fetch", "-q", "origin")          # the clone knows H, but is still on the old commit
+        self.put(c, "a.txt")
+        git(c, "add", "-A")
+        git(c, "commit", "-q", "-m", "agent")
+        self.ok_merge(sid)                       # on top of H
+        git(c, "merge", "-q", "--no-edit", h)
+        self.assertEqual(self.paths(self.diff(sid)[1]), {})
+        git(r, "revert", "--no-edit", h)
+        self.assertEqual(self.paths(self.diff(sid)[1]), {})
+        self.put(c, "b.txt")
+        self.ok_merge(sid)
+        self.assertFalse(os.path.exists(os.path.join(r, "h.txt")), "a commit the human reverted came back")
+
+    def test_s1_what_the_diff_is_measured_from_is_said(self):
+        r, c, sid = self.clone()
+        self.put(r, "README", text="HUMAN\n")
+        git(r, "commit", "-q", "-am", "H")
+        git(c, "fetch", "-q", "origin")
+        self.put(c, "a.txt")
+        self.put(c, "sub", "a.txt", text="agent\n")
+        self.ok_merge(sid)
+        self.assertIsNone(self.diff(sid)[1]["workspace_status"]["note"])
+        git(r, "reset", "-q", "--hard", "HEAD~1")
+        st = self.diff(sid)[1]["workspace_status"]
+        self.assertTrue(st["pending"])
+        self.assertIn("offered again", st["note"])
+
+    def test_s1_taken_in_commits_that_overlap_the_merged_work(self):
+        r, c, sid = self.clone()
+        self.put(r, "README", text="HUMAN\n")
+        git(r, "commit", "-q", "-am", "H")
+        h = git(r, "rev-parse", "HEAD")
+        git(r, "revert", "--no-edit", h)
+        self.put(c, "README", text="agent\n")
+        git(c, "commit", "-q", "-am", "agent")
+        self.ok_merge(sid)
+        git(c, "fetch", "-q", "origin")
+        git(c, "merge", "-q", "-X", "ours", "--no-edit", h)
+        st = self.diff(sid)[1]["workspace_status"]
+        self.assertIn("overlap its merged work", st["note"])
+        self.assertFalse(st["pending"], st)
+
     def test_s1_a_merge_the_human_undid(self):
         r, c, sid = self.clone()
         self.put(c, "n.txt")
@@ -2401,7 +2452,10 @@ class SixthReview(FifthReview):
                 "while time.time()<end:\n"
                 "    n+=1; save('BASE\\n',False); time.sleep(random.random()*0.0004)\n"
                 "    t=f'HUMAN {n}\\n'; save(t,n%2); time.sleep(0.002)\n"
-                "    lost+=open(p).read()!=t\n"
+                "    for _ in range(2000):\n"   # it is moved aside for a moment while it is checked
+                "        try: got=open(p).read(); break\n"
+                "        except FileNotFoundError: got=None; time.sleep(0.001)\n"
+                "    lost+=got!=t\n"
                 "print(n,lost)"), os.path.join(lower, "f")], stdout=subprocess.PIPE, text=True)
             done = 0
             with W._Root(up) as U:
@@ -2415,7 +2469,122 @@ class SixthReview(FifthReview):
         n, lost = human.communicate()[0].split()
         self.assertGreater(done, 10)
         self.assertEqual(lost, "0", f"of {n} saves")
-        self.assertEqual([x for x in os.listdir(lower) if x.startswith(".ligand")], [])
+        for x in os.listdir(lower):   # only ever a version of the human's, kept because a newer one took its place
+            if x.startswith(".ligand"):
+                self.assertNotEqual(self.read(lower, x), "AGENT\n")
+
+    def saves(self, lower, name, times):
+        """_renameat2 with the human saving the file (by rename) right before its n-th calls, n in `times`."""
+        real, n = W._renameat2, [0]
+
+        def racing(*a):
+            n[0] += 1
+            if n[0] in times:
+                self.put(lower, "save", text=f"HUMAN {n[0]}\n")
+                os.rename(os.path.join(lower, "save"), os.path.join(lower, name))
+            return real(*a)
+        W._renameat2 = racing
+        self.addCleanup(setattr, W, "_renameat2", real)
+
+    def kept(self, lower, m):
+        left = [x for x in os.listdir(lower) if x.startswith(".ligand-merge-")]
+        self.assertEqual(len(left), 1)
+        path = os.path.join(os.path.realpath(lower), left[0])
+        self.assertIn(path, m["error"])
+        self.assertIn(path, m["workspace_status"]["cleanup_error"])
+        return path
+
+    def test_s7_put_back_never_deletes_a_version_of_the_humans(self):
+        """Saved right before the swap, and again right before it is undone: the newest stays, the other is kept."""
+        lower, up, sid = self.plain(f="BASE\n")
+        self.put(up, "f", text="AGENT\n")
+        self.saves(lower, "f", (1, 2))
+        code, m = self.merge(sid)
+        self.assertEqual((code, m["reason"]), (409, "merge_failed"), m)
+        self.assertEqual(self.read(lower, "f"), "HUMAN 2\n")
+        path = self.kept(lower, m)
+        self.assertEqual(self.read(path), "HUMAN 1\n")
+        code, d = self.discard(sid)
+        self.assertEqual(code, 200, d)
+        self.assertIn(path, d["cleanup_error"])
+        self.assertEqual(self.read(path), "HUMAN 1\n")
+
+    def test_s7_put_back_that_fails(self):
+        """The undo itself fails: what is in the temp name is the human's only copy."""
+        lower, up, sid = self.plain(f="BASE\n")
+        self.put(up, "f", text="AGENT\n")
+        self.saves(lower, "f", (1,))
+        racing, n = W._renameat2, [0]
+
+        def fails(*a):
+            n[0] += 1
+            if n[0] > 1:
+                raise OSError(errno.EIO, "Input/output error")
+            return racing(*a)
+        W._renameat2 = fails
+        m = self.merge(sid)[1]
+        self.assertEqual(self.read(self.kept(lower, m)), "HUMAN 1\n")
+
+    def test_s7_written_in_place_after_the_swap(self):
+        """The human's editor writes into the file ligand just put there: same inode, but not ligand's any more."""
+        lower, up, sid = self.plain(f="BASE\n")
+        self.put(up, "f", text="AGENT\n")
+        self.saves(lower, "f", (1,))
+        racing, n = W._renameat2, [0]
+
+        def edits(*a):
+            n[0] += 1
+            if n[0] == 2:
+                self.put(lower, "f", text="HUMAN in place\n")
+            return racing(*a)
+        W._renameat2 = edits
+        m = self.merge(sid)[1]
+        self.assertEqual(self.read(lower, "f"), "HUMAN in place\n")
+        self.assertEqual(self.read(self.kept(lower, m)), "HUMAN 1\n")
+
+    def test_s7_a_deletion_keeps_what_was_saved_meanwhile(self):
+        lower, up, sid = self.plain(f="BASE\n")
+        with W._Root(lower) as L:
+            seen = {"f": W._fstate(L, "f")}
+            self.saves(lower, "f", (1, 2))
+            with W._Root(up) as U, self.assertRaises(OSError) as e:
+                W._apply_op(U, L, "rm", "f", None, seen)
+        left = [x for x in os.listdir(lower) if x.startswith(".ligand-merge-")]
+        self.assertEqual([self.read(lower, x) for x in left], ["HUMAN 1\n"])
+        self.assertIn(os.path.join(lower, left[0]), str(e.exception))
+        self.assertEqual(self.read(lower, "f"), "HUMAN 2\n")
+
+    def test_s7_a_crash_in_the_middle_of_a_swap(self):
+        """The server dies right after the swap: the temp file (here the human's save) is found and named, at startup
+        and in every status, and never deleted."""
+        lower, up, sid = self.plain(**{"d/f": "BASE\n", "g": "1\n"})
+        self.put(up, "d", "f", text="AGENT\n")
+        pl = self.store.session(sid)["placement"]
+        self.assertIsNone(self.diff(sid)[1]["workspace_status"]["cleanup_error"])
+        child = subprocess.run([sys.executable, "-c", (
+            "import sys,os,json\nfrom ligand import tools, workspace as W\n"
+            "pl=json.loads(sys.argv[1]); real=W._renameat2\n"
+            "def die(*a):\n"
+            "    open(os.path.join(pl['root'],'d','f'),'w').write('HUMAN\\n')\n"
+            "    real(*a); os._exit(9)\n"
+            "W._renameat2=die\n"
+            "st,_,_,ops,seen=W._overlay_look(pl)\n"
+            "W._overlay_apply(pl,ops,seen)\n"), json.dumps(pl)],
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(W.__file__))))
+        self.assertEqual(child.returncode, 9)
+        left = [x for x in os.listdir(os.path.join(lower, "d")) if x != "f"]
+        self.assertEqual(len(left), 1)
+        path = os.path.join(os.path.realpath(lower), "d", left[0])
+        self.assertEqual(SB.check_interrupted(self.runner), [sid])
+        self.assertIn(path, self.store.session(sid)["workspace_status"]["cleanup_error"])
+        self.put(up, "g", text="2\n")          # merges go on; the file stays and is still named
+        code, m = self.merge(sid)
+        self.assertEqual(code, 200, m)
+        self.assertIn(path, m["workspace_status"]["cleanup_error"])
+        self.assertEqual(self.read(path), "HUMAN\n")
+        os.unlink(path)                        # by the human
+        self.assertIsNone(self.diff(sid)[1]["workspace_status"]["cleanup_error"])
+        self.assertEqual(SB.check_interrupted(self.runner), [])
 
     def test_s2_an_open_file_stops_the_merge(self):
         """A program that has it open for writing would go on writing into the replaced version."""
@@ -2525,7 +2694,7 @@ class SixthReview(FifthReview):
         s = self.create(r)[1]
         c, sid = s["placement"]["root"], s["id"]
         none = {"count": 0, "names": []}
-        self.assertEqual(s["workspace_status"]["lost_on_discard"], {"ignored": none, "submodules": none, "stashes": none})
+        self.assertEqual(s["workspace_status"]["lost_on_discard"], {"ignored": none, "submodules": {**none, "unknown": []}, "stashes": none})
         for p in ("clean", "edited", "moved"):
             git(c, "clone", "-q", sub, f"vendor/{p}")
         self.put(c, "vendor/edited/work.txt")
@@ -2536,12 +2705,33 @@ class SixthReview(FifthReview):
         for k in range(30):
             self.put(c, "junk", f"f{k}")
         want = {"ignored": {"count": 2, "names": [".env", "junk/"]},
-                "submodules": {"count": 2, "names": ["vendor/edited", "vendor/moved"]},
+                "submodules": {"count": 2, "names": ["vendor/edited", "vendor/moved"], "unknown": []},
                 "stashes": {"count": 1, "names": ["On ligand/" + s["handle"] + ": half an idea"]}}
         self.assertEqual(self.diff(sid)[1]["workspace_status"]["lost_on_discard"], want)
         code, d = self.discard(sid)
         self.assertEqual((code, d["lost"], d["trash"]), (200, want, None), d)
         self.assertEqual(self.store.session(sid)["workspace_status"]["lost"], want)
+
+    def test_s7_slow_submodules_are_unknown(self):
+        """All submodule checks share one time budget; what it doesn't cover is named, not waited for."""
+        r, c, sid = self.clone()
+        pl, real, asked = self.store.session(sid)["placement"], W._probe, []
+        old = W.LOST_SECONDS
+        W.LOST_SECONDS = 0.3
+
+        def slow(pl, args, timeout=120):
+            asked.append(timeout)
+            time.sleep(min(timeout, 0.2))
+            return "a" * 40 if timeout > 0.2 and "rev-parse" in args else None
+        W._probe = slow
+        self.addCleanup(setattr, W, "_probe", real)
+        self.addCleanup(setattr, W, "LOST_SECONDS", old)
+        t0 = time.monotonic()
+        lost = W._lost(pl, {"ignored": [], "submodules": {f"s{i}": "a" * 40 for i in range(9)}})
+        self.assertLess(time.monotonic() - t0, 2)
+        names = [f"s{i}" for i in range(9)]
+        self.assertEqual(lost["submodules"], {"count": 9, "names": names, "unknown": names})
+        self.assertLessEqual(len(asked), 3)
 
     # ---- 7: files whose checkout isn't their blob
     def test_s7_converted_files_nobody_changed(self):

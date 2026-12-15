@@ -586,7 +586,11 @@ tests). Exactly:
     edited again, merged work can be undone, and what the human changed or deleted since stays. The fork point counts
     if nothing was merged yet, if the clone has since moved onto the merge commit or later (fetch + rebase), or if the
     merge commit is no longer in the target's history (the human undid it: the work shows as new again; after an
-    amend or rebase of it the human may see conflicts with their own copy of it).
+    amend or rebase of it the human may see conflicts with their own copy of it; `note` says so).
+    If the clone has since taken in commits of the target that are older than its last merge, those count as part of
+    the base: they are the human's, so one that the human has reverted isn't offered again. When such a commit overlaps
+    the merged work they can't be combined; the base is then the last merge's files alone, and `note` warns that
+    the diff can also show changes from those commits.
   - **Converted files**: where `.gitattributes` makes the checkout differ from the commit (`eol=crlf`, `ident`,
     `working-tree-encoding`), ligand notes both versions at creation; a file that still has the checked-out bytes counts
     as unchanged. Limit: once the agent edits such a file, or checks out a newer version of one, it is taken byte for
@@ -715,9 +719,19 @@ change `session.updated` / list order):
                                                   // middle of it; merging is refused until it is finished or aborted
   "lost_on_discard": null | {                     // worktree only: neither merged nor kept by a discard: warn beforehand.
     "ignored": {"count": 2, "names": [".env", "node_modules/"]},     // a folder counts once; first 20 names
-    "submodules": {"count": 1, "names": ["vendor/x"]},               // with commits or edits of their own
+    "submodules": {"count": 1, "names": ["vendor/x"], "unknown": []},   // with commits or edits of their own; `unknown`:
+                                                  // those of them that couldn't be checked (over 20 submodules, or
+                                                  // over 10 s for all checks): they may have nothing to lose
     "stashes": {"count": 1, "names": ["On ligand/amber-finch: half an idea"]} },   // null: unknown (no snapshot could be made:
                                                   // a discard keeps the whole clone in the trash then)
+  "note": null | "the sandbox's last merge isn't in the target branch's history ..., so its changes are offered again",
+                                                  // worktree only: what the diff is measured from isn't what one would
+                                                  // expect; show it above the diff (see Merge base)
+  "cleanup_error": null | "a merge was cut short and left files in the real folder; ...: /path/.ligand-merge-<16 hex>",
+                                                  // overlay (and any discarded sandbox, see discard): files of a merge that
+                                                  // crashed mid-swap, or versions saved while a merge was undone. Each may
+                                                  // be the human's only copy: ligand never deletes them. Checked in every
+                                                  // status and at startup; null again once the human has removed them
   "skipped_files": ["pipe"],                      // FIFOs, sockets, devices left out of the snapshot (first 50)
   "stale": false,                                 // true: not recomputed because a turn or background job is running;
                                                   // the other fields are the last ones computed
@@ -769,7 +783,8 @@ target tip no longer matches `fingerprint`: reload the diff), `diff_truncated` (
 (uncommitted tracked changes or a merge in progress there), `detached`, `nested_repo`, `bad_path`, `too_big`, `unstable`,
 `unrelated`, `conflict` (nothing is committed; ask the agent to `git fetch origin` and rebase onto `origin/<target branch>` in its
 sandbox), `unknown` (the trial merge failed), `merge_failed` (the fast-forward failed, e.g. the canonical branch
-moved that instant; the checkout is untouched). A fetch that fails the object check is an error (502).
+moved that instant; the checkout is untouched. Overlay: it stopped partway, `error` says where; if the human saved a
+file twice during that moment, the version that couldn't go back is kept beside it and `error` has its path). A fetch that fails the object check is an error (502).
 All refusals happen before anything is written to the canonical repo. (`not_on_branch` and `branch_tampered` are
 gone: the snapshot is the clone's files, whatever branch it is on.) Also emits an SSE event
 `session.merge` `{id, by, merged, reason, merge_rev, commit_rev, target_branch}` (session-scoped; log/audit).
@@ -793,7 +808,7 @@ left: if the squashed commit can't be made (a refused or timed-out snapshot, a f
 moved to `trash` = `~/.cache/ligand/trash/<UTC time>-<handle>`, `kept_ref` is null and `kept_error` says why (nothing is
 deleted then, ignored files included). `cleanup_error` (null normally): the discard is done, but something couldn't be
 deleted (folders of any depth normally can) or checked; it says what and where, and `trash` is set if any of the
-clone is left. In the trash every `.git` is renamed to `dot-git.disabled`, and `HEAD` in bare-repo layouts to
+clone is left. Overlay: it also names files that an interrupted merge left in the real folder. In the trash every `.git` is renamed to `dot-git.disabled`, and `HEAD` in bare-repo layouts to
 `HEAD.disabled`, because their config and hooks are the agent's: copy files out, don't rename it back and run git
 there. Overlay: the overlay dir (`upper/` = the changes, `base.json`) is moved to `trash` =
 `~/.cache/ligand/trash/<UTC yyyymmdd-hhmmss>-<handle>`. The

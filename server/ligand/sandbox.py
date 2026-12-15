@@ -429,3 +429,20 @@ def refresh(runner, sid: str, raw: dict | None = None, ending_turn: bool = False
     st = {**merge_status(prev, raw, s["created"]), "stale": False}
     runner.store.set_workspace_status(sid, st)
     return st
+
+
+def check_interrupted(runner) -> list[str]:
+    """At startup: recompute the status of every overlay whose last merge was cut short by a crash, so that what it left
+    in the real folder shows (`cleanup_error`) without anyone opening the diff. Returns their session ids."""
+    from .workspace import MERGING
+    out = []
+    for s in runner.store.sessions():
+        pl = s.get("placement") or {}
+        if pl.get("kind") == "sandbox" and pl.get("workspace") == "overlay" and \
+                (s.get("workspace_status") or {}).get("state") != "discarded" and \
+                os.path.exists(os.path.join(os.path.dirname(pl["upper"]), MERGING)):
+            with runner.hold(s["id"], "checked") as busy:
+                if not busy:
+                    refresh(runner, s["id"])
+                    out.append(s["id"])
+    return out
