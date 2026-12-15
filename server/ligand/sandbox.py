@@ -73,7 +73,7 @@ def spec(session: dict, cache_root: str | None = None, ro_paths=()) -> dict | No
     if cache_root is None:
         from .loop import SPILL_DIR
         cache_root = SPILL_DIR
-    keys = ("workspace", "root", "upper", "work", "git_dir", "branch")
+    keys = ("workspace", "root", "upper", "work", "repo", "git_dir", "branch")
     return {**{k: pl[k] for k in keys if k in pl}, "cache": cache_dir(session["id"], cache_root),
             **({"ro_paths": list(ro_paths)} if ro_paths else {})}
 
@@ -146,6 +146,11 @@ def _hidden(p: str, home: str) -> str | None:
     return hidden_overlap(p, cache, home) or hidden_overlap(os.path.realpath(p), cache, home)
 
 
+def _not_shown(p: str, sp: dict, home: str) -> bool:
+    """p is in $HOME or in the covered canonical checkout: not in the sandbox unless it is bound back."""
+    return _under(p, home) or bool(sp.get("covered")) and _under(p, sp["covered"])
+
+
 def ro_mounts(paths, sp: dict, home: str) -> list[tuple[str, str]]:
     """[(real path, path in the sandbox)] for `sandbox_ro_paths`. Missing ones, and those that show anyway (outside
     $HOME, or in the sandboxed folder), are left out. RuntimeError for one that must not be shown: then no
@@ -158,7 +163,7 @@ def ro_mounts(paths, sp: dict, home: str) -> list[tuple[str, str]]:
         why = _hidden(p, home) or ("is inside /tmp, which is the sandbox's own" if _under(p, "/tmp") else None)
         if why:
             raise RuntimeError(f"config sandbox_ro_paths: {p} can't be shown in sandboxes: it {why}")
-        if os.path.exists(p) and _under(p, home) and not _under(p, sp["root"]):
+        if os.path.exists(p) and _not_shown(p, sp, home) and not _under(p, sp["root"]):
             out.append((os.path.realpath(p), p))
     return sorted(out, key=lambda m: m[1])   # a folder before what is in it
 
@@ -205,7 +210,7 @@ def hook_mounts(sp: dict, command: str, args: list | None, project: str, home: s
              *([sp["git_dir"]] if sp.get("git_dir") else [])]
     for p in named_paths(command, args, project, home):
         if os.path.isdir(p):
-            if _under(p, home) and not any(_under(p, d) for d in (*shown, sp["root"])):
+            if _not_shown(p, sp, home) and not any(_under(p, d) for d in (*shown, sp["root"])):
                 unseen.append(f"{p} isn't visible in the sandbox (it's a folder: only files that the hook's command "
                               "names are shown; config sandbox_ro_paths adds folders)")
         elif _under(p, sp["root"]) or _under(p, "/tmp"):
@@ -216,7 +221,7 @@ def hook_mounts(sp: dict, command: str, args: list | None, project: str, home: s
             why = _hidden(p, home)
             if why:
                 unseen.append(f"{p} isn't visible in the sandbox (it {why}, which sandboxes hide)")
-            elif _under(p, home) and not any(_under(p, d) for d in shown):
+            elif _not_shown(p, sp, home) and not any(_under(p, d) for d in shown):
                 mounts.append((os.path.realpath(p), p))
     return mounts, unseen, unsafe
 
@@ -240,6 +245,7 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
     of reach); own IPC namespace; network shared (a deliberate choice). $HOME is an empty tmpfs with only `keep`
     (read-only), the session's spill dir (read-only) and the workspace bound back. /tmp is the session's own
     tmp dir (persists between calls; never the host's /tmp, never read by ligand). Secrets and sockets covered last.
+    sp["covered"]: the canonical checkout, if it is outside $HOME and /tmp: an empty tmpfs too.
     Worktree (a private clone, ~/.cache/ligand/sandboxes/<handle>): the clone, its .git included, is writable;
     the canonical repo's .git (its objects are the clone's alternates, and it's the clone's `origin`) is bound
     read-only with nothing writable in it, so a sandbox can neither corrupt the canonical repo nor touch another
@@ -249,6 +255,8 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
     Not mounted at all: the session's job files, other sessions' anything, ligand's cache."""
     a = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--new-session",
          "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    if sp.get("covered"):   # the real checkout, outside $HOME: hidden like one in $HOME. First, so every bind below wins
+        a += ["--tmpfs", sp["covered"]]
     if home:
         a += ["--tmpfs", home]
         for p in keep:
@@ -341,7 +349,11 @@ def prepare(sp: dict) -> dict:
     sp["cache"] = private_dir(sp["cache"])
     sp["spill"] = private_dir(os.path.join(sp["cache"], "spill"))
     sp["tmp"] = private_dir(os.path.join(sp["cache"], "tmp"))
-    sp["ro"] = ro_mounts(sp.pop("ro_paths", ()), sp, os.path.realpath(os.path.expanduser("~")))
+    home, repo = os.path.realpath(os.path.expanduser("~")), sp.pop("repo", None)
+    # a canonical checkout that neither the empty $HOME nor the private /tmp covers; its .git is bound back on top
+    if repo and os.path.isdir(repo) and not any(_under(repo, d) for d in (home, "/tmp")):
+        sp["covered"] = repo
+    sp["ro"] = ro_mounts(sp.pop("ro_paths", ()), sp, home)
     return sp
 
 

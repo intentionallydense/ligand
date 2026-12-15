@@ -247,7 +247,8 @@ class Hooks:
             r = self.executor("run_hook", {"command": cmd, "stdin": json.dumps(payload, ensure_ascii=False),
                                            "args": args, "env": {"CLAUDE_PROJECT_DIR": cwd},
                                            **({"guard": event == "PreToolUse"} if sandbox else {})},
-                              T.Ctx(cwd=cwd, timeout=timeout, cancelled=cancelled, sandbox=sandbox))
+                              T.Ctx(cwd=cwd, timeout=timeout, cancelled=cancelled, sandbox=sandbox,
+                                    session=payload["session_id"]))
             if not r.ok and not r.text.startswith("{"):
                 return {"code": None, "stdout": "", "stderr": "", "error": r.text}
             return json.loads(r.text)

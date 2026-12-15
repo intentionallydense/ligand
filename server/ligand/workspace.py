@@ -145,6 +145,30 @@ def _identity(cwd: str, name: str) -> tuple[dict, list]:
 
 
 # ---- creating -------------------------------------------------------------------------------------------
+@contextlib.contextmanager
+def _creating(ctx: T.Ctx, handle: str):
+    """One creation at a time per session handle: an earlier one may still be running here although the server that asked
+    for it is gone, and picking a name, making the folders and cleaning up after a failure have to be one step.
+    Lock files are shared by hash, so there are never many (two handles that share one only wait for each other)."""
+    d = SB.private_dir(os.path.join(SB.CACHE_ROOT, "locks"))
+    n = int(hashlib.sha1(handle.encode()).hexdigest(), 16) % 64
+    fd = os.open(os.path.join(d, f"create-{n}"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    end = time.monotonic() + ctx.timeout
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if ctx.cancelled() or time.monotonic() > end:
+                    raise OSError(errno.EBUSY, "ligand is still making an earlier sandbox for this session; try again in a "
+                                               "minute")
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
+
+
 def ws_create(ctx: T.Ctx, path: str, handle: str, session: str = "", nth: int = 0,
               allow_dirty: bool = True) -> T.ToolResult:
     """Make the session's workspace for folder `path`: {"placement": {...}, "status": {...}, "dirty": [...], "dirty_count"}.
@@ -160,6 +184,15 @@ def ws_create(ctx: T.Ctx, path: str, handle: str, session: str = "", nth: int = 
     src = os.path.realpath(os.path.expanduser(path or "~"))
     if not os.path.isdir(src):
         return T.ToolResult(False, f"{src} is not an existing directory", "missing")
+    try:
+        with _creating(ctx, handle):
+            return _ws_create(src, handle, session, nth, allow_dirty)
+    except OSError as e:
+        return T.ToolResult(False, f"couldn't create the sandbox: {e.strerror or e}",
+                            "busy" if e.errno == errno.EBUSY else "error")
+
+
+def _ws_create(src: str, handle: str, session: str, nth: int, allow_dirty: bool) -> T.ToolResult:
     cache = os.path.realpath(os.path.expanduser(SB.CACHE_ROOT))
     try:
         _not_hidden(src, cache)
@@ -209,7 +242,8 @@ def _uncommitted(top: str) -> list[str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     ign = subprocess.run(["git", "config", "--global", "--type=path", "--get", "core.excludesFile"], cwd="/", env=env,
                          capture_output=True, text=True, timeout=10).stdout.strip()   # what the user's own git ignores
-    r = _git(["status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal"], cwd=top, raw=True,
+    r = _git(["status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal",
+              "--ignore-submodules=none"], cwd=top, raw=True,
              conf=["-c", f"core.excludesFile={ign}"] if ign else None)
     return [os.fsdecode(e[3:]) for e in r.stdout.split(b"\0") if len(e) > 3]
 
@@ -287,7 +321,8 @@ def _create_worktree(src: str, top: str, handle: str, cache: str, session: str =
         raise
     target = _git(["symbolic-ref", "--short", "-q", "HEAD"], cwd=top, check=False).stdout.strip() or None
     _note_conversions(shadow, clone, head)
-    return {"kind": "sandbox", "workspace": "worktree", "path": cwd, "source": src, "repo": top, "root": clone,
+    subs = [p for p, v in _tree_entries(shadow, head).items() if v[1] == "commit"]
+    return {**({"submodules": subs[:NAMES_MAX]} if subs else {}), "kind": "sandbox", "workspace": "worktree", "path": cwd, "source": src, "repo": top, "root": clone,
             "repo_git_dir": repo_gd, "git_dir": common, "shadow": shadow, "branch": branch, "base_rev": head,
             "target_branch": target, "session": session}
 
@@ -377,7 +412,7 @@ def _probe(pl: dict, args: list, timeout: float = 120) -> str | None:
     if err:
         raise WsError(err)
     handle = pl["branch"].split("/", 1)[1]
-    sp = SB.prepare({"workspace": "worktree", "root": pl["root"], "git_dir": pl["git_dir"], "branch": pl["branch"],
+    sp = SB.prepare({"workspace": "worktree", "root": pl["root"], "repo": pl["repo"], "git_dir": pl["git_dir"], "branch": pl["branch"],
                      "cache": os.path.join(SB.CACHE_ROOT, "probes", handle)})
     argv = SB.RUNNER.argv(sp, ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
                                "--no-replace-objects", *args], chdir=pl["root"])
@@ -961,9 +996,103 @@ def _unfinished(clone: str) -> str | None:
         return next((what for name, what in IN_PROGRESS if R.lstat(f".git/{name}") is not None), None)
 
 
-def _lost(pl: dict, left_out: dict) -> dict:
-    """What neither a merge nor a discard keeps: {"ignored" | "submodules" | "stashes": {"count", "names"}}, and
-    "commits" (on branches that aren't checked out) if there are any. A folder
+COMMITS_MAX = 500         # of the agent's commits that aren't in its HEAD, looked at
+# reflog messages that replace what HEAD was before: the old version of an amended commit, or of a rebased branch
+REPLACES = re.compile(r"commit \(amend\)|(?:rebase|pull)\b[^:]*\((?:start|pick|reword|edit|squash|fixup|continue|exec|reset|"
+                      r"merge|label|abort)\)")
+
+
+def _left_behind(pl: dict, ask, S: dict | None, tree: str | None, stashes: set) -> tuple[list, list]:
+    """(commits, replaced): the agent's commits that HEAD doesn't have, so that no snapshot has either; by any ref (other
+    branches, tags) or only the reflog (left on a detached HEAD, reset away). ["<id> <subject>", ...], newest first.
+    Not counted: commits of the canonical repo, and those whose content is kept anyway: for each line of such commits, the
+    files as it left them are compared with the snapshot, with what HEAD's history had, and with what was merged.
+    replaced: older versions, by the reflog, of commits that the agent amended or rebased, where that content isn't
+    found (an amend that edits the same file again looks like that). Not certain enough to call it unmerged work, and
+    too common to ask about each time; it is said, not asked."""
+    out = ask(["log", "--topo-order", "-c", "--raw", "--no-abbrev", "--no-renames", "--ignore-missing", "-z",
+               "--format=%x01%H %P%x02%s", "-n", str(COMMITS_MAX + 1), "--exclude=refs/stash", "--all", "--reflog", "--not",
+               "HEAD", "--remotes", pl["base_rev"]])
+    if out is None:
+        return ["(couldn't be listed)"], []
+    commits: dict[str, dict] = {}
+    for part in out.split("\x01")[1:]:
+        head, _, rest = part.partition("\0")
+        ids, _, subject = head.partition("\x02")
+        ids, rest = ids.split(), [x for x in rest.split("\0") if x.strip()]
+        files = {}
+        for meta, path in zip(rest[::2], rest[1::2]):   # ":<mode> <mode> <id> <id> M", one more of each per parent
+            f = meta.split()
+            n = meta.strip().count(":") if meta.strip().startswith(":") else 0
+            if not n or len(f) != 2 * n + 3:
+                return ["(couldn't be read)"], []
+            files[path] = (f[n], f[2 * n + 1])
+        if not ids or not _sha(ids[0]):
+            return ["(couldn't be read)"], []
+        if ids[0] not in stashes:
+            commits[ids[0]] = {"parents": ids[1:], "files": files,
+                               "name": f"{ids[0][:7]} " + re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", subject)[:190]}
+    if not commits:
+        return [], []
+    if S:   # one the canonical repo has (a fetched tag, an upstream branch that moved) is nobody's loss
+        known = _git(["cat-file", "--batch-check=%(objectname)"], gd=S["gd"], input="\n".join(commits).encode() + b"\n",
+                     check=False).stdout.split("\n")
+        for c in known:
+            commits.pop(c.strip(), None)
+    if len(commits) > COMMITS_MAX:
+        return [c["name"] for c in commits.values()], []
+    now_ = _tree_entries(S["gd"], tree) if S and tree else {}
+    kept = {p: {v[0::2]} for p, v in now_.items()}
+    more = False
+
+    def gone(path, mode, oid):
+        return path in now_ and ("000000", "") not in kept[path] if mode == "000000" else \
+            (mode, oid) not in kept.get(path, ())
+
+    def look_further():
+        """The other places content is kept in: HEAD's own history, and what was merged."""
+        for part in (ask(["log", "-c", "--raw", "--no-abbrev", "--no-renames", "-z", "--format=%x01", "-n", "2000", "HEAD",
+                          "--not", pl["base_rev"]]) or "").split("\x01"):
+            toks = [x for x in part.split("\0") if x.strip()]
+            for meta, path in zip(toks[::2], toks[1::2]):
+                f, n = meta.split(), meta.count(":")
+                if n and len(f) == 2 * n + 3:
+                    kept.setdefault(path, set()).add((f[n], "" if f[n] == "000000" else f[2 * n + 1]))
+        for rec in _load(S["gd"], "ligand-merged.json", []) if S else []:
+            for p, v in _tree_entries(S["gd"], rec["tree"]).items():
+                kept.setdefault(p, set()).add(v[0::2])
+    lines = []
+    for top in commits.keys() - {p for c in commits.values() for p in c["parents"]}:   # each line's newest commit
+        mine, todo, files = set(), [top], {}
+        while todo:
+            c = todo.pop()
+            if c in commits and c not in mine:
+                mine.add(c)
+                todo += commits[c]["parents"]
+        for c in commits:   # newest first: how the line left each file
+            if c in mine:
+                for p, v in commits[c]["files"].items():
+                    files.setdefault(p, v)
+        if any(gone(p, *v) for p, v in files.items()):
+            if not more:
+                more = True
+                look_further()
+            if any(gone(p, *v) for p, v in files.items()):
+                lines.append((top, mine))
+    if not lines:
+        return [], []
+    named = {x for ln in (ask(["for-each-ref", "--format=%(refname) %(objectname) %(*objectname)"]) or "").split("\n")
+             if not ln.startswith(("refs/remotes/", "refs/stash ")) for x in ln.split()[1:]}
+    log = [ln.partition(" ") for ln in (ask(["log", "-g", "-n", "5000", "--format=%H %gs", "HEAD"]) or "").split("\n") if ln]
+    old = {log[i + 1][0] for i in range(len(log) - 1) if REPLACES.match(log[i][2])}
+    lost = {c for top, mine in lines if top in named or top not in old for c in mine}
+    was = {c for _, mine in lines for c in mine} - lost
+    return [commits[c]["name"] for c in commits if c in lost], [commits[c]["name"] for c in commits if c in was]
+
+
+def _lost(pl: dict, left_out: dict, S: dict | None = None, tree: str | None = None) -> dict:
+    """What neither a merge nor a discard keeps: {"ignored" | "submodules" | "stashes": {"count", "names"}}, and, if there
+    are any, "commits" and "replaced" (_left_behind; S, tree: the shadow and the snapshot in it). A folder
     counts once. Submodules: those with commits or edits of their own, and those that couldn't be checked (over
     SUBMODULES_MAX or LOST_SECONDS, or their git fails), which are also listed in "unknown"."""
     end = time.monotonic() + LOST_SECONDS
@@ -971,12 +1100,19 @@ def _lost(pl: dict, left_out: dict) -> dict:
     def ask(args):
         left = end - time.monotonic()
         return _probe(pl, args, timeout=left) if left > 0 else None
-    stashes = []
+    stashes, stash_ids = [], set()
     with _Root(pl["root"]) as R:
         has = R.lstat(".git/refs/stash") is not None or R.lstat(".git/logs/refs/stash") is not None
     if has:
-        out = ask(["stash", "list", "--format=%gs"])
-        stashes = [ln[:200] for ln in out.split("\n") if ln] if out is not None else ["(couldn't be listed)"]
+        out = ask(["stash", "list", "--format=%H %P%x09%gs"])
+        for ln in (out or "").split("\n"):
+            if ln:
+                ids, _, name = ln.partition("\t")
+                ids = ids.split()
+                stashes.append(name[:200])
+                stash_ids.update(ids[:1] + ids[2:])   # itself, its index, its untracked files; not what it was made on
+        if out is None:
+            stashes = ["(couldn't be listed)"]
     subs, unknown = [], []
     for i, (p, oid) in enumerate(sorted(left_out["submodules"].items())):
         head = ask(["-C", p, "rev-parse", "HEAD"]) if i < SUBMODULES_MAX else None
@@ -988,12 +1124,9 @@ def _lost(pl: dict, left_out: dict) -> dict:
     lost = {k: {"count": len(v), "names": v[:NAMES_MAX]} for k, v in (
         ("ignored", sorted(left_out["ignored"])), ("submodules", subs), ("stashes", stashes))}
     lost["submodules"]["unknown"] = unknown[:NAMES_MAX]
-    # commits on branches that aren't checked out: the snapshot is of the files, so it has nothing of them
-    out = ask(["log", "--no-decorate", "--format=%h %s", "-n", "100", "--branches", "--not", "HEAD", "--remotes",
-               pl["base_rev"]])
-    commits = [ln[:200] for ln in out.split("\n") if ln] if out is not None else ["(couldn't be listed)"]
-    if commits:
-        lost["commits"] = {"count": len(commits), "names": commits[:NAMES_MAX]}
+    for k, v in zip(("commits", "replaced"), _left_behind(pl, ask, S, tree, stash_ids)):
+        if v:
+            lost[k] = {"count": len(v), "names": v[:NAMES_MAX]}
     return lost
 
 
@@ -1019,7 +1152,7 @@ def _worktree_status(pl: dict) -> dict:
         tree, skipped = _snapshot(pl, S, since, left_out)
     except Refused as e:
         return {**st, "pending": True, "merge_blocker_code": e.code, "merge_blocker": str(e)}
-    refused, st = st, {**st, "skipped_files": skipped, "lost_on_discard": _lost(pl, left_out)}
+    refused, st = st, {**st, "skipped_files": skipped, "lost_on_discard": _lost(pl, left_out, S, tree)}
     st.update(tree=tree, behind=int(_out(["rev-list", "--count", f"{base}..{tgt}"], gd=gd)),
               dirty_files=_dirty(pl, S, facts, tree))
     if tgt == since:
@@ -1824,6 +1957,26 @@ def _leftovers(pl: dict) -> list[str]:
     return sorted(found)
 
 
+def ws_source(ctx: T.Ctx, placement: dict) -> T.ToolResult:
+    """The folder a session goes back to when its sandbox is switched off: the one it came from. If that is gone from a git
+    repo that is still there (a merge renamed or removed it), the nearest folder above it in the repo."""
+    pl, src = placement, placement["source"]
+    if pl["workspace"] == "overlay":
+        return T.ToolResult(True, src, "ok") if os.path.isdir(src) else \
+            T.ToolResult(False, f"{src} is not an existing directory", "missing")
+    top = pl["repo"]
+    if not os.path.isdir(top) or not os.path.isdir(pl["repo_git_dir"]):   # e.g. its disk isn't mounted
+        return T.ToolResult(False, f"the git repo {top} isn't there", "missing")
+    rel = os.path.relpath(src, top)
+    while rel not in (".", "") and not rel.startswith(".."):
+        # not through a symlink either: a merge may have put one in its place, and it could lead anywhere
+        if os.path.isdir(os.path.join(top, rel)) and \
+                os.path.realpath(os.path.join(top, rel)) == os.path.join(os.path.realpath(top), rel):
+            return T.ToolResult(True, os.path.join(top, rel), "ok")
+        rel = os.path.dirname(rel)
+    return T.ToolResult(True, top, "ok")
+
+
 def ws_interrupted(ctx: T.Ctx, placement: dict) -> T.ToolResult:
     """"true" if a merge of this overlay never came to its end (its record of folders is still there)."""
     there = os.path.exists(os.path.join(os.path.dirname(placement["upper"]), MERGING))
@@ -2174,7 +2327,7 @@ def _ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
                 facts = _clone_facts(pl, S, tgt)
                 head, base, left_out = facts["head"], facts["fork"] or pl["base_rev"], {}
                 tree, _ = _snapshot(pl, S, facts["from"] or base, left_out)
-                lost = _lost(pl, left_out)
+                lost = _lost(pl, left_out, S, tree)
                 keep = _squash(pl, S, {"result_tree": tree, "target_rev": base}, "", facts["subjects"],
                                "ligand: discarded work of session")
                 _fetch(pl, S, keep, kept_ref)
@@ -2232,4 +2385,4 @@ ws_diff, ws_merge, ws_discard = _locked(_ws_diff), _locked(_ws_merge), _locked(_
 
 
 INTERNAL = {"ws_create": ws_create, "ws_status": ws_status, "ws_diff": ws_diff, "ws_merge": ws_merge,
-            "ws_discard": ws_discard, "ws_interrupted": ws_interrupted}
+            "ws_discard": ws_discard, "ws_source": ws_source, "ws_interrupted": ws_interrupted}

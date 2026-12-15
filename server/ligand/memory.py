@@ -64,6 +64,8 @@ def notice_text(it: dict) -> str | None:
         return f"[ligand job notice] {it.get('text') or ''}"
     if it["type"] == "notice" and it.get("kind") == "sandbox":   # a person switched the sandbox on or off (switch.py)
         return f"[ligand sandbox notice] {it.get('model_text') or it.get('text') or ''}"
+    if it["type"] == "notice" and it.get("kind") == "late":   # something came in during the last answer (loop._run)
+        return f"[ligand] {it.get('text') or ''}"
     return None
 
 

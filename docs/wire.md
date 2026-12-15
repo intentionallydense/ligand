@@ -75,9 +75,10 @@ Items are an ordered, append-only list; the UI renders by `type`:
   lower recalls; the model sees the coarsest recalls that tile the folded prefix. Folding runs after turns end.
 - `approval`: see below
 - `steps`: `{ "steps": [ { "text": "...", "state": "todo" | "doing" | "done" } ] }` (pinned checklist; latest item wins)
-- `notice`: `{ "kind": "grant_used" | "budget_warn" | "rate_limit" | "placement_snapshot" | "info" | "job" | "job_wake_paused" | "sandbox", "text": "..." }`
+- `notice`: `{ "kind": "grant_used" | "budget_warn" | "rate_limit" | "placement_snapshot" | "info" | "job" | "job_wake_paused" | "sandbox" | "late", "text": "..." }`
   (`job`: a background job ended; carries `"job": Job` too. See Background jobs. `sandbox`: a person switched the
-  sandbox on or off; see "Switching a live session" under Sandboxes.)
+  sandbox on or off; see "Switching a live session" under Sandboxes. `late`: a job notice or steered message came in
+  while the model was writing its last answer; starts the turn that answers it. Small print.)
 
 ## Approval
 Persisted; survives restarts (Mica #204). Three-way domain-native card.
@@ -186,7 +187,7 @@ POST   /api/sessions/:id/grants           add/remove a grant (human only)
 GET    /api/sessions/:id/diff             sandbox: unified diff against the canonical copy + per-file list (see Sandboxes)
 POST   /api/sessions/:id/merge            sandbox, humans only: merge into the canonical copy; 409 + reason if it can't
 POST   /api/sessions/:id/discard          sandbox, humans only: remove the clone (work kept as a ref) / the overlay's changes
-POST   /api/sessions/:id/sandbox          humans only: {on: true, allow_dirty?} | {on: false, discard?}: switch a live session's sandbox
+POST   /api/sessions/:id/sandbox          humans only: {on: true, allow_dirty?, allow_processes?} | {on: false, discard?}: switch a live session's sandbox
 GET    /api/pending-merges                every sandbox session with unmerged work, oldest first (?refresh=1)
 GET    /api/search?q=                     full-text search across sessions, and the wiki (see Search)
 
@@ -547,6 +548,7 @@ path needs `pkgs.bubblewrap`), `400 {error}` for anything else. That includes a 
                "repo": "/home/iodide/src/ligand", "root": "/home/iodide/.cache/ligand/sandboxes/amber-finch",
                "git_dir": "/home/iodide/src/ligand/.git", "repo_git_dir": "/home/iodide/src/ligand/.git",
                "shadow": "/home/iodide/.cache/ligand/shadows/amber-finch", "session": "ses_...",
+               "submodules": ["vendor/x"],   // only if there are any: empty folders in the clone (first 20)
                "branch": "ligand/amber-finch", "base_rev": "<sha at creation>", "target_branch": "main" | null }
 "placement": { "kind": "sandbox", "workspace": "overlay", "path": "/home/iodide/notes", "source": "/home/iodide/notes",
                "root": "/home/iodide/notes", "upper": "/home/iodide/.cache/ligand/overlays/amber-finch/upper",
@@ -576,7 +578,8 @@ tests). Exactly:
   reads or writes anything in it.
 - Writable: the workspace only. Worktree: the clone, its `.git` included (objects, refs, packed-refs, config:
   all its own). The canonical repo's `.git` is bound back read-only with nothing writable in it (it holds the
-  objects the clone borrows and is its `origin`: `git fetch origin` works inside); its work tree isn't mounted. So
+  objects the clone borrows and is its `origin`: `git fetch origin` works inside); its work tree isn't visible (one outside `$HOME` and /tmp is covered
+  with an empty tmpfs). So
   a sandbox can't replace or delete canonical objects, and can't see or move another sandbox's branch.
   Overlay: the folder through the kernel overlay.
 - Never mounted: the session cache dir itself, its `jobs/` dir (job pid/exit/log files), other sessions' files,
@@ -747,8 +750,11 @@ change `session.updated` / list order):
                                                   // those of them that couldn't be checked (over 20 submodules, or
                                                   // over 10 s for all checks): they may have nothing to lose
     "stashes": {"count": 1, "names": ["On ligand/amber-finch: half an idea"]},
-    "commits": {"count": 1, "names": ["1a2b3c4 an idea"]} },   // "commits": on branches of the clone that aren't
-                                                  // checked out; key only there if there are any (max 100). null: unknown (no snapshot could be made:
+    "commits": {"count": 1, "names": ["1a2b3c4 an idea"]},     // the agent's commits that its HEAD doesn't have (other
+                                                  // branches, tags, any ref, or only in the reflog) and whose content is
+                                                  // neither in its files or HEAD's history nor merged
+    "replaced": {"count": 1, "names": ["5d6e7f8 wip"]} },   // older versions of commits it amended or rebased whose content
+                                                  // isn't found: mention it, don't ask. Both keys only if any. null: unknown (no snapshot could be made:
                                                   // a discard keeps the whole clone in the trash then)
   "note": null | "the sandbox's last merge isn't in the target branch's history ..., so its changes are offered again",
                                                   // worktree only: what the diff is measured from isn't what one would
@@ -844,31 +850,39 @@ cut short, the answer names what that one kept (`kept_error` says so).
 
 **Switching a live session: `POST /api/sessions/:id/sandbox`** (humans only: 404 if not visible, 403 for agents; `on` must
 be a boolean, else 400). Between turns; the session keeps its history, notes and memories.
-- `{on: true, allow_dirty?: bool}` -> `200 {session}`. Makes the sandbox from `placement.path`, as at creation;
+- `{on: true, allow_dirty?: bool, allow_processes?: bool}` -> `200 {session}`. Makes the sandbox from `placement.path`, as at creation;
   from then on every tool call, hook and job runs in it. Refusals leave the session exactly as it was:
   `503 sandboxes_disabled`, `503 no_sandbox` (bubblewrap missing), `400 {error}` (the folder can't be sandboxed, as at
   creation), `502 {error}` (worker down), and `409` with `reason`:
   - `running` (a turn), `busy` (a background job, merge, discard or another switch), `ended`,
+  - `processes` `{processes: [{pid, cmd}]}` (max 50; checked before `canonical_dirty`): programs that earlier tool calls
+    or hooks of this session started still run. They stay outside the sandbox and can change the real folder; nothing is
+    ever stopped by ligand. `allow_processes: true` starts anyway, and the notice says what runs. Best effort: unsandboxed
+    calls have `LIGAND_SESSION=<sid>` in their environment and the worker looks for it in `/proc` (a program that drops
+    its environment, or is started by a service manager, isn't found). `cmd` is the program's name and at most a few
+    words that can't be a secret (`npm run dev`, `python3 server.py`),
   - `already` (also if its sandbox was discarded: switch off first, then on),
   - `canonical_dirty` `{files: [paths, first 200], count}`: the git repo has uncommitted changes (the whole repo;
     untracked files included, an untracked folder once as `dir/`; ignored files aren't counted), which the copy, made
-    from the last commit, wouldn't have. `allow_dirty: true` starts without them. Never for overlays.
+    from the last commit, wouldn't have (submodules count whatever `.gitmodules` says about ignoring them). `allow_dirty: true` starts without them. Never for overlays.
 - `{on: false, discard?: bool}` -> `200 {session, receipt}`. Back to `placement.source`: `placement` is `{kind: "tin",
   path}` and `workspace_status` is **null** (never left at `discarded`), so the session is fully usable again. Allowed
   while sandboxes are disabled on the server, and for a session whose sandbox was discarded (nothing is removed then).
-  `409 reason`: `running`, `busy`, `ended`, `already` (not sandboxed), `source_missing` (the real folder is gone; nothing
-  was touched), `unmerged` `{error, workspace_status}`: a status computed right then shows work that isn't merged or
+  `409 reason`: `running`, `busy`, `ended`, `already` (not sandboxed), `source_missing` (the real folder is gone, for
+  a git sandbox the whole repo, e.g. its disk isn't mounted; nothing was touched), `unmerged` `{error, workspace_status}`: a status computed right then shows work that isn't merged or
   anything in `lost_on_discard`, or couldn't be computed (`workspace_status.error`). `discard: true` goes ahead and keeps
   the work exactly as `POST /discard` does (same confirm text applies: ignored files of a clone are deleted for good).
   `502 {error, workspace_status}`: cleaning up failed; the session is still sandboxed, and its status is what is there now.
   `receipt` = `{branch_rev, kept_ref, kept_rev, trash, kept_error, cleanup_error, lost}` as from a discard (that of the
   earlier one if it was discarded before). The sandbox is always removed through a discard, so `kept_ref` is usually set
   even if everything was merged.
+  If only the session's subfolder is gone from the repo (a merge renamed or removed it), the session goes to the nearest
+  folder above it that is there: `placement.path`, and `path` on the notice (its `source` is the old one).
 - **Events**: `turn.started`, `item.created`, `turn.ended` (a turn that only holds the notice), one `session.updated`
   with `{placement, workspace_status, taint..}`, `context.updated`. Switching off also sends `session.updated` before that
   (status recompute, `sandbox_switch`, `workspace_status.state: "discarded"` for a moment).
 - **Notice item**: `{type: "notice", kind: "sandbox", actor: <who>, on: bool, text, model_text, workspace, branch,
-  path, source}` plus, when on, `uncommitted: null | {count, files}`; when off, `receipt` (the lasting record of where the
+  path, source}` plus, when on, `uncommitted: null | {count, files}` and `processes: null | [{pid, cmd}]`; when off, `receipt` (the lasting record of where the
   work is). `text` is for people. `model_text` is what the model gets, once, at that place in its history, as a
   user-side `[ligand sandbox notice]`; when it gets old it is folded into memory like everything else, and the system
   prompt always describes the current placement.
@@ -879,7 +893,8 @@ be a boolean, else 400). Between turns; the session keeps its history, notes and
 - **Crashes**: placement and notice change in one transaction. Dying while switching on leaves the session unsandboxed (and
   an unused empty copy on disk). Switching off records `session.sandbox_switch` (`{to: "off", by, at, unmerged}`, else
   null or absent) before removing anything; at startup such a session is held (`409 busy`) until the worker has finished
-  it. If that keeps failing, the session stays sandboxed, with a fresh status.
+  it. If that keeps failing (also: the real folder isn't there), the session stays sandboxed, with a fresh status. The
+  worker makes one sandbox at a time per session, so a creation that outlives the server can't collide with the next.
 
 **`GET /api/pending-merges`** (`?refresh=1` recomputes idle sessions first) -> sessions the viewer can see,
 including ended ones, whose sandbox has unmerged work, oldest first:

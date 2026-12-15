@@ -265,6 +265,7 @@ class Runner:
         self.executor = executor or local_executor   # RemoteExecutor(socket) in production
         self.hooks: H.Hooks | None = None             # Claude-Code-compatible hooks (__main__ sets them up)
         self.hook_started: set[str] = set()           # sessions whose SessionStart hooks ran in this process
+        self.saw: dict[str, int] = {}                 # session -> last item seq in the running turn's latest request
         self.hook_floor: dict[str, int] = {}          # session -> first item seq of the running turn
         self.store = store
         self.providers = providers          # name -> provider object
@@ -334,7 +335,7 @@ class Runner:
         """Ctx for a call the session's agent makes: its folder, and its sandbox if it has one (sandbox.py)."""
         from . import sandbox as SB
         return T.Ctx(cwd=session["placement"]["path"], sandbox=SB.spec(session, self.jobs.root, self.sandbox_ro_paths),
-                     **kw)
+                     session=session["id"], **kw)
 
     def context_limit(self, model_id: str) -> int | None:
         """The model's context window, if the provider's /models (as last read) says: OpenCode Go and models.dev use
@@ -586,12 +587,12 @@ class Runner:
                 out.append({"role": "user", "content": shown})
         return out
 
-    def messages(self, session: dict) -> list:
-        return self.build(session)
+    def messages(self, session: dict, items: list | None = None) -> list:
+        return self.build(session, items=items)
 
-    def build(self, session: dict, trace=CX.OFF) -> list:
+    def build(self, session: dict, trace=CX.OFF, items: list | None = None) -> list:
         """The messages of the session's next request. `trace` (context.Trace) is told what each piece is."""
-        items = M.live(self.store.items(session["id"]))
+        items = M.live(self.store.items(session["id"]) if items is None else items)
         turn = self.active_turn.get(session["id"])
         if turn:   # a memory finished mid-turn waits for the next turn, so the prompt prefix stays stable
             first = min((it["seq"] for it in items if it.get("turn") == turn), default=None)
@@ -688,24 +689,43 @@ class Runner:
                             and (i["type"] in ("message", "tool_call", "tool_result") or _is_job_notice(i))]
                     # ...but only if the model got to run this turn: a turn that failed (provider error) must not
                     # restart itself forever on the same notice
-                    job_note = bool(live) and _is_job_notice(live[-1]) and any(
-                        i["turn"] == turn["id"] and i["type"] in ("message", "tool_call") for i in live)
+                    ran = any(i["turn"] == turn["id"] and i["type"] in ("message", "tool_call") for i in live)
+                    # it may also have come during that last call, so that the answer is recorded after it
+                    late = [i for i in live if i["seq"] > self.saw.get(sid, i["seq"]) and (
+                        _is_job_notice(i) or (i["type"] == "message" and i.get("steered")))]
+                    if late and ran and not cancel.is_set() and live[-1] not in late:
+                        live.append(late[-1])
+                    else:
+                        late = []
+                    job_note = bool(live) and _is_job_notice(live[-1]) and ran
+
+                    def say_late(tid):   # the next request has to end with something new to answer
+                        if late:
+                            what = ", ".join("a background job notice" if _is_job_notice(i) else "a message from the user"
+                                             for i in late)
+                            st.add_item(sid, tid, live[-1]["actor"], "notice", {
+                                "kind": "late", "text": "Came in while you were writing your last answer, so it is above "
+                                                        f"it: {what}."})
                     if live and not cancel.is_set() and (job_note or (
                             live[-1]["type"] == "message" and live[-1]["role"] == "user" and live[-1].get("steered"))):
                         why = self.jobs.wake_blocked(sid) if job_note else None
                         if why:
                             self.jobs.note_not_woken(sid, turn["id"], why)
                         elif job_note and self.jobs._backing_off(st.session(sid)):
+                            say_late(turn["id"])
                             self.jobs.deferred.add(sid)
                             self.jobs.ensure_watcher()
                         else:
                             from .store import new_id, now as _now
                             t = st.create_turn({"id": new_id("trn"), "session": sid, "actor": live[-1]["actor"],
                                                 "client_id": None, "started": _now(), "ended": None})
+                            say_late(t["id"])
                             self.start_turn(sid, t)
                     elif st.session(sid).get("state") != "rate_limited":
                         self.folder.kick(sid)   # idle: fold older history into memories, a few units at a time
                         self.project.state.kick(sid)   # and, if files changed, revise the project's AGENTS.md
+                if sid not in self.active:
+                    self.saw.pop(sid, None)
             M.changed(self.store, sid)
 
     def _step(self, session: dict, turn: dict, cancel: threading.Event) -> bool:
@@ -741,8 +761,10 @@ class Runner:
                 buf["text"] = ""
             last_flush = time.monotonic()
 
+        items = st.items(sid)
+        self.saw[sid] = items[-1]["seq"] if items else 0
         try:
-            with contextlib.closing(self.stream("turn", sid, turn["id"], model, self.messages(session), schemas,
+            with contextlib.closing(self.stream("turn", sid, turn["id"], model, self.messages(session, items), schemas,
                                                 session_id=sid)) as events:
                 for kind, val in events:
                     if cancel.is_set():

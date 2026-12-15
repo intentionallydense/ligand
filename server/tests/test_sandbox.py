@@ -231,6 +231,31 @@ class BwrapArgv(unittest.TestCase):
         self.assertEqual([d for d in dests if ".claude" in d], [g])
         self.assertNotIn(g, [a[i + 2] for i, x in enumerate(a) if x == "--bind"])
 
+    def test_canonical_checkout_outside_home_is_covered(self):
+        """Like one in $HOME: gone, except for its .git (read-only) and what a hook or the config names."""
+        d = os.path.realpath(tempfile.mkdtemp(dir="/var/tmp"))
+        self.addCleanup(shutil.rmtree, d, True)
+        self.addCleanup(os.environ.__setitem__, "HOME", os.environ["HOME"])
+        home, repo = d + "/home", d + "/srv/repo"
+        os.environ["HOME"] = home
+        os.makedirs(home)
+        os.makedirs(repo + "/.git")
+        for p in (repo + "/guard.sh", repo + "/lib"):
+            open(p, "w").close()
+        s = {"id": "ses_1", "placement": {"kind": "sandbox", "workspace": "worktree", "repo": repo, "path": home + "/c",
+                                          "root": home + "/c", "git_dir": repo + "/.git", "branch": "ligand/h"}}
+        sp = SB.prepare(SB.spec(s, home + "/cache", [repo + "/lib"]))
+        mounts, _, _ = SB.hook_mounts(sp, repo + "/guard.sh", None, home + "/c", home)
+        self.assertEqual(mounts, [(repo + "/guard.sh", repo + "/guard.sh")])
+        sp["ro"] += mounts
+        a = SB.bwrap_argv(sp, [], home=home, pkg=repo + "/server")
+        cover = self.pos(a, "--tmpfs", repo)
+        for p in (repo + "/.git", repo + "/guard.sh", repo + "/lib", repo + "/server"):
+            self.assertGreater(self.pos(a, "--ro-bind", p, p), cover)
+        s["placement"]["repo"] = home + "/repo"   # in $HOME: covered by that already
+        os.makedirs(home + "/repo")
+        self.assertNotIn("covered", SB.prepare(SB.spec(s, home + "/cache")))
+
     def test_missing_bwrap_refuses(self):
         """No silent fallback: without bwrap a sandboxed call runs nothing, and no sandbox can be created."""
         old = SB.RUNNER
@@ -2847,7 +2872,8 @@ class SixthReview(FifthReview):
             self.assertIn(says, e["error"])
             self.assertIn("narrower", e["error"])
         self.assertEqual(read, [])   # names and sizes were enough
-        self.assertEqual(os.listdir(SB.CACHE_ROOT) if os.path.isdir(SB.CACHE_ROOT) else [], [])
+        left = os.listdir(SB.CACHE_ROOT) if os.path.isdir(SB.CACHE_ROOT) else []
+        self.assertEqual([x for x in left if x != "locks"], [])
         self.assertEqual(self.create(lower)[0], 201)
 
     # ---- 6: what isn't kept
