@@ -6,6 +6,30 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 
+async function stopServerProc(proc) {
+  if (!proc || proc.exitCode !== null) return;
+  await new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      proc.stdout?.destroy();
+      proc.stderr?.destroy();
+      resolve();
+    };
+    proc.once("exit", done);
+    proc.once("close", done);
+    const timer = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {}
+    }, 800);
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      done();
+    }
+  });
+}
+
 import {
   renderMarkdown,
   renderDiffLineHtml,
@@ -1008,7 +1032,7 @@ test("Live integration against Python Server v0 (/api/me, static /, SSE, bash to
       assert.ok(sseEvents.some((e) => e.type === "item.updated"));
       assert.ok(sseEvents.some((e) => e.type === "wiki.edited" && e.data?.slug === "Move_Checklist"));
     } finally {
-      proc.kill("SIGTERM");
+      await stopServerProc(proc);
     }
 
     const verifyOut = execFileSync("python3", ["-m", "ligand", "verify", dataDir], {
@@ -1143,7 +1167,7 @@ test("Live server: queue (Enter) vs steer (⌘↵) while running, cancel queued 
       assert.ok(sse.some((e) => e.type === "session.updated" && e.data?.id === ses.id && e.data.patch?.notes === "Goal: verify live notes & spill"));
       assert.ok(sse.some((e) => e.type === "session.updated" && e.data?.id === ses.id && e.data.patch?.state === "idle"));
     } finally {
-      proc.kill("SIGTERM");
+      await stopServerProc(proc);
     }
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
@@ -1519,7 +1543,7 @@ test("Live server: Images E2E (GET /api/models vision, POST /api/blobs 1x1 PNG, 
       assert.equal(userMsg.attachments[0].width, 1);
       assert.equal(userMsg.attachments[0].height, 1);
     } finally {
-      proc.kill("SIGTERM");
+      await stopServerProc(proc);
     }
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
@@ -1932,7 +1956,7 @@ test("Live server: Background jobs (getSessionJob, killSessionJob, job notice) &
       assert.equal(jobNotice.job?.exit_code, 0);
       assert.match(jobNotice.text, /bg-done-signal/);
     } finally {
-      proc.kill("SIGTERM");
+      await stopServerProc(proc);
     }
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
@@ -2268,7 +2292,7 @@ test("Live server: Prompts & Project State E2E (/api/prompt/base CAS+reset, proj
       const sesProps = await api.listProjectProposals({ sessionId: ses.id });
       assert.ok(Array.isArray(sesProps.proposals));
     } finally {
-      proc.kill("SIGTERM");
+      await stopServerProc(proc);
     }
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
@@ -3376,7 +3400,7 @@ test("Live server: Context Inspector E2E (GET /context, GET /items?after=&upto=,
 
       api.disconnectEvents();
     } finally {
-      proc.kill("SIGTERM");
+      await stopServerProc(proc);
     }
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
@@ -4040,7 +4064,7 @@ test("Live server: Session Archiving (7551aa9) & Mid-Session Sandbox Switch + Re
       const afterRevive = await waitIdle(api, ses.id, beforeReviveCount + 3);
       assert.ok(afterRevive.items.some((i) => i.type === "message" && i.role === "assistant" && String(i.text).includes("back-alive")));
     } finally {
-      proc.kill("SIGTERM");
+      await stopServerProc(proc);
     }
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
@@ -4518,7 +4542,7 @@ test("Live server: GET /api/search E2E (word, quoted phrase, role=user|tool, mor
       const ids1 = new Set(scoped1.results.map((r) => r.item_id));
       assert.ok(scoped2.results.every((r) => !ids1.has(r.item_id)), "cursor pages must not overlap");
     } finally {
-      proc.kill("SIGTERM");
+      await stopServerProc(proc);
     }
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
