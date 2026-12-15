@@ -22,6 +22,13 @@ import {
 } from "./api.js";
 import { parseHashRoute } from "./app.js";
 import { patchHarnessStream, selectRecalls } from "./harness.js";
+import {
+  formatTokenCount,
+  formatExactTokens,
+  formatCachePct,
+  renderTokenSpan,
+  buildUsageHash,
+} from "./usage.js";
 
 test("XSS-safe markdown + WikiLinks + redlinks + Talk links", () => {
   const knownSlugs = new Set(["Move_Checklist", "Mica_Notes"]);
@@ -192,6 +199,121 @@ test("Hash router parses Harness, Wiki namespaces/diffs, redirect=no, and Calend
   const moveRoute = parseHashRoute("#/wiki/Old_Checklist/move");
   assert.equal(moveRoute.subview, "move");
   assert.equal(moveRoute.slug, "Old_Checklist");
+
+  assert.deepEqual(parseHashRoute("#/usage"), {
+    tab: "usage",
+    group: "day",
+    since: "",
+    until: "",
+    session: "",
+  });
+  assert.deepEqual(parseHashRoute("#/usage?group=model&session=ses_1"), {
+    tab: "usage",
+    group: "model",
+    since: "",
+    until: "",
+    session: "ses_1",
+  });
+  assert.deepEqual(parseHashRoute("#/usage?group=session&since=2026-12-14&until=2026-12-16"), {
+    tab: "usage",
+    group: "session",
+    since: "2026-12-14",
+    until: "2026-12-16",
+    session: "",
+  });
+  assert.equal(parseHashRoute("#/usage?group=bogus").group, "day");
+  assert.equal(buildUsageHash({ group: "day" }), "#/usage");
+  assert.equal(
+    buildUsageHash({ group: "model", since: "2026-12-14", session: "ses_1" }),
+    "#/usage?group=model&since=2026-12-14&session=ses_1"
+  );
+});
+
+test("Usage token formatting (null vs 0) and demo /api/usage contract", async () => {
+  // 1. Null vs 0 formatting semantics (docs/wire.md: missing is null -> "—", never "0")
+  assert.equal(formatTokenCount(null), "—");
+  assert.equal(formatTokenCount(undefined), "—");
+  assert.equal(formatTokenCount(0), "0");
+  assert.equal(formatTokenCount(512), "512");
+  assert.equal(formatTokenCount(81234), "81.2k");
+  assert.equal(formatTokenCount(60000), "60k");
+  assert.equal(formatTokenCount(1240000), "1.24M");
+
+  assert.equal(formatExactTokens(null), "Not reported");
+  assert.equal(formatExactTokens(0), "0");
+  assert.equal(formatExactTokens(81234), "81,234");
+
+  assert.equal(formatCachePct(null, 80000), null);
+  assert.equal(formatCachePct(0, 0), null);
+  assert.equal(formatCachePct(60000, 80000), "75.0%");
+  assert.equal(formatCachePct(0, 80000), "0%");
+
+  const nullSpan = renderTokenSpan(null);
+  assert.match(nullSpan, /tok-null/);
+  assert.match(nullSpan, />—<\/span>/);
+  const zeroSpan = renderTokenSpan(0);
+  assert.doesNotMatch(zeroSpan, /tok-null/);
+  assert.match(zeroSpan, />0<\/span>/);
+
+  // 2. Demo /api/usage grouping, null propagation, filtering, and 400 validation
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  const byDay = await api.getUsage({ group: "day" });
+  assert.equal(byDay.group, "day");
+  assert.ok(byDay.totals.calls >= 8);
+  assert.ok(byDay.totals.unreported >= 1);
+  assert.deepEqual(
+    byDay.groups.map((g) => g.key),
+    [...byDay.groups.map((g) => g.key)].sort()
+  );
+
+  const byModel = await api.getUsage({ group: "model" });
+  assert.equal(byModel.group, "model");
+  const deepseek = byModel.groups.find((g) => g.key === "deepseek-v4.1-flash");
+  const gemini = byModel.groups.find((g) => g.key === "gemini-4-carbon");
+  assert.ok(deepseek && deepseek.connection === "go");
+  assert.ok(deepseek.unreported >= 1);
+  assert.ok(gemini && gemini.connection === "go");
+  assert.equal(gemini.reasoning_tokens, null, "unreported reasoning_tokens must stay null, never 0");
+
+  const bySession = await api.getUsage({ group: "session" });
+  assert.equal(bySession.group, "session");
+  const moveRow = bySession.groups.find((g) => g.key === "ses_01JFMOVE001");
+  const oodRow = bySession.groups.find((g) => g.key === "ses_01JFOODO002");
+  assert.equal(moveRow?.handle, "amber-finch");
+  assert.equal(oodRow?.handle, "quartz-heron");
+  assert.equal(oodRow?.reasoning_tokens, null);
+
+  // Session filter + date range [since, until)
+  const filteredDay = await api.getUsage({ group: "day", since: "2026-12-14", until: "2026-12-15" });
+  assert.deepEqual(
+    filteredDay.groups.map((g) => g.key),
+    ["2026-12-14"]
+  );
+  const filteredSes = await api.getUsage({ group: "session", session: "ses_01JFOODO002" });
+  assert.deepEqual(
+    filteredSes.groups.map((g) => g.key),
+    ["ses_01JFOODO002"]
+  );
+
+  // 400 on invalid group & invalid timestamp
+  await assert.rejects(() => api.getUsage({ group: "week" }), (err) => err.status === 400);
+  await assert.rejects(() => api.getUsage({ since: "yesterday" }), (err) => err.status === 400);
+
+  // 3. Demo session.usage includes by_kind + context_tokens, and sendInput increments usage
+  const before = (await api.getSession("ses_01JFMOVE001")).session.usage;
+  assert.ok(before.by_kind.turn && before.by_kind.fold && before.by_kind.title);
+  assert.equal(before.unreported, 1);
+  assert.ok(before.context_tokens > 0);
+
+  await api.sendInput("ses_01JFMOVE001", { client_id: "cli_usage_inc_1", text: "Check token counter increment" });
+  const after = (await api.getSession("ses_01JFMOVE001")).session.usage;
+  assert.equal(after.calls, before.calls + 1);
+  assert.ok(after.prompt_tokens > before.prompt_tokens);
+  assert.ok(after.completion_tokens > before.completion_tokens);
+  assert.ok(after.total_tokens > before.total_tokens);
+  assert.ok(after.context_tokens > before.context_tokens);
 });
 
 test("Wiki moveWikiPage: creates #REDIRECT stub, moves Talk, preserves pre-move entry slugs, enforces 409/403", async () => {
@@ -641,9 +763,32 @@ test("Live integration against Python Server v0 (/api/me, static /, SSE, bash to
       }
       assert.equal(full.session.state, "idle");
       assert.notEqual(full.session.title, "New session");
+      assert.ok(full.session.usage && full.session.usage.calls >= 1, "expected recorded session usage");
+      assert.ok(full.session.usage.context_tokens > 0, "expected context_tokens after stub turn");
 
       const renamed = await api.updateSession(ses.id, { title: "Renamed Live Session" });
       assert.equal(renamed.title, "Renamed Live Session");
+
+      const usageBySession = await api.getUsage({ group: "session" });
+      assert.equal(usageBySession.group, "session");
+      assert.ok(usageBySession.totals.calls >= 1);
+      const sesUsageRow = usageBySession.groups.find((g) => g.key === ses.id);
+      assert.ok(sesUsageRow, "expected active session in GET /api/usage?group=session");
+      assert.equal(sesUsageRow.title, "Renamed Live Session");
+      assert.equal(sesUsageRow.handle, full.session.handle);
+      assert.ok(sesUsageRow.calls >= 1);
+
+      const usageByModel = await api.getUsage({ group: "model" });
+      assert.equal(usageByModel.group, "model");
+      const stubRow = usageByModel.groups.find((g) => g.key === "stub");
+      assert.ok(stubRow, "expected stub model in GET /api/usage?group=model");
+      assert.equal(stubRow.connection, "stub");
+      assert.ok(stubRow.total_tokens > 0);
+
+      const usageByDay = await api.getUsage({ group: "day" });
+      assert.equal(usageByDay.group, "day");
+      assert.ok(usageByDay.groups.length >= 1);
+      await assert.rejects(() => api.getUsage({ group: "week" }), (err) => err.status === 400);
 
       const projects = await api.listProjects();
       assert.ok(projects.some((p) => p.path === dataDir && p.session_count >= 1));

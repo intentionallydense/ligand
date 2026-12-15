@@ -1,5 +1,6 @@
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import { makeClientId, insertItemBySeq, sortItemsBySeq } from "./api.js";
+import { formatTokenCount, formatExactTokens, formatCachePct, renderTokenSpan } from "./usage.js";
 
 function formatClock(iso) {
   if (!iso) return "";
@@ -576,6 +577,105 @@ function renderInspectorNotesHtml(active, state) {
   `;
 }
 
+function renderSessionDynamicChipsHtml(active) {
+  if (!active) return "";
+  const grantsHtml = (active.grants || [])
+    .map((g) => {
+      if (g.kind === "spend") {
+        return `<span class="chip good" title="Per-session broker spend cap">spend $${Number(g.spent_usd || 0).toFixed(2)} / $${Number(g.budget_usd || 0).toFixed(2)}</span>`;
+      }
+      return `<span class="chip warn">${escapeHtml(g.kind)}</span>`;
+    })
+    .join("");
+  const stateChip =
+    active.state === "running"
+      ? `<span class="chip accent">running</span>`
+      : active.state === "awaiting_approval"
+      ? `<span class="chip warn">awaiting approval</span>`
+      : "";
+  const taintChip = active.taint
+    ? `<span class="chip warn" title="Untrusted external content read this turn; outward tools require approval">tainted</span>`
+    : "";
+  const ctxTokens = active.usage?.context_tokens;
+  const ctxChip =
+    ctxTokens !== null && ctxTokens !== undefined
+      ? `<span class="chip usage-ctx-chip" title="Latest turn prompt context size (${escapeHtml(formatExactTokens(ctxTokens))} tokens)">ctx ${escapeHtml(formatTokenCount(ctxTokens))}</span>`
+      : "";
+  return `${stateChip}${taintChip}${ctxChip}${grantsHtml}`;
+}
+
+function renderInspectorUsageHtml(active) {
+  const u = active?.usage;
+  if (!u || typeof u !== "object") return "";
+  const cachePct = formatCachePct(u.cached_tokens, u.prompt_tokens);
+  const byKind = u.by_kind && typeof u.by_kind === "object" ? u.by_kind : {};
+  const kindOrder = ["turn", "fold", "title"];
+  const kindKeys = [
+    ...kindOrder.filter((k) => byKind[k]),
+    ...Object.keys(byKind).filter((k) => !kindOrder.includes(k)),
+  ];
+  const byKindHtml =
+    kindKeys.length > 1
+      ? `
+        <div class="inspector-subsection">
+          <div class="inspector-subheading"><span>By kind</span></div>
+          <div class="inspector-usage-kinds">
+            ${kindKeys
+              .map((k) => {
+                const kt = byKind[k];
+                const unrep = kt.unreported > 0 ? ` · ${kt.unreported} unrep` : "";
+                return `
+                  <div class="inspector-usage-kind-row">
+                    <span class="chip">${escapeHtml(k)}</span>
+                    <span class="inspector-usage-kind-meta">${Number(kt.calls || 0)}×${escapeHtml(unrep)} · ${renderTokenSpan(kt.total_tokens)}</span>
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+        </div>
+      `
+      : "";
+
+  return `
+    <div class="inspector-section" id="inspector-usage-section">
+      <div class="inspector-heading">
+        <span>Usage</span>
+        <a href="#/usage?session=${encodeURIComponent(active.id)}" class="inspector-usage-link">Usage details →</a>
+      </div>
+      <dl class="inspector-kv inspector-usage-kv">
+        <div class="inspector-kv-row">
+          <dt>Context</dt>
+          <dd>${renderTokenSpan(u.context_tokens)}</dd>
+        </div>
+        <div class="inspector-kv-row">
+          <dt>Prompt</dt>
+          <dd>${renderTokenSpan(u.prompt_tokens)} <span class="inspector-usage-sep">/</span> cached ${renderTokenSpan(u.cached_tokens)}${
+            cachePct ? ` <span class="inspector-usage-pct">(${escapeHtml(cachePct)})</span>` : ""
+          }</dd>
+        </div>
+        <div class="inspector-kv-row">
+          <dt>Completion</dt>
+          <dd>${renderTokenSpan(u.completion_tokens)} <span class="inspector-usage-sep">/</span> reasoning ${renderTokenSpan(u.reasoning_tokens)}</dd>
+        </div>
+        <div class="inspector-kv-row">
+          <dt>Total</dt>
+          <dd>${renderTokenSpan(u.total_tokens, "tok-strong")}</dd>
+        </div>
+        <div class="inspector-kv-row">
+          <dt>Calls</dt>
+          <dd><span class="tok-num">${Number(u.calls || 0).toLocaleString("en-US")}</span>${
+            u.unreported > 0
+              ? ` <span class="chip warn usage-unrep-chip">${u.unreported} unreported</span>`
+              : ""
+          }</dd>
+        </div>
+      </dl>
+      ${byKindHtml}
+    </div>
+  `;
+}
+
 function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId, state) {
   const place = active.placement || { kind: "sandbox", workspace: "worktree", path: "" };
   const isTin = place.kind === "tin";
@@ -705,6 +805,8 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
       ? "warn"
       : "good";
 
+  const usageSectionHtml = renderInspectorUsageHtml(active);
+
   return `
     ${memoriesSectionHtml}
 
@@ -723,6 +825,8 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
       </div>
       ${activityBody}
     </div>
+
+    ${usageSectionHtml}
 
     <div class="inspector-section">
       <div class="inspector-heading">
@@ -1318,21 +1422,7 @@ export function patchHarnessStream(container, ctx, evt) {
       }
       const chipsSlot = container.querySelector("#session-dynamic-chips");
       if (chipsSlot) {
-        const grantsHtml = (active.grants || [])
-          .map((g) => {
-            if (g.kind === "spend") {
-              return `<span class="chip good" title="Per-session broker spend cap">spend $${Number(g.spent_usd || 0).toFixed(2)} / $${Number(g.budget_usd || 0).toFixed(2)}</span>`;
-            }
-            return `<span class="chip warn">${escapeHtml(g.kind)}</span>`;
-          })
-          .join("");
-        const stateChip =
-          active.state === "running"
-            ? `<span class="chip accent">running</span>`
-            : active.state === "awaiting_approval"
-            ? `<span class="chip warn">awaiting approval</span>`
-            : "";
-        chipsSlot.innerHTML = `${stateChip}${active.taint ? `<span class="chip warn" title="Untrusted external content read this turn; outward tools require approval">tainted</span>` : ""}${grantsHtml}`;
+        chipsSlot.innerHTML = renderSessionDynamicChipsHtml(active);
       }
 
       // Update composer actions & placeholder without touching #composer-input value/focus!
@@ -1558,22 +1648,6 @@ export function renderHarnessView(container, ctx) {
     const isTin = place.kind === "tin";
     const isBypass = active.mode === "bypass";
 
-    const grantsHtml = (active.grants || [])
-      .map((g) => {
-        if (g.kind === "spend") {
-          return `<span class="chip good" title="Per-session broker spend cap">spend $${Number(g.spent_usd || 0).toFixed(2)} / $${Number(g.budget_usd || 0).toFixed(2)}</span>`;
-        }
-        return `<span class="chip warn">${escapeHtml(g.kind)}</span>`;
-      })
-      .join("");
-
-    const stateChip =
-      active.state === "running"
-        ? `<span class="chip accent">running</span>`
-        : active.state === "awaiting_approval"
-        ? `<span class="chip warn">awaiting approval</span>`
-        : "";
-
     // Safety / rate-limit banners
     const banners = [];
     if (isBypass || isTin) {
@@ -1665,9 +1739,7 @@ export function renderHarnessView(container, ctx) {
               ${isTin ? "on tin" : `sandbox · ${escapeHtml(place.workspace || "worktree")}`}
             </span>
             <span class="session-dynamic-chips" id="session-dynamic-chips">
-              ${stateChip}
-              ${active.taint ? `<span class="chip warn" title="Untrusted external content read this turn; outward tools require approval">tainted</span>` : ""}
-              ${grantsHtml}
+              ${renderSessionDynamicChipsHtml(active)}
             </span>
           </div>
           <div class="session-controls">
