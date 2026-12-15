@@ -962,6 +962,8 @@ all of them. Errors are `{error, reason}`. Nothing needs migrating: every stored
   memories, then the oldest raw turns (`cut`), and last shortens the newest step's outputs. It stays that way until the next
   pass is over, or the budget changes; nothing is lost, and what fits again is sent again. `used_tokens` is what is sent, so it
   can then be below `fold_at_tokens` while folding is due.
+- Known limit: windows of 8k to 32k fold often, because the fixed parts and the memories fill much of them (simulated coding session:
+  after about half the turns at 8k, a quarter at 32k, 1 in 9 at 64k). Folding further down each time doesn't help below 32k.
 - If the parts that can't be left out (prompt, tools, pins, notes) are over the rail by themselves, nothing is sent: the turn ends with an
   `info` notice ("not sent: ...") that lists them by size and says what to do.
 - **A request the provider refuses as too long** is sent once more in the same turn, with less. If that works, what it taught is kept
