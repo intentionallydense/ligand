@@ -19,6 +19,7 @@ The rail: no request may be larger than Limits.rail, whatever folding has got to
 to a smaller model). Runner.fit() then condenses in steps, the gentlest first: staged memories, old tool outputs set
 aside, less of the memories, the oldest raw turns left out with a note. This is the only automatic setting-aside.
 What it did is kept in session.memory.rail until the next pass is over, so it too moves in jumps.
+Images have a limit in bytes as well (IMAGES_MAX), whatever their tokens: session.memory.images_to.
 
 Each recall is written by the session's own model, in its own voice (after Connectome's context-manager:
 a different model writing as the agent would corrupt the record). If that model is unavailable, folding
@@ -52,6 +53,8 @@ LEDGER_ITEM = 1_500
 RESULT_CAP = 4_000         # a tool output counts (and is shown to the folding model) at most this long
 RECALL_WORDS = {1: 350, 2: 500, 3: 600}
 IMAGE_CHARS = 4_000        # an image shown to the model counts as this many chars (~1k tokens), never its base64
+IMAGES_MAX = 24_000_000    # bytes of images (base64) in one request: providers refuse bodies over ~32 MB
+IMAGES_KEEP = 12_000_000   # ... over that, the oldest become a note until this is left, so it happens rarely
 IMAGE_STUB_CHARS = 40      # ... and as "[image: name]" once elided
 PIN_MAX_CHARS = 40_000     # all pinned messages of a session together (a tenth of the budget if that is less)
 CHANGES_MAX = 1_200        # what people changed in a recall is spelled out to the model up to this many chars

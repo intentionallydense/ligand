@@ -514,14 +514,24 @@ class Runner:
         `to` is where "Fold now" put the cut (session.memory.elide_to), or the rail (fit); nothing else moves it."""
         return to or 0, sum(map(M.is_user, items)) - sum(map(M.is_user, raw))
 
-    def image_parts(self, atts: list, images: bool | None, old: bool) -> tuple[list, str]:
-        """(image_url parts, placeholder text) for attachments. images=None: stubs only (memory folding);
-        False: the model can't see images; old: elided like old tool outputs, so they aren't resent forever."""
+    def image_parts(self, it: dict, images: bool | None, old: bool, images_to: list | None = None,
+                    pics: list | None = None) -> tuple[list, str]:
+        """(image_url parts, placeholder text) for an item's attachments. images=None: stubs only (memory folding);
+        False: the model can't see images; old: elided like old tool outputs, so they aren't resent forever.
+        images_to: [seq, n], the newest image dropped for the size of the request (fit), unless it was restored since.
+        Each image sent is added to `pics` as ([seq, n], its size in bytes)."""
         parts, notes = [], []
-        for a in atts or []:
+        gone = images_to if images_to and ((it.get("restored") or {}).get("images_to") or [0, 0]) < images_to else [0, 0]
+        for i, a in enumerate(it.get("attachments") or []):
             name = a.get("name") or a.get("blob_id")
             if images is None or old:
                 notes.append(f"[image: {name}]")
+            elif images and [it["seq"], i] <= gone:
+                what = "".join([f", {a['width']}x{a['height']} px" if a.get("width") else "",
+                                f", {max(1, round(a['size'] / 1000))} KB" if a.get("size") else ""])
+                again = f"view_image(path={json.dumps(a['path'], ensure_ascii=False)}) shows it again" if a.get("path") \
+                    else "If you need it, ask for it again"
+                notes.append(f"[image: {name}{what}: no longer sent, to keep requests small. {again}]")
             elif not images:
                 notes.append(f"[image: {name} — this model can't see images]")
             elif media.too_big((a.get("width"), a.get("height")) if a.get("width") else None):
@@ -533,15 +543,18 @@ class Runner:
                     notes.append(f"[image: {name} — missing from storage]")
                 else:
                     parts.append({"type": "image_url", "image_url": {"url": media.data_url(data, mime)}})
+                    if pics is not None:
+                        pics.append(([it["seq"], i], len(parts[-1]["image_url"]["url"])))
         return parts, " ".join(notes)
 
     def render(self, items: list[dict], cut: int | None, result_cap: int | None = None, offset: int = 0,
-               text_cap: int | None = None, images: bool | None = None, trace=CX.OFF, more: str = "") -> list:
+               text_cap: int | None = None, images: bool | None = None, trace=CX.OFF, more: str = "",
+               images_to: list | None = None, pics: list | None = None) -> list:
         """Items -> provider messages. Outputs from user turns <= `cut` (counted within `items`) are elided to a
         pointer; `result_cap` truncates every output instead, saying how much is missing (and `more`). Each assistant
         message is followed directly by its tool results; calls without one are closed as interrupted. Image attachments become OpenAI-style
         image_url parts when `images` is True (view_image results as a user message after the tool results);
-        otherwise, and in turns <= `cut`, a text stub. `trace` is told which section each piece belongs to."""
+        otherwise, and in turns <= `cut`, a text stub (`images_to`, `pics`: see image_parts). `trace` is told which section each piece belongs to."""
         msgs: list = []
         open_asst = None   # assistant message that tool calls of the current step attach to
         tool_msgs: dict[str, dict] = {}
@@ -557,7 +570,7 @@ class Runner:
                 if it.get("hook_context"):   # SessionStart / UserPromptSubmit hook output, persisted at send time
                     trace.add("other", "\n".join(it["hook_context"]))
                     text = "\n".join(it["hook_context"]) + "\n\n" + text
-                parts, stub = self.image_parts(it.get("attachments"), images, bool(cut and seen_user <= cut))
+                parts, stub = self.image_parts(it, images, bool(cut and seen_user <= cut), images_to, pics)
                 trace.add("images", stub)
                 trace.add("images", parts)
                 text = (text + "\n" + stub).strip() if stub else text
@@ -610,8 +623,10 @@ class Runner:
                 elif it.get("restored") and it.get("spill_missing") and it.get("body_ref"):
                     content += (f"\n[ligand: the file {it['spill']} is gone; session_recall(call_id={it['call_id']!r}, "
                                 "offset=...) has the full output]")
-                parts, stub = self.image_parts(it.get("attachments"), images, old)
-                tool_src[it["call_id"]] = (it, past and (big or bool(it.get("attachments"))), content, stub, parts, full)
+                parts, stub = self.image_parts(it, images, old, images_to, pics)
+                aside = past and (big or bool(it.get("attachments"))) or bool(
+                    images and images_to and it.get("attachments") and [it["seq"], 0] <= images_to)
+                tool_src[it["call_id"]] = (it, aside, content, stub, parts, full)
                 if stub:
                     content += " " + stub
                 if parts:
@@ -650,12 +665,12 @@ class Runner:
         return self._fitted(session, trace, items)[0]
 
     def _fitted(self, session: dict, trace=CX.OFF, items: list | None = None) -> tuple[list, dict, dict]:
-        """(messages, what the rail does to them, session.memory)."""
+        """(messages, what the rail does to them, session.memory: with `images_to` as this request needs it)."""
         images = self.supports_images(session["model"], refresh=trace is CX.OFF)   # may read the model list: limits next
         items = M.live(self.store.items(session["id"]) if items is None else items)
         # read after the items: a memory among them was staged (memory.pass) before it was stored
         mem = self.store.session(session["id"]).get("memory") or {}
-        rail, msgs = self.fit(session, items, mem, images)
+        rail, msgs, mem = self.fit(session, items, mem, images)
         return (msgs if trace is CX.OFF else self.compose(session, items, mem, rail, images, trace)), rail, mem
 
     @staticmethod
@@ -668,12 +683,14 @@ class Runner:
         msgs = self.compose(session, items, {**mem, "pass": None}, {}, self.supports_images(session["model"], refresh=False))
         return self.limits(session).tokens(self.chars(msgs) + CX.tools_size(self.tool_schemas()))
 
-    def fit(self, session: dict, items: list[dict], mem: dict, images: bool) -> tuple[dict, list]:
-        """(what has to be condensed for the next request to stay under the rail, its messages). {} if nothing has: the
+    def fit(self, session: dict, items: list[dict], mem: dict, images: bool) -> tuple[dict, list, dict]:
+        """(what has to be condensed for the next request to stay under the rail, its messages, `mem`). {} if nothing has: the
         usual case. Starts from what the last request needed (session.memory.rail, unless the budget has changed), so it
         stays put until that isn't enough, then goes through the steps again. Keys, all optional: `upto` staged memories
         up to this seq are used; `elide_to` as for "Fold now"; `words: false` and `recalls_from` as in
-        memory.remembered; `from_seq` where the raw history starts; `cap` the longest output or message, in chars."""
+        memory.remembered; `from_seq` where the raw history starts; `cap` the longest output or message, in chars.
+        Before that, images: over IMAGES_MAX bytes, the oldest are dropped until IMAGES_KEEP is left (the newest always
+        stays). `mem` comes back with the new `images_to`: that cut only moves when there are too many again."""
         lim = self.limits(session)
         rail = dict(mem.get("rail") or {}) if (mem.get("rail") or {}).get("budget") == lim.budget else {}
         fixed = CX.tools_size(self.tool_schemas())
@@ -686,24 +703,33 @@ class Runner:
             rail.update(kw, budget=lim.budget)
             msgs = self.compose(session, items, mem, rail, images)
             return lim.tokens(size()) <= goal
-        msgs = self.compose(session, items, mem, rail, images)
+        pics: list = []
+        msgs = self.compose(session, items, mem, rail, images, pics=pics)
+        left = sum(n for _, n in pics)
+        if left > M.IMAGES_MAX and len(pics) > 1:
+            pics.sort()
+            for at, n in pics[:-1]:
+                if left <= M.IMAGES_KEEP:
+                    break
+                left, mem = left - n, {**mem, "images_to": at}
+            msgs = self.compose(session, items, mem, rail, images)
         if lim.tokens(size()) <= lim.rail or not items:
-            return rail, msgs
+            return rail, msgs, mem
         goal = lim.rail * M.RAIL_GOAL
         staged = [it["seq"] for it in items if it["type"] == "recall" and it["seq"] > (rail.get("upto") or 0)
                   and it["seq"] > (mem.get("pass") or {}).get("after", it["seq"])]
         if staged and enough(goal, upto=staged[-1]):
-            return rail, msgs
+            return rail, msgs, mem
         to = sum(map(M.is_user, items)) - self.KEEP_TURNS
         if to > max(rail.get("elide_to") or 0, mem.get("elide_to") or 0) and enough(goal, elide_to=to):
-            return rail, msgs
+            return rail, msgs, mem
         shown = self.unstaged(items, mem, rail)
         sel, raw = M.split(shown)
         words, since = M.trim([r for r in sel if r["to_seq"] >= (rail.get("recalls_from") or 0)], items,
                               lim.chars(lim.rail * M.RAIL_MEMORIES))
         if not words and (rail.get("words", True) or since) and enough(
                 goal, words=False, recalls_from=max(since, rail.get("recalls_from") or 0)):
-            return rail, msgs
+            return rail, msgs, mem
         sizes, _ = M.load(shown, raw, *self.elision(shown, raw, max(rail.get("elide_to") or 0, mem.get("elide_to") or 0)),
                           ELIDE_MIN)
         h = next((i for i, it in enumerate(raw) if it["seq"] >= (rail.get("from_seq") or 0)), 0)
@@ -713,13 +739,13 @@ class Runner:
             drop = size() - lim.chars(lim.rail * M.RAIL_CUT)
             b = next((b for b in bounds if sum(sizes[h:b]) >= drop), bounds[-1])
             if enough(lim.rail, from_seq=raw[b]["seq"]):
-                return rail, msgs
+                return rail, msgs, mem
             h, bounds = b, [x for x in bounds if x > b]
         # the newest step alone is too long: shorten what's in it. Nothing is lost: session_recall has it in full
         cap = T.INLINE_LIMIT
         while not enough(lim.rail, cap=cap) and cap > 250:
             cap //= 2
-        return rail, msgs
+        return rail, msgs, mem
 
     @staticmethod
     def unstaged(items: list[dict], mem: dict, rail: dict) -> list[dict]:
@@ -731,7 +757,8 @@ class Runner:
         seen = max(p["after"], rail.get("upto") or 0)
         return [it for it in items if it["type"] != "recall" or it["seq"] <= seen]
 
-    def compose(self, session: dict, items: list[dict], mem: dict, rail: dict, images: bool, trace=CX.OFF) -> list:
+    def compose(self, session: dict, items: list[dict], mem: dict, rail: dict, images: bool, trace=CX.OFF,
+                pics: list | None = None) -> list:
         """The messages of a request made of `items`, condensed as `mem` (session.memory) and `rail` (see fit) say."""
         items = self.unstaged(items, mem, rail)
         recalls, raw = M.split(items)
@@ -755,7 +782,7 @@ class Runner:
                 out.append(lead)
                 trace.add("messages", lead["content"])
             out += self.render(raw, cut, rail.get("cap"), folded_users, rail.get("cap"), images, trace,
-                               " left out for lack of room; session_recall has them")
+                               " left out for lack of room; session_recall has them", mem.get("images_to"), pics)
         notes = (session.get("notes") or "").strip()
         if notes:   # carried on the latest user message, so earlier history (and the provider's cache) is untouched
             for m in reversed(out):
@@ -919,8 +946,11 @@ class Runner:
         self.saw[sid] = items[-1]["seq"] if items else 0
         try:
             msgs, rail, mem = self._fitted(session, items=items)
-            if rail != (mem.get("rail") or {}):   # the next requests start from it, so the prefix stays put
-                st.update_memory(sid, {"rail": rail or None})
+            # the next requests start from what this one needed, so the prefix stays put
+            was = st.session(sid).get("memory") or {}
+            new = {k: v for k, v in (("rail", rail or None), ("images_to", mem.get("images_to"))) if v != was.get(k)}
+            if new:
+                st.update_memory(sid, new)
             with contextlib.closing(self.stream("turn", sid, turn["id"], model, msgs, schemas, session_id=sid)) as events:
                 for kind, val in events:
                     if cancel.is_set():

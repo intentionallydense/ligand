@@ -12,6 +12,7 @@ from ligand.loop import Runner  # noqa: E402
 from ligand.provider import ProviderError  # noqa: E402
 from ligand.server import Api  # noqa: E402
 from tests import test_context as TC  # noqa: E402
+from tests.test_images import png  # noqa: E402
 
 
 class Budget(TC.Context):
@@ -244,6 +245,69 @@ class Budget(TC.Context):
         self.assertEqual(self.covered(), ["raw"])
         self.go()
         self.assertEqual((self.covered(), self.fold_calls), (["raw"], 1))
+
+    # ---- images
+    def shots(self, n, size=30_000):
+        """n more view_image calls, each with an image of its own. Returns their call ids."""
+        out = []
+        for _ in range(n):
+            self.k += 1
+            ref = self.store.put_blob(png(8, 8) + os.urandom(size), "image/png")
+            att = {"blob_id": ref["blob_id"], "name": f"s{self.k}.png", "width": 8, "height": 8, "size": size,
+                   "path": f"/shots/s{self.k}.png"}
+            self.turn(size=5, tool=True, out=5, attachments=[att])
+            out.append(f"functions.bash:{self.n}")
+        return out
+
+    def shown(self, msgs=None):
+        return [len(p["image_url"]["url"]) for m in msgs or self.msgs() if isinstance(m["content"], list)
+                for p in m["content"] if p["type"] == "image_url"]
+
+    def test_image_bytes_are_capped(self):
+        for k, v in (("IMAGES_MAX", 400_000), ("IMAGES_KEEP", 200_000)):
+            self.addCleanup(setattr, M, k, getattr(M, k))
+            setattr(M, k, v)
+        self.go()
+        for i in range(40):
+            ids = self.shots(1)
+            self.go()
+            self.assertLessEqual(sum(self.shown(self.sent[-1])), 400_000)
+            self.assertEqual(self.ctx()["elided"] != [], i >= 9)      # 9 of them fit
+        self.assertEqual((self.prefix_changes, self.fold_calls), (6, 0))      # 5 or 6 go at a time, not one a turn
+        flat = json.dumps(self.sent[-1])
+        self.assertIn("[image: s1.png, 8x8 px, 30 KB: no longer sent, to keep requests small. "
+                      "view_image(path=\"/shots/s1.png\") shows it again]", flat.replace("\\", ""))
+        # what is set aside is listed, and can be restored while there's room; the cut takes it again later
+        v = self.ctx()
+        self.assertIsNone(self.memory().get("rail"))
+        first = v["elided"][0]
+        self.assertGreater(first["saved_tokens"], 1000)
+        n = len(self.shown())
+        self.assertEqual(self.api.post_restore(self.human, {}, {}, self.sid, first["call_id"])[0], 200)
+        self.assertEqual(len(self.shown()), n + 1)
+        while len(self.shown()) < 9:
+            self.shots(1)
+        self.assertEqual(self.api.post_restore(self.human, {}, {}, self.sid, v["elided"][1]["call_id"])[1]["reason"], "no_room")
+        self.shots(1)
+        self.go()
+        self.assertEqual(len(self.shown()), 4)
+        # the newest always stays, whatever its size
+        ids = self.shots(1, size=350_000)
+        self.go()
+        self.assertEqual(len(self.shown()), 1)
+        self.assertNotIn(ids[0], [e["call_id"] for e in self.ctx()["elided"]])
+
+    def test_images_of_one_message_are_dropped_one_by_one(self):
+        self.addCleanup(setattr, M, "IMAGES_MAX", M.IMAGES_MAX)
+        self.addCleanup(setattr, M, "IMAGES_KEEP", M.IMAGES_KEEP)
+        M.IMAGES_MAX, M.IMAGES_KEEP = 200_000, 100_000
+        u, _ = self.turn()
+        self.store.update_item(self.sid, u["id"], patch={"attachments": [
+            {"blob_id": self.store.put_blob(png(8, 8) + os.urandom(30_000), "image/png")["blob_id"], "name": f"u{i}.png"}
+            for i in range(8)]})
+        self.assertEqual(len(self.shown()), 2)
+        self.assertIn("[image: u5.png: no longer sent, to keep requests small. If you need it, ask for it again]",
+                      json.dumps(self.msgs()))
 
     # ---- sessions from before the budget
     def test_session_folded_at_the_old_thresholds(self):
