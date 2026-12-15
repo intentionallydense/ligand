@@ -1462,6 +1462,73 @@ button:disabled {
   user-select: none;
 }
 
+.tool-box summary {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+}
+
+.tool-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.tool-summary-title {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.tool-summary-chips {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.tool-shape {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 8px;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.tool-shape-label {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.tool-shape-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .recall-box {
   border: 1px dashed var(--line-strong);
   border-radius: var(--radius-sm);
@@ -2067,6 +2134,50 @@ button:disabled {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-primary);
+}
+
+/* Inspector Session Toolbox */
+.inspector-toolbox-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.inspector-toolbox-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.inspector-toolbox-name {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.inspector-toolbox-about {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.inspector-toolbox-about.is-empty {
+  color: var(--muted);
+  font-style: italic;
 }
 
 /* Inspector Background Jobs */
@@ -5044,7 +5155,24 @@ button:disabled {
   user-select: none;
 }
 
+.rr-tool > summary {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+}
+
+.rr-tool-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
 .rr-tool-title {
+  min-width: 0;
+  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -6702,6 +6830,11 @@ button:disabled {
 
   .composer-readonly-copy {
     flex: 1 1 100%;
+  }
+
+  .tool-summary-head {
+    flex-wrap: wrap;
+    row-gap: 4px;
   }
 }
 

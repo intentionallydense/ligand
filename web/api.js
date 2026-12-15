@@ -594,6 +594,16 @@ export function createDemoState() {
       taint: false,
       project_status: { pending_proposals: 0, stale_refs: 1 },
       notes: "**Goal:** Finalize [[Move_Checklist]] utility meter steps before Dec 15.\n- Checked calendar (`evt_move`)\n- Pending approval to push `ligand/ses_01JFMOVE001`",
+      toolbox: [
+        {
+          name: "parse_logs.py",
+          about: "Summarize error counts by status code from server logs",
+        },
+        {
+          name: "stale_refs.sh",
+          about: "List wiki links in docs/ and web/ that point to missing slugs",
+        },
+      ],
       created: "2026-12-14T17:10:00Z",
       updated: "2026-12-14T17:42:00Z",
     },
@@ -616,6 +626,7 @@ export function createDemoState() {
       taint_reasons: ["web_fetch", "bash:remote"],
       project_status: { pending_proposals: 2, stale_refs: 1 },
       notes: "",
+      toolbox: [],
       created: "2026-12-14T16:25:00Z",
       updated: "2026-12-14T17:38:00Z",
     },
@@ -803,6 +814,7 @@ export function createDemoState() {
         summary: "rg output: 312 matches across web/ and server/ (18.0 KB)",
         text: "web/api.js:649: Move_Checklist\nweb/harness.js:142: stale_refs\nserver/ligand/server.py:86: project-stale\n... (309 more lines)",
         bytes: 18420,
+        shape: "text; 3 lines mention an error or failure: lines 42, 118, 204",
         spill: "/home/iodide/.cache/ligand/sessions/ses_01JFMOVE001/spills/call_grep_02.txt",
         restored: null,
         body_ref: null,
@@ -4973,6 +4985,11 @@ export class LigandApi {
       .filter((it) => it.type === "message")
       .reduce((acc, it) => acc + Math.max(20, Math.round(String(it.text || "").length / 4)), 0);
 
+    const toolboxChars = Array.isArray(ses.toolbox)
+      ? ses.toolbox.reduce((acc, e) => acc + String(e?.name || "").length + String(e?.about || "").length + 8, 0)
+      : 0;
+    const notesTotalChars = String(ses.notes || "").length + toolboxChars;
+
     let sectionMap;
     if (isMoveFixture) {
       sectionMap = {
@@ -4984,7 +5001,7 @@ export class LigandApi {
         messages: 18400 + pinsTok,
         tool_results: 9640 + elidedRestoredBonus,
         images: 1600,
-        notes: ses.notes ? Math.max(60, Math.round(ses.notes.length / 4)) : 0,
+        notes: notesTotalChars > 0 ? Math.max(60, Math.round(notesTotalChars / 4)) : 0,
         other: 2710,
       };
     } else {
@@ -4997,7 +5014,7 @@ export class LigandApi {
         messages: Math.max(120, rawMsgTok + pinsTok),
         tool_results: elided.reduce((acc, e) => acc + e.tokens, 0),
         images: 0,
-        notes: ses.notes ? Math.max(40, Math.round(ses.notes.length / 4)) : 0,
+        notes: notesTotalChars > 0 ? Math.max(40, Math.round(notesTotalChars / 4)) : 0,
         other: 320,
       };
     }

@@ -55,6 +55,7 @@ import {
   renderSessionRowBadgesHtml,
   renderSessionDynamicChipsHtml,
   renderInspectorJobsHtml,
+  renderInspectorToolboxHtml,
   renderInspectorUsageHtml,
   renderPendingMergesHtml,
   renderWorkspaceBarHtml,
@@ -5423,4 +5424,330 @@ test("Token-budget folding (#304): budget gauge (0.80B -> 0.65B band, 1.00M mode
   );
   assert.match(infoNoticeHtml, /info-notice/);
   assert.match(infoNoticeHtml, /notice-row-text[^>]*>ℹ not sent:/);
+});
+
+test("Session Toolbox (session.toolbox): rendering, empty hiding, XSS escaping, session.updated patching, and Context notes tooltip", async () => {
+  // 1. Absent, null, or empty toolbox hides the section cleanly
+  assert.equal(renderInspectorToolboxHtml(null), "");
+  assert.equal(renderInspectorToolboxHtml({ id: "s_empty" }), "");
+  assert.equal(renderInspectorToolboxHtml({ id: "s_empty", toolbox: [] }), "");
+  assert.equal(renderInspectorToolboxHtml({ id: "s_empty", toolbox: [{ name: "   ", about: "ignored" }] }), "");
+
+  // 2. Populated toolbox renders monospace name, wrapped about, and muted fallback for empty about
+  const ses = {
+    id: "ses_tb_1",
+    state: "idle",
+    model: "deepseek-v4.1-flash",
+    placement: { kind: "tin", path: "/home/iodide" },
+    notes: "Keep scripts tidy.",
+    toolbox: [
+      { name: "rows.sh", about: "Counts rows in CSV files\nUsage: rows.sh <file>" },
+      { name: "quick_grep.py", about: "" },
+    ],
+  };
+  const tbHtml = renderInspectorToolboxHtml(ses);
+  assert.match(tbHtml, /id="inspector-toolbox-section"/);
+  assert.match(tbHtml, />Toolbox</);
+  assert.match(tbHtml, /<span class="chip">2<\/span>/);
+  assert.match(tbHtml, /class="inspector-toolbox-name"[^>]*>rows\.sh<\/code>/);
+  assert.match(tbHtml, /Counts rows in CSV files\nUsage: rows\.sh &lt;file&gt;/);
+  assert.match(tbHtml, /class="inspector-toolbox-name"[^>]*>quick_grep\.py<\/code>/);
+  assert.match(tbHtml, /class="inspector-toolbox-about is-empty">\(no description\)<\/div>/);
+
+  // 3. Strict XSS escaping on agent-written name and about
+  const xssHtml = renderInspectorToolboxHtml({
+    id: "ses_tb_xss",
+    toolbox: [
+      {
+        name: '<img src=x onerror="alert(1)">.sh',
+        about: '<script>alert(2)</script><img src=x onerror=alert(3)>',
+      },
+    ],
+  });
+  assert.doesNotMatch(xssHtml, /<img\b/i);
+  assert.doesNotMatch(xssHtml, /<script\b/i);
+  assert.match(xssHtml, /&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;\.sh/);
+  assert.match(xssHtml, /&lt;script&gt;alert\(2\)&lt;\/script&gt;&lt;img src=x onerror=alert\(3\)&gt;/);
+
+  // 4. patchHarnessStream merges patch.toolbox on session.updated and refreshes #inspector-live-slot
+  const liveSlot = {
+    innerHTML: "",
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const notesSlot = {
+    innerHTML: "",
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const inspectorEl = {
+    querySelector(sel) {
+      if (sel === "#inspector-live-slot") return liveSlot;
+      if (sel === "#inspector-notes-slot") return notesSlot;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  const fakeStreamEl = { querySelector: (sel) => (sel === ".stream-inner" ? { querySelector: () => null, querySelectorAll: () => [] } : null) };
+  const fakeContainer = {
+    querySelector(sel) {
+      if (sel === ".harness-layout") return {};
+      if (sel === "#turn-stream") return fakeStreamEl;
+      if (sel === "#harness-inspector") return inspectorEl;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  const liveSes = {
+    id: "ses_tb_live",
+    state: "idle",
+    model: "deepseek-v4.1-flash",
+    placement: { kind: "tin", path: "/home/iodide" },
+    notes: "",
+    toolbox: [],
+  };
+  const liveCtx = {
+    state: {
+      me: { id: "ptc_sylvia", kind: "human", handle: "sylvia" },
+      features: { sandboxes: true },
+      sessions: [liveSes],
+      activeSessionId: liveSes.id,
+      itemsBySession: new Map([[liveSes.id, []]]),
+      contextBySession: new Map(),
+      participants: [{ id: "ptc_sylvia", kind: "human", display: "Sylvia" }],
+      openDetails: new Set(),
+      knownWikiSlugs: new Set(),
+      streamPinnedToBottom: false,
+    },
+    api: new LigandApi(),
+  };
+
+  // Add scripts via session.updated patch
+  const patchedAdd = patchHarnessStream(fakeContainer, liveCtx, {
+    kind: "session.updated",
+    session: liveSes,
+    patch: { toolbox: [{ name: "summarize.py", about: "Group JSONL rows by status" }] },
+  });
+  assert.equal(patchedAdd, true);
+  assert.equal(liveSes.toolbox.length, 1);
+  assert.match(liveSlot.innerHTML, /id="inspector-toolbox-section"/);
+  assert.match(liveSlot.innerHTML, /summarize\.py/);
+  assert.match(liveSlot.innerHTML, /Group JSONL rows by status/);
+
+  // Clear toolbox back to [] via session.updated patch -> section hides cleanly
+  const patchedClear = patchHarnessStream(fakeContainer, liveCtx, {
+    kind: "session.updated",
+    session: liveSes,
+    patch: { toolbox: [] },
+  });
+  assert.equal(patchedClear, true);
+  assert.equal(liveSes.toolbox.length, 0);
+  assert.doesNotMatch(liveSlot.innerHTML, /id="inspector-toolbox-section"/);
+
+  // 5. Context breakdown tooltip notes that `notes` includes session toolbox headers
+  const ctxWithNotes = {
+    used_tokens: 1000,
+    estimated: false,
+    limit: 200000,
+    budget: 200000,
+    fold_at_tokens: 160000,
+    fold_to_tokens: 130000,
+    sections: [
+      { key: "messages", tokens: 800 },
+      { key: "notes", tokens: 200 },
+    ],
+    recalls: [],
+    timeline: [],
+    elided: [],
+    pins: [],
+    cache: null,
+    folding: false,
+    last_fold_error: null,
+  };
+  const ctxHtml = renderInspectorContextHtml(ses, [], {
+    me: { id: "ptc_sylvia", kind: "human", handle: "sylvia" },
+    features: { sandboxes: true },
+    contextBySession: new Map([[ses.id, ctxWithNotes]]),
+    contextLoadingBySession: new Set(),
+    contextNoticeBySession: new Map(),
+    openDetails: new Set(),
+    knownWikiSlugs: new Set(),
+  });
+  assert.match(ctxHtml, /Notes \(includes session toolbox headers\): 200 tok/);
+
+  // 6. Demo fixtures include realistic toolbox on ses_01JFMOVE001 and empty toolbox on ses_01JFOODO002
+  const demoApi = new LigandApi();
+  demoApi.demoMode = true;
+  const moveSnap = await demoApi.getSession("ses_01JFMOVE001");
+  assert.ok(Array.isArray(moveSnap.session.toolbox) && moveSnap.session.toolbox.length >= 1);
+  assert.match(renderInspectorToolboxHtml(moveSnap.session), /parse_logs\.py/);
+  const oodSnap = await demoApi.getSession("ses_01JFOODO002");
+  assert.equal(renderInspectorToolboxHtml(oodSnap.session), "");
+});
+
+test("Tool Output Shape Descriptors (tool_result.shape): rendering, omission, XSS escaping, item.created/item.updated patching, and demo fixture", async () => {
+  const baseCall = {
+    id: "itm_tc_shape",
+    type: "tool_call",
+    seq: 10,
+    call_id: "call_shape_1",
+    tool: "bash",
+    args: { command: "curl -s https://example.internal/items.json" },
+    status: "done",
+  };
+  const baseOpts = {
+    participantById: new Map(),
+    knownSlugs: new Set(),
+    openDetails: new Set(),
+  };
+
+  // 1. Renders .tool-shape inside <summary> (visible when collapsed) when shape is present
+  const resWithShape = {
+    id: "itm_tr_shape",
+    type: "tool_result",
+    seq: 11,
+    call_id: "call_shape_1",
+    ok: true,
+    bytes: 18420,
+    shape: "JSON object with 2 keys: items (array of 240 objects with id, status), total (number)",
+    text: '{"items": [...], "total": 240}',
+  };
+  const htmlWithShape = renderSingleItemHtml(baseCall, {
+    ...baseOpts,
+    toolResultsByCallId: new Map([["call_shape_1", resWithShape]]),
+  });
+  assert.match(htmlWithShape, /<summary>[\s\S]*class="tool-shape"[\s\S]*<\/summary>/);
+  assert.match(
+    htmlWithShape,
+    /class="tool-shape-text">JSON object with 2 keys: items \(array of 240 objects with id, status\), total \(number\)<\/span>/
+  );
+
+  // 2. Omits .tool-shape when shape is absent or blank
+  const htmlNoShape = renderSingleItemHtml(baseCall, {
+    ...baseOpts,
+    toolResultsByCallId: new Map([["call_shape_1", { ...resWithShape, shape: undefined }]]),
+  });
+  assert.doesNotMatch(htmlNoShape, /tool-shape/);
+  const htmlBlankShape = renderSingleItemHtml(baseCall, {
+    ...baseOpts,
+    toolResultsByCallId: new Map([["call_shape_1", { ...resWithShape, shape: "   " }]]),
+  });
+  assert.doesNotMatch(htmlBlankShape, /tool-shape/);
+
+  // 3. Strict XSS escaping on output-derived shape string
+  const htmlXssShape = renderSingleItemHtml(baseCall, {
+    ...baseOpts,
+    toolResultsByCallId: new Map([
+      [
+        "call_shape_1",
+        {
+          ...resWithShape,
+          shape: 'CSV, 40 rows. Columns: <script>alert(1)</script>, <img src=x onerror="alert(2)">',
+        },
+      ],
+    ]),
+  });
+  assert.doesNotMatch(htmlXssShape, /<script\b/i);
+  assert.doesNotMatch(htmlXssShape, /<img\b/i);
+  assert.match(htmlXssShape, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(htmlXssShape, /&lt;img src=x onerror=&quot;alert\(2\)&quot;&gt;/);
+
+  // 4. patchHarnessStream refreshes paired .tool-box on BOTH item.created and item.updated for tool_result
+  let replacedHtml = "";
+  const fakeToolNode = {
+    replaceWith(nextEl) {
+      replacedHtml = nextEl._html;
+    },
+  };
+  const fakeStreamInner = {
+    querySelector(sel) {
+      if (sel === '[data-call-id="call_shape_1"]') return fakeToolNode;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  const fakeContainer = {
+    querySelector(sel) {
+      if (sel === ".harness-layout") return {};
+      if (sel === "#turn-stream") return { querySelector: (s) => (s === ".stream-inner" ? fakeStreamInner : null) };
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  const ses = { id: "ses_shape_live", state: "running", model: "deepseek-v4.1-flash", placement: { kind: "tin", path: "/r" } };
+  const trCreated = {
+    id: "itm_tr_shape",
+    type: "tool_result",
+    seq: 11,
+    call_id: "call_shape_1",
+    ok: true,
+    bytes: 9500,
+    shape: "CSV, about 1420 rows. Columns: date, host, ms",
+    text: "date,host,ms\n...",
+  };
+  const items = [baseCall, trCreated];
+  const ctx = {
+    state: {
+      me: { id: "ptc_sylvia", kind: "human", handle: "sylvia" },
+      sessions: [ses],
+      activeSessionId: ses.id,
+      itemsBySession: new Map([[ses.id, items]]),
+      contextBySession: new Map(),
+      participants: [],
+      openDetails: new Set(),
+      knownWikiSlugs: new Set(),
+      streamPinnedToBottom: false,
+    },
+    api: new LigandApi(),
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement(tag) {
+      if (tag === "template") {
+        const t = { _inner: "", content: { firstElementChild: null } };
+        Object.defineProperty(t, "innerHTML", {
+          set(v) {
+            t._inner = v;
+            t.content.firstElementChild = { _html: v, querySelectorAll: () => [], matches: () => false };
+          },
+        });
+        return t;
+      }
+      return { querySelectorAll: () => [] };
+    },
+  };
+  try {
+    assert.equal(patchHarnessStream(fakeContainer, ctx, { kind: "item.created", item: trCreated }), true);
+    assert.match(replacedHtml, /class="tool-shape"/);
+    assert.match(replacedHtml, /CSV, about 1420 rows\. Columns: date, host, ms/);
+
+    // Now update tool_result shape via item.updated
+    replacedHtml = "";
+    trCreated.shape = "JSON Lines, 800 rows; the first has ts (string), level (string)";
+    assert.equal(
+      patchHarnessStream(fakeContainer, ctx, {
+        kind: "item.updated",
+        item: trCreated,
+        payload: { id: trCreated.id, patch: { shape: trCreated.shape } },
+      }),
+      true
+    );
+    assert.match(replacedHtml, /JSON Lines, 800 rows; the first has ts \(string\), level \(string\)/);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+
+  // 5. Demo mode large tool_result carries shape and renders .tool-shape
+  const demoApi = new LigandApi();
+  demoApi.demoMode = true;
+  const moveSnap = await demoApi.getSession("ses_01JFMOVE001");
+  const demoRes = moveSnap.items.find((x) => x.id === "itm_10" && x.type === "tool_result");
+  const demoCall = moveSnap.items.find((x) => x.type === "tool_call" && x.call_id === demoRes?.call_id);
+  assert.ok(demoRes && typeof demoRes.shape === "string" && demoRes.shape.length > 0);
+  const demoToolHtml = renderSingleItemHtml(demoCall, {
+    ...baseOpts,
+    toolResultsByCallId: new Map([[demoRes.call_id, demoRes]]),
+  });
+  assert.match(demoToolHtml, /class="tool-shape"/);
+  assert.match(demoToolHtml, /3 lines mention an error or failure/);
 });

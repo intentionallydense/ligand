@@ -1041,6 +1041,10 @@ export function renderSingleItemHtml(
       typeof res?.bytes === "number" && res.bytes >= 2048
         ? `<span class="chip" title="${res.bytes} bytes">${escapeHtml(formatBytes(res.bytes))}</span>`
         : "";
+    const shapeText = typeof res?.shape === "string" ? res.shape.trim() : "";
+    const shapeHtml = shapeText
+      ? `<span class="tool-shape" title="${escapeHtml(shapeText)}"><span class="tool-shape-label">Shape</span><span class="tool-shape-text">${escapeHtml(shapeText)}</span></span>`
+      : "";
     const spillHtml = res?.spill
       ? `<div class="tool-spill-meta">Full output (${escapeHtml(formatBytes(res.bytes || 0))}) saved at <code>${escapeHtml(res.spill)}</code></div>`
       : "";
@@ -1063,8 +1067,11 @@ export function renderSingleItemHtml(
     return `
       <details class="tool-box${isDenied ? " tool-denied" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr} data-call-id="${escapeHtml(it.call_id || "")}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
         <summary>
-          <span class="tool-summary-title"><code>${escapeHtml(it.tool || "tool")}</code>${targetHint ? ` <code style="color:var(--text-secondary);font-weight:400;">${escapeHtml(targetHint)}</code>` : ""}${summaryNote}</span>
-          <span style="display:inline-flex;gap:6px;align-items:center;flex-shrink:0;">${riskHtml}${hookRewrittenChipHtml}${imgCountChipHtml}${bytesChipHtml}<span class="chip ${statusCls}">${escapeHtml(statusLabel)}</span></span>
+          <span class="tool-summary-head">
+            <span class="tool-summary-title"><code>${escapeHtml(it.tool || "tool")}</code>${targetHint ? ` <code style="color:var(--text-secondary);font-weight:400;">${escapeHtml(targetHint)}</code>` : ""}${summaryNote}</span>
+            <span class="tool-summary-chips">${riskHtml}${hookRewrittenChipHtml}${imgCountChipHtml}${bytesChipHtml}<span class="chip ${statusCls}">${escapeHtml(statusLabel)}</span></span>
+          </span>
+          ${shapeHtml}
         </summary>
         ${denyCalloutHtml}
         <div class="tool-content">${escapeHtml(toolBodyText)}${
@@ -2054,6 +2061,36 @@ export function renderComposerReadOnlyBarHtml(active, state) {
   `;
 }
 
+export function renderInspectorToolboxHtml(active) {
+  const raw = Array.isArray(active?.toolbox) ? active.toolbox : [];
+  const entries = raw.filter((e) => e && typeof e === "object" && String(e.name ?? "").trim());
+  if (!entries.length) return "";
+  const rowsHtml = entries
+    .map((entry) => {
+      const name = String(entry.name).trim();
+      const about = typeof entry.about === "string" ? entry.about.trim() : "";
+      const aboutHtml = about
+        ? `<div class="inspector-toolbox-about">${escapeHtml(about)}</div>`
+        : `<div class="inspector-toolbox-about is-empty">(no description)</div>`;
+      return `
+        <li class="inspector-toolbox-item">
+          <code class="inspector-toolbox-name" title="${escapeHtml(name)}">${escapeHtml(name)}</code>
+          ${aboutHtml}
+        </li>
+      `;
+    })
+    .join("");
+  return `
+    <div class="inspector-section" id="inspector-toolbox-section">
+      <div class="inspector-heading">
+        <span title="Session-local scripts in $TOOLBOX (headers count under Notes in Context)">Toolbox</span>
+        <span class="chip">${entries.length}</span>
+      </div>
+      <ul class="inspector-toolbox-list">${rowsHtml}</ul>
+    </div>
+  `;
+}
+
 export function renderInspectorJobsHtml(active) {
   const jobs = Array.isArray(active?.jobs) ? active.jobs : [];
   if (!jobs.length) return "";
@@ -2290,6 +2327,7 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
       ? "warn"
       : "good";
 
+  const toolboxSectionHtml = renderInspectorToolboxHtml(active);
   const jobsSectionHtml = renderInspectorJobsHtml(active);
   const projectStateHtml = renderInspectorProjectStateHtml(active, state);
   const usageSectionHtml = renderInspectorUsageHtml(active);
@@ -2297,6 +2335,8 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
   const distinctSandboxPath = !isTin && place.source && place.path && place.source !== place.path ? place.path : "";
 
   return `
+    ${toolboxSectionHtml}
+
     ${jobsSectionHtml}
 
     ${projectStateHtml}
@@ -4248,6 +4288,11 @@ export function patchHarnessStream(container, ctx, evt) {
     }
 
     if (ses.id === active.id) {
+      if (evt.patch && typeof evt.patch === "object" && "toolbox" in evt.patch) {
+        active.toolbox = evt.patch.toolbox;
+      } else if (ses !== active && "toolbox" in ses) {
+        active.toolbox = ses.toolbox;
+      }
       if (evt.patch && "placement" in evt.patch) {
         // Placement switched (tin <-> sandbox): fall back to full harness render so header pill,
         // popover, composer, and inspector all refresh in sync while preserving scroll/caret.
@@ -4397,6 +4442,23 @@ export function patchHarnessStream(container, ctx, evt) {
     if (!it) return true;
     if (it.type === "steps") {
       updateInspectorDom(container, ctx, active, items);
+      return true;
+    }
+    if (it.type === "tool_result" && it.call_id) {
+      const tc = items.find((x) => x.type === "tool_call" && x.call_id === it.call_id);
+      const existingTc = streamInner.querySelector(`[data-call-id="${cssEsc(it.call_id)}"]`);
+      if (tc && existingTc) {
+        const html = renderSingleItemHtml(tc, itemRenderOpts);
+        const tpl = document.createElement("template");
+        tpl.innerHTML = html.trim();
+        const nextEl = tpl.content.firstElementChild;
+        if (nextEl) {
+          existingTc.replaceWith(nextEl);
+          wireItemSubtree(nextEl, container, ctx, active);
+        }
+      }
+      updateInspectorDom(container, ctx, active, items);
+      if (state.streamPinnedToBottom) scrollStreamToBottom(streamEl, container, state, false);
       return true;
     }
     const existing = streamInner.querySelector(`[data-item-id="${cssEsc(it.id)}"]`);

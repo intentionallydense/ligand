@@ -894,10 +894,11 @@ export function renderInspectorContextHtml(active, items, state) {
       : "";
 
   // 1b. 100% Composition Breakdown of `used_tokens` currently in context
+  const segNote = (key) => (key === "notes" ? " (includes session toolbox headers)" : "");
   const segmentsHtml = layout.segments
     .map(
       (seg) =>
-        `<span class="ctx-bar-seg ctx-seg-${escapeHtml(seg.key)}" style="width:${seg.compPct.toFixed(3)}%" title="${escapeHtml(seg.label)}: ${seg.tokens.toLocaleString("en-US")} tok (${seg.sharePct}% of ${usedOnlyLabel})"></span>`
+        `<span class="ctx-bar-seg ctx-seg-${escapeHtml(seg.key)}" style="width:${seg.compPct.toFixed(3)}%" title="${escapeHtml(seg.label)}${escapeHtml(segNote(seg.key))}: ${seg.tokens.toLocaleString("en-US")} tok (${seg.sharePct}% of ${usedOnlyLabel})"></span>`
     )
     .join("");
 
@@ -907,7 +908,7 @@ export function renderInspectorContextHtml(active, items, state) {
         ${layout.segments
           .map(
             (seg) => `
-              <span class="ctx-legend-item" title="${escapeHtml(seg.label)}: ${seg.tokens.toLocaleString("en-US")} tok (${seg.sharePct}%)">
+              <span class="ctx-legend-item" title="${escapeHtml(seg.label)}${escapeHtml(segNote(seg.key))}: ${seg.tokens.toLocaleString("en-US")} tok (${seg.sharePct}%)">
                 <span class="ctx-legend-dot ctx-seg-${escapeHtml(seg.key)}"></span>
                 <span class="ctx-legend-label">${escapeHtml(seg.label)}</span>
                 <span class="ctx-legend-val">${escapeHtml(formatTokenCount(seg.tokens))}</span>
@@ -1528,11 +1529,18 @@ function renderVerbatimItemsHtml(items, { active, state, ctxData, participantByI
       const argsStr =
         it.args_canonical ||
         (it.args && typeof it.args === "object" ? JSON.stringify(it.args, null, 2) : "");
+      const shapeText = typeof res?.shape === "string" ? res.shape.trim() : "";
+      const shapeHtml = shapeText
+        ? `<span class="tool-shape" title="${escapeHtml(shapeText)}"><span class="tool-shape-label">Shape</span><span class="tool-shape-text">${escapeHtml(shapeText)}</span></span>`
+        : "";
       out.push(`
         <details class="rr-item rr-tool" data-rr-detail="${escapeHtml(it.id)}">
           <summary>
-            <span class="rr-tool-title"><code>${escapeHtml(it.tool || "tool")}</code> ${seqBadge}${res?.summary ? ` — ${escapeHtml(res.summary)}` : ""}</span>
-            <span class="chip ${statusCls}">${escapeHtml(status)}</span>
+            <span class="rr-tool-head">
+              <span class="rr-tool-title"><code>${escapeHtml(it.tool || "tool")}</code> ${seqBadge}${res?.summary ? ` — ${escapeHtml(res.summary)}` : ""}</span>
+              <span class="chip ${statusCls}">${escapeHtml(status)}</span>
+            </span>
+            ${shapeHtml}
           </summary>
           <div class="tool-content">${escapeHtml(argsStr)}${res ? `\n\n--- output ---\n${escapeHtml(res.text || res.summary || "")}` : ""}</div>
         </details>
