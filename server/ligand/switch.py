@@ -29,8 +29,9 @@ SANDBOXES_OFF = {"error": "sandboxed sessions are turned off on this server (con
                  "reason": "sandboxes_disabled"}
 RECEIPT = ("branch_rev", "kept_ref", "kept_rev", "trash", "kept_error", "cleanup_error", "lost")
 WORKER_DOWN = ("worker unavailable", "worker error")
+# kinds of lost_on_discard that need a person's yes ("replaced" doesn't: see workspace._left_behind)
 LOST = {"ignored": "ignored file(s) or folder(s)", "submodules": "submodule(s) with work of their own",
-        "stashes": "stash(es)", "commits": "commit(s) on other branches"}
+        "stashes": "stash(es)", "commits": "commit(s) that its current branch doesn't have"}
 NAMES = 20             # uncommitted files named to the model
 RESUME_TRIES = 5       # at startup, for a discard that fails with the worker up
 RESUME_WAIT = 5.0      # seconds between tries
@@ -81,7 +82,7 @@ def _plain(name: str) -> str:
 
 
 # ---- on -------------------------------------------------------------------------------------------------------
-def on(runner, me: dict, sid: str, allow_dirty: bool = False) -> tuple[int, dict]:
+def on(runner, me: dict, sid: str, allow_dirty: bool = False, allow_processes: bool = False) -> tuple[int, dict]:
     if not runner.sandboxes:
         return 503, dict(SANDBOXES_OFF)
     st = runner.store
@@ -92,12 +93,22 @@ def on(runner, me: dict, sid: str, allow_dirty: bool = False) -> tuple[int, dict
         s, no = _refused(runner, sid, True)
         if no:
             return no
+        r = runner.executor("session_processes", {"session": sid}, Ctx(cwd="/", timeout=30))
+        if r.summary in WORKER_DOWN:
+            return 502, {"error": r.text}
+        procs = json.loads(r.text) if r.ok else []   # best effort: no answer isn't a reason to refuse
+        if procs and not allow_processes:
+            return 409, {"error": f"{len(procs)} process(es) that this session started earlier still run. They would stay "
+                                  "outside the sandbox and could go on changing the real folder: stop them first, or start "
+                                  "anyway", "reason": "processes", "processes": procs}
         nth = 1 + sum(1 for i in st.items(sid) if i["type"] == "notice" and i.get("kind") == "sandbox" and not i["on"])
         r = runner.executor("ws_create", {"path": s["placement"]["path"], "handle": handle, "session": sid, "nth": nth,
                                           "allow_dirty": allow_dirty}, Ctx(cwd="/", timeout=600))
         if not r.ok:
             if r.summary in WORKER_DOWN:
                 return 502, {"error": r.text}
+            if r.summary == "busy":
+                return 409, {"error": r.text, "reason": "busy"}
             return (503, {"error": r.text, "reason": "no_sandbox"}) if r.summary == "no sandbox" else \
                 (400, {"error": r.text})
         made = json.loads(r.text)
@@ -115,24 +126,36 @@ def on(runner, me: dict, sid: str, allow_dirty: bool = False) -> tuple[int, dict
                 pl["workspace"] == "worktree" else "") + "; its changes wait for a merge.")
         if count:
             text += f" {count} uncommitted change(s) in the real folder are not in the copy."
+        if procs:
+            text += (f" {len(procs)} process(es) started before still run outside the sandbox and can change the real "
+                     f"folder: {_procs(procs)}.")
         s = st.switch_sandbox(sid, {
             "placement": pl, "workspace_status": SB.merge_status(None, {**made["status"], "error": None}, now()),
             "taint": True, "taint_reasons": reasons}, {
-            "kind": "sandbox", "on": True, "text": text, "model_text": _on_text(pl, files, count),
+            "kind": "sandbox", "on": True, "text": text, "model_text": _on_text(pl, files, count, procs, nth),
             "workspace": pl["workspace"], "branch": pl.get("branch"), "path": pl["path"], "source": pl["source"],
-            "uncommitted": {"count": count, "files": files} if count else None}, me["id"])
+            "uncommitted": {"count": count, "files": files} if count else None,
+            "processes": procs or None}, me["id"])
         _done(runner, sid, me["id"])
         return 200, {"session": s}
 
 
-def _on_text(pl: dict, files: list, count: int) -> str:
+def _procs(procs: list) -> str:
+    return ", ".join(f"{p['cmd']} (pid {p['pid']})" for p in procs[:NAMES]) + \
+        (f" and {len(procs) - NAMES} more" if len(procs) > NAMES else "")
+
+
+def _on_text(pl: dict, files: list, count: int, procs: list, nth: int) -> str:
     src = pl["source"]
     if pl["workspace"] == "worktree":
         out = (f"A person switched this session into a sandbox. From here on all your tools run in a private git clone of "
                f"{pl['repo']}: your folder is {pl['path']}, on branch {pl['branch']}, made from the last commit "
-               f"({pl['base_rev'][:12]}). The real folder isn't visible to your tools any more. Absolute paths from "
+               f"({pl['base_rev'][:12]}). The real checkout isn't visible to your tools any more (only its .git, read-only). Absolute paths from "
                f"earlier in this session that start with {pl['repo']}/ don't work now: use the same path under "
                f"{pl['root']}/ instead. Files that git ignores (build output, dependencies, .env) aren't in the clone.")
+        if pl.get("submodules"):
+            out += (" Submodules are empty folders in it (" + ", ".join(_plain(p) for p in pl["submodules"]) + "); `git "
+                    "submodule update --init` fills one only if the sandbox can reach where it comes from.")
         if count:
             out += (f"\n{count} uncommitted change(s) in the real folder are NOT in your copy, possibly including edits you "
                     "made earlier: " + ", ".join(_plain(f) for f in files[:NAMES])
@@ -142,13 +165,22 @@ def _on_text(pl: dict, files: list, count: int) -> str:
     else:
         out = (f"A person switched this session into a sandbox. Your folder is still {src} and paths stay the same, with "
                "its files as they are now, but from here on your changes are kept apart from the real folder.")
-    return out + (f"\nChanges reach the real folder ({src}) only when a person merges them. /tmp is now private to this "
-                  "sandbox: files put in /tmp before aren't there. Saved outputs of earlier tool calls can still be read; "
+    if procs:
+        out += (f"\n{len(procs)} process(es) started earlier in this session still run OUTSIDE the sandbox: {_procs(procs)}. "
+                "They work on the real folder, not on your copy, and you can't see or stop them from here; tell the user if "
+                "that matters for what you do.")
+    tmp = "It still has what your earlier sandbox left in it, but not" if nth > 1 else "It doesn't have"
+    return out + (f"\nChanges reach the real folder ({src}) only when a person merges them. /tmp is now "
+                  f"private to this session's sandboxes. {tmp} what was put in the real /tmp. Saved outputs of earlier tool calls can still be read; "
                   "use job_status for the output of earlier background jobs. The <sandbox> block in your system prompt "
                   "has the rest.")
 
 
 # ---- off ------------------------------------------------------------------------------------------------------
+def _not_kept(lost: dict | None) -> list[str]:
+    return [f"{v['count']} {LOST[k]}" for k, v in (lost or {}).items() if k in LOST and v.get("count")]
+
+
 def _unmerged(pl: dict, st: dict) -> str | None:
     """What going back would leave behind, in words, or None. st: the status as it is now."""
     if st.get("error"):
@@ -161,7 +193,7 @@ def _unmerged(pl: dict, st: dict) -> str | None:
     lost = st.get("lost_on_discard")
     if pl["workspace"] == "worktree" and lost is None and not out:
         out.append("files that couldn't be checked")
-    out += [f"{v['count']} {LOST[k]}" for k, v in (lost or {}).items() if v.get("count")]
+    out += _not_kept(lost)
     return "the sandbox has " + " and ".join(out) if out else None
 
 
@@ -174,10 +206,9 @@ def off(runner, me: dict, sid: str, discard_ok: bool = False) -> tuple[int, dict
         if no:
             return no
         pl = s["placement"]
-        chk = runner.executor("check_dir", {"path": pl["source"]}, Ctx(cwd="/"))
-        if not chk.ok:   # nothing is removed before there is somewhere to go back to
-            return (502, {"error": chk.text}) if chk.summary in WORKER_DOWN else \
-                (409, {"error": f"can't go back to the real folder: {chk.text}", "reason": "source_missing"})
+        _, no = _back(runner, pl)
+        if no:
+            return no
         if (s.get("workspace_status") or {}).get("state") != "discarded":
             r = runner.executor("ws_status", {"placement": pl}, Ctx(cwd="/", timeout=300))
             if r.ok:
@@ -187,7 +218,8 @@ def off(runner, me: dict, sid: str, discard_ok: bool = False) -> tuple[int, dict
                 st.set_workspace_status(sid, ws)
             why = _unmerged(pl, ws)
             if why and not discard_ok:
-                return 409, {"error": why + "; merge it first, or switch off with discard", "reason": "unmerged",
+                return 409, {"error": why + "; merge first (what a merge doesn't take has to be brought into the sandbox's "
+                             "files), or switch off with discard", "reason": "unmerged",
                              "workspace_status": ws}
             st.update_session(sid, {"sandbox_switch": {"to": "off", "by": me["id"], "at": now(), "unmerged": bool(why)}},
                               actor=me["id"])
@@ -201,9 +233,21 @@ def off(runner, me: dict, sid: str, discard_ok: bool = False) -> tuple[int, dict
         return code, out
 
 
+def _back(runner, pl: dict) -> tuple[str | None, tuple[int, dict] | None]:
+    """(the real folder to go back to, None) or (None, refusal). Asked before anything is removed."""
+    r = runner.executor("ws_source", {"placement": pl}, Ctx(cwd="/"))
+    if r.ok:
+        return r.text, None
+    return None, (502, {"error": r.text}) if r.summary in WORKER_DOWN else \
+        (409, {"error": f"can't go back to the real folder: {r.text}", "reason": "source_missing"})
+
+
 def _finish(runner, sid: str, by: str) -> tuple[int, dict]:
     """Keep the work and remove the sandbox (unless that is done already), then go back to the real folder."""
     st, s = runner.store, runner.store.session(sid)
+    to, no = _back(runner, s["placement"])   # again: at startup its disk may not be mounted yet
+    if no:
+        return no
     if (s.get("workspace_status") or {}).get("state") != "discarded":
         code, out = discard(runner, by, s)
         if code != 200:
@@ -213,33 +257,45 @@ def _finish(runner, sid: str, by: str) -> tuple[int, dict]:
     receipt = {k: ws.get(k) for k in RECEIPT}
     unmerged = (s.get("sandbox_switch") or {"unmerged": None})["unmerged"]   # None: discarded some time ago
     where = " and ".join(x for x in (receipt["kept_ref"], receipt["trash"]) if x)
-    text = f"Sandbox off: the agent works directly in {pl['source']} again."
+    text = f"Sandbox off: the agent works directly in {to}" + (" again." if to == pl["source"] else
+                                                                f", because {pl['source']} doesn't exist any more.")
     if unmerged is not False:
         text += " Work that wasn't merged is not in that folder" + (f"; it is kept in {where}." if where else ".")
+        if _not_kept(receipt["lost"]):
+            text += f" Not kept: {' and '.join(_not_kept(receipt['lost']))}."
+    replaced = ((receipt["lost"] or {}).get("replaced") or {}).get("count") or 0
+    if replaced:
+        text += f" {replaced} older version(s) of commits that the agent amended or rebased weren't kept."
     if receipt["cleanup_error"]:
         text += f" Not everything could be cleaned up: {receipt['cleanup_error']}"
-    s = st.switch_sandbox(sid, {"placement": {"kind": "tin", "path": pl["source"]}, "workspace_status": None,
+    s = st.switch_sandbox(sid, {"placement": {"kind": "tin", "path": to}, "workspace_status": None,
                                 "sandbox_switch": None}, {
         "kind": "sandbox", "on": False, "text": text, "workspace": pl["workspace"], "branch": pl.get("branch"),
-        "path": pl["source"], "source": pl["source"], "receipt": receipt,
-        "model_text": _off_text(pl, unmerged, where, SB.cache_dir(sid, runner.jobs.root) + "/tmp")}, by, skip_state=True)
+        "path": to, "source": pl["source"], "receipt": receipt,
+        "model_text": _off_text(pl, to, unmerged, receipt["lost"], replaced, where, SB.cache_dir(sid, runner.jobs.root) + "/tmp")}, by, skip_state=True)
     _done(runner, sid, by)
     return 200, {"session": s, "receipt": receipt}
 
 
-def _off_text(pl: dict, unmerged: bool | None, where: str, tmp: str) -> str:
-    out = (f"A person switched the sandbox off. From here on your tools work directly in the real folder {pl['source']}: "
+def _off_text(pl: dict, to: str, unmerged: bool | None, lost: dict | None, replaced: int, where: str, tmp: str) -> str:
+    out = (f"A person switched the sandbox off. From here on your tools work directly in the real folder {to}: "
            "changes take effect there at once, with no merge step. Your sandbox's copy is gone.")
+    if to != pl["source"]:
+        out += f" (You were in {pl['source']}, which doesn't exist any more; {to} is the nearest folder that does.)"
     if pl["workspace"] == "worktree":
         out += (f" Absolute paths from earlier that start with {pl['root']}/ don't work now: use the same path under "
                 f"{pl['repo']}/ instead. Your branch {pl['branch']} and its commits aren't in the real repo; what was "
                 "merged is there as squashed commits.")
     if unmerged is False:
-        out += " Everything you had changed was merged (or there was nothing to merge)."
+        out += " The files as you left them in the sandbox held nothing that still had to be merged."
+        if replaced:
+            out += f" {replaced} older version(s) of commits that you amended or rebased there weren't kept."
     else:
         out += (" Changes that weren't merged are NOT in the real folder"
                 + (f". They are kept in {where}, but a person chose not to merge them: don't bring them back unless "
                    "asked." if where else "."))
+        if _not_kept(lost):
+            out += f" Not kept anywhere: {' and '.join(_not_kept(lost))}."
     return out + (" Look at the files as they are now before relying on what you remember. What you put in the "
                   f"sandbox's /tmp is in {tmp}, not in /tmp.")
 

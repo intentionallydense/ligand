@@ -35,6 +35,14 @@ class Ctx:
     timeout: float = 600
     cancelled: callable = lambda: False
     sandbox: dict | None = None   # sandboxed session: where tools may write (sandbox.py); None = unsandboxed
+    session: str = ""             # whose call this is: marks what it starts outside a sandbox (session_processes)
+
+
+MARK = "LIGAND_SESSION"
+
+
+def _env(ctx: Ctx, more: dict | None = None) -> dict:
+    return {**os.environ, **ctx.env, **(more or {}), **({MARK: ctx.session} if ctx.session and not ctx.sandbox else {})}
 
 
 def _path(ctx: Ctx, p: str) -> str:
@@ -45,7 +53,7 @@ def bash(ctx: Ctx, command: str, timeout: float | None = None, background: bool 
     if background:   # the server turns these into jobs (loop.py -> jobs.py); a bare worker can't track them
         return ToolResult(False, "background jobs are started by the ligand server", "error")
     t = min(float(timeout or ctx.timeout), ctx.timeout)
-    env = {**os.environ, **ctx.env}
+    env = _env(ctx)
     p = subprocess.Popen(["bash", "-lc", command], cwd=ctx.cwd, env=env, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     deadline = time.monotonic() + t
@@ -218,7 +226,7 @@ def run_hook(ctx: Ctx, command: str, stdin: str = "", args: list | None = None, 
     argv = [command, *[str(a) for a in args]] if args is not None else ["bash", "-c", command]
     out = {"code": None, "stdout": "", "stderr": "", "timed_out": False, "error": None}
     try:
-        p = subprocess.Popen(argv, cwd=ctx.cwd, env={**os.environ, **ctx.env, **(env or {})}, stdin=subprocess.PIPE,
+        p = subprocess.Popen(argv, cwd=ctx.cwd, env=_env(ctx, env), stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     except OSError as e:
         out["error"] = f"failed to start: {e.strerror or e}"
@@ -256,6 +264,52 @@ def run_hook(ctx: Ctx, command: str, stdin: str = "", args: list | None = None, 
     if out["error"] is None:
         out["code"] = p.returncode
     return ToolResult(True, _json.dumps(out), f"hook exit {out['code']}")
+
+
+PROCESSES_MAX = 50
+_SAFE_WORDS = {"run", "dev", "start", "serve", "server", "watch", "build", "test", "exec", "-m"}
+_SCRIPT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,40}\.(?:py|js|mjs|cjs|ts|sh|rb|pl|jar)|http\.server")
+
+
+def _proc_label(cmdline: bytes, comm: str) -> str:
+    """A process for people to recognise: the program's name, then at most three words of its arguments that can't be a
+    secret (npm run dev, python server.py). It stops at the first one that could."""
+    words = [w.decode("utf-8", "replace") for w in cmdline.split(b"\0") if w]
+    words = words[0].split()[:8] + words[1:] if words else []   # setproctitle: the whole title is argv[0]
+    name = os.path.basename(words[0]) if words else ""
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,40}:?", name):
+        name = re.sub(r"[^A-Za-z0-9_.+-]", "?", comm)[:40] or "?"
+    out = [name.rstrip(":")]
+    for w in words[1:4]:
+        w = os.path.basename(w) if _SCRIPT.fullmatch(os.path.basename(w)) else w
+        if w not in _SAFE_WORDS and not _SCRIPT.fullmatch(w):
+            break
+        out.append(w)
+    return " ".join(out)
+
+
+def session_processes(ctx: Ctx, session: str) -> ToolResult:
+    """Internal: what tool calls of this session started outside a sandbox that still runs: [{pid, cmd}]. Best effort: it
+    goes by the mark in their environment (_env), which a program can drop (a service manager, `env -i`, a tmux server
+    that was there before). Nothing else of any environment leaves this function, and nothing is stopped."""
+    import json as _json
+    mark, out = f"{MARK}={session}".encode(), []
+    for pid in sorted(int(n) for n in os.listdir("/proc") if n.isdigit()):
+        try:
+            if pid == os.getpid() or os.stat(f"/proc/{pid}").st_uid != os.getuid():
+                continue
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                if mark not in f.read().split(b"\0"):
+                    continue
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmdline = f.read(4096)
+            with open(f"/proc/{pid}/comm") as f:
+                comm = f.read().strip()
+        except (OSError, ValueError):   # gone, or not ours to look at
+            continue
+        if _proc_start(pid) is not None:
+            out.append({"pid": pid, "cmd": _proc_label(cmdline, comm)})
+    return ToolResult(True, _json.dumps(out[:PROCESSES_MAX]), f"{len(out)} processes")
 
 
 def hook_settings(ctx: Ctx, path: str | None = None) -> ToolResult:
@@ -442,7 +496,7 @@ def job_start(ctx: Ctx, dir: str, job: str, command: str) -> ToolResult:
         _write_new(log, b"")   # ours, a regular file: the wrapper only appends to it
     except OSError as e:
         return ToolResult(False, f"can't use the job dir: {e}", "error")
-    env = {**os.environ, **ctx.env}
+    env = _env(ctx)
     argv = ["bash", "-c", JOB_WRAP, "ligand-job", command, log, exit_p, *prefix]
     unit = None
     if job_systemd():   # systemd-run --scope execs argv itself, so the pid below is still the wrapper's
@@ -559,7 +613,7 @@ def spill_exists(ctx: Ctx, path: str) -> ToolResult:
 
 
 INTERNAL = {"spill_write": spill_write, "spill_exists": spill_exists, "check_dir": check_dir, "list_dirs": list_dirs, "find_projects": find_projects, "read_image": read_image,
-            "run_hook": run_hook, "hook_settings": hook_settings,
+            "session_processes": session_processes, "run_hook": run_hook, "hook_settings": hook_settings,
             "job_start": job_start, "job_poll": job_poll, "job_tail": job_tail, "job_kill": job_kill}
 
 

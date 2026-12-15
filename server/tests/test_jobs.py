@@ -436,6 +436,32 @@ if "rewrite-me" in cmd:
         self.until(lambda: any("saw:" in (i.get("text") or "") and "after-human" in i["text"]
                                for i in self.store.items(s["id"]) if i["type"] == "message"), msg="wake after reset")
 
+    def test_what_comes_in_during_the_last_answer_is_answered(self):
+        """The model's last request was already out: the answer is recorded after the notice (or the steer)."""
+        for what in ("job", "steer"):
+            with self.subTest(what):
+                s, seen = self.session(), []
+                sid = s["id"]
+
+                def stream(model, messages, tools, session_id=None):
+                    seen.append(messages)
+                    if len(seen) == 1:
+                        if what == "job":
+                            self.runner.jobs.deliver(sid, "Background job job_1 exited", {"id": "job_1"})
+                        else:
+                            self.store.add_item(sid, self.runner.active_turn[sid], self.human["id"], "message", {
+                                "role": "user", "text": "and this", "attachments": [], "steered": True})
+                    yield ("text", "ok")
+                    yield ("done", {"finish": "stop", "usage": None})
+                self.prov.stream = stream
+                self.say(sid, "hello")
+                self.until(lambda: len(seen) > 1 and not self.runner.busy(sid), msg="an answer to it")
+                time.sleep(0.3)
+                self.assertEqual(len(seen), 2)
+                self.assertEqual([m["role"] for m in seen[1]][-2:], ["assistant", "user"])
+                self.assertIn("while you were writing", seen[1][-1]["content"])
+                self.assertIn({"job": "job_1", "steer": "and this"}[what], str(seen[1]))
+
     def test_interrupt_stops_wakeups_until_human(self):
         s = self.session()
         self.say(s["id"], "bg: sleep 0.6; echo late")

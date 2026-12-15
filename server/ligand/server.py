@@ -767,7 +767,7 @@ class Api:
             return err or SW.discard(self.runner, me["id"], s)
 
     def post_sandbox(self, me, body, q, sid):
-        """{on: true, allow_dirty?} / {on: false, discard?}: start or stop sandboxing a live session (switch.py)."""
+        """{on: true, allow_dirty?, allow_processes?} / {on: false, discard?}: start or stop sandboxing a live session (switch.py)."""
         s = self._session_for(me, sid)
         if not s:
             return 404, {"error": "no such session"}
@@ -776,7 +776,8 @@ class Api:
         on = body.get("on")
         if not isinstance(on, bool):
             return 400, {"error": "`on` must be true or false"}
-        code, out = SW.on(self.runner, me, sid, body.get("allow_dirty") is True) if on else \
+        code, out = SW.on(self.runner, me, sid, body.get("allow_dirty") is True,
+                          body.get("allow_processes") is True) if on else \
             SW.off(self.runner, me, sid, body.get("discard") is True)
         if "session" in out:
             self._with_status(out["session"])

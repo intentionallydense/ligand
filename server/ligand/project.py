@@ -128,8 +128,9 @@ def sandbox_note(pl: dict) -> str | None:
                  + (f" (made from {tb})" if tb else "")
                  + ". Commit your work on that branch; the canonical repo is the clone's `origin` (read-only), so "
                    "if a merge conflicts you may be asked to `git fetch origin` and rebase onto "
-                   f"{'origin/' + tb if tb else 'the canonical branch'}. The canonical folder itself isn't visible to your "
-                   f"tools: {pl.get('repo')}/... is {pl.get('root')}/... here.")
+                   f"{'origin/' + tb if tb else 'the canonical branch'}. The canonical checkout isn't visible to your tools "
+                   f"(only its .git, read-only): {pl.get('repo')}/... is {pl.get('root')}/... here."
+                 + (" Submodules are empty folders in the clone." if pl.get("submodules") else ""))
     else:
         where = (f"an overlay of {pl.get('source')}: you see the real folder, but your changes are kept apart "
                  "until merged.")

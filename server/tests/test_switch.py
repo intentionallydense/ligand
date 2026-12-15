@@ -135,7 +135,7 @@ class Git(SwitchBase):
         self.assertEqual((s["placement"], s["workspace_status"], s["sandbox_switch"]), ({"kind": "tin", "path": src}, None, None))
         self.assertEqual((s["taint"], s["taint_reasons"]), (True, ["sandbox"]))
         self.assertFalse(os.path.exists(pl["root"]) or os.path.exists(pl["shadow"]))
-        self.assertIn("Everything you had changed was merged", self.notices(sid)[-1]["model_text"])
+        self.assertIn("nothing that still had to be merged", self.notices(sid)[-1]["model_text"])
         self.no(self.switch(sid, False), 409, "already")
         self.assertEqual(self.api.pending_merges(self.human, {}, {})[1]["count"], 0)
         out = self.result(self.say(sid, f"fg: echo ${{IN_LIGAND_SANDBOX:-none}}; pwd; cat b.txt; wc -l < {spill}; echo r > real.txt"))["text"]
@@ -250,8 +250,171 @@ class Git(SwitchBase):
         git(c, "checkout", "-q", "-")
         d = self.no(self.switch(sid, False), 409, "unmerged")
         self.assertIn("an idea", d["workspace_status"]["lost_on_discard"]["commits"]["names"][0])
-        git(c, "branch", "-q", "-D", "idea")
+        git(c, "branch", "-q", "-D", "idea")   # it is in the reflog still
+        self.assertIn("doesn't have", self.no(self.switch(sid, False), 409, "unmerged")["error"])
+        n = self.ok(self.switch(sid, False, discard=True))["session"] and self.notices(sid)[-1]
+        self.assertIn("Not kept anywhere: 1 commit(s)", n["model_text"])
+        self.assertIn("Not kept: 1 commit(s)", n["text"])
+
+    def lost(self, c_cmds):
+        """(lost_on_discard, clone, sid) after running git commands (lists) and file writes (pairs) in a fresh sandbox."""
+        shutil.rmtree(os.path.join(self.tmp, "repo"), True)
+        r = self.repo()
+        git(r, "tag", "v0")
+        git(r, "commit", "-q", "--allow-empty", "-m", "second")
+        sid = self.plain(r)
+        c = self.ok(self.switch(sid, True))["session"]["placement"]["root"]
+        for x in c_cmds:
+            if isinstance(x, tuple):
+                self.put(os.path.join(c, x[0]), x[1])
+                git(c, "add", "-A")
+            else:
+                git(c, *x)
+        return SB.refresh(self.runner, sid)["lost_on_discard"], c, sid
+
+    def test_commits_no_file_shows(self):
+        """Whatever still names them, or only the reflog does: work that isn't in the files is never dropped unasked."""
+        commit, back = ["commit", "-q", "-m", "an idea"], ["checkout", "-q", "-"]
+        idea = ("idea.txt", "x\n")
+        for name, cmds in {
+                "tag": [["checkout", "-q", "--detach"], idea, commit, ["tag", "t"], back],
+                "annotated tag": [["checkout", "-q", "--detach"], idea, commit, ["tag", "-a", "-m", "m", "t"], back],
+                "other ref": [["checkout", "-q", "--detach"], idea, commit, ["update-ref", "refs/x/y", "HEAD"], back],
+                "detached": [["checkout", "-q", "--detach"], idea, commit, back],
+                "reset away": [idea, commit, ["reset", "-q", "--hard", "HEAD~1"]],
+                "amended, but tagged": [idea, commit, ["tag", "t"], ("idea.txt", "y\n"), ["commit", "-q", "--amend", "-m", "b"]],
+        }.items():
+            with self.subTest(name):
+                lost, _, sid = self.lost(cmds)
+                self.assertEqual(lost["commits"]["count"], 1, lost)
+                self.assertIn("an idea", lost["commits"]["names"][0])
+                self.no(self.switch(sid, False), 409, "unmerged")
+
+    def test_commits_whose_content_is_kept_dont_nag(self):
+        commit, idea, more = ["commit", "-q", "-m", "an idea"], ("idea.txt", "x\n"), ("more.txt", "m\n")
+        for name, cmds in {
+                "nothing": [],
+                "ordinary": [idea, commit, ("idea.txt", "y\n"), commit],
+                "amended with another file": [idea, commit, more, ["commit", "-q", "--amend", "-m", "b"]],
+                "squashed by a soft reset": [idea, commit, ("idea.txt", "y\n"), commit, ["reset", "-q", "--soft", "HEAD~2"], commit],
+                "uncommitted again": [idea, commit, ["reset", "-q", "HEAD~1"]],
+                "cherry-picked, then edited": [["checkout", "-q", "-b", "side"], idea, commit, ["checkout", "-q", "-"], more, commit,
+                                               ["cherry-pick", "side"], ("idea.txt", "z\n"), commit],
+                "stashed": [idea, commit, ("idea.txt", "y\n"), ["stash", "-q"]],
+                "deletion": [["rm", "-q", "README"], commit, more, ["commit", "-q", "--amend", "-m", "b"]],
+        }.items():
+            with self.subTest(name):
+                lost, _, _ = self.lost(cmds)
+                self.assertNotIn("commits", lost)
+                self.assertNotIn("replaced", lost)
+                self.assertEqual(lost["stashes"]["count"], int(name == "stashed"))
+
+    def test_replaced_versions_are_said_not_asked(self):
+        commit, idea = ["commit", "-q", "-m", "an idea"], ("idea.txt", "x\n")
+        for name, cmds in {
+                "amend": [idea, commit, ("idea.txt", "y\n"), ["commit", "-q", "--amend", "-m", "b"]],
+                "rebase that drops one": [idea, commit, ("more.txt", "m\n"), ["commit", "-q", "-m", "more"],
+                                          ["-c", "sequence.editor=sed -i 1d", "rebase", "-q", "-i", "HEAD~2"]],
+        }.items():
+            with self.subTest(name):
+                lost, _, sid = self.lost(cmds)
+                self.assertNotIn("commits", lost, lost)
+                self.assertIn("replaced", lost)
+                self.assertTrue(self.store.session(sid)["workspace_status"]["pending"])
+                self.assertEqual(self.merge(sid)[0], 200)
+                self.ok(self.switch(sid, False))
+                for k in ("text", "model_text"):
+                    self.assertIn("older version(s) of commits", self.notices(sid)[-1][k])
+
+    def test_processes_left_outside(self):
+        sid = self.plain(self.repo())
+        other = self.api.create_session(self.human, {"model": "m", "placement": {"kind": "tin", "path": self.tmp}}, {})[1]["id"]
+        self.say(other, "fg: setsid sleep 61 > /dev/null 2>&1 & echo $! > other.pid")
+        script = os.path.join(self.tmp, "server.py")
+        self.put(script, "import time\ntime.sleep(60)\n")
+        pids = []
+        self.addCleanup(lambda: [os.kill(p, 9) for p in pids])
+        self.say(sid, f"fg: API_KEY=s3cret setsid {sys.executable} {script} --token=s3cret > /dev/null 2>&1 & "
+                      f"echo $! > {self.tmp}/pid")
+        pids += [int(self.read(os.path.join(self.tmp, f))) for f in ("pid", "other.pid")]
+        d = self.no(self.switch(sid, True), 409, "processes")
+        self.assertEqual([p["pid"] for p in d["processes"]], pids[:1])
+        self.assertTrue(d["processes"][0]["cmd"].endswith(" server.py"), d)
+        self.assertNotIn("s3cret", json.dumps(d))
+        self.assertEqual(self.store.session(sid)["placement"]["kind"], "tin")
+        self.ok(self.switch(sid, True, allow_processes=True))
+        os.kill(pids[0], 0)   # nothing was stopped
+        n = self.notices(sid)[-1]
+        self.assertEqual(n["processes"], d["processes"])
+        for k in ("text", "model_text"):
+            self.assertIn(f"(pid {pids[0]})", n[k])
+        # what runs in the sandbox isn't marked
+        self.assertIn("unmarked", self.result(self.say(sid, "fg: echo ${LIGAND_SESSION:-unmarked}"))["text"])
+
+    def test_process_labels(self):
+        for argv, want in ((["/usr/bin/node", "/x/vite.js", "--key", "k"], "node vite.js"), (["npm run dev"], "npm run dev"),
+                           (["python3", "-m", "http.server", "80"], "python3 -m http.server"), (["mysql", "-phunter2"], "mysql"),
+                           (["bash", "-lc", "curl -H secret"], "bash"), (["login", "hunter2"], "login"),
+                           (["KEY=abc def"], "comm"), ([], "comm")):
+            self.assertEqual(T._proc_label(b"\0".join(a.encode() for a in argv), "comm"), want)
+
+    def test_submodules(self):
+        r = self.repo()
+        sub = os.path.join(self.tmp, "subrepo")
+        os.makedirs(sub)
+        git(sub, "init", "-q")
+        git(sub, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "s")
+        git(r, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "vendor/lib")
+        git(r, "config", "-f", ".gitmodules", "submodule.vendor/lib.ignore", "all")
+        git(r, "add", "-A")
+        git(r, "commit", "-q", "-m", "sub")
+        sid = self.plain(r)
+        self.put(os.path.join(r, "vendor", "lib", "edit.txt"))
+        self.assertEqual(self.no(self.switch(sid, True), 409, "canonical_dirty")["files"], ["vendor/lib"])
+        s = self.ok(self.switch(sid, True, allow_dirty=True))["session"]
+        self.assertIn("Submodules are empty folders in it (vendor/lib)", self.notices(sid)[-1]["model_text"])
+        self.assertIn("Submodules are empty", self.runner.build(s)[0]["content"])
+
+    def test_what_is_said_about_tmp(self):
+        sid = self.plain(self.repo())
+        self.ok(self.switch(sid, True))
+        self.say(sid, "hi")
+        tmp = os.path.join(self.tmp, "cache", "sessions", sid, "tmp")
+        self.assertIn("It doesn't have what was put in the real /tmp", self.notices(sid)[-1]["model_text"])
+        os.makedirs(tmp, exist_ok=True)
+        self.put(os.path.join(tmp, "f"))
         self.ok(self.switch(sid, False))
+        self.ok(self.switch(sid, True))
+        self.assertTrue(os.path.exists(os.path.join(tmp, "f")))
+        self.assertIn("still has what your earlier sandbox left", self.notices(sid)[-1]["model_text"])
+
+    def test_one_creation_at_a_time(self):
+        """The server died while the worker was making the sandbox; the next "on" comes before that is done."""
+        r = self.repo()
+        sid = self.plain(r)
+        real, inside, go, first = W._create_worktree, threading.Event(), threading.Event(), []
+
+        def slow(*a, **k):
+            if not inside.is_set():
+                inside.set()
+                go.wait(20)
+            return real(*a, **k)
+        W._create_worktree = slow
+        self.addCleanup(setattr, W, "_create_worktree", real)
+        h = self.store.session(sid)["handle"]
+        a = threading.Thread(target=lambda: first.append(W.ws_create(T.Ctx(cwd="/"), r, h, sid, 1)))
+        a.start()
+        self.assertTrue(inside.wait(10))
+        out = []
+        b = threading.Thread(target=lambda: out.append(self.switch(sid, True)))
+        b.start()
+        time.sleep(0.5)
+        go.set()
+        a.join(30)
+        b.join(30)
+        one, two = json.loads(first[0].text)["placement"], self.ok(out[0])["session"]["placement"]
+        self.assertEqual([one["branch"], two["branch"]], [f"ligand/{h}", f"ligand/{h}-s2"])
+        self.assertTrue(os.path.isdir(one["root"]) and os.path.isdir(two["root"]))
 
     def test_off_after_a_discard(self):
         r = self.repo()
@@ -551,9 +714,53 @@ class Git(SwitchBase):
         r = self.repo()
         sid = self.plain(os.path.join(r, "sub"))
         c = self.ok(self.switch(sid, True))["session"]["placement"]["root"]
-        shutil.rmtree(os.path.join(r, "sub"))
+        os.rename(r, r + "-elsewhere")   # e.g. its disk isn't mounted
         self.no(self.switch(sid, False, discard=True), 409, "source_missing")
         self.assertTrue(os.path.isdir(c))
+        self.assertIsNone(self.store.session(sid).get("sandbox_switch"))
+
+    def test_subfolder_merged_away(self):
+        for how in ("renamed", "a link"):
+            with self.subTest(how):
+                shutil.rmtree(os.path.join(self.tmp, "repo"), True)
+                r = os.path.realpath(self.repo())
+                os.makedirs(os.path.join(r, "pkg", "deep"))
+                self.put(os.path.join(r, "pkg", "deep", "f"))
+                self.put(os.path.join(r, "pkg", "stays"))
+                git(r, "add", "-A")
+                git(r, "commit", "-q", "-m", "p")
+                sid = self.plain(os.path.join(r, "pkg", "deep"))
+                c = self.ok(self.switch(sid, True))["session"]["placement"]["root"]
+                os.rename(os.path.join(c, "pkg", "deep"), os.path.join(c, "pkg", "other"))
+                if how == "a link":
+                    os.symlink("/etc", os.path.join(c, "pkg", "deep"))
+                self.assertEqual(self.merge(sid)[0], 200)
+                s = self.ok(self.switch(sid, False))["session"]
+                self.assertEqual(s["placement"], {"kind": "tin", "path": os.path.join(r, "pkg")})
+                n = self.notices(sid)[-1]
+                self.assertEqual((n["path"], n["source"]), (os.path.join(r, "pkg"), os.path.join(r, "pkg", "deep")))
+                for k in ("text", "model_text"):
+                    self.assertIn("doesn't exist any more", n[k])
+
+    def test_resume_without_the_real_folder(self):
+        self.addCleanup(setattr, SW, "RESUME_WAIT", SW.RESUME_WAIT)
+        r = self.repo()
+        for at in ("ws_discard", "commit"):   # died before / after the sandbox was removed
+            with self.subTest(at):
+                SW.RESUME_WAIT = 0.01
+                sid = self.plain(r)
+                pl = self.ok(self.switch(sid, True))["session"]["placement"]
+                self.put(os.path.join(pl["root"], "w.txt"))
+                self.crash(sid, at, False)
+                os.rename(r, r + "-elsewhere")
+                SW.resume(self.runner)
+                s = self.settled(sid)
+                self.assertEqual((s["placement"], s["sandbox_switch"]), (pl, None))
+                self.assertEqual(s["workspace_status"]["state"], "active" if at == "ws_discard" else "discarded")
+                os.rename(r + "-elsewhere", r)
+                self.assertEqual(self.ok(self.switch(sid, False, discard=True))["session"]["placement"]["path"],
+                                 os.path.realpath(r))
+                self.assertTrue(self.notices(sid)[-1]["receipt"]["kept_ref"])
 
     # ---- memory and the project pass
     def test_folding(self):
