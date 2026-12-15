@@ -14,8 +14,8 @@ repo-local config can name code to run (filter/diff/merge drivers, hooks, fsmoni
 is no way to switch it off wholesale; nor are its objects ever read (the sandbox can forge them, or point its
 alternates at any repo the user can read). Instead each sandbox has a ligand-owned "shadow": a bare repo in
 ~/.cache/ligand/shadows/<handle> (never mounted in any sandbox) with ligand's own config and an index, whose only
-alternate is the canonical repo. The snapshot is the clone's *files* (`git add -A` on top of a canonical base
-commit, --git-dir=<shadow> --work-tree=<clone>); the agent's commits are never imported. What ligand needs from
+alternate is the canonical repo. The snapshot is the clone's *files*, read by ligand's own walk (openat with
+O_NOFOLLOW; see _snapshot), so git never opens a path in the clone; the agent's commits are never imported. What ligand needs from
 the agent's git (HEAD, the fork point, commit subjects) comes from git run inside the sandbox (_probe), as text.
 Merge = a squash: one commit with the reviewed result tree and the reviewed target tip as its only parent, made in
 the shadow, fetched into the canonical repo (fsck on), checked, fast-forwarded with filters off.
@@ -33,6 +33,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import zlib
 
 from . import sandbox as SB
 from . import tools as T
@@ -65,8 +66,13 @@ def _ok(obj) -> T.ToolResult:
     return T.ToolResult(True, json.dumps(obj, ensure_ascii=False), "ok")
 
 
+GIT_TIMEOUT = 120         # seconds for any one git command ligand runs (fetch/merge: 600)
+
+
 def _git(args: list, cwd: str | None = None, gd: str | None = None, wt: str | None = None, env: dict | None = None,
-         check: bool = True, conf: list | None = None) -> subprocess.CompletedProcess:
+         check: bool = True, conf: list | None = None, input: bytes | None = None,
+         timeout: float = GIT_TIMEOUT, raw: bool = False) -> subprocess.CompletedProcess:
+    """git, outside any sandbox (see SAFE_GIT). raw: stdout as bytes."""
     argv = ["git", *SAFE_GIT, *(conf or [])]
     if gd:
         argv += ["--git-dir", gd]
@@ -75,9 +81,17 @@ def _git(args: list, cwd: str | None = None, gd: str | None = None, wt: str | No
     e = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}   # nothing inherited steers git
     e.update(SAFE_ENV)
     e.update(env or {})
-    r = subprocess.run(argv + args, cwd=cwd or wt or "/", env=e, capture_output=True, text=True)
+    try:
+        r = subprocess.run(argv + args, cwd=cwd or wt or "/", env=e, capture_output=True, input=input,
+                           timeout=timeout, stdin=None if input is not None else subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise WsError(f"git {args[0]} timed out after {timeout:.0f}s")
+    if not raw:
+        r.stdout = r.stdout.decode(errors="replace")
+    r.stderr = r.stderr.decode(errors="replace")
     if check and r.returncode:
-        raise WsError((r.stderr.strip() or r.stdout.strip() or f"git {args[0]} failed")[-2000:])
+        out = r.stdout if isinstance(r.stdout, str) else r.stdout.decode(errors="replace")
+        raise WsError((r.stderr.strip() or out.strip() or f"git {args[0]} failed")[-2000:])
     return r
 
 
@@ -146,6 +160,8 @@ def _create_worktree(src: str, top: str, handle: str, cache: str, session: str =
     if not head:
         raise WsError(f"the git repo {top} has no commits yet; commit something first")
     common = os.path.realpath(_out(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=top))
+    if _out(["rev-parse", "--show-object-format"], cwd=top) != "sha1":
+        raise WsError("sha256 repos aren't supported yet")   # ligand writes blob objects itself
     clone = os.path.join(SB.private_dir(os.path.join(cache, "sandboxes")), handle)
     shadow = os.path.join(SB.private_dir(os.path.join(cache, "shadows")), handle)
     branch = f"ligand/{handle}"
@@ -171,7 +187,6 @@ def _create_worktree(src: str, top: str, handle: str, cache: str, session: str =
         _git(["init", "-q", "--bare", "--template=", shadow])
         with open(os.path.join(shadow, "objects", "info", "alternates"), "w") as f:
             f.write(os.path.join(common, "objects") + "\n")   # never the clone's: they're the sandbox's to forge
-        _git(["read-tree", head], gd=shadow, wt=clone)   # the shadow's index (stat cache for snapshots)
         cwd = os.path.join(clone, prefix).rstrip("/") if prefix else clone
         os.makedirs(cwd, exist_ok=True)   # an untracked subfolder isn't in the clone: it starts empty
     except Exception:
@@ -298,45 +313,282 @@ def _clone_facts(pl: dict, S: dict, tgt: str) -> dict:
     return {"head": head, "head_tree": head_tree, "base": base, "subjects": subjects}
 
 
-def _nested_git(root: str) -> str | None:
-    """The first `.git` (dir, file or symlink) below the clone's top level, found without following symlinks.
-    `git add` would record it as a gitlink, reading that repo's HEAD, wherever its gitdir points."""
-    for d, dirs, files in os.walk(root, followlinks=False):
-        if d == root and ".git" in dirs:
-            dirs.remove(".git")
-        elif ".git" in dirs or ".git" in files:
-            return os.path.relpath(os.path.join(d, ".git"), root)
-    return None
+# ---- snapshot: ligand's own walk of the clone ------------------------------------------------------------
+# git never opens a path in the clone: ligand walks it with openat(O_NOFOLLOW) from a directory fd, reads regular
+# files through the fd it fstat'd, writes blobs itself, and builds the tree with `update-index --index-info`.
+# A FIFO (or socket, device) can't block it; a directory swapped for a symlink mid-walk fails the next openat.
+SNAP_MAX_FILES = int(os.environ.get("LIGAND_SNAPSHOT_MAX_FILES", "100000"))       # files in a snapshot
+SNAP_MAX_BYTES = int(os.environ.get("LIGAND_SNAPSHOT_MAX_BYTES", str(1 << 30)))   # their total size
+SNAP_MAX_SECONDS = 300
+GITIGNORE_MAX = 1 << 20
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
-def _gitlinks(gd: str, tree: str) -> set:
-    out = _git(["ls-tree", "-r", "-z", "--full-tree", tree], gd=gd).stdout.split("\0")
-    return {e for e in out if e.startswith("160000 ")}
+def _bad_name(name: str) -> bool:
+    """Names git treats as its own directory on some filesystem (.GIT, .git., git~1): never in a snapshot."""
+    n = name.lower().rstrip(". ")
+    return n == ".git" or re.fullmatch(r"git~\d+", n) is not None
 
 
-def _snapshot(pl: dict, S: dict, base: str) -> str:
-    """The tree of the clone's files as they are now (uncommitted and untracked, not ignored, included), on top
-    of `base` (a canonical commit): `git add -A` into a copy of the shadow's index, with the shadow's config. Not
-    one object of the clone's is read: only its files. Refused when there is a nested repo (see _nested_git),
-    and if the result has a gitlink the base didn't."""
-    nested = _nested_git(S["wt"])
-    if nested:
-        raise Refused("nested_repo", f"the sandbox has a nested git repo at {nested}; ligand won't snapshot "
-                                     "it (it would record that repo's HEAD). Ask the agent to remove it.")
-    with tempfile.TemporaryDirectory(prefix="snap-", dir=S["gd"]) as td:
-        idx = os.path.join(td, "index")
-        if os.path.exists(os.path.join(S["gd"], "index")):
-            shutil.copyfile(os.path.join(S["gd"], "index"), idx)
-        env = {"GIT_INDEX_FILE": idx}
-        _git(["read-tree", "--reset", base], **S, env=env)   # one tree: stat info kept where content matches
-        _git(["add", "-A"], **S, env=env)
-        tree = _out(["write-tree"], **S, env=env)
-        os.replace(idx, os.path.join(S["gd"], "index"))
-    new = _gitlinks(S["gd"], tree) - _gitlinks(S["gd"], base)
-    if new:
-        raise Refused("nested_repo", "the sandbox's files include a git submodule entry that isn't in the "
-                                     f"canonical repo ({sorted(new)[0].split(chr(9))[-1]}); refusing it")
-    return tree
+def _open_dir(rootfd: int, rel: str) -> int:
+    fd = os.dup(rootfd)
+    try:
+        for part in rel.split("/") if rel else []:
+            nfd = os.open(part, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except OSError as e:
+        os.close(fd)
+        raise Refused("unstable", f"the sandbox's files changed during the snapshot ({rel}: {e.strerror}); "
+                                  "try again when the agent is idle")
+    return fd
+
+
+def _write_blob(objdir: str, size: int, chunks) -> str:
+    """A loose blob object, written by ligand (header, then the content as read); returns its id."""
+    h = hashlib.sha1(b"blob %d\0" % size)
+    z = zlib.compressobj(1)
+    fd, tmp = tempfile.mkstemp(prefix="tmp_obj_", dir=objdir)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(z.compress(b"blob %d\0" % size))
+            n = 0
+            for c in chunks:
+                n += len(c)
+                h.update(c)
+                f.write(z.compress(c))
+            f.write(z.flush())
+        if n != size:
+            raise Refused("unstable", "a file changed size while it was read; try again when the agent is idle")
+        sha = h.hexdigest()
+        d = os.path.join(objdir, sha[:2])
+        os.makedirs(d, exist_ok=True)
+        dest = os.path.join(d, sha[2:])
+        if os.path.exists(dest):
+            os.unlink(tmp)
+        else:
+            os.chmod(tmp, 0o444)
+            os.rename(tmp, dest)
+        return sha
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def _read_chunks(fd: int, size: int):
+    left = size + 1   # one byte more: growth shows up as a size mismatch
+    while left > 0:
+        c = os.read(fd, min(1 << 20, left))
+        if not c:
+            return
+        left -= len(c)
+        yield c
+
+
+def _tree_entries(gd: str, tree: str) -> dict:
+    """{path: (mode, type, id)} of a tree, recursively (trees included, as type "tree")."""
+    out = {}
+    for e in _git(["ls-tree", "-r", "-t", "-z", "--full-tree", tree], gd=gd, raw=True).stdout.split(b"\0"):
+        if b"\t" in e:
+            meta, p = e.split(b"\t", 1)
+            mode, typ, oid = meta.decode().split(" ")
+            out[os.fsdecode(p)] = (mode, typ, oid)
+    return out
+
+
+def _gc(gd: str) -> None:
+    """Delete the shadow's loose objects except those of the last snapshot tree (refs/ligand/snapshot):
+    status refreshes leave no garbage (old file versions, trial-merge trees, old commits)."""
+    keep = set()
+    cur = _git(["rev-parse", "-q", "--verify", "refs/ligand/snapshot"], gd=gd, check=False).stdout.strip()
+    if cur:
+        keep.add(cur)
+        keep.update(v[2] for v in _tree_entries(gd, cur).values())
+    objs = os.path.join(gd, "objects")
+    for d in os.listdir(objs):
+        if d.startswith("tmp_obj_"):
+            os.unlink(os.path.join(objs, d))
+        if len(d) != 2:
+            continue
+        for n in os.listdir(os.path.join(objs, d)):
+            if d + n not in keep:
+                os.unlink(os.path.join(objs, d, n))
+    for r in ("refs/ligand/out",):
+        _git(["update-ref", "-d", r], gd=gd, check=False)
+
+
+class _Lock:
+    """One snapshot/merge/discard at a time per sandbox (they share the shadow's objects)."""
+
+    def __init__(self, pl: dict):
+        self.path = os.path.join(pl["shadow"], "ligand.lock") if pl.get("shadow") else None
+
+    def __enter__(self):
+        if self.path and os.path.isdir(os.path.dirname(self.path)):
+            import fcntl
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        else:
+            self.fd = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)   # releases the flock
+
+
+def _snapshot(pl: dict, S: dict, base: str) -> tuple[str, list]:
+    """(tree, skipped) of the clone's files as they are now, on top of `base` (a canonical commit): regular files
+    (content and executable bit), symlinks (their target), directories; untracked files ignored by the clone's
+    .gitignore files are left out unless `base` tracks them (`git check-ignore --no-index` on the walked paths,
+    run against a scratch dir holding only copies of those .gitignore files: ignore rules are data). Anything
+    else (FIFOs, sockets, devices) is skipped and listed. Refused: a nested `.git` (nested_repo), names git treats
+    as .git (bad_path), more than SNAP_MAX_FILES files or SNAP_MAX_BYTES bytes (too_big), a walk that takes
+    longer than SNAP_MAX_SECONDS or files that change under it (unstable). Not one path in the clone is opened by
+    git, and no object of the clone's is read."""
+    import time as _time
+    gd, root = S["gd"], S["wt"]
+    t0 = _time.time()
+    _gc(gd)
+    based = _tree_entries(gd, base)
+    tracked = {p for p, v in based.items() if v[1] != "tree"}
+    tracked_dirs = {p for p, v in based.items() if v[1] == "tree"}
+    gitlinks = {p: v for p, v in based.items() if v[0] == "160000"}
+    cache_path = os.path.join(gd, "ligand-stat.json")
+    try:
+        with open(cache_path) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {"t": 0, "e": {}}
+    new_cache = {}
+    objdir = os.path.join(gd, "objects")
+    entries, skipped = [], []   # entries: (mode, id, path)
+    nfiles, nbytes = 0, 0
+    try:
+        rootfd = os.open(root, DIR_FLAGS)
+    except OSError as e:
+        raise WsError(f"can't open the sandbox {root}: {e.strerror}")
+    try:
+        with tempfile.TemporaryDirectory(prefix="ign-", dir=gd) as mirror:
+            level = [""]
+            while level:
+                items = []   # (rel, kind, lstat)
+                for drel in level:
+                    if _time.time() - t0 > SNAP_MAX_SECONDS:
+                        raise Refused("unstable", f"the snapshot took over {SNAP_MAX_SECONDS}s; refusing")
+                    dfd = _open_dir(rootfd, drel)
+                    try:
+                        with os.scandir(dfd) as it:
+                            listing = [(e.name, e.stat(follow_symlinks=False)) for e in it]
+                        for name, st in listing:
+                            rel = f"{drel}/{name}" if drel else name
+                            if not drel and name == ".git":
+                                continue
+                            if name == ".git":
+                                raise Refused("nested_repo", f"the sandbox has a nested git repo at {rel}; ligand "
+                                                             "won't snapshot it. Ask the agent to remove it.")
+                            if _bad_name(name):
+                                raise Refused("bad_path", f"the sandbox has a path git reserves ({rel}); ask the "
+                                                          "agent to rename or remove it")
+                            if len(items) + nfiles > 4 * SNAP_MAX_FILES:
+                                raise Refused("too_big", f"the sandbox has over {4 * SNAP_MAX_FILES} entries to "
+                                                         "look at; ask the agent to clean up (or ignore) them")
+                            kind = ("dir" if stat.S_ISDIR(st.st_mode) else "file" if stat.S_ISREG(st.st_mode)
+                                    else "link" if stat.S_ISLNK(st.st_mode) else "special")
+                            if name == ".gitignore" and kind == "file":
+                                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                                             dir_fd=dfd)
+                                try:
+                                    if stat.S_ISREG(os.fstat(fd).st_mode):
+                                        data = os.read(fd, GITIGNORE_MAX)
+                                        os.makedirs(os.path.join(mirror, drel), exist_ok=True)
+                                        with open(os.path.join(mirror, drel, ".gitignore"), "wb") as f:
+                                            f.write(data)
+                                finally:
+                                    os.close(fd)
+                            items.append((rel, kind, st))
+                    finally:
+                        os.close(dfd)
+                ask = [f"{r}/" if k == "dir" else r for r, k, _ in items
+                       if r not in tracked and r not in tracked_dirs and r not in gitlinks]
+                ignored = set()
+                if ask:
+                    r = _git(["-c", "core.excludesFile=/dev/null", "check-ignore", "--stdin", "-z", "--no-index"],
+                             gd=gd, wt=mirror, input=b"\0".join(os.fsencode(p) for p in ask) + b"\0", check=False, raw=True)
+                    if r.returncode not in (0, 1):
+                        raise WsError(f"git check-ignore failed: {r.stderr.strip()[:300]}")
+                    ignored = {os.fsdecode(p).rstrip("/") for p in r.stdout.split(b"\0") if p}
+                level = []
+                by_dir: dict = {}
+                for rel, kind, st in items:
+                    if rel in ignored:
+                        continue
+                    if rel in gitlinks:   # an uninitialised submodule: keep the base's entry, don't look inside
+                        if kind == "dir":
+                            entries.append((gitlinks[rel][0], gitlinks[rel][2], rel))
+                        continue
+                    if kind == "dir":
+                        level.append(rel)
+                    elif kind == "special":
+                        skipped.append(rel)
+                    else:
+                        by_dir.setdefault(rel.rpartition("/")[0], []).append((rel, kind, st))
+                for drel, files in by_dir.items():
+                    dfd = _open_dir(rootfd, drel)
+                    try:
+                        for rel, kind, st in files:
+                            name = rel.rpartition("/")[2]
+                            if kind == "link":
+                                try:
+                                    target = os.readlink(os.fsencode(name), dir_fd=dfd)
+                                except OSError as e:
+                                    raise Refused("unstable", f"{rel} changed during the snapshot ({e.strerror})")
+                                entries.append(("120000", _write_blob(objdir, len(target), [target]), rel))
+                                continue
+                            key = [st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns, st.st_mode]
+                            hit = cache["e"].get(rel)
+                            mode = "100755" if st.st_mode & stat.S_IXUSR else "100644"
+                            nfiles, nbytes = nfiles + 1, nbytes + st.st_size
+                            if nfiles > SNAP_MAX_FILES or nbytes > SNAP_MAX_BYTES:
+                                raise Refused("too_big", f"the sandbox's files are over the snapshot limit "
+                                              f"({SNAP_MAX_FILES} files / {SNAP_MAX_BYTES} bytes; "
+                                              "LIGAND_SNAPSHOT_MAX_FILES / _BYTES); ask the agent to clean up "
+                                              "or ignore what shouldn't be merged")
+                            if hit and hit[:5] == key and st.st_ctime_ns < cache["t"] - 2_000_000_000:
+                                sha = hit[5]
+                            else:
+                                try:
+                                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                                                 dir_fd=dfd)
+                                except OSError as e:
+                                    raise Refused("unstable", f"{rel} changed during the snapshot ({e.strerror})")
+                                try:
+                                    fst = os.fstat(fd)
+                                    if not stat.S_ISREG(fst.st_mode):
+                                        skipped.append(rel)
+                                        continue
+                                    mode = "100755" if fst.st_mode & stat.S_IXUSR else "100644"
+                                    key = [fst.st_size, fst.st_mtime_ns, fst.st_ino, fst.st_ctime_ns, fst.st_mode]
+                                    sha = _write_blob(objdir, fst.st_size, _read_chunks(fd, fst.st_size))
+                                finally:
+                                    os.close(fd)
+                            new_cache[rel] = key + [sha]
+                            entries.append((mode, sha, rel))
+                    finally:
+                        os.close(dfd)
+    finally:
+        os.close(rootfd)
+    with tempfile.TemporaryDirectory(prefix="snap-", dir=gd) as td:
+        env = {"GIT_INDEX_FILE": os.path.join(td, "index")}
+        info = b"".join(f"{m} {sha}\t".encode() + os.fsencode(p) + b"\0" for m, sha, p in entries)
+        _git(["update-index", "-z", "--index-info"], gd=gd, wt=td, env=env, input=info)
+        tree = _out(["write-tree"], gd=gd, env=env)
+    with open(cache_path + ".tmp", "w") as f:
+        json.dump({"t": int(_time.time() * 1e9), "e": new_cache}, f)
+    os.replace(cache_path + ".tmp", cache_path)
+    _git(["update-ref", "refs/ligand/snapshot", tree], gd=gd)
+    return tree, sorted(skipped)[:50]
 
 
 def _fetch(pl: dict, S: dict, rev: str, ref: str) -> None:
@@ -346,7 +598,9 @@ def _fetch(pl: dict, S: dict, rev: str, ref: str) -> None:
     _git(["update-ref", "refs/ligand/out", rev], gd=S["gd"])
     _git(["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-auto-gc", "--no-recurse-submodules",
           S["gd"], f"+refs/ligand/out:{ref}"], **CN,
-         conf=["-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true", "-c", "protocol.file.allow=always"])
+         conf=["-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true", "-c", "protocol.file.allow=always"],
+         timeout=600)
+    _git(["update-ref", "-d", "refs/ligand/out"], gd=S["gd"], check=False)
     got = _out(["rev-parse", "-q", "--verify", ref], **CN)
     if got != rev:
         _git(["update-ref", "-d", ref], **CN, check=False)
@@ -369,7 +623,9 @@ def _no_filters(CN: dict) -> list:
 def _squash(pl: dict, S: dict, st: dict, title: str, subjects: list, msg_head: str) -> str:
     """One new commit (in the shadow): the result tree, parent = the target tip. No agent commit in it."""
     handle = pl["branch"].split("/", 1)[1]
-    clean = [re.sub(r"[\x00-\x1f\x7f]", " ", s)[:200] for s in subjects]
+    def text(v):
+        return re.sub(r"[\x00-\x1f\x7f\x80-\x9f]", " ", v or "").strip()[:200]
+    title, clean = text(title), [text(v) for v in subjects]
     listing = "\n".join(f"- {s}" for s in clean[:SUBJECTS_MAX])
     if len(clean) > SUBJECTS_MAX:
         listing += f"\n- ... and {len(clean) - SUBJECTS_MAX} more"
@@ -442,9 +698,10 @@ def _worktree_status(pl: dict) -> dict:
         return {**st, "pending": True, "merge_blocker_code": "unrelated",
                 "merge_blocker": f"the sandbox shares no history with {tgt_branch or 'the canonical checkout'}"}
     try:
-        tree = _snapshot(pl, S, base)
+        tree, skipped = _snapshot(pl, S, base)
     except Refused as e:
         return {**st, "pending": True, "merge_blocker_code": e.code, "merge_blocker": str(e)}
+    st["skipped_files"] = skipped
     st.update(tree=tree, behind=int(_out(["rev-list", "--count", f"{base}..{tgt}"], gd=gd)),
               dirty_files=_dirty(pl, S, facts, tree))
     if tgt == base:
@@ -801,12 +1058,13 @@ def status(pl: dict) -> dict:
 
 def ws_status(ctx: T.Ctx, placement: dict) -> T.ToolResult:
     try:
-        return _ok(status(placement))
+        with _Lock(placement):
+            return _ok(status(placement))
     except (WsError, OSError, ValueError) as e:
         return T.ToolResult(False, str(e), "error")
 
 
-def ws_diff(ctx: T.Ctx, placement: dict) -> T.ToolResult:
+def _ws_diff(ctx: T.Ctx, placement: dict) -> T.ToolResult:
     """{"files": [{path, status, insertions, deletions, binary}], "diff": unified text, "truncated", "base_rev"}:
     worktree: exactly what a merge would commit (target tip -> the squashed result tree), uncommitted work
     included; {"refused": {reason, error}} when the sandbox can't be snapshotted (nested_repo, unrelated)."""
@@ -814,7 +1072,7 @@ def ws_diff(ctx: T.Ctx, placement: dict) -> T.ToolResult:
     try:
         if pl["workspace"] == "worktree":
             st = _worktree_status(pl)
-            if st["merge_blocker_code"] in ("nested_repo", "unrelated"):
+            if st["tree"] is None:
                 return _ok({"refused": {"reason": st["merge_blocker_code"], "error": st["merge_blocker"]},
                             "status": st})
             gd = _shadow(pl)["gd"]
@@ -847,7 +1105,7 @@ def _truncated(diff_len: int, force: bool) -> dict | None:
     return None
 
 
-def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str = "",
+def _ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str = "",
              expect: str | None = None, force_truncated: bool = False) -> T.ToolResult:
     """Merge the session's work into the canonical copy. {"merged": true, ...} or {"merged": false, "reason",
     "error", "conflicts"} (the server answers 409); a ToolResult error means something broke.
@@ -874,7 +1132,7 @@ def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str 
         st = _worktree_status(pl)
         S, CN, branch = _shadow(pl), _canon(pl), pl["branch"]
         handle = handle or branch.split("/", 1)[1]
-        if st["merge_blocker_code"] in ("nested_repo", "unrelated"):
+        if st["tree"] is None:
             return _ok({"merged": False, "reason": st["merge_blocker_code"], "error": st["merge_blocker"],
                         "conflicts": [], "status": st})
         if not st["pending"]:
@@ -892,7 +1150,7 @@ def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str 
         incoming = f"refs/ligand-incoming/{handle}"
         _fetch(pl, S, commit, incoming)
         try:   # a fast-forward of the reviewed tip only; filters off for the checkout of sandbox-made files
-            r = _git(["merge", "--ff-only", "-q", commit], **CN, conf=_no_filters(CN), check=False)
+            r = _git(["merge", "--ff-only", "-q", commit], **CN, conf=_no_filters(CN), check=False, timeout=600)
         finally:
             _git(["update-ref", "-d", incoming], **CN, check=False)
         if r.returncode:
@@ -906,12 +1164,14 @@ def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str 
         return T.ToolResult(False, str(e), "error")
 
 
-def ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
+def _ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
     """Remove the session's workspace, keeping everything recoverable (nothing in ligand deletes work):
     worktree: the clone's files (uncommitted ones included) are kept as one squashed commit on top of the base
     it forked from, fetched into the canonical repo as refs/ligand-discarded/<handle> (never the agent's
     commits); then the clone and its shadow are removed. Recover with
-    `git branch <name> refs/ligand-discarded/<handle>`.
+    `git branch <name> refs/ligand-discarded/<handle>`. If that can't be made (a refused or timed-out snapshot:
+    nothing an agent leaves there can block a discard), the clone itself is moved to
+    ~/.cache/ligand/trash/<time>-<handle> instead and `kept_error` says why.
     overlay: the overlay dir (upper = the changes, base.json) moves to ~/.cache/ligand/trash/<time>-<handle>."""
     import time as _time
     pl = placement
@@ -926,24 +1186,29 @@ def ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
             return _ok({"discarded": True, "branch_rev": None, "kept_ref": None, "kept_rev": None, "trash": trash})
         branch = pl["branch"]
         handle = handle or branch.split("/", 1)[1]
-        kept_ref, head, keep = f"refs/ligand-discarded/{handle}", None, None
+        kept_ref, head, keep, why, trash = f"refs/ligand-discarded/{handle}", None, None, None, None
         if os.path.lexists(pl["root"]):
-            S = _shadow(pl)
             try:
+                S = _shadow(pl)
                 tgt = _out(["rev-parse", "HEAD"], **_canon(pl))
                 facts = _clone_facts(pl, S, tgt)
                 head, base = facts["head"], facts["base"] or pl["base_rev"]
-                tree = _snapshot(pl, S, base)
-                st = {"result_tree": tree, "target_rev": base}
-                keep = _squash(pl, S, st, "", facts["subjects"], "ligand: discarded work of session")
+                tree, _ = _snapshot(pl, S, base)
+                keep = _squash(pl, S, {"result_tree": tree, "target_rev": base}, "", facts["subjects"],
+                               "ligand: discarded work of session")
                 _fetch(pl, S, keep, kept_ref)
-            except (WsError, OSError, Refused) as e:
-                raise WsError(f"couldn't keep the sandbox's work before discarding it ({e}); nothing removed")
-        _rmtree(pl["root"])
+            except (WsError, OSError, Refused, ValueError) as e:
+                keep, why = None, str(e)[:500]
+            if why:   # the human's decision stands whatever the agent left there: the clone goes to the trash whole
+                trash = os.path.join(SB.private_dir(os.path.join(SB.CACHE_ROOT, "trash")), f"{stamp}-{handle}")
+                os.rename(pl["root"], trash)
+            else:
+                _rmtree(pl["root"])
         _rmtree(pl["shadow"])
         _rmtree(os.path.join(os.path.expanduser(SB.CACHE_ROOT), "probes", handle))
         return _ok({"discarded": True, "branch_rev": head, "kept_ref": kept_ref if keep else None,
-                    "kept_rev": keep, "trash": None})
+                    "kept_rev": keep, "trash": trash,
+                    "kept_error": why and f"no squashed ref was kept ({why}); the clone is in {trash}"})
     except (WsError, OSError, ValueError, KeyError) as e:
         return T.ToolResult(False, str(e), "error")
 
@@ -956,6 +1221,21 @@ def _overlay_fingerprint(pl: dict, files: list[dict]) -> str:
         st = _fstate(os.path.join(pl["upper"], f["path"])) if f["status"] != "deleted" else None
         h.update(f"{f['path']}\0{f['status']}\0{st[2] if st else ''}\n".encode())
     return h.hexdigest()
+
+
+def _locked(fn):
+    """One worktree operation at a time per sandbox; a lock that can't be taken is an error, never a hang."""
+    def run(ctx, placement, *a, **kw):
+        try:
+            with _Lock(placement):
+                return fn(ctx, placement, *a, **kw)
+        except OSError as e:
+            return T.ToolResult(False, f"couldn't lock the sandbox: {e}", "error")
+    run.__doc__ = fn.__doc__
+    return run
+
+
+ws_diff, ws_merge, ws_discard = _locked(_ws_diff), _locked(_ws_merge), _locked(_ws_discard)
 
 
 INTERNAL = {"ws_create": ws_create, "ws_status": ws_status, "ws_diff": ws_diff, "ws_merge": ws_merge,

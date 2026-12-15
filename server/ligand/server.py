@@ -593,6 +593,9 @@ class Api:
         s, err = self._sandbox(me, sid, human=True)   # snapshot content: humans only (it's for review)
         if err:
             return err
+        busy = self._idle(s)
+        if busy:   # the agent may be writing: the last status, not a diff of a moving target
+            return 409, {**busy, "workspace_status": {**(s.get("workspace_status") or {}), "stale": True}}
         from .tools import Ctx
         from . import sandbox as SB
         r = self.runner.executor("ws_diff", {"placement": s["placement"]}, Ctx(cwd="/", timeout=300))
@@ -647,9 +650,10 @@ class Api:
         st = {**prev, "state": "discarded", "pending": False, "mergeable": False, "merge_blocker": "discarded",
               "discarded_at": now(), "discarded_by": me["id"], "branch_rev": d.get("branch_rev"),
               "kept_ref": d.get("kept_ref"), "kept_rev": d.get("kept_rev"), "trash": d.get("trash"),
+              "kept_error": d.get("kept_error"),
               "pending_since": None, "updated_at": now()}
         self.store.set_workspace_status(sid, st)
-        return 200, {"discarded": True, **{k: d.get(k) for k in ("branch_rev", "kept_ref", "kept_rev", "trash")},
+        return 200, {"discarded": True, **{k: d.get(k) for k in ("branch_rev", "kept_ref", "kept_rev", "trash", "kept_error")},
                      "workspace_status": st}
 
     def pending_merges(self, me, body, q):
