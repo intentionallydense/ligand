@@ -15,6 +15,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
+from . import media
 from . import memory as M
 from . import tools as T
 from . import usage as U
@@ -92,6 +93,15 @@ SPILL_DIR = "~/.cache/ligand/sessions"
 RECALL_BLOB_MAX = 4_000_000   # chars of one stored output that session_recall will read
 
 
+def _join(a, b):
+    """Join two message contents (strings or OpenAI-style parts) with a blank line."""
+    if isinstance(a, str) and isinstance(b, str):
+        return a + "\n\n" + b
+    pa = a if isinstance(a, list) else [{"type": "text", "text": a}]
+    pb = b if isinstance(b, list) else [{"type": "text", "text": b}]
+    return pa + pb
+
+
 def _safe(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", s or "")[:80] or "x"
 
@@ -154,6 +164,38 @@ def _session_recall(runner, session: dict, query: str = "", call_id: str = "", o
     return T.ToolResult(True, head + "\n\n" + "\n\n".join(shown), head)
 
 
+def _view_image(runner, session: dict, path: str) -> T.ToolResult:
+    """Read an image file on tin (as the session user) and show it to the model in the next request."""
+    model = session["model"]
+    if not runner.supports_images(model):
+        return T.ToolResult(False, f"{model} can't see images, so nothing was attached. Inspect the file another way "
+                                   "(e.g. `file`, `identify`, metadata), or ask the user to switch this session to an "
+                                   "image-capable model.", "model can't see images")
+    r = runner.executor("read_image", {"path": path, "max_bytes": media.VIEW_MAX},
+                        T.Ctx(cwd=session["placement"]["path"]))
+    if not r.ok:
+        return T.ToolResult(False, r.text, r.summary or "error")
+    import base64
+    d = json.loads(r.text)
+    data = base64.b64decode(d["b64"])
+    try:
+        mime, dims = media.check(data, media.VIEW_MAX)
+    except ValueError as e:
+        return T.ToolResult(False, f"{d['path']}: {e}", "not an image")
+    if media.too_big(dims):
+        return T.ToolResult(False, f"{d['path']} is {dims[0]}x{dims[1]} px; the limit is {media.MAX_SIDE} px per side. "
+                                   "ligand can't resize images itself: make a smaller copy first (e.g. `magick in.png "
+                                   "-resize 2000x2000 small.png`, or Python PIL if installed) and view that.", "too large")
+    ref = runner.store.put_blob(data, mime)
+    name = d["path"].rsplit("/", 1)[-1]
+    att = {"blob_id": ref["blob_id"], "name": name, "mime": mime, "size": len(data), "path": d["path"]}
+    if dims:
+        att["width"], att["height"] = dims
+    px = f", {dims[0]}x{dims[1]}" if dims else ""
+    return T.ToolResult(True, f"Attached {d['path']} ({mime}{px}, {len(data)} bytes); it follows as an image.",
+                        f"image {name}{px}", attachments=[att])
+
+
 NOTES_MAX = 6000
 
 
@@ -182,6 +224,12 @@ SESSION_TOOLS = {
         "any of these change; rewrite rather than append, and stay brief. The user can read and edit them.",
         {"notes": {"type": "string", "description": "the full new notes (Markdown)"}}, ["notes"]),
         _notes_update),
+    "view_image": (T._schema(
+        "view_image", "Look at an image file (PNG, JPEG, GIF or WebP, up to 5 MB and 8000 px a side): it is shown "
+        "to you right after this call. Only works when this session's model can see images.",
+        {"path": {"type": "string", "description": "file path, relative to the session folder or absolute"}},
+        ["path"]),
+        _view_image),
 }
 
 
@@ -261,6 +309,15 @@ class Runner:
                 except Exception:  # noqa: BLE001 - accounting must never break a turn
                     pass
 
+    def supports_images(self, model_id: str) -> bool:
+        """Config `vision: true|false` wins; then what the provider's /models says; then media's table; else False."""
+        meta = next((m for m in self.model_list() if m["id"] == model_id), None) or {}
+        if isinstance(meta.get("vision"), bool):
+            return meta["vision"]
+        prov = self.providers.get(self.models.get(model_id) or meta.get("provider"))
+        said = media.provider_says(getattr(prov, "model_info", {}).get(model_id))
+        return said if said is not None else media.table_says(model_id)
+
     # ---- public ----------------------------------------------------------------------------
     def start_turn(self, sid: str, turn: dict) -> bool:
         with self.lock:
@@ -321,24 +378,51 @@ class Runner:
         raw_users = sum(1 for it in raw if it["type"] == "message" and it.get("role") == "user")
         return max(0, (all_users - KEEP_TURNS) // ELIDE_BATCH * ELIDE_BATCH), all_users - raw_users
 
+    def image_parts(self, atts: list, images: bool | None, old: bool) -> tuple[list, str]:
+        """(image_url parts, placeholder text) for attachments. images=None: stubs only (memory folding);
+        False: the model can't see images; old: elided like old tool outputs, so they aren't resent forever."""
+        parts, notes = [], []
+        for a in atts or []:
+            name = a.get("name") or a.get("blob_id")
+            if images is None or old:
+                notes.append(f"[image: {name}]")
+            elif not images:
+                notes.append(f"[image: {name} — this model can't see images]")
+            elif media.too_big((a.get("width"), a.get("height")) if a.get("width") else None):
+                notes.append(f"[image: {name} — {a['width']}x{a['height']} px is too large to send]")
+            else:
+                data = self.store.read_blob(a.get("blob_id") or "")
+                mime = media.sniff(data or b"")
+                if not mime:
+                    notes.append(f"[image: {name} — missing from storage]")
+                else:
+                    parts.append({"type": "image_url", "image_url": {"url": media.data_url(data, mime)}})
+        return parts, " ".join(notes)
+
     def render(self, items: list[dict], cut: int | None, result_cap: int | None = None, offset: int = 0,
-               text_cap: int | None = None) -> list:
+               text_cap: int | None = None, images: bool | None = None) -> list:
         """Items -> provider messages. Outputs from user turns <= `cut` (counted within `items`) are elided to a
         pointer; `result_cap` truncates every output instead. Each assistant message is followed directly by
-        its tool results; calls without one are closed as interrupted."""
+        its tool results; calls without one are closed as interrupted. Image attachments become OpenAI-style
+        image_url parts when `images` is True (view_image results as a user message after the tool results);
+        otherwise, and in turns <= `cut`, a text stub."""
         msgs: list = []
         open_asst = None   # assistant message that tool calls of the current step attach to
         tool_msgs: dict[str, dict] = {}
+        tool_imgs: dict[str, list] = {}   # call_id -> image parts to show after the step's tool results
         seen_user = offset   # user turns before `items` (already folded), so `cut` stays absolute
         for it in items:
             if it["type"] == "message" and it.get("role") == "user":
                 seen_user += 1
                 text = it["text"] if not text_cap or len(it["text"]) <= text_cap else \
                     it["text"][:text_cap] + f"\n[... {len(it['text']) - text_cap} more chars]"
+                parts, stub = self.image_parts(it.get("attachments"), images, bool(cut and seen_user <= cut))
+                text = (text + "\n" + stub).strip() if stub else text
+                content = ([{"type": "text", "text": text}] if text else []) + parts if parts else text
                 if msgs and msgs[-1]["role"] == "user":   # several queued messages, or a turn that errored
-                    msgs[-1]["content"] += "\n\n" + text
+                    msgs[-1]["content"] = _join(msgs[-1]["content"], content)
                 else:
-                    msgs.append({"role": "user", "content": text})
+                    msgs.append({"role": "user", "content": content})
                 open_asst = None
             elif it["type"] == "message":
                 if msgs and msgs[-1]["role"] == "assistant" and not msgs[-1].get("tool_calls"):
@@ -364,13 +448,28 @@ class Runner:
                                f"{it.get('bytes') or len(content)} bytes. {where}session_recall(call_id={it['call_id']!r})]")
                 elif result_cap and len(content) > result_cap:
                     content = content[:result_cap] + f"\n[... {len(content) - result_cap} more chars]"
+                parts, stub = self.image_parts(it.get("attachments"), images, bool(cut and seen_user <= cut))
+                if stub:
+                    content += " " + stub
+                if parts:
+                    tool_imgs[it["call_id"]] = parts
                 tool_msgs[it["call_id"]] = {"role": "tool", "tool_call_id": it["call_id"], "content": content}
         out: list = []
         for m in msgs:
+            if out and m["role"] == "user" and out[-1]["role"] == "user":   # after an injected image message
+                out[-1]["content"] = _join(out[-1]["content"], m["content"])
+                continue
             out.append(m)
+            shown: list = []
             for c in m.get("tool_calls") or []:
                 out.append(tool_msgs.get(c["id"]) or {"role": "tool", "tool_call_id": c["id"],
                            "content": "[ligand: this call was interrupted before it finished]"})
+                if c["id"] in tool_imgs:
+                    shown.append({"type": "text", "text": f"[ligand: image from {c['function']['name']} "
+                                                          f"(call_id={c['id']})]"})
+                    shown += tool_imgs[c["id"]]
+            if shown:   # most providers only take images in user messages, so they follow the tool results
+                out.append({"role": "user", "content": shown})
         return out
 
     def messages(self, session: dict) -> list:
@@ -397,13 +496,13 @@ class Runner:
             lead = M.continuing(items, raw[0], tn)
             if lead:   # raw starts mid-turn (assistant or tool call), so a user message goes first
                 out.append(lead)
-            out += self.render(raw, cut, offset=folded_users)
+            out += self.render(raw, cut, offset=folded_users, images=self.supports_images(session["model"]))
         notes = (session.get("notes") or "").strip()
         if notes:   # carried on the latest user message, so earlier history (and the provider's cache) is untouched
             for m in reversed(out):
                 if m["role"] == "user":
-                    m["content"] = (f"<session-notes>\n{notes}\n</session-notes>\n"
-                                    "(Your notes for this session, kept by you with notes_update.)\n\n" + m["content"])
+                    m["content"] = _join(f"<session-notes>\n{notes}\n</session-notes>\n"
+                                         "(Your notes for this session, kept by you with notes_update.)", m["content"])
                     break
         return out
 
@@ -599,7 +698,8 @@ class Runner:
         st.update_item(sid, item["id"], patch={"status": "done" if res.ok else "error"})
         st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": res.ok, "summary": res.summary,
                                                             "text": text, "body_ref": body_ref, "spill": spill,
-                                                            "bytes": len(raw)})
+                                                            "bytes": len(raw),
+                                                            **({"attachments": res.attachments} if res.attachments else {})})
         if res.taints and not session.get("taint"):
             st.update_session(sid, {"taint": True})
             session["taint"] = True

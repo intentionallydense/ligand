@@ -30,6 +30,8 @@ LEDGER_PER_RECALL = 6_000  # verbatim user words carried with each recall (the u
 LEDGER_ITEM = 1_500
 RESULT_CAP = 4_000         # a tool output counts (and is shown to the folding model) at most this long
 RECALL_WORDS = {1: 350, 2: 500, 3: 600}
+IMAGE_CHARS = 4_000        # an image shown to the model counts as this many chars (~1k tokens), never its base64
+IMAGE_STUB_CHARS = 40      # ... and as "[image: name]" once elided
 
 L1_PROMPT = (
     "[ligand memory] The part of our conversation above (user turns {a}-{b}) is about to leave your context. "
@@ -45,13 +47,17 @@ LN_PROMPT = (
     "was superseded or finished without consequence. Don't use tools. Under {w} words.")
 
 
+def _images(it: dict, old: bool = False) -> int:
+    return len(it.get("attachments") or []) * (IMAGE_STUB_CHARS if old else IMAGE_CHARS)
+
+
 def _size(it: dict) -> int:
     if it["type"] == "message":
-        return len(it.get("text") or "")
+        return len(it.get("text") or "") + _images(it)
     if it["type"] == "tool_call":
         return len(json.dumps(it.get("args"), ensure_ascii=False)) + 40
     if it["type"] == "tool_result":
-        return min(len(it.get("text") or ""), RESULT_CAP) + 40
+        return min(len(it.get("text") or ""), RESULT_CAP) + 40 + _images(it)
     return 0
 
 
@@ -66,9 +72,12 @@ def sent_sizes(raw: list[dict], cut: int, offset: int, elide_min: int) -> list[i
     for it in raw:
         if it["type"] == "message" and it.get("role") == "user":
             seen += 1
+        old = bool(cut and seen <= cut)
         if it["type"] == "tool_result":
             n = len(it.get("text") or it.get("summary") or "")
-            out.append((STUB_CHARS if cut and seen <= cut and n > elide_min else n) + 40)
+            out.append((STUB_CHARS if old and n > elide_min else n) + 40 + _images(it, old))
+        elif it["type"] == "message":
+            out.append(len(it.get("text") or "") + _images(it, old))
         else:
             out.append(_size(it))
     return out
@@ -116,7 +125,7 @@ def ledger(r: dict, items: list[dict]) -> str:
           and r["from_seq"] <= it["seq"] <= r["to_seq"]]
     lines = []
     for it in us:
-        t = it.get("text") or ""
+        t = " ".join([it.get("text") or ""] + [f"[image: {a.get('name')}]" for a in it.get("attachments") or []]).strip()
         lines.append(f"- (turn {tn[it['seq']]}) " + (t if len(t) <= LEDGER_ITEM else t[:LEDGER_ITEM] + " [...]"))
     out = "\n".join(lines)
     if len(out) <= LEDGER_PER_RECALL:
