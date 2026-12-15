@@ -1,5 +1,7 @@
 """ligand-worker over a unix socket: results, cancellation kills the process group, uid allowlist."""
+import atexit
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -11,9 +13,16 @@ from ligand import tools as T  # noqa: E402
 from ligand.worker import RemoteExecutor, make_server  # noqa: E402
 
 
+def tmpdir() -> str:
+    """A temp dir that is gone when the test run ends (/tmp may be RAM)."""
+    d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, ignore_errors=True)
+    return d
+
+
 class W(unittest.TestCase):
     def start(self, uids):
-        d = tempfile.mkdtemp()
+        d = tmpdir()
         path = os.path.join(d, "w.sock")
         srv = make_server(path, uids)
         threading.Thread(target=srv.serve_forever, daemon=True).start()

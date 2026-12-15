@@ -1,6 +1,8 @@
 """Rolling memory: folding old history into first-person recalls, merging levels, and what the model sees."""
+import atexit
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -9,6 +11,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from ligand import memory as M  # noqa: E402
 from ligand.loop import Runner  # noqa: E402
 from ligand.store import Store, new_id, now  # noqa: E402
+
+
+def tmpdir() -> str:
+    """A temp dir that is gone when the test run ends (/tmp may be RAM)."""
+    d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, ignore_errors=True)
+    return d
 
 
 class Scribe:
@@ -40,7 +49,7 @@ class Memory(unittest.TestCase):
     def setUp(self):
         self.saved = {k: getattr(M, k) for k in ("RAW_KEEP_CHARS", "CHUNK_CHARS", "FANOUT", "KEEP_FINE")}
         M.RAW_KEEP_CHARS, M.CHUNK_CHARS, M.FANOUT, M.KEEP_FINE = 2000, 1000, 3, 1
-        self.store = Store(tempfile.mkdtemp())
+        self.store = Store(tmpdir())
         self.addCleanup(self.store.close)
         self.human, _ = self.store.add_participant("s", "human", "S")
         self.agent, _ = self.store.add_participant("f", "agent", "F", "m", "ligand")
