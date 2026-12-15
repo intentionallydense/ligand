@@ -16,7 +16,9 @@ def _type(v) -> str:
     if isinstance(v, dict):
         return f"object of {len(v)}"
     if isinstance(v, list):
-        return f"array of {len(v)}"
+        inner = f" objects with {', '.join(_short(k) for k in list(v[0])[:10])}{', …' if len(v[0]) > 10 else ''}" \
+            if v and isinstance(v[0], dict) and v[0] else ""   # the field names, so that a first script can use them
+        return f"array of {len(v)}{inner}"
     return {str: "string", bool: "bool", type(None): "null"}.get(type(v), "number")
 
 

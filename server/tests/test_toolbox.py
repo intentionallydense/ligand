@@ -20,6 +20,7 @@ class Shape(unittest.TestCase):
         for text, want in (
                 (json.dumps(rows), "JSON array of 50 items; the first has id (number), name (string), tags (array of 2)"),
                 (json.dumps({"a": {"b": 1}}) + "\n[exit 1]", "JSON object with 1 keys: a (object of 1)"),
+                (json.dumps({"items": rows}), "items (array of 50 objects with id, name, tags)"),
                 ("\n".join(map(json.dumps, rows)), "JSON Lines, 50 rows; the first has id"),
                 ("date,shop,amount\n" + "2026-12-01,kiosk,3\n" * 40, "CSV, about 40 rows. Columns: date, shop, amount"),
                 ("a\tb\tc\n" + "1\t2\t3\n" * 9, "TSV, about 9 rows"),
