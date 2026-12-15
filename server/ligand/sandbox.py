@@ -1,0 +1,322 @@
+"""Sandboxed sessions: every tool call runs inside bubblewrap (docs/wire.md, Sandboxes).
+
+Server side: `spec(session)` turns a sandbox placement into the spec that rides on `Ctx.sandbox` to the worker.
+Worker side: `dispatch()` runs a tool. With a spec, model-facing tools (and hooks, view_image) run in a fresh
+`bwrap ... python -m ligand.sandbox` whose only writable places are the workspace (git worktree or overlay upper
+dir), the session cache dir and /tmp; secrets are covered with empty tmpfs. Background jobs get the same bwrap
+argv as a prefix to their command (tools.job_start), since a job must outlive the call that starts it.
+
+The runner is injectable: `RUNNER` is a Bwrap() in production; tests set a Passthrough(), which runs the same code
+path with no isolation (bwrap needs user namespaces, which CI boxes often lack). There is no silent fallback: with
+the Bwrap runner and no bwrap on PATH, sandboxed calls and sandbox creation fail with a clear error.
+
+In-sandbox entry point (`python -m ligand.sandbox`): one JSON request line on stdin {tool, args, cwd, timeout, env};
+EOF on stdin afterwards = cancel; one JSON result line on stdout {ok, text, summary, taints}.
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+from . import tools as T
+
+PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # the dir holding the ligand package
+CACHE_ROOT = "~/.cache/ligand"
+
+# Secret-looking places, covered with an empty tmpfs (dirs) or /dev/null (files) inside the sandbox. Globs allowed.
+# From the deploy config: sops secrets (/run/secrets*), systemd credentials (/run/credentials, LoadCredential),
+# ligand's own state (/var/lib/ligand); plus the usual per-user credential stores.
+HIDE_HOME = (".ssh", ".gnupg", ".config/sops*", ".password-store", ".local/share/keyrings", ".config/gh",
+             ".aws", ".kube", ".config/rclone", ".config/age", ".config/hub", ".netrc", ".git-credentials",
+             ".config/git/credentials", ".pypirc", ".npmrc", ".docker/config.json", ".claude/.credentials.json",
+             ".codex/auth.json", ".local/share/opencode/auth.json", ".config/with-secret")
+HIDE_SYSTEM = ("/run/secrets", "/run/secrets.d", "/run/secrets-for-users", "/run/credentials", "/run/agenix",
+               "/run/agenix.d", "/run/keys", "/var/lib/sops-nix", "/var/lib/ligand", "/run/user/{uid}")
+UNSET_ENV = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+             "CREDENTIALS_DIRECTORY")
+# git inside the sandbox can't write the common .git (except objects and refs/heads/ligand): keep gc from trying
+SET_ENV = (("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "gc.auto"), ("GIT_CONFIG_VALUE_0", "0"))
+# what runs inside the sandbox (internal tools not listed here are ligand's own bookkeeping and never are)
+SANDBOXED = set(T.TOOLS) | {"read_image", "run_hook"}
+
+
+def cache_dir(sid: str, root: str = CACHE_ROOT + "/sessions") -> str:
+    """The session's cache dir (spill files, job logs); same naming as loop._safe."""
+    return f"{root}/{re.sub(r'[^A-Za-z0-9_.-]', '_', sid or '')[:80] or 'x'}"
+
+
+def spec(session: dict, cache_root: str | None = None) -> dict | None:
+    """Server side: the sandbox spec for a session's tool calls, or None for unsandboxed placements."""
+    pl = session.get("placement") or {}
+    if pl.get("kind") != "sandbox":
+        return None
+    if cache_root is None:
+        from .loop import SPILL_DIR
+        cache_root = SPILL_DIR
+    keys = ("workspace", "root", "upper", "work", "git_dir", "wt_git_dir", "branch")
+    return {**{k: pl[k] for k in keys if k in pl}, "cache": cache_dir(session["id"], cache_root)}
+
+
+def secret_paths(home: str, uid: int | None = None, exists=os.path.lexists) -> list[tuple[str, bool]]:
+    """[(path, is_dir)] of the secret places that exist (as real paths, so a symlinked ~/.ssh is covered too)."""
+    uid = os.getuid() if uid is None else uid
+    pats = [os.path.join(home, p) for p in HIDE_HOME] + [p.format(uid=uid) for p in HIDE_SYSTEM]
+    out, seen = [], set()
+    for pat in pats:
+        for p in (glob.glob(pat) if any(c in pat for c in "*?[") else [pat]):
+            if not exists(p):
+                continue
+            rp = os.path.realpath(p)
+            if rp not in seen:
+                seen.add(rp)
+                out.append((rp, os.path.isdir(rp)))
+    return out
+
+
+def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: str = "bwrap") -> list[str]:
+    """The bwrap prefix (ending in "--") for a sandbox spec with absolute paths. Pure: unit-tested.
+
+    Read-only root; fresh /dev and /proc (own pid namespace, so /proc/<pid>/root of unsandboxed processes is out
+    of reach); /tmp, the session cache dir and the workspace writable; secrets covered last. Network is shared.
+    Worktree: the worktree is writable, and of the repo's common .git only objects/, refs/heads/ligand/,
+    logs/refs/heads/ligand/ and this worktree's own gitdir (index, HEAD, logs) are. Its gitdir pointer files stay
+    read-only, so nothing in the sandbox can redirect git run outside it (merge) to another config or hooks.
+    Overlay: the real folder is mounted at its own path as a kernel overlay whose upper dir records every change."""
+    a = [bwrap, "--die-with-parent", "--unshare-pid", "--new-session",
+         "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+         "--bind", "/tmp", "/tmp", "--bind", sp["cache"], sp["cache"]]
+    if sp["workspace"] == "worktree":
+        root, gd, wgd = sp["root"], sp["git_dir"], sp["wt_git_dir"]
+        a += ["--bind", root, root, "--ro-bind", f"{root}/.git", f"{root}/.git", "--bind", wgd, wgd]
+        for f in ("commondir", "gitdir", "config.worktree"):
+            a += ["--ro-bind", f"{wgd}/{f}", f"{wgd}/{f}"]
+        for d in ("objects", "refs/heads/ligand", "logs/refs/heads/ligand"):
+            a += ["--bind", f"{gd}/{d}", f"{gd}/{d}"]
+    elif sp["workspace"] == "overlay":
+        src = sp["root"]
+        a += ["--overlay-src", src, "--overlay", sp["upper"], sp["work"], src]
+    else:
+        raise ValueError(f"unknown sandbox workspace {sp['workspace']!r}")
+    for p, is_dir in hide:
+        a += ["--tmpfs", p] if is_dir else ["--ro-bind", "/dev/null", p]
+    for v in UNSET_ENV:
+        a += ["--unsetenv", v]
+    for k, v in SET_ENV + (("LIGAND_SANDBOX", sp["workspace"]), ("TMPDIR", "/tmp")):
+        a += ["--setenv", k, v]
+    return a + ["--chdir", chdir, "--"]
+
+
+class Bwrap:
+    """Production runner: real bubblewrap, found on PATH (the worker unit's path)."""
+
+    def __init__(self, path: str | None = None):
+        self.path = path
+        self._overlay: bool | None = None
+
+    def bwrap(self) -> str | None:
+        return self.path or shutil.which("bwrap")
+
+    def unavailable(self) -> str | None:
+        if not self.bwrap():
+            return ("bubblewrap (bwrap) isn't installed for the ligand worker, so sandboxed sessions are unavailable "
+                    "(add pkgs.bubblewrap to the worker's path). Nothing was run outside a sandbox.")
+        return None
+
+    def overlay_unavailable(self) -> str | None:
+        err = self.unavailable()
+        if err:
+            return err
+        if self._overlay is None:
+            try:
+                h = subprocess.run([self.bwrap(), "--help"], capture_output=True, text=True, timeout=10)
+                self._overlay = "--overlay-src" in (h.stdout + h.stderr)
+            except (OSError, subprocess.SubprocessError):
+                self._overlay = False
+        return None if self._overlay else ("this bwrap has no --overlay support (needs bubblewrap >= 0.8), so "
+                                           "folders outside git can't be sandboxed")
+
+    def argv(self, sp: dict, inner: list[str], chdir: str = "/") -> list[str]:
+        return bwrap_argv(sp, secret_paths(os.path.expanduser("~")), chdir, self.bwrap()) + inner
+
+
+class Passthrough:
+    """Tests only: the same code path with no isolation at all. Never used in production."""
+
+    def unavailable(self):
+        return None
+
+    def overlay_unavailable(self):
+        return None
+
+    def argv(self, sp: dict, inner: list[str], chdir: str = "/") -> list[str]:
+        return list(inner)
+
+
+RUNNER = Bwrap()
+
+
+def prepare(sp: dict) -> dict:
+    """Worker side: absolute paths, and the session cache dir exists (bwrap binds need their sources)."""
+    sp = dict(sp)
+    sp["cache"] = os.path.realpath(os.path.expanduser(sp["cache"]))
+    os.makedirs(sp["cache"], mode=0o700, exist_ok=True)
+    return sp
+
+
+def job_prefix(ctx: T.Ctx) -> list[str]:
+    """argv prefix for a background job's command (empty when unsandboxed). Raises if the sandbox is unavailable."""
+    if not ctx.sandbox:
+        return []
+    err = RUNNER.unavailable()
+    if err:
+        raise RuntimeError(err)
+    return RUNNER.argv(prepare(ctx.sandbox), [], chdir=ctx.cwd)
+
+
+def dispatch(name: str, args: dict, ctx: T.Ctx) -> T.ToolResult:
+    """Worker side: run one tool, inside the sandbox when ctx.sandbox says so."""
+    fn = T.TOOLS[name][1] if name in T.TOOLS else T.INTERNAL[name]
+    if ctx.sandbox and name in SANDBOXED:
+        return run_sandboxed(name, args, ctx)
+    return fn(ctx, **args)
+
+
+def run_sandboxed(name: str, args: dict, ctx: T.Ctx) -> T.ToolResult:
+    err = RUNNER.unavailable()
+    if err:
+        return T.ToolResult(False, err, "no sandbox")
+    inner = [sys.executable, *(["-P"] if sys.version_info >= (3, 11) else []), "-m", "ligand.sandbox"]
+    argv = RUNNER.argv(prepare(ctx.sandbox), inner, chdir="/")
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in (PKG_ROOT, os.environ.get("PYTHONPATH")) if p)}
+    try:
+        p = subprocess.Popen(argv, cwd="/", env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, start_new_session=True)
+    except OSError as e:
+        return T.ToolResult(False, f"couldn't start the sandbox: {e}", "sandbox error")
+    bufs: dict[str, bytes] = {}
+    readers = [threading.Thread(target=lambda n=n, f=f: bufs.__setitem__(n, f.read()), daemon=True)
+               for n, f in (("o", p.stdout), ("e", p.stderr))]
+    for r in readers:
+        r.start()
+    try:
+        p.stdin.write((json.dumps({"tool": name, "args": args, "cwd": ctx.cwd, "timeout": ctx.timeout,
+                                   "env": ctx.env}, ensure_ascii=False) + "\n").encode())
+        p.stdin.flush()
+    except OSError:
+        pass
+    deadline, closed_at = time.monotonic() + ctx.timeout + 30, None
+    while p.poll() is None:
+        if closed_at is None and (ctx.cancelled() or time.monotonic() > deadline):
+            closed_at = time.monotonic()
+            with _quiet():
+                p.stdin.close()   # EOF = cancel: the tool stops its own process group and answers
+        if closed_at is not None and time.monotonic() - closed_at > 5:
+            with _quiet():
+                os.killpg(p.pid, signal.SIGKILL)   # bwrap's group, by pgid; --die-with-parent takes the rest
+            p.wait()
+            break
+        time.sleep(0.02)
+    if closed_at is None:
+        with _quiet():
+            p.stdin.close()
+    for r in readers:
+        r.join(5)
+    if not any(r.is_alive() for r in readers):
+        p.stdout.close()
+        p.stderr.close()
+    out = bufs.get("o", b"").decode("utf-8", errors="replace").strip().splitlines()
+    try:
+        d = json.loads(out[-1])
+        return T.ToolResult(d["ok"], d["text"], d["summary"], d["taints"])
+    except (IndexError, ValueError, KeyError, TypeError):
+        if ctx.cancelled():
+            return T.ToolResult(False, "[ligand: interrupted]", "interrupted")
+        err = bufs.get("e", b"").decode("utf-8", errors="replace").strip()[-2000:]
+        return T.ToolResult(False, f"the sandbox failed (exit {p.returncode}): {err or 'no output'}", "sandbox error")
+
+
+class _quiet:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return exc[0] is not None and issubclass(exc[0], OSError)
+
+
+def main() -> None:
+    """Inside the sandbox: run one tool call (see the module docstring)."""
+    out = os.fdopen(os.dup(1), "w", encoding="utf-8")
+    os.dup2(2, 1)   # anything a tool prints goes to stderr, never into the result line
+    req = json.loads(sys.stdin.buffer.readline())
+    cancelled = threading.Event()
+
+    def watch():
+        try:
+            sys.stdin.buffer.read()
+        finally:
+            cancelled.set()
+    threading.Thread(target=watch, daemon=True).start()
+    name = req["tool"]
+    ctx = T.Ctx(cwd=req["cwd"], env=req.get("env") or {}, timeout=float(req.get("timeout") or 600),
+                cancelled=cancelled.is_set)
+    try:
+        fn = T.TOOLS[name][1] if name in T.TOOLS else T.INTERNAL[name]
+        res = fn(ctx, **(req.get("args") or {}))
+    except TypeError as e:
+        res = T.ToolResult(False, f"bad arguments: {e}", "bad arguments")
+    except Exception as e:  # noqa: BLE001
+        res = T.ToolResult(False, f"{type(e).__name__}: {e}", "error")
+    out.write(json.dumps({"ok": res.ok, "text": res.text, "summary": res.summary, "taints": res.taints}) + "\n")
+    out.flush()
+
+
+if __name__ == "__main__":
+    main()
+
+
+# ---- server side: workspace_status bookkeeping ----------------------------------------------------------
+def merge_status(prev: dict | None, raw: dict, created: str) -> dict:
+    """A fresh worker status plus the server's timestamps: created_at (the workspace's), updated_at (this
+    recompute), changed_at (last time the workspace content changed), pending_since (when it last went from
+    nothing-to-merge to something-to-merge; null when there's nothing)."""
+    from .store import now
+    prev, t = prev or {}, now()
+    st = {**raw, "created_at": prev.get("created_at") or created, "updated_at": t}
+    if prev.get("updated_at") and raw.get("fingerprint") == prev.get("fingerprint"):
+        st["changed_at"] = prev.get("changed_at") or st["created_at"]
+    else:
+        st["changed_at"] = t if prev.get("updated_at") else st["created_at"]
+    st["pending_since"] = (prev.get("pending_since") or st["changed_at"]) if st.get("pending") else None
+    return st
+
+
+def refresh(runner, sid: str, raw: dict | None = None) -> dict | None:
+    """Recompute (or take `raw` from a merge/diff) and store a sandbox session's workspace_status; emits
+    session.updated. None for unsandboxed sessions. A failed recompute keeps the last counts and sets `error`."""
+    s = runner.store.session(sid)
+    pl = (s or {}).get("placement") or {}
+    if pl.get("kind") != "sandbox":
+        return None
+    prev = s.get("workspace_status") or {}
+    if prev.get("state") == "discarded":
+        return prev
+    if raw is None:
+        r = runner.executor("ws_status", {"placement": pl}, T.Ctx(cwd="/", timeout=120))
+        if r.ok:
+            raw = {**json.loads(r.text), "error": None}
+        else:
+            raw = {**{k: v for k, v in prev.items() if k not in ("created_at", "updated_at")},
+                   "state": prev.get("state", "active"), "error": r.text[:500]}
+    else:
+        raw = {**raw, "error": None}
+    st = merge_status(prev, raw, s["created"])
+    runner.store.set_workspace_status(sid, st)
+    return st

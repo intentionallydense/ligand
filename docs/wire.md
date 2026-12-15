@@ -20,11 +20,10 @@ auth credential, never trusted from request body).
   "handle": "flash-amber-finch",          // additive: the session's username (agent handle + two words), unique
                                           // across sessions, fixed at creation; older sessions get one on restart
   "model": "deepseek-v4.1-flash",         // selectable per session (changeable between turns via PATCH)
-  "placement": { "kind": "sandbox", "workspace": "worktree" | "overlay" | "live", "path": "/home/iodide/..." }
+  "placement": { "kind": "sandbox", "workspace": "worktree" | "overlay", "path": "/home/iodide/...",
+                 "source": "/home/iodide/...", ... }   // see Sandboxes (12-15) for the full shape
              | { "kind": "tin", "path": "/home/iodide/..." },
-  "workspace_status": null | {            // populated for sandbox (worktree/overlay) so UI can offer Review & Merge
-    "branch": "ligand/ses_...", "base_rev": "a1b2c3d",
-    "dirty_files": 3, "insertions": 42, "deletions": 11, "mergeable": true },
+  "workspace_status": null | WorkspaceStatus,   // sandbox sessions only (see Sandboxes); also on list items
   "mode": "bypass" | "default",
   "grants": [ { "kind": "spend", "budget_usd": 20, "spent_usd": 3.1 } ],
   "state": "idle" | "running" | "awaiting_approval" | "rate_limited" | "ended",
@@ -174,9 +173,10 @@ GET    /api/sessions/:id/items?after=seq  paging
 POST   /api/sessions/:id/input            {client_id, text, attachments[], context_view?} -> idempotent on client_id
 POST   /api/sessions/:id/interrupt
 POST   /api/sessions/:id/grants           add/remove a grant (human only)
-GET    /api/sessions/:id/diff             git/overlay unified diff for sandbox workspace
-POST   /api/sessions/:id/land             {strategy: "merge" | "branch"} (human only; merges/keeps sandbox work)
-POST   /api/sessions/:id/discard          discard sandbox overlay/worktree (human only)
+GET    /api/sessions/:id/diff             sandbox: unified diff against the canonical copy + per-file list (see Sandboxes)
+POST   /api/sessions/:id/merge            sandbox, humans only: merge into the canonical copy; 409 + reason if it can't
+POST   /api/sessions/:id/discard          sandbox, humans only: remove the worktree + branch / the overlay's changes
+GET    /api/pending-merges                every sandbox session with unmerged work, oldest first (?refresh=1)
 
 GET    /api/sessions/:id/jobs/:job?lines=40   {job: Job, tail: "last lines of its log", bytes} (see Background jobs)
 POST   /api/sessions/:id/jobs/:job/kill       human only -> {job: Job} (state "killed"); agents use the job_kill tool
@@ -444,3 +444,112 @@ so no polling is needed. stale_refs is recounted at each turn start, after the p
 SSE additions: `project.proposal` (full proposal, session-scoped), `project.proposal.updated` `{id, patch}`,
 `project.error` `{session, error}`, `prompt.updated` `{kind: "base"|"house"|"project", path?, sha?}` (house/base
 are global events, delivered to everyone; project ones are session-scoped).
+
+## Sandboxes (12-15) — draft, pending Mica's confirmation
+Opt-in per session: an agent's changes land in a copy, and a human merges them into the real folder (the
+"canonical copy") or discards them. Designed so nothing stays forgotten in a sandbox: every session with unmerged
+work is listed by `GET /api/pending-merges` until a human merges or discards it. Nothing is ever deleted
+automatically; a session that ends (or is never used again) keeps its sandbox.
+
+**Create:** `POST /api/sessions {model, placement: {kind: "tin", path}, sandbox: true}` (or `placement.kind:
+"sandbox"`). Default stays unsandboxed. The worker (as iodide) makes the workspace:
+- folder in a git repo -> **worktree**: `git worktree add -b ligand/<session handle>` from the repo's current HEAD
+  into `~/.cache/ligand/worktrees/<handle>`; the session's folder is the matching subdirectory of the worktree.
+  (Repos with no commits, and reftable repos, are refused. Submodules aren't initialised in the worktree.)
+- any other folder -> **overlay**: tools see the real folder at its own path through a kernel overlayfs that
+  bwrap mounts inside the sandbox for each call (`--overlay-src`, bubblewrap >= 0.8, unprivileged in the
+  sandbox's user namespace); every write lands in `~/.cache/ligand/overlays/<handle>/upper`. Chosen over
+  fuse-overlayfs because it needs no setuid fusermount and no long-lived mount to keep alive across worker
+  restarts and reboots: the upper dir is the whole state. A folder that contains `~/.cache/ligand` is refused.
+Errors: `503 {error}` when bubblewrap is missing (sandboxes are never silently created without it; the worker's
+path needs `pkgs.bubblewrap`), `400 {error}` for anything else.
+
+```json
+"placement": { "kind": "sandbox", "workspace": "worktree",
+               "path": "/home/iodide/.cache/ligand/worktrees/amber-finch/server",   // the session's cwd
+               "source": "/home/iodide/src/ligand/server",                            // the folder that was picked
+               "repo": "/home/iodide/src/ligand", "root": "/home/iodide/.cache/ligand/worktrees/amber-finch",
+               "git_dir": "/home/iodide/src/ligand/.git", "wt_git_dir": "/home/iodide/src/ligand/.git/worktrees/amber-finch",
+               "branch": "ligand/amber-finch", "base_rev": "<sha at creation>", "target_branch": "main" | null }
+"placement": { "kind": "sandbox", "workspace": "overlay", "path": "/home/iodide/notes", "source": "/home/iodide/notes",
+               "root": "/home/iodide/notes", "upper": "/home/iodide/.cache/ligand/overlays/amber-finch/upper",
+               "work": "/home/iodide/.cache/ligand/overlays/amber-finch/work" }
+```
+
+**Running tools:** every tool call of a sandbox session (bash, file tools, web_fetch, view_image, background
+jobs, and its hooks) runs inside bubblewrap: read-only `/`, fresh `/dev` and `/proc` (own pid namespace),
+writable only the workspace (worktree; or the overlay), the session cache dir
+(`~/.cache/ligand/sessions/<sid>`: spill files, job logs) and `/tmp`. Network stays on. For a worktree, of the
+repo's shared `.git` only `objects/`, `refs/heads/ligand/`, `logs/refs/heads/ligand/` and the worktree's own
+gitdir are writable, so the agent can commit (and rebase) on its branch but can't move other branches or change
+`.git/config` or hooks. Secrets are covered with empty tmpfs (files: `/dev/null`): `~/.ssh`, `~/.gnupg`,
+`~/.config/sops*`, `~/.password-store`, keyrings, `~/.config/gh`, `~/.aws`, `~/.kube`, `~/.netrc`,
+`~/.git-credentials`, `~/.npmrc`, `~/.pypirc`, Claude/Codex/OpenCode credential files, `/run/secrets*`,
+`/run/credentials` (systemd LoadCredential), `/run/agenix`, `/run/keys`, `/var/lib/ligand`, `/run/user/<uid>`;
+`SSH_AUTH_SOCK` etc. are unset. setuid helpers (sudo) don't work inside. If bwrap is missing at call time the call
+fails with an error; it never runs unsandboxed. (server/ligand/sandbox.py; the runner is injectable for tests.)
+
+**`WorkspaceStatus`** (`session.workspace_status`, also on `GET /api/sessions` list items; recomputed after every
+turn and after diff/merge, and pushed as `session.updated` `{patch: {workspace_status}}`; recomputing does not
+change `session.updated` / list order):
+```json
+{ "state": "active" | "discarded",
+  "workspace": "worktree" | "overlay",
+  "branch": "ligand/amber-finch" | null,          // null for overlays
+  "base_rev": "<merge-base sha with the canonical branch>" | null,
+  "target_branch": "main" | null,                 // the branch the canonical checkout is on now (null: detached / overlay)
+  "target_rev": "<sha>", "head_rev": "<sha>",      // worktree only
+  "ahead": 2, "behind": 0,                        // commits on the session branch not in target_branch, and the reverse
+  "dirty_files": 3,                               // uncommitted (incl. untracked) files in the worktree; overlay: changed files
+  "files": 4, "insertions": 42, "deletions": 11,  // everything a merge would bring (base_rev .. worktree incl. uncommitted)
+  "pending": true,                                // ahead > 0 or dirty_files > 0: unmerged work exists
+  "mergeable": true,                              // a merge would go through right now
+  "merge_blocker": null | "conflicts with main: README (ask the agent to rebase onto it)",
+  "merge_blocker_code": null | "conflict" | "canonical_dirty" | "detached" | "not_on_branch" | "unrelated" | "unknown",
+  "conflicts": ["README"],
+  "created_at": "...", "updated_at": "...",       // updated_at = last recompute
+  "changed_at": "...",                            // last time the workspace content changed
+  "pending_since": "..." | null,                  // when it last went from nothing-to-merge to pending
+  "fingerprint": "...",                           // opaque
+  "error": null | "why the last recompute failed (counts are the previous ones)",
+  // after discard: "discarded_at", "discarded_by": "ptc_...", "branch_rev": "<sha the branch pointed at>" | null
+}
+```
+
+**`GET /api/sessions/:id/diff`** -> `{workspace, base_rev, target_branch, files: [{path, status: "added" |
+"modified" | "deleted", insertions, deletions, binary}], diff: "unified diff text (git format; overlays: difflib,
+`diff --ligand a/x b/x` headers)", truncated: bool (diff capped at 2 MB), workspace_status}`. Worktree: from the
+merge base to the worktree as it is now, uncommitted and untracked (not ignored) files included. 400 if the session
+isn't sandboxed, 409 if discarded.
+
+**`POST /api/sessions/:id/merge`** (humans only; runs in the worker as iodide, outside the sandbox, with git
+hooks and fsmonitor off) -> `200 {merged: true, merge_rev, commit_rev | null, target_branch, workspace_status}`
+(overlay: `{merged: true, files, workspace_status}`). Worktree: uncommitted work is first committed on the session
+branch ("ligand: uncommitted work from session <handle>", author = the session handle, trailer
+`Ligand-Session: <sid>`), then `git merge --no-ff` into the branch the canonical checkout is on ("ligand: merge
+session <handle> (<title>)"). Overlay: the upper dir is applied to the real folder (new/changed files and symlinks,
+deletions from whiteouts, opaque directories) and then emptied; the sandbox's version wins. Refusals are
+`409 {merged: false, reason, error, conflicts, workspace_status}` with `reason`:
+`busy` (a turn or background job is running), `nothing_to_merge`, `canonical_dirty` (uncommitted tracked changes
+or a merge in progress there), `detached`, `not_on_branch` (the worktree isn't on its branch), `unrelated`,
+`conflict` (the merge was aborted, the canonical checkout is untouched; the leftovers commit stays on the session
+branch so the agent can be asked to rebase onto the target branch in its sandbox), `merge_failed`.
+Before anything is committed, `canonical_dirty` / `detached` / `not_on_branch` refuse. Also emits an SSE event
+`session.merge` `{id, by, merged, reason, merge_rev, commit_rev, target_branch}` (session-scoped; log/audit).
+Merging doesn't end the sandbox: the session can keep working and merge again.
+
+**`POST /api/sessions/:id/discard`** (humans only; 409 `busy` as above, 409 if already discarded) -> `200
+{discarded: true, branch_rev, workspace_status}`. Removes the worktree and deletes the branch (`branch_rev` is its
+last commit: recoverable with `git branch <name> <rev>` until git gc), or removes the overlay's upper dir. The
+session stays (history intact) with `workspace_status.state: "discarded"`; new input to it is refused with 409.
+
+**`GET /api/pending-merges`** (`?refresh=1` recomputes idle sessions first) -> sessions the viewer can see,
+including ended ones, whose sandbox has unmerged work, oldest first:
+```json
+{ "count": 1,
+  "pending": [ { "session": "ses_...", "handle": "amber-finch", "title": "...", "state": "idle" | "ended" | ...,
+                 "workspace": "worktree", "source": "/home/iodide/src/ligand/server", "branch": "ligand/amber-finch",
+                 "pending_since": "...", "age_seconds": 93784, "age": "1d 2h", "workspace_status": WorkspaceStatus } ] }
+```
+For the UI (Mica #250): a Pending Merges section from this list, and a global badge from `count` (or from list
+items with `workspace_status.pending` true; it is false once discarded).

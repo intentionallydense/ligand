@@ -2,10 +2,11 @@
 
 The server (system user `ligand`) owns the database and log; the worker owns nothing but the ability to act.
 Protocol on a unix socket: one connection per call. Client sends one JSON line
-  {"tool": "bash", "args": {...}, "cwd": "/home/iodide/x", "timeout": 600}
+  {"tool": "bash", "args": {...}, "cwd": "/home/iodide/x", "timeout": 600, "sandbox": null | {...}}
 and the worker answers with one JSON line {"ok", "text", "summary", "taints"}.
 Closing the connection early cancels the call (the process group is killed).
 Only peers whose uid is in --allow-uid may connect (SO_PEERCRED), on top of the socket's file mode.
+With "sandbox" set (a sandboxed session), the call runs inside bubblewrap (sandbox.py).
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ import socketserver
 import struct
 import threading
 
+from . import sandbox as SB
 from . import tools as T
 
 
@@ -35,7 +37,9 @@ def make_server(path: str, allow_uids: set[int], mode: int = 0o660):
             try:
                 req = json.loads(line)
                 name, args, cwd = req["tool"], req.get("args") or {}, req["cwd"]
-                fn = T.TOOLS[name][1] if name in T.TOOLS else T.INTERNAL[name]
+                if name not in T.TOOLS and name not in T.INTERNAL:
+                    raise KeyError(name)
+                sandbox = req.get("sandbox")
             except (ValueError, KeyError) as e:
                 return self._reply(T.ToolResult(False, f"bad request: {e}", "bad request"))
             cancelled = threading.Event()
@@ -52,9 +56,10 @@ def make_server(path: str, allow_uids: set[int], mode: int = 0o660):
                         return
 
             threading.Thread(target=watch, daemon=True).start()
-            ctx = T.Ctx(cwd=cwd, timeout=float(req.get("timeout") or 600), cancelled=cancelled.is_set)
+            ctx = T.Ctx(cwd=cwd, timeout=float(req.get("timeout") or 600), cancelled=cancelled.is_set,
+                        sandbox=sandbox)
             try:
-                res = fn(ctx, **args)
+                res = SB.dispatch(name, args, ctx)
             except TypeError as e:
                 res = T.ToolResult(False, f"bad arguments: {e}", "bad arguments")
             except Exception as e:  # noqa: BLE001
@@ -91,8 +96,8 @@ class RemoteExecutor:
         except OSError as e:
             return T.ToolResult(False, f"ligand-worker unavailable: {e}", "worker unavailable")
         try:
-            s.sendall((json.dumps({"tool": name, "args": args, "cwd": ctx.cwd, "timeout": ctx.timeout},
-                                  ensure_ascii=False) + "\n").encode())
+            s.sendall((json.dumps({"tool": name, "args": args, "cwd": ctx.cwd, "timeout": ctx.timeout,
+                                   "sandbox": ctx.sandbox}, ensure_ascii=False) + "\n").encode())
             buf = b""
             while not buf.endswith(b"\n"):
                 if ctx.cancelled():
@@ -114,8 +119,7 @@ class RemoteExecutor:
 
 
 def local_executor(name: str, args: dict, ctx: T.Ctx) -> T.ToolResult:
-    fn = T.TOOLS[name][1] if name in T.TOOLS else T.INTERNAL[name]
-    return fn(ctx, **args)
+    return SB.dispatch(name, args, ctx)
 
 
 def main(argv=None):

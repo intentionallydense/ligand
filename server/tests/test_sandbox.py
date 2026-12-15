@@ -1,0 +1,481 @@
+"""Sandboxed sessions (docs/wire.md, Sandboxes): git worktree / overlay workspaces, the bwrap argv, status,
+diff, merge, discard, pending merges. bwrap itself needs user namespaces, which this box may lack, so the
+runner is injected: Passthrough (and a marking subclass) runs the real code path without isolation."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from ligand import sandbox as SB  # noqa: E402
+from ligand import tools as T  # noqa: E402
+from ligand import workspace as W  # noqa: E402
+from ligand.hooks import Hooks  # noqa: E402
+from ligand.loop import Runner  # noqa: E402
+from ligand.server import Api  # noqa: E402
+from ligand.store import Store, new_id, now  # noqa: E402
+
+
+class Marking(SB.Passthrough):
+    """Passthrough that tags everything it wraps, so tests can see a call went through the sandbox runner."""
+
+    def argv(self, sp, inner, chdir="/"):
+        return ["env", "IN_LIGAND_SANDBOX=" + sp["workspace"]] + list(inner)
+
+
+class Scripted:
+    """'fg: CMD' -> bash CMD; 'bg: CMD' -> background bash; anything else (and after a tool result) -> 'ok'."""
+
+    def stream(self, model, messages, tools, session_id=None):
+        last = messages[-1]
+        c = last.get("content") or ""
+        if last["role"] == "user" and isinstance(c, str) and c.split(":", 1)[0].split()[-1:] in (["fg"], ["bg"]):
+            kind, cmd = c.split(":", 1)
+            args = {"command": cmd.strip(), "background": kind.split()[-1] == "bg"}
+            yield ("tool_call", {"id": f"call_{time.time_ns()}", "name": "bash", "arguments": json.dumps(args)})
+        else:
+            yield ("text", "ok")
+        yield ("done", {"finish": "stop", "usage": None})
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class Base(unittest.TestCase):
+    runner_cls = Marking
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ligand-sbx-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        old_runner, old_cache = SB.RUNNER, SB.CACHE_ROOT
+        SB.RUNNER = self.runner_cls()
+        SB.CACHE_ROOT = os.path.join(self.tmp, "cache")
+        self.addCleanup(setattr, SB, "RUNNER", old_runner)
+        self.addCleanup(setattr, SB, "CACHE_ROOT", old_cache)
+        self.store = Store(os.path.join(self.tmp, "db"))
+        self.addCleanup(self.store.db.close)
+        self.human, _ = self.store.add_participant("sylvia", "human", "Sylvia")
+        self.mica, _ = self.store.add_participant("mica", "agent", "Mica")
+        self.runner = Runner(self.store, {"s": Scripted()}, {"m": "s"})
+        self.runner.jobs.root = os.path.join(self.tmp, "cache", "sessions")
+        self.runner.jobs.interval = 0.05
+        self.api = Api(self.store, self.runner, [{"id": "m", "provider": "s", "label": "m"}])
+
+    def repo(self):
+        r = os.path.join(self.tmp, "repo")
+        os.makedirs(os.path.join(r, "sub"))
+        git(r, "init", "-q", "-b", "main")
+        git(r, "config", "user.name", "Sylvia")
+        git(r, "config", "user.email", "s@example.org")
+        with open(os.path.join(r, "sub", "a.txt"), "w") as f:
+            f.write("one\ntwo\n")
+        with open(os.path.join(r, "README"), "w") as f:
+            f.write("hi\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-q", "-m", "init")
+        return r
+
+    def create(self, path, me=None, **extra):
+        return self.api.create_session(me or self.human, {"model": "m", "placement": {"kind": "tin", "path": path},
+                                                          "sandbox": True, **extra}, {})
+
+    def say(self, sid, text):
+        t = self.store.create_turn({"id": new_id("trn"), "session": sid, "actor": self.human["id"],
+                                    "client_id": new_id("cli"), "started": now(), "ended": None})
+        self.store.add_item(sid, t["id"], self.human["id"], "message", {"role": "user", "text": text})
+        self.assertTrue(self.runner.start_turn(sid, t))
+        t0 = time.time()
+        while self.runner.busy(sid) and time.time() - t0 < 20:
+            time.sleep(0.02)
+        self.assertFalse(self.runner.busy(sid))
+        return [it for it in self.store.items(sid) if it["turn"] == t["id"]]
+
+    def result(self, items):
+        return next(it for it in items if it["type"] == "tool_result")
+
+
+class BwrapArgv(unittest.TestCase):
+    """The argv is the security boundary; it can't be run here, so its shape is pinned down."""
+
+    WT = {"workspace": "worktree", "root": "/c/wt/h", "git_dir": "/r/.git", "wt_git_dir": "/r/.git/worktrees/h",
+          "branch": "ligand/h", "cache": "/c/sessions/ses_1"}
+
+    def test_worktree(self):
+        a = SB.bwrap_argv(self.WT, [("/home/u/.ssh", True), ("/home/u/.netrc", False)], chdir="/", bwrap="/bin/bwrap")
+        s = " ".join(a)
+        self.assertEqual(a[0], "/bin/bwrap")
+        self.assertEqual(a[-3:], ["--chdir", "/", "--"])
+        for flag in ("--die-with-parent", "--unshare-pid", "--new-session"):
+            self.assertIn(flag, a)
+        self.assertNotIn("--unshare-net", a)   # network stays on
+        self.assertNotIn("--share-net", a)
+        self.assertIn("--ro-bind / /", s)
+        self.assertIn("--proc /proc", s)
+        self.assertIn("--bind /tmp /tmp", s)
+        self.assertIn("--bind /c/sessions/ses_1 /c/sessions/ses_1", s)
+        self.assertIn("--bind /c/wt/h /c/wt/h", s)
+        for d in ("objects", "refs/heads/ligand", "logs/refs/heads/ligand"):
+            self.assertIn(f"--bind /r/.git/{d} /r/.git/{d}", s)
+        # nothing else of the common .git is writable (config, hooks, other refs, packed-refs, HEAD)
+        binds = [a[i + 1] for i, x in enumerate(a) if x == "--bind"]
+        self.assertEqual(sorted(binds), sorted(["/tmp", "/c/sessions/ses_1", "/c/wt/h", "/r/.git/worktrees/h",
+                                                "/r/.git/objects", "/r/.git/refs/heads/ligand",
+                                                "/r/.git/logs/refs/heads/ligand"]))
+
+        def pos(*seq):
+            for i in range(len(a) - len(seq) + 1):
+                if a[i:i + len(seq)] == list(seq):
+                    return i
+            self.fail(f"{seq} not in argv")
+        # the read-only root comes first; pointer files are re-bound read-only after their writable parents
+        self.assertLess(pos("--ro-bind", "/", "/"), pos("--bind", "/c/wt/h", "/c/wt/h"))
+        self.assertLess(pos("--bind", "/c/wt/h", "/c/wt/h"), pos("--ro-bind", "/c/wt/h/.git", "/c/wt/h/.git"))
+        for f in ("commondir", "gitdir", "config.worktree"):
+            self.assertLess(pos("--bind", "/r/.git/worktrees/h", "/r/.git/worktrees/h"),
+                            pos("--ro-bind", f"/r/.git/worktrees/h/{f}", f"/r/.git/worktrees/h/{f}"))
+        # secrets are covered last, so a writable bind can't uncover them
+        self.assertGreater(pos("--tmpfs", "/home/u/.ssh"), pos("--bind", "/r/.git/objects", "/r/.git/objects"))
+        self.assertIn("--ro-bind /dev/null /home/u/.netrc", s)
+        self.assertIn("--unsetenv SSH_AUTH_SOCK", s)
+        self.assertIn("--setenv GIT_CONFIG_KEY_0 gc.auto", s)
+
+    def test_overlay(self):
+        sp = {"workspace": "overlay", "root": "/home/u/notes", "upper": "/c/ov/h/upper", "work": "/c/ov/h/work",
+              "cache": "/c/sessions/ses_2"}
+        a = SB.bwrap_argv(sp, [], chdir="/home/u/notes")
+        i = a.index("--overlay-src")
+        self.assertEqual(a[i:i + 6], ["--overlay-src", "/home/u/notes", "--overlay", "/c/ov/h/upper", "/c/ov/h/work",
+                                      "/home/u/notes"])
+        self.assertEqual(a[-3:], ["--chdir", "/home/u/notes", "--"])
+        self.assertNotIn("/home/u/notes", [a[j + 1] for j, x in enumerate(a) if x == "--bind"])
+
+    def test_secret_paths(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, True)
+        real_gpg = os.path.join(home, "elsewhere-gnupg")
+        for d in (".ssh", ".config/sops", ".config/sops-nix", real_gpg, "src"):
+            os.makedirs(os.path.join(home, d))
+        os.symlink(real_gpg, os.path.join(home, ".gnupg"))
+        open(os.path.join(home, ".netrc"), "w").close()
+        got = dict(SB.secret_paths(home, uid=12345))
+        self.assertTrue(got[os.path.join(home, ".ssh")])
+        self.assertTrue(got[os.path.join(home, ".config/sops")])
+        self.assertTrue(got[os.path.join(home, ".config/sops-nix")])   # the sops* glob
+        self.assertTrue(got[real_gpg])                                   # a symlinked dir is covered at its target
+        self.assertFalse(got[os.path.join(home, ".netrc")])             # files get /dev/null
+        self.assertNotIn(os.path.join(home, "src"), got)
+        self.assertNotIn(os.path.join(home, ".aws"), got)                # only what exists (mount points)
+
+    def test_missing_bwrap_refuses(self):
+        """No silent fallback: without bwrap a sandboxed call runs nothing, and no sandbox can be created."""
+        old = SB.RUNNER
+        SB.RUNNER = SB.Bwrap(path=None)
+        self.addCleanup(setattr, SB, "RUNNER", old)
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        env_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = d   # no bwrap here
+        self.addCleanup(os.environ.__setitem__, "PATH", env_path)
+        marker = os.path.join(d, "ran")
+        sp = {"workspace": "overlay", "root": d, "upper": d, "work": d, "cache": os.path.join(d, "c")}
+        for name, args in (("bash", {"command": f"touch {marker}"}),
+                           ("run_hook", {"command": f"touch {marker}"}),
+                           ("write_file", {"path": marker, "content": "x"})):
+            r = SB.dispatch(name, args, T.Ctx(cwd=d, sandbox=sp))
+            self.assertFalse(r.ok)
+            self.assertIn("bubblewrap", r.text)
+        r = T.job_start(T.Ctx(cwd=d, sandbox=sp), os.path.join(d, "jobs"), "job_X1", f"touch {marker}")
+        self.assertFalse(r.ok)
+        self.assertIn("bubblewrap", r.text)
+        time.sleep(0.2)
+        self.assertFalse(os.path.exists(marker))
+        r = W.ws_create(T.Ctx(cwd="/"), d, "amber-finch")
+        self.assertFalse(r.ok)
+        self.assertEqual(r.summary, "no sandbox")
+
+
+class Worktree(Base):
+    def test_lifecycle(self):
+        repo = self.repo()
+        code, s = self.create(os.path.join(repo, "sub"))
+        self.assertEqual(code, 201, s)
+        pl, sid, h = s["placement"], s["id"], s["handle"]
+        self.assertEqual(pl["kind"], "sandbox")
+        self.assertEqual(pl["workspace"], "worktree")
+        self.assertEqual(pl["branch"], f"ligand/{h}")
+        self.assertEqual(pl["root"], os.path.join(self.tmp, "cache", "worktrees", h))
+        self.assertEqual(pl["path"], os.path.join(pl["root"], "sub"))
+        self.assertEqual(pl["source"], os.path.realpath(os.path.join(repo, "sub")))
+        self.assertIn(f"ligand/{h}", git(repo, "branch", "--list", "ligand/*"))
+        ws = s["workspace_status"]
+        for k in ("branch", "base_rev", "ahead", "dirty_files", "insertions", "deletions", "mergeable",
+                  "created_at", "updated_at"):
+            self.assertIn(k, ws)
+        self.assertEqual((ws["ahead"], ws["dirty_files"], ws["pending"]), (0, 0, False))
+        self.assertEqual(ws["base_rev"], git(repo, "rev-parse", "HEAD"))
+
+        # the agent's tools run through the sandbox runner, in the worktree, never in the canonical copy
+        items = self.say(sid, "fg: echo marker:$IN_LIGAND_SANDBOX; pwd; printf 'new\\n' > b.txt; echo three >> a.txt")
+        out = self.result(items)["text"]
+        self.assertIn("marker:worktree", out)
+        self.assertIn(pl["path"], out)
+        self.assertFalse(os.path.exists(os.path.join(repo, "sub", "b.txt")))
+        # status is recomputed after the turn, on the session, in the list, and over session.updated
+        ws = self.store.session(sid)["workspace_status"]
+        self.assertEqual((ws["dirty_files"], ws["insertions"], ws["deletions"], ws["ahead"]), (2, 2, 0, 0))
+        self.assertTrue(ws["pending"] and ws["mergeable"])
+        self.assertIsNotNone(ws["pending_since"])
+        listed = next(x for x in self.api.list_sessions(self.human, {}, {})[1]["sessions"] if x["id"] == sid)
+        self.assertEqual(listed["workspace_status"]["dirty_files"], 2)
+        evs = [d for _, typ, _, d in self.store.events_after(0, session=sid)
+               if typ == "session.updated" and "workspace_status" in d["patch"]]
+        self.assertEqual(evs[-1]["patch"]["workspace_status"]["dirty_files"], 2)
+        # the agent's index wasn't touched by the status snapshot
+        self.assertEqual(git(pl["root"], "diff", "--cached", "--name-only"), "")
+
+        code, d = self.api.get_diff(self.human, {}, {}, sid)
+        self.assertEqual(code, 200, d)
+        files = {f["path"]: f for f in d["files"]}
+        self.assertEqual(files["sub/b.txt"]["status"], "added")
+        self.assertEqual(files["sub/a.txt"]["status"], "modified")
+        self.assertEqual((files["sub/a.txt"]["insertions"], files["sub/a.txt"]["deletions"]), (1, 0))
+        self.assertIn("+three", d["diff"])
+        self.assertIn("+++ b/sub/b.txt", d["diff"])
+
+        # the agent can commit on its branch from inside the sandbox
+        self.say(sid, "fg: git add b.txt && git commit -q -m 'add b'")
+        ws = self.store.session(sid)["workspace_status"]
+        self.assertEqual((ws["ahead"], ws["dirty_files"]), (1, 1))
+
+        code, p = self.api.pending_merges(self.human, {}, {})
+        self.assertEqual([x["session"] for x in p["pending"]], [sid])
+        self.assertIn("age_seconds", p["pending"][0])
+        self.assertEqual(p["pending"][0]["branch"], f"ligand/{h}")
+
+        # agents can't merge or discard
+        self.assertEqual(self.api.post_merge(self.mica, {}, {}, sid)[0], 404)   # not even visible to her
+        self.store.update_session(sid, {"participants": [self.human["id"], self.mica["id"]]})
+        self.assertEqual(self.api.post_merge(self.mica, {}, {}, sid)[0], 403)
+        self.assertEqual(self.api.post_discard(self.mica, {}, {}, sid)[0], 403)
+
+        # a dirty canonical checkout: 409, nothing committed or merged
+        with open(os.path.join(repo, "README"), "a") as f:
+            f.write("local edit\n")
+        before = git(repo, "rev-parse", "HEAD")
+        code, m = self.api.post_merge(self.human, {}, {}, sid)
+        self.assertEqual(code, 409, m)
+        self.assertEqual(m["reason"], "canonical_dirty")
+        self.assertEqual(git(repo, "rev-parse", "HEAD"), before)
+        self.assertEqual(git(pl["root"], "rev-list", "--count", "main..HEAD"), "1")   # leftovers not committed
+        self.assertIn("sub/a.txt", git(pl["root"], "status", "--porcelain"))
+        git(repo, "checkout", "--", "README")
+
+        # merge: leftovers are committed naming the session, then merged into the canonical branch
+        code, m = self.api.post_merge(self.human, {}, {}, sid)
+        self.assertEqual(code, 200, m)
+        self.assertTrue(m["merged"])
+        self.assertEqual(m["target_branch"], "main")
+        with open(os.path.join(repo, "sub", "a.txt")) as f:
+            self.assertEqual(f.read(), "one\ntwo\nthree\n")
+        self.assertTrue(os.path.exists(os.path.join(repo, "sub", "b.txt")))
+        self.assertIn(f"session {h}", git(repo, "log", "-1", "--format=%B"))
+        self.assertIn(f"session {h}", git(repo, "log", "-1", "--format=%B", m["commit_rev"]))
+        self.assertIn(f"Ligand-Session: {sid}", git(repo, "log", "-1", "--format=%B"))
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+        ws = m["workspace_status"]
+        self.assertEqual((ws["ahead"], ws["dirty_files"], ws["pending"]), (0, 0, False))
+        self.assertEqual(self.api.pending_merges(self.human, {}, {})[1]["pending"], [])
+        self.assertEqual(self.api.post_merge(self.human, {}, {}, sid)[1]["reason"], "nothing_to_merge")
+
+        # the session goes on working in its sandbox after a merge; discard removes worktree and branch
+        code, d = self.api.post_discard(self.human, {}, {}, sid)
+        self.assertEqual(code, 200, d)
+        self.assertFalse(os.path.exists(pl["root"]))
+        self.assertEqual(git(repo, "branch", "--list", "ligand/*"), "")
+        self.assertEqual(self.store.session(sid)["workspace_status"]["state"], "discarded")
+        self.assertEqual(self.api.post_input(self.human, {"text": "hi", "client_id": "c1"}, {}, sid)[0], 409)
+        self.assertEqual(self.api.post_discard(self.human, {}, {}, sid)[0], 409)
+
+    def test_conflict_aborts_cleanly(self):
+        repo = self.repo()
+        code, s = self.create(repo)
+        self.assertEqual(code, 201, s)
+        sid = s["id"]
+        self.say(sid, "fg: echo sandbox > README")
+        with open(os.path.join(repo, "README"), "w") as f:
+            f.write("canonical\n")
+        git(repo, "commit", "-qam", "canonical edit")
+        head = git(repo, "rev-parse", "HEAD")
+        ws = self.api.pending_merges(self.human, {}, {"refresh": ["1"]})[1]["pending"][0]["workspace_status"]
+        self.assertFalse(ws["mergeable"])
+        self.assertEqual(ws["conflicts"], ["README"])
+        code, m = self.api.post_merge(self.human, {}, {}, sid)
+        self.assertEqual(code, 409, m)
+        self.assertEqual(m["reason"], "conflict")
+        self.assertEqual(m["conflicts"], ["README"])
+        self.assertIn("rebase", m["error"])
+        self.assertEqual(git(repo, "rev-parse", "HEAD"), head)
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+        self.assertFalse(os.path.exists(os.path.join(repo, ".git", "MERGE_HEAD")))
+        # the leftovers were committed on the session branch, so the agent can rebase them
+        self.assertEqual(self.store.session(sid)["workspace_status"]["ahead"], 1)
+
+    def test_tampered_gitdir_pointer_refused(self):
+        """git run outside the sandbox (merge) never follows a commondir the sandbox could have rewritten."""
+        repo = self.repo()
+        code, s = self.create(repo)
+        pl = s["placement"]
+        evil = os.path.join(self.tmp, "evil")
+        os.makedirs(evil)
+        with open(os.path.join(pl["wt_git_dir"], "commondir"), "w") as f:
+            f.write(evil + "\n")
+        r = W.ws_status(T.Ctx(cwd="/"), pl)
+        self.assertFalse(r.ok)
+        self.assertIn("refusing", r.text)
+
+    def test_busy_session_not_merged(self):
+        repo = self.repo()
+        code, s = self.create(repo)
+        self.store.update_session(s["id"], {"jobs": [{"id": "job_1", "state": "running"}]})
+        code, m = self.api.post_merge(self.human, {}, {}, s["id"])
+        self.assertEqual((code, m["reason"]), (409, "busy"))
+
+    def test_jobs_and_hooks_run_in_the_sandbox(self):
+        repo = self.repo()
+        code, s = self.create(repo)
+        sess = self.store.session(s["id"])
+        ctx = self.runner.tool_ctx(sess)
+        self.assertEqual(ctx.sandbox["workspace"], "worktree")
+        jd = os.path.join(self.tmp, "jobs")
+        r = T.job_start(ctx, jd, "job_S1", "echo job:$IN_LIGAND_SANDBOX; pwd")
+        self.assertTrue(r.ok, r.text)
+        t0 = time.time()
+        while T._job_state(jd, "job_S1")["state"] == "running" and time.time() - t0 < 5:
+            time.sleep(0.05)
+        tail = T._job_state(jd, "job_S1", 10)["tail"]
+        self.assertIn("job:worktree", tail)
+        self.assertIn(sess["placement"]["path"], tail)
+        # hooks: the sandbox spec rides along on run_hook
+        seen = []
+
+        def ex(name, args, c):
+            seen.append((name, c.sandbox))
+            if name == "hook_settings":
+                return T.ToolResult(True, json.dumps({"home": "/", "hooks": {}, "disableAllHooks": False}))
+            return SB.dispatch(name, args, c)
+        hooks = Hooks(ex, {"PreToolUse": [{"matcher": "Bash", "hooks": [
+            {"type": "command", "command": "echo hook:$IN_LIGAND_SANDBOX >&2; exit 2"}]}]}, claude_settings=False)
+        hooks.cache_root = self.runner.jobs.root
+        out, _ = hooks.pre_tool(sess, "bash", {"command": "true"}, "call_1", lambda: False)
+        self.assertTrue(out.blocked)
+        self.assertIn("hook:worktree", out.reason)
+        self.assertEqual([n for n, sb in seen if n == "run_hook" and sb and sb["workspace"] == "worktree"],
+                         ["run_hook"])
+        # an unsandboxed session's calls carry no spec
+        plain = self.api.create_session(self.human, {"model": "m", "placement": {"kind": "tin", "path": repo}}, {})[1]
+        self.assertIsNone(self.runner.tool_ctx(plain).sandbox)
+        self.assertIsNone(plain["workspace_status"])
+
+    def test_cancel_reaches_the_sandboxed_tool(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        sp = {"workspace": "overlay", "root": d, "upper": d, "work": d, "cache": os.path.join(d, "c")}
+        stop = threading.Event()
+        threading.Timer(0.5, stop.set).start()
+        t0 = time.time()
+        r = SB.dispatch("bash", {"command": "sleep 30"}, T.Ctx(cwd=d, sandbox=sp, cancelled=stop.is_set))
+        self.assertLess(time.time() - t0, 10)
+        self.assertFalse(r.ok)
+        self.assertIn("interrupted", r.text)
+
+
+class Overlay(Base):
+    def lower_upper(self):
+        lower = os.path.join(self.tmp, "notes")
+        os.makedirs(os.path.join(lower, "d"))
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(outside)
+        for p, t in (("a.txt", "one\n"), ("keep.txt", "k\n"), ("gone.txt", "g\n"), ("d/x.txt", "x\n"),
+                     ("same.txt", "s\n")):
+            with open(os.path.join(lower, p), "w") as f:
+                f.write(t)
+        os.symlink(outside, os.path.join(lower, "ln"))
+        code, s = self.create(lower)
+        self.assertEqual(code, 201, s)
+        pl = s["placement"]
+        up = pl["upper"]
+        # what the kernel overlay would leave after: edit a.txt, add new.txt, rm gone.txt, rm -r d && mkdir d
+        # && touch d/y.txt, copy-up of same.txt without a change, and replacing the symlink ln by a real dir
+        with open(os.path.join(up, "a.txt"), "w") as f:
+            f.write("one\ntwo\n")
+        with open(os.path.join(up, "new.txt"), "w") as f:
+            f.write("n\n")
+        shutil.copy2(os.path.join(lower, "same.txt"), os.path.join(up, "same.txt"))
+        open(os.path.join(up, ".wh.gone.txt"), "w").close()
+        os.makedirs(os.path.join(up, "d"))
+        open(os.path.join(up, "d", ".wh..wh..opq"), "w").close()
+        with open(os.path.join(up, "d", "y.txt"), "w") as f:
+            f.write("y\n")
+        os.makedirs(os.path.join(up, "ln"))
+        with open(os.path.join(up, "ln", "f"), "w") as f:
+            f.write("f\n")
+        return lower, outside, s
+
+    def test_overlay_lifecycle(self):
+        lower, outside, s = self.lower_upper()
+        sid, pl = s["id"], s["placement"]
+        self.assertEqual(pl["workspace"], "overlay")
+        self.assertEqual(pl["path"], os.path.realpath(lower))
+        self.assertEqual(pl["upper"], os.path.join(self.tmp, "cache", "overlays", s["handle"], "upper"))
+        code, d = self.api.get_diff(self.human, {}, {}, sid)
+        self.assertEqual(code, 200, d)
+        got = {f["path"]: f["status"] for f in d["files"]}
+        self.assertEqual(got, {"a.txt": "modified", "new.txt": "added", "gone.txt": "deleted",
+                               "d/x.txt": "deleted", "d/y.txt": "added", "ln": "deleted", "ln/f": "added"})
+        self.assertIn("+two", d["diff"])
+        ws = d["workspace_status"]
+        self.assertEqual(ws["dirty_files"], 7)
+        self.assertIsNone(ws["branch"])
+        self.assertEqual(self.api.pending_merges(self.human, {}, {})[1]["count"], 1)
+
+        code, m = self.api.post_merge(self.human, {}, {}, sid)
+        self.assertEqual(code, 200, m)
+        with open(os.path.join(lower, "a.txt")) as f:
+            self.assertEqual(f.read(), "one\ntwo\n")
+        self.assertTrue(os.path.exists(os.path.join(lower, "new.txt")))
+        self.assertFalse(os.path.exists(os.path.join(lower, "gone.txt")))
+        self.assertFalse(os.path.exists(os.path.join(lower, "d", "x.txt")))
+        self.assertTrue(os.path.exists(os.path.join(lower, "d", "y.txt")))
+        self.assertTrue(os.path.exists(os.path.join(lower, "keep.txt")))
+        self.assertFalse(os.path.islink(os.path.join(lower, "ln")))      # replaced, not written through
+        self.assertEqual(os.listdir(outside), [])
+        self.assertEqual(os.listdir(pl["upper"]), [])
+        self.assertFalse(m["workspace_status"]["pending"])
+        self.assertEqual(self.api.pending_merges(self.human, {}, {})[1]["count"], 0)
+
+        with open(os.path.join(pl["upper"], "z.txt"), "w") as f:
+            f.write("z\n")
+        code, d = self.api.post_discard(self.human, {}, {}, sid)
+        self.assertEqual(code, 200, d)
+        self.assertFalse(os.path.exists(os.path.dirname(pl["upper"])))
+        self.assertFalse(os.path.exists(os.path.join(lower, "z.txt")))
+
+    def test_char_device_whiteout_detected(self):
+        from types import SimpleNamespace as NS
+        self.assertTrue(W._whiteout("/nonexistent", NS(st_mode=0o20600, st_rdev=0, st_size=0)))   # char 0/0
+        self.assertFalse(W._whiteout("/nonexistent", NS(st_mode=0o20600, st_rdev=0x103, st_size=0)))
+
+    def test_folder_holding_the_cache_refused(self):
+        code, s = self.create(self.tmp)
+        self.assertEqual(code, 400)
+        self.assertIn("narrower", s["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()
