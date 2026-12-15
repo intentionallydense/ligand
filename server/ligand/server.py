@@ -556,6 +556,7 @@ class Api:
         except S.Unavailable as e:
             return 503, {"error": str(e)}
         if not (role or sid or before):
+            out["titles"] = S.title_hits(sessions.values(), terms, since, until)
             try:
                 out["wiki"] = S.wiki_hits(self.wiki, terms, since, until) if self.wiki else []
             except Exception as e:  # noqa: BLE001 - the wiki being broken must not break searching sessions

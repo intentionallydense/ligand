@@ -1,8 +1,7 @@
 """Search across all sessions, for the UI (docs/wire.md, Search).
 
 The index is a separate file, <data dir>/search.db, derived entirely from ligand.db: deleting it only costs a rebuild.
-It follows the event log: each step reads the events after its cursor, re-reads the items and sessions they name as they
-are now, and commits the new text together with the new cursor. So backfilling an existing database, resuming after a
+It follows the event log: each step reads the events after its cursor, re-reads the items they name as they are now, and commits the new text together with the new cursor. So backfilling an existing database, resuming after a
 stop or crash, and following live updates are one mechanism, and nothing in store.py's write path knows about it. It
 reads ligand.db over its own read-only connection and never takes the store's lock.
 
@@ -25,7 +24,7 @@ from urllib.parse import quote
 
 from .wiki import NAMESPACES, split_doc, title_of
 
-VERSION = 1                    # bump when the schema, fold() or doc_text() changes: the index is rebuilt
+VERSION = 2                    # bump when the schema, fold() or doc_text() changes: the index is rebuilt
 OUTPUT_HEAD, OUTPUT_TAIL = 24_000, 8_000   # chars of a tool output that are searchable
 TEXT_HEAD, TEXT_TAIL = 150_000, 50_000     # the same for messages and tool arguments
 BATCH_EVENTS, BATCH_CHARS = 1000, 500_000  # one step: how long a search may have to wait for the indexer
@@ -35,13 +34,13 @@ TIME_LIMIT = 10.0              # s for one query
 PER_SESSION = 3                # hits listed per session when searching across sessions
 Q_MAX = 1000
 SNIPPET, LEAD = 240, 60        # chars; LEAD = how many of them come before the match
-WIKI_MAX = 10
+GROUP_MAX = 10                 # titles, and wiki pages
 ROLES = ("user", "assistant", "tool")
 
 SCHEMA = """
 CREATE TABLE cursor (seq INTEGER NOT NULL, hash TEXT NOT NULL);
 INSERT INTO cursor VALUES (0, '');
-CREATE TABLE docs (id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, session TEXT NOT NULL, role TEXT, at TEXT NOT NULL);
+CREATE TABLE docs (id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, session TEXT NOT NULL, role TEXT NOT NULL, at TEXT NOT NULL);
 CREATE INDEX docs_session ON docs(session);
 CREATE TABLE body (id INTEGER PRIMARY KEY, text TEXT NOT NULL);
 """
@@ -112,10 +111,6 @@ def doc_text(it: dict) -> tuple[str | None, str] | None:
     return (role, text) if text else None
 
 
-def session_text(s: dict) -> str:
-    return f"{s.get('title') or ''}\n{s.get('handle') or ''}".strip()
-
-
 def _u16(s: str) -> int:
     return len(s.encode("utf-16-le", "surrogatepass")) // 2
 
@@ -152,6 +147,24 @@ def snippet(text: str, terms: list[str]) -> tuple[str, list[list[int]]]:
             [[len(pre) + _u16(part[:s]), len(pre) + _u16(part[:e])] for s, e in merged])
 
 
+def title_hits(sessions, terms: list[str], since: str | None = None, until: str | None = None) -> list[dict]:
+    """Sessions whose title and handle together contain every term, most recently used first."""
+    out = []
+    for s in sorted(sessions if terms else (), key=lambda s: s["updated"], reverse=True):
+        if (since and s["updated"] < since) or (until and s["updated"] >= until):
+            continue
+        title, handle = s.get("title") or "", s.get("handle") or ""
+        ftitle, fhandle = fold(title), fold(handle)
+        if all(t in ftitle or t in fhandle for t in terms):
+            inside = [t for t in terms if t in ftitle]
+            text, spans = snippet(title if inside else handle, inside or terms)
+            out.append({"session": s["id"], "handle": s.get("handle"), "title": s.get("title"), "state": s.get("state"),
+                        "archived": s.get("archived"), "at": s["updated"], "snippet": text, "spans": spans})
+            if len(out) == GROUP_MAX:
+                break
+    return out
+
+
 def wiki_hits(wiki, terms: list[str], since: str | None = None, until: str | None = None) -> list[dict]:
     """Wiki pages (both namespaces, as /api/wiki serves them to every participant) whose title, slug, summary and body
     together contain every term; newest edit first. Read from the files: a wiki is small."""
@@ -182,7 +195,7 @@ def wiki_hits(wiki, terms: list[str], since: str | None = None, until: str | Non
         if (not since or utc >= since) and (not until or utc < until):
             out.append((utc, {"namespace": ns, "slug": slug, "title": title, "updated_at": at}, text, inside))
     out.sort(key=lambda x: x[0], reverse=True)
-    return [{**page, **dict(zip(("snippet", "spans"), snippet(text, inside)))} for _, page, text, inside in out[:WIKI_MAX]]
+    return [{**page, **dict(zip(("snippet", "spans"), snippet(text, inside)))} for _, page, text, inside in out[:GROUP_MAX]]
 
 
 # ---- the index -------------------------------------------------------------------------------
@@ -271,20 +284,18 @@ class Index:
 
     def _step(self) -> bool:
         cursor = self.db.execute("SELECT seq FROM cursor").fetchone()[0]
-        evs = self.src.execute("SELECT seq, hash, type, session, CASE WHEN type LIKE 'item.%' THEN "
-                               "json_extract(data, '$.id') END FROM events WHERE seq>? ORDER BY seq LIMIT ?",
+        evs = self.src.execute("SELECT seq, hash, session, CASE WHEN type IN ('item.created', "
+                               "'item.updated') THEN json_extract(data, '$.id') END FROM events WHERE seq>? ORDER BY seq LIMIT ?",
                                (cursor, BATCH_EVENTS)).fetchall()
         if not evs:
             return False
         seen, chars, more = set(), 0, len(evs) == BATCH_EVENTS
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            for seq, h, type_, sid, iid in evs:
-                key = iid if type_ in ("item.created", "item.updated") else \
-                    sid if type_ in ("session.created", "session.updated") else None
+            for seq, h, sid, key in evs:
                 if key and key not in seen:   # read as it is now: one read covers all its events so far
                     seen.add(key)
-                    chars += self._put(key, sid, key == sid)
+                    chars += self._put(key, sid)
                 if chars > BATCH_CHARS:
                     more = True
                     break
@@ -296,14 +307,14 @@ class Index:
             raise
         return more
 
-    def _put(self, key: str, sid: str, is_session: bool) -> int:
+    def _put(self, key: str, sid: str) -> int:
         """Bring one doc up to date; returns the chars looked at."""
-        row = self.src.execute(f"SELECT data FROM {'sessions' if is_session else 'items'} WHERE id=?", (key,)).fetchone()
+        row = self.src.execute("SELECT data FROM items WHERE id=?", (key,)).fetchone()
         x = json.loads(row[0]) if row else None
-        doc = None if x is None else (None, session_text(x)) if is_session else doc_text(x)
-        text = fold(doc[1]) if doc and doc[1] else None
+        doc = doc_text(x) if x else None
+        text = fold(doc[1]) if doc else None
         old = self.db.execute("SELECT id, text FROM docs JOIN body USING (id) WHERE key=?", (key,)).fetchone()
-        if (old[1] if old else None) == text:   # e.g. only a tool call's status or a session's usage changed
+        if (old[1] if old else None) == text:   # e.g. only a tool call's status changed
             return len(text or "")
         if old:
             if self.fts:
@@ -316,7 +327,7 @@ class Index:
             self.db.execute("UPDATE body SET text=? WHERE id=?", (text, did))
         else:
             did = self.db.execute("INSERT INTO docs(key, session, role, at) VALUES(?,?,?,?)",
-                                  (key, sid, doc[0], x["created"] if is_session else x["at"])).lastrowid
+                                  (key, sid, doc[0], x["at"])).lastrowid
             self.db.execute("INSERT INTO body VALUES(?,?)", (did, text))
         if self.fts:
             self.db.execute("INSERT INTO fts(rowid, text) VALUES(?,?)", (did, text))
@@ -409,23 +420,18 @@ class Index:
 
     def _result(self, row, terms, sessions) -> dict | None:
         _, key, sid, at, more = row
-        s, it, doc, tool = sessions[sid], {"type": "title"}, None, None
-        if key == sid:
-            r = self.src.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()
-            doc = (None, session_text(json.loads(r[0]))) if r else None
-        else:
-            r = self.src.execute("SELECT data FROM items WHERE id=?", (key,)).fetchone()
-            if r:
-                it = json.loads(r[0])
-                doc, tool = doc_text(it), it.get("tool")
-            if it["type"] == "tool_result":   # its call is the nearest one before it with that id
-                r = self.src.execute("SELECT json_extract(data, '$.tool') FROM items WHERE session=? AND seq<? AND "
-                                     "json_extract(data, '$.type')='tool_call' AND json_extract(data, '$.call_id')=? "
-                                     "ORDER BY seq DESC LIMIT 1", (sid, it["seq"], it.get("call_id"))).fetchone()
-                tool = r[0] if r else None
+        s = sessions[sid]
+        r = self.src.execute("SELECT data FROM items WHERE id=?", (key,)).fetchone()
+        it = json.loads(r[0]) if r else {}
+        doc, tool = doc_text(it) if it else None, it.get("tool")
+        if doc and it["type"] == "tool_result":   # its call is the nearest one before it with that id
+            r = self.src.execute("SELECT json_extract(data, '$.tool') FROM items WHERE session=? AND seq<? AND "
+                                 "json_extract(data, '$.type')='tool_call' AND json_extract(data, '$.call_id')=? "
+                                 "ORDER BY seq DESC LIMIT 1", (sid, it["seq"], it.get("call_id"))).fetchone()
+            tool = r[0] if r else None
         if not doc:   # cancelled since the index was brought up to date
             return None
         text, spans = snippet(doc[1], terms)
         return {"session": sid, "handle": s.get("handle"), "title": s.get("title"), "state": s.get("state"),
-                "item_id": it.get("id"), "seq": it.get("seq"), "turn": it.get("turn"), "type": it["type"],
+                "archived": s.get("archived"), "item_id": key, "seq": it["seq"], "turn": it.get("turn"), "type": it["type"],
                 "role": doc[0], "tool": tool, "at": at, "snippet": text, "spans": spans, "more_in_session": more}

@@ -58,9 +58,9 @@ class Base(unittest.TestCase):
         self.store = Store(self.tmp)
         self.addCleanup(lambda: self.store.close())
 
-    def session(self, title="t", participants=(), agent="ptc_x"):
-        t = now()
-        return self.store.create_session({"id": new_id("ses"), "title": title, "participants": list(participants), "agent": agent,
+    def session(self, title="t", participants=(), agent="ptc_x", handle=None):
+        t, self.n = now(), getattr(self, "n", 0) + 1   # a fixed handle: a random one can contain what a test looks for
+        return self.store.create_session({"id": new_id("ses"), "handle": handle or f"handle-{self.n}", "title": title, "participants": list(participants), "agent": agent,
                                           "state": "idle", "created": t, "updated": t,
                                           "placement": {"kind": "tin", "path": "/"}}, "ptc_x")["id"]
 
@@ -96,18 +96,13 @@ class IndexTests(Base):
             for q, want in {"LOOP.PY": [a], "server/ligand/loop.py": [a], "foo_bar(": [a], "x line": [a], '"x ) next"': [a],
                             '"line next"': [], "köln": [b], "東京": [b], "東": [b], "GRÜSSE": [], "100%": [b], '"quoted"': [b, ],
                             'echo "a\\b"': [c], "*.py": [c], "41712": [c], "command": [], "out*": [d], "and (not": [d],
-                            "x": [a], "zz": [], "nowhere": [], "loop.py nowhere": [], "trip plan": [None]}.items():
+                            "x": [a], "zz": [], "nowhere": [], "loop.py nowhere": [], "trip": []}.items():
                 self.assertEqual(self.ids(ix, q), want, (ix.fts, q))
             for r in self.find(ix, "a")["results"]:
                 self.assertTrue(all(m.lower() == "a" for m in marked(r)) and r["spans"], r)
             r = self.find(ix, "out*")["results"][0]
             self.assertEqual((r["type"], r["role"], r["tool"], r["turn"], r["seq"]), ("tool_result", "tool", "bash", "trn_1", 4))
-            t = self.find(ix, "trip")["results"][0]
-            self.assertEqual((t["type"], t["item_id"], t["seq"], t["role"], t["title"]), ("title", None, None, None, "Plan the Trip"))
-            self.assertEqual(marked(t), ["Trip"])
-            self.assertEqual(self.ids(ix, self.store.session(sid)["handle"]), [None])
             self.assertEqual(self.ids(ix, "a", role="assistant"), [b])
-            self.assertEqual(self.ids(ix, "trip", role="user"), [])
             ix._close()
 
     def test_updates_after_indexing(self):
@@ -122,8 +117,6 @@ class IndexTests(Base):
         self.assertEqual(self.ids(ix, "queued"), [q])
         self.store.update_item(sid, q, patch={"cancelled": True, "queued": False})
         self.assertEqual(self.ids(ix, "queued"), [])
-        self.store.update_session(sid, {"title": "new name"})
-        self.assertEqual((self.ids(ix, '"old name"'), self.ids(ix, '"new name"')), ([], [None]))
         ix.db.execute("INSERT INTO fts(fts, rank) VALUES('integrity-check', 1)")   # raises if fts and body disagree
 
     def test_deltas_are_batched_and_status_changes_cost_nothing(self):
@@ -136,11 +129,11 @@ class IndexTests(Base):
         writes = []
         ix.db.set_trace_callback(lambda q: writes.append(q) if q.startswith(("INSERT INTO body", "UPDATE body")) else None)
         self.assertFalse(ix.step())
-        self.assertEqual(len(writes), 3)   # the session, the message once, the call
+        self.assertEqual(len(writes), 2)   # the message once, the call
         self.store.update_item(sid, c, patch={"status": "done"})
         self.store.update_memory(sid, {"elide_to": 3})
         ix.step()
-        self.assertEqual(len(writes), 3)
+        self.assertEqual(len(writes), 2)
 
     def test_backfill_partial_resume_and_lock(self):
         sid = self.session()
@@ -168,6 +161,7 @@ class IndexTests(Base):
         sid, ix = self.session(), self.index()
         self.msg(sid, "first")
         ix.step()
+        before = ix.db.execute("SELECT * FROM cursor").fetchall()
         self.msg(sid, "second")
         self.msg(sid, "third")
         real, n = ix._put, []
@@ -179,7 +173,8 @@ class IndexTests(Base):
             return real(*a)
         with mock.patch.object(ix, "_put", put), self.assertRaises(RuntimeError):
             ix.step()
-        self.assertEqual(ix.db.execute("SELECT count(*) FROM docs").fetchone()[0], 2)
+        self.assertEqual(ix.db.execute("SELECT count(*) FROM docs").fetchone()[0], 1)
+        self.assertEqual(ix.db.execute("SELECT * FROM cursor").fetchall(), before)
         self.assertEqual(len(self.ids(ix, "second")) + len(self.ids(ix, "third")), 2)
 
     def test_damaged_outdated_or_foreign_index_is_rebuilt(self):
@@ -276,6 +271,7 @@ class Http(Base):
         mine, other = self.session("shared plan", [self.mica["id"]]), self.session("private plan", [self.weft["id"]])
         for _ in range(5):
             self.msg(other, "plan secret")
+        self.msg(mine, "plan older")
         m = self.msg(mine, "plan open")
         code, r = self.get(self.okey, q="plan", limit=1)
         self.assertEqual((code, r["results"][0]["item_id"], r["results"][0]["more_in_session"]), (200, m, 0))
@@ -307,6 +303,35 @@ class Http(Base):
             self.assertEqual(len(self.get(q="plain", **ok)[1]["results"]), 1, ok)
         self.assertEqual(self.get(q="plain", since="2999-01-01")[1]["results"], [])
         self.assertEqual(self.get(q="plain", until="2000-01-01")[1]["results"], [])
+
+    def test_titles_group(self):
+        a = self.session("Plan the Trip", [self.mica["id"]], handle="amber-finch")
+        b = self.session("trip costs", [self.weft["id"]])
+        self.msg(b, "trip trip")
+        time.sleep(0.005)
+        self.store.update_session(a, {"archived": {"by": "ptc_x", "at": now()}})   # the older one, used last
+        _, r = self.get(q="TRIP")
+        self.assertEqual([(t["session"], marked(t)) for t in r["titles"]], [(a, ["Trip"]), (b, ["trip"])])
+        s = self.store.session(a)
+        t = r["titles"][0]
+        self.assertEqual((t["snippet"], t["at"], t["archived"], t["handle"], t["state"]),
+                         ("Plan the Trip", s["updated"], s["archived"], "amber-finch", "idle"))
+        self.assertIsNone(r["titles"][1]["archived"])
+        self.assertEqual([(x["type"], x["more_in_session"], x["archived"]) for x in r["results"]], [("message", 0, None)])
+        self.msg(a, "packing")
+        self.assertEqual(self.get(q="packing")[1]["results"][0]["archived"], s["archived"])
+        self.assertEqual([t["session"] for t in self.get(self.okey, q="trip")[1]["titles"]], [a])   # only visible ones
+        for q, want in {"amber": "amber-finch", "finch plan": "Plan the Trip", '"trip amber"': None, "": None}.items():
+            self.assertEqual([t["snippet"] for t in self.get(q=q)[1]["titles"]], [want] if want else [], q)
+        self.store.update_session(a, {"title": "Renamed"})
+        self.assertEqual([t["session"] for t in self.get(q="trip")[1]["titles"]], [b])
+        self.assertEqual(self.get(q="trip", since="2999-01-01")[1]["titles"], [])
+        self.assertEqual(self.get(q="trip", until="2000-01-01")[1]["titles"], [])
+        for kw in ({"role": "user"}, {"session": b}, {"before": "9~1"}):
+            self.assertNotIn("titles", self.get(q="trip", **kw)[1])
+        for i in range(12):
+            self.session(f"many {i}")
+        self.assertEqual(len(self.get(q="many")[1]["titles"]), 10)
 
     def test_wiki_group(self):
         syl = self.store.participant("sylvia")
@@ -343,7 +368,7 @@ class Http(Base):
         db = os.path.join(self.tmp, "search.db")
         deadline = time.time() + 10
         n = 0
-        while n < 2 and time.time() < deadline:
+        while n < 1 and time.time() < deadline:
             time.sleep(0.1)
             try:
                 c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
@@ -351,7 +376,7 @@ class Http(Base):
                 c.close()
             except sqlite3.Error:
                 pass
-        self.assertEqual(n, 2)
+        self.assertEqual(n, 1)
         self.assertEqual(self.store.close(), [])   # the thread ended
         self.store = Store(self.tmp)   # for the cleanup
 
