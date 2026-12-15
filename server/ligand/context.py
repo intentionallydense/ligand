@@ -172,6 +172,7 @@ def fold_now(runner, me: dict, sid: str) -> tuple[int, dict]:
     """The whole memory pass, on request: set old tool outputs aside, then fold and merge in the background. Decided
     under the runner's lock, which everything that starts a turn holds too."""
     st, folder = runner.store, runner.folder
+    runner.warm(st.session(sid))
     with runner.lock:
         s = st.session(sid)
         if sid in runner.active:
@@ -286,7 +287,7 @@ def restore(runner, me: dict, sid: str, call_id: str) -> tuple[int, dict]:
     if results[-1].get("spill"):   # the file is in the session user's home: only the worker can look
         r = runner.executor("spill_exists", {"path": results[-1]["spill"]}, Ctx(cwd="/"))
         missing = r.ok and r.text == "no"
-    runner.build(st.session(sid), Trace())   # reads the prompt files if nothing has yet, so not under the locks
+    runner.warm(st.session(sid))
     with runner.folder.lock, st.lock:
         if runner.folder.folding(sid):
             return 409, {"error": "memories are being folded; try again when that's done", "reason": "folding"}

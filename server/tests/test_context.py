@@ -303,6 +303,26 @@ class Context(unittest.TestCase):
         self.assertEqual((code, r["reason"]), (409, "nothing_to_fold"))
         self.assertTrue(self.store.verify_chain()[0])
 
+    def test_fold_now_reads_the_prompt_files_before_it_takes_the_lock(self):
+        """Reading them may take as long as the worker does; every turn start and input waits for that lock."""
+        for i in range(6):
+            self.turn()
+        read, real, list_models = [], self.runner.executor, self.model.list_models
+
+        def free():
+            got = []
+            t = threading.Thread(target=lambda: got.append(self.runner.lock.acquire(timeout=.3)) or
+                                 (got[0] and self.runner.lock.release()))
+            t.start()
+            t.join()
+            return got[0]
+        self.runner.executor = lambda *a: read.append(free()) or real(*a)
+        self.runner.auto_models = {"provider": "p"}
+        self.model.list_models = lambda: read.append(free()) or list_models()
+        self.assertEqual(self.fold()[0], 202)
+        self.assertGreater(len(read), 1)
+        self.assertNotIn(False, read)
+
     def test_fold_now_runs_the_whole_pass_and_merges(self):
         for i in range(25):
             self.turn()

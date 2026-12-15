@@ -557,7 +557,7 @@ class Folder:
     def fold_once(self, sid: str, manual: bool = False) -> bool:
         """One unit of the pass, opening it if need be. False: nothing (more) to do, and the pass is over."""
         st = self.runner.store
-        self.runner.system_message(st.session(sid))   # reads the prompt files if nothing has yet, so not under the lock
+        self.runner.warm(st.session(sid))
         with self.lock:   # picked and marked in one step: no memory is edited while it is being merged
             unit = self.plan(sid, manual)
             if unit:

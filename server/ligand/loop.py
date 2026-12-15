@@ -502,6 +502,12 @@ class Runner:
         """Base prompt + house rules + project instructions, as read at the start of the current/last turn."""
         return {"role": "system", "content": self.project.assemble(session, trace=trace)}
 
+    def warm(self, session: dict) -> None:
+        """Read what building a request needs from outside (prompt files, the model list), if nothing has yet. Call it
+        before taking a lock to build one under: these reads can be slow."""
+        self.system_message(session)
+        self.supports_images(session["model"], refresh=False)
+
     def tool_schemas(self) -> list:
         return [s for s, _ in T.TOOLS.values()] + [s for s, _ in SESSION_TOOLS.values()] \
             + ([s for s, _ in WIKI_TOOLS.values()] if self.wiki else [])
