@@ -859,7 +859,7 @@ export function openSearchModal(ctx, { initialQuery = "", initialRole = "", init
   const shellHtml = `
     <div class="search-palette-root" id="search-palette-root">
       <div class="search-input-row">
-        <span class="search-input-icon" aria-hidden="true">🔍</span>
+        <span class="search-input-icon" aria-hidden="true"><svg class="search-svg-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5L14 14"/></svg></span>
         <input
           type="search"
           id="search-palette-input"

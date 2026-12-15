@@ -632,7 +632,7 @@ export function renderSidebarGroupsHtml(state, active) {
               ${gitBadge}
               ${countBadge}
             </button>
-            <button type="button" class="project-new-btn" data-new-in-project="${escapeHtml(proj.path)}" title="New session in ${escapeHtml(proj.name)}" aria-label="New session in ${escapeHtml(proj.name)}">+</button>
+            <button type="button" class="project-new-btn" data-new-in-project="${escapeHtml(proj.path)}" title="New session in ${escapeHtml(proj.name)} (${areSandboxesEnabled(state) && state?.preferSandbox ? "isolated copy" : "direct in folder"})" aria-label="New session in ${escapeHtml(proj.name)}">+</button>
           </div>
           ${sesHtml ? `<div class="project-sessions">${sesHtml}</div>` : ""}
         </div>
@@ -4673,16 +4673,15 @@ export function renderHarnessView(container, ctx) {
       <aside class="session-sidebar ${state.mobileSidebarOpen ? "mobile-open" : ""}" id="session-sidebar">
         <div class="sidebar-search-wrap">
           <button type="button" class="sidebar-search-btn" id="btn-sidebar-search" title="Search all sessions, messages, tools, and wiki (⌘K / Ctrl+K)" aria-label="Search all">
-            <span class="sidebar-search-left"><span aria-hidden="true">🔍</span><span>Search all…</span></span>
+            <span class="sidebar-search-left"><svg class="search-svg-icon" width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5L14 14"/></svg><span>Search all…</span></span>
             <kbd class="kbd-hint">⌘K</kbd>
           </button>
         </div>
         <div class="sidebar-head">
           <span class="sidebar-title">Projects</span>
           <div class="sidebar-actions">
-            ${renderSidebarSandboxToggleHtml(state)}
-            <button type="button" class="primary-btn compact-btn" id="btn-browse-folder">+ Folder…</button>
-            <button type="button" class="secondary-btn compact-btn icon-btn" id="btn-advanced-session" title="New session…" aria-label="New session">⚙</button>
+            <button type="button" class="secondary-btn compact-btn" id="btn-browse-folder" title="Browse or pin a project folder">+ Folder</button>
+            <button type="button" class="primary-btn compact-btn" id="btn-advanced-session" title="Start a new session">+ New</button>
           </div>
         </div>
         <div class="session-list">
@@ -5520,12 +5519,13 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
   })();
 }
 
-function openFolderBrowserModal(ctx, container) {
+function openFolderBrowserModal(ctx, container, { initialPath = "", onPickFolder = null, onCancel = null } = {}) {
   const { state, api, closeModal } = ctx;
   const modal = makeSteppedModal(ctx);
   const openModal = modal.open;
   const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
-  let currentPath = active?.placement?.source || active?.placement?.path || "~";
+  let currentPath = initialPath || active?.placement?.source || active?.placement?.path || "~";
+  const pickerOnly = typeof onPickFolder === "function";
   let showHidden = false;
   const sbEnabled = areSandboxesEnabled(state);
   let useSandbox = sbEnabled && Boolean(state.preferSandbox);
@@ -5570,9 +5570,9 @@ function openFolderBrowserModal(ctx, container) {
         <div class="fb-list">${rowsHtml}</div>
         <div class="fb-footer">
           <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-            <button type="button" class="secondary-btn" id="fb-cancel">Cancel</button>
+            <button type="button" class="secondary-btn" id="fb-cancel">${pickerOnly ? "← Back" : "Cancel"}</button>
             ${
-              sbEnabled
+              !pickerOnly && sbEnabled
                 ? `
                   <div class="dest-seg-toggle" id="fb-dest-toggle" role="radiogroup" aria-label="New session destination">
                     <button type="button" role="radio" class="dest-seg-btn ${!useSandbox ? "is-active" : ""}" data-fb-sandbox="0" aria-checked="${!useSandbox ? "true" : "false"}" title="Edit this folder directly"><span class="loc-dot-direct" aria-hidden="true"></span><span>Direct</span></button>
@@ -5583,14 +5583,31 @@ function openFolderBrowserModal(ctx, container) {
             }
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button type="button" class="secondary-btn" id="fb-pin" ${!currentDir ? "disabled" : ""}>Pin Project</button>
-            <button type="button" class="primary-btn" id="fb-new-here" ${!currentDir ? "disabled" : ""}>New Session Here</button>
+            ${
+              pickerOnly
+                ? `<button type="button" class="primary-btn" id="fb-select-folder" ${!currentDir ? "disabled" : ""}>Use This Folder</button>`
+                : `
+                  <button type="button" class="secondary-btn" id="fb-pin" ${!currentDir ? "disabled" : ""}>Pin Project</button>
+                  <button type="button" class="primary-btn" id="fb-new-here" ${!currentDir ? "disabled" : ""}>New Session Here</button>
+                `
+            }
           </div>
         </div>
       `
     );
 
-    document.querySelector("#fb-cancel")?.addEventListener("click", closeModal);
+    document.querySelector("#fb-cancel")?.addEventListener("click", () => {
+      if (typeof onCancel === "function") {
+        onCancel();
+      } else {
+        closeModal();
+      }
+    });
+
+    document.querySelector("#fb-select-folder")?.addEventListener("click", () => {
+      if (!currentDir?.path || typeof onPickFolder !== "function") return;
+      onPickFolder(normalizeProjectPath(currentDir.path));
+    });
 
     document.querySelector("#fb-parent")?.addEventListener("click", () => {
       if (currentDir?.parent) {
@@ -5718,26 +5735,34 @@ function openFolderBrowserModal(ctx, container) {
   loadDir(currentPath, isKnownGit(currentPath));
 }
 
-export function openNewSessionModal(ctx, container) {
+export function openNewSessionModal(ctx, container, draft = {}) {
   const { state, api, openModal, closeModal, refreshSession } = ctx;
   const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
-  const defaultModel = state.preferredModel || active?.model || state.models?.[0]?.id || "deepseek-v4.1-flash";
+  const defaultModel = draft.model || state.preferredModel || active?.model || state.models?.[0]?.id || "deepseek-v4.1-flash";
   const modelList = state.models?.length ? state.models : [{ id: defaultModel, label: defaultModel }];
   const modelOpts = renderModelOptionsHtml(modelList, state.connections, defaultModel);
-  const defaultPath = active?.placement?.source || active?.placement?.path || "/home/iodide/ligand";
+  const defaultPath = draft.path || active?.placement?.source || active?.placement?.path || "/home/iodide/ligand";
   const sbEnabled = areSandboxesEnabled(state);
-  let selectedSandbox = sbEnabled && Boolean(state.preferSandbox);
+  let selectedSandbox =
+    sbEnabled && (draft.sandbox !== undefined ? Boolean(draft.sandbox) : Boolean(state.preferSandbox));
+  const initTitle = draft.title || "";
+  const initMode = draft.mode || "bypass";
+  const initGrantSpend = Boolean(draft.grantSpend);
+  const initSpendUsd = draft.spendUsd !== undefined ? Number(draft.spendUsd) : 10;
 
   openModal(
     "New Session",
     `
       <form id="new-ses-form" style="display:flex;flex-direction:column;gap:12px;">
         <div class="form-field">
-          <label for="ns-path">Workspace folder</label>
-          <input id="ns-path" class="form-input" type="text" value="${escapeHtml(defaultPath)}">
+          <label for="ns-path">Project folder</label>
+          <div class="ns-path-row">
+            <input id="ns-path" class="form-input" type="text" value="${escapeHtml(defaultPath)}">
+            <button type="button" class="secondary-btn compact-btn" id="ns-browse-btn">Browse…</button>
+          </div>
         </div>
         <div class="form-field">
-          <label>Where should this session work?</label>
+          <label>Where should this session's edits go?</label>
           <div id="ns-dest-slot">
             ${renderDestinationCardsHtml({
               preferSandbox: selectedSandbox,
@@ -5749,7 +5774,7 @@ export function openNewSessionModal(ctx, container) {
         </div>
         <div class="form-field">
           <label for="ns-title">Title (optional)</label>
-          <input id="ns-title" class="form-input" type="text" placeholder="Leave blank to auto-title from first message">
+          <input id="ns-title" class="form-input" type="text" value="${escapeHtml(initTitle)}" placeholder="Leave blank to auto-title from first message">
         </div>
         <div class="form-field">
           <label for="ns-model">Model</label>
@@ -5758,15 +5783,15 @@ export function openNewSessionModal(ctx, container) {
         <div class="form-field">
           <label for="ns-mode">Permissions mode</label>
           <select id="ns-mode" class="form-select">
-            <option value="bypass">Bypass (run tools without prompts; capabilities still gated by grants)</option>
-            <option value="default">Ask (confirm outward actions)</option>
+            <option value="bypass" ${initMode === "bypass" ? "selected" : ""}>Bypass (run tools without prompts; capabilities still gated by grants)</option>
+            <option value="default" ${initMode === "default" ? "selected" : ""}>Ask (confirm outward actions)</option>
           </select>
         </div>
         <div class="form-field">
           <label>Optional initial capability grant</label>
           <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-            <label style="font-weight:400;"><input type="checkbox" id="ns-grant-spend"> Can spend up to $</label>
-            <input type="number" id="ns-spend-usd" class="form-input" value="10" min="1" step="1" style="width:86px;">
+            <label style="font-weight:400;"><input type="checkbox" id="ns-grant-spend" ${initGrantSpend ? "checked" : ""}> Can spend up to $</label>
+            <input type="number" id="ns-spend-usd" class="form-input" value="${escapeHtml(String(initSpendUsd))}" min="1" step="1" style="width:86px;">
           </div>
         </div>
         <div id="ns-err" class="notice-row warn hidden"></div>
@@ -5815,6 +5840,27 @@ export function openNewSessionModal(ctx, container) {
     if (!slot) return;
     slot.querySelectorAll(".dest-folder-label, .dest-direct-only-note code").forEach((el) => {
       el.textContent = label;
+    });
+  });
+
+  document.querySelector("#ns-browse-btn")?.addEventListener("click", () => {
+    const snapDraft = {
+      path: (document.querySelector("#ns-path")?.value || defaultPath).trim() || defaultPath,
+      sandbox: selectedSandbox,
+      title: document.querySelector("#ns-title")?.value || "",
+      model: document.querySelector("#ns-model")?.value || defaultModel,
+      mode: document.querySelector("#ns-mode")?.value || "bypass",
+      grantSpend: Boolean(document.querySelector("#ns-grant-spend")?.checked),
+      spendUsd: Number(document.querySelector("#ns-spend-usd")?.value || 10),
+    };
+    openFolderBrowserModal(ctx, container, {
+      initialPath: snapDraft.path,
+      onPickFolder: (pickedPath) => {
+        openNewSessionModal(ctx, container, { ...snapDraft, path: pickedPath });
+      },
+      onCancel: () => {
+        openNewSessionModal(ctx, container, snapDraft);
+      },
     });
   });
 

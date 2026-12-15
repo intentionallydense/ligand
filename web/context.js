@@ -269,9 +269,8 @@ export function isGrowingReply(it, activeTurnId) {
 }
 
 /**
- * Compute stacked token bar layout and marker positions for `GET /api/sessions/:id/context`.
- * Uses a smart scale-break when `limit` dwarfs both `used_tokens` and `fold_at_tokens`
- * (e.g. 45k / 1M) so the filled bar remains readable rather than a 4% sliver.
+ * Compute linear window-gauge percentage (`0..limit`, never axis-broken) and
+ * `100%`-normalized composition breakdown of `used_tokens` for `GET /api/sessions/:id/context`.
  */
 export function computeContextBarLayout(ctxData) {
   const used = Math.max(0, Number(ctxData?.used_tokens) || 0);
@@ -280,24 +279,21 @@ export function computeContextBarLayout(ctxData) {
   const rawFold = ctxData?.fold_at_tokens;
   const foldAt = rawFold !== null && rawFold !== undefined && Number(rawFold) >= 0 ? Number(rawFold) : null;
 
-  const refMax = Math.max(used, foldAt || 0);
-  const scaleBroken = Boolean(limit !== null && refMax > 0 && limit > refMax * 2.5);
+  const foldDue = foldAt !== null && foldAt <= used;
 
   let barSpan;
+  let usedPct = null;
   let limitPct = null;
-  if (scaleBroken) {
-    barSpan = Math.min(limit, Math.max(used * 1.15, (foldAt || used) * 1.35, 1));
-    limitPct = 100;
-  } else if (limit !== null) {
+  let foldPct = null;
+  if (limit !== null) {
     barSpan = Math.max(limit, used, 1);
+    usedPct = Math.max(0, Math.min(100, (used / barSpan) * 100));
     limitPct = Math.max(0, Math.min(100, (limit / barSpan) * 100));
+    // Never draw a bogus tick at 0% when foldDue clamped fold_at_tokens to 0.
+    foldPct = !foldDue && foldAt !== null && foldAt > 0 ? Math.max(0, Math.min(100, (foldAt / barSpan) * 100)) : null;
   } else {
-    barSpan = Math.max(used * 1.15, (foldAt || 0) * 1.25, 1);
-    limitPct = null;
+    barSpan = Math.max(used, foldAt || 0, 1);
   }
-
-  const foldPct = foldAt !== null ? Math.max(0, Math.min(100, (foldAt / barSpan) * 100)) : null;
-  const foldDue = foldAt !== null && foldAt <= used;
 
   const rawSections = Array.isArray(ctxData?.sections) ? ctxData.sections : [];
   const byKey = new Map(rawSections.map((s) => [s.key, Math.max(0, Number(s.tokens) || 0)]));
@@ -306,17 +302,25 @@ export function computeContextBarLayout(ctxData) {
     if (s?.key && !orderedKeys.includes(s.key)) orderedKeys.push(s.key);
   }
 
+  let sectionSum = 0;
+  for (const key of orderedKeys) {
+    sectionSum += byKey.get(key) || 0;
+  }
+  const compDenom = Math.max(sectionSum, used, 1);
+
   const segments = [];
   for (const key of orderedKeys) {
     const tokens = byKey.get(key) || 0;
     if (tokens <= 0) continue;
-    const widthPct = Math.max(0, Math.min(100, (tokens / barSpan) * 100));
-    const sharePct = used > 0 ? Math.round((tokens / used) * 100) : 0;
+    const compPct = Math.max(0, Math.min(100, (tokens / compDenom) * 100));
+    const widthPct = limit !== null ? Math.max(0, Math.min(100, (tokens / barSpan) * 100)) : compPct;
+    const sharePct = compDenom > 0 ? Math.round((tokens / compDenom) * 100) : 0;
     segments.push({
       key,
       label: CONTEXT_SECTION_LABELS[key] || key,
       tokens,
       widthPct,
+      compPct,
       sharePct,
     });
   }
@@ -326,7 +330,8 @@ export function computeContextBarLayout(ctxData) {
     limit,
     foldAt,
     barSpan,
-    scaleBroken,
+    scaleBroken: false,
+    usedPct,
     foldPct,
     limitPct,
     foldDue,
@@ -772,41 +777,63 @@ export function renderInspectorContextHtml(active, items, state) {
     ? `<div class="notice-row warn ctx-fold-error">Last fold failed: ${escapeHtml(ctxData.last_fold_error)}</div>`
     : "";
 
-  // 1. Stacked Horizontal Token Bar + Two Markers + Legend
-  const segmentsHtml = layout.segments
-    .map(
-      (seg) =>
-        `<span class="ctx-bar-seg ctx-seg-${escapeHtml(seg.key)}" style="width:${seg.widthPct.toFixed(3)}%" title="${escapeHtml(seg.label)}: ${seg.tokens.toLocaleString("en-US")} tok (${seg.sharePct}%)"></span>`
-    )
-    .join("");
+  // 1a. Honest Linear Window Gauge (0 -> limit, e.g. 52.2k / 1.00M = 5.2% filled, never axis-broken!)
+  const usedOnlyLabel = `${estPrefix}${formatTokenCount(layout.used)}`;
+  const pctReadout =
+    layout.usedPct !== null
+      ? layout.usedPct > 0 && layout.usedPct < 1
+        ? "<1%"
+        : layout.usedPct < 10
+        ? `${layout.usedPct.toFixed(1)}%`
+        : `${Math.round(layout.usedPct)}%`
+      : "";
 
   const foldMarkerHtml =
     layout.foldPct !== null
-      ? `<span class="ctx-bar-marker ctx-marker-fold${layout.foldDue ? " due" : ""}" style="left:${layout.foldPct.toFixed(2)}%" title="${
-          layout.foldDue
-            ? `Auto-fold is due (threshold ${formatExactTokens(layout.foldAt)} tok)`
-            : `Auto-fold threshold: ${formatExactTokens(layout.foldAt)} tok`
-        }"></span>`
-      : "";
-
-  const limitMarkerHtml =
-    layout.limitPct !== null
-      ? `<span class="ctx-bar-marker ctx-marker-limit${layout.scaleBroken ? " scale-broken" : ""}" style="left:${layout.limitPct.toFixed(2)}%" title="Model context limit: ${formatExactTokens(layout.limit)} tok${layout.scaleBroken ? " (scale broken for readability)" : ""}"></span>`
+      ? `<span class="ctx-bar-marker ctx-marker-fold" style="left:${layout.foldPct.toFixed(2)}%" title="Auto-fold threshold: ${formatExactTokens(layout.foldAt)} tok (raw unfolded history budget)"></span>`
       : "";
 
   const foldMetaLabel =
     layout.foldAt !== null
-      ? `<span class="ctx-bar-meta-item ctx-meta-fold${layout.foldDue ? " due" : ""}">${
-          layout.foldDue ? "Fold due" : `Fold @ ${escapeHtml(formatTokenCount(layout.foldAt))}`
+      ? `<span class="ctx-bar-meta-item ctx-meta-fold${layout.foldDue ? " due" : ""}" title="${
+          layout.foldDue
+            ? "Raw unfolded history passed Ligand's ~50k-token raw window; click Fold now (or finish a turn) to summarize older turns into memories"
+            : `Ligand auto-folds older raw turns around ${formatExactTokens(layout.foldAt)} tok to keep prompts fast & lean`
+        }">${
+          layout.foldDue ? "Auto-fold due" : `Auto-folds @ ${escapeHtml(formatTokenCount(layout.foldAt))}`
         }</span>`
       : "";
 
   const limitMetaLabel =
     layout.limit !== null
-      ? `<span class="ctx-bar-meta-item ctx-meta-limit${layout.scaleBroken ? " scale-broken" : ""}">${
-          layout.scaleBroken ? `<span class="ctx-scale-break" title="Axis broken so current usage stays readable">//</span> ` : ""
-        }Limit ${escapeHtml(formatTokenCount(layout.limit))}</span>`
+      ? `<span class="ctx-bar-meta-item ctx-meta-limit">${escapeHtml(pctReadout)} of ${escapeHtml(formatTokenCount(layout.limit))} limit</span>`
       : "";
+
+  const windowGaugeHtml =
+    layout.limit !== null
+      ? `
+        <div class="ctx-window-gauge">
+          <div class="ctx-window-track" role="img" aria-label="Context window fullness: ${escapeHtml(usedDisplay)} (${escapeHtml(pctReadout)})">
+            <span class="ctx-window-fill${layout.usedPct >= 85 ? " bad" : layout.usedPct >= 65 ? " warn" : ""}" style="width:${(layout.usedPct || 0).toFixed(3)}%"></span>
+            ${foldMarkerHtml}
+          </div>
+          <div class="ctx-bar-meta">
+            ${foldMetaLabel}
+            ${limitMetaLabel}
+          </div>
+        </div>
+      `
+      : foldMetaLabel
+      ? `<div class="ctx-bar-meta">${foldMetaLabel}</div>`
+      : "";
+
+  // 1b. 100% Composition Breakdown of `used_tokens` currently in context
+  const segmentsHtml = layout.segments
+    .map(
+      (seg) =>
+        `<span class="ctx-bar-seg ctx-seg-${escapeHtml(seg.key)}" style="width:${seg.compPct.toFixed(3)}%" title="${escapeHtml(seg.label)}: ${seg.tokens.toLocaleString("en-US")} tok (${seg.sharePct}% of ${usedOnlyLabel})"></span>`
+    )
+    .join("");
 
   const legendHtml = layout.segments.length
     ? `
@@ -1009,14 +1036,12 @@ export function renderInspectorContextHtml(active, items, state) {
     ${foldErrHtml}
     ${noticeHtml}
     <div class="ctx-bar-wrap">
-      <div class="ctx-bar-track" role="img" aria-label="Context window usage: ${escapeHtml(usedDisplay)}">
-        <div class="ctx-bar-segments">${segmentsHtml}</div>
-        ${foldMarkerHtml}
-        ${limitMarkerHtml}
-      </div>
-      <div class="ctx-bar-meta">
-        ${foldMetaLabel}
-        ${limitMetaLabel}
+      ${windowGaugeHtml}
+      <div class="ctx-breakdown-block">
+        <div class="ctx-breakdown-caption">Breakdown of ${escapeHtml(usedOnlyLabel)} in context</div>
+        <div class="ctx-bar-track" role="img" aria-label="Breakdown of ${escapeHtml(usedOnlyLabel)} tokens in context">
+          <div class="ctx-bar-segments">${segmentsHtml}</div>
+        </div>
       </div>
       ${legendHtml}
     </div>

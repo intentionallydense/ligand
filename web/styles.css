@@ -409,17 +409,41 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 10px 12px;
+  flex-wrap: nowrap;
+  gap: 8px;
+  padding: 8px 10px;
   border-bottom: 1px solid var(--line);
 }
 
 .sidebar-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
+  flex-wrap: nowrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.sidebar-actions .compact-btn {
+  padding: 4px 9px;
+  font-size: 12px;
+  min-height: 27px;
+  white-space: nowrap;
+}
+
+.ns-path-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ns-path-row .form-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.search-svg-icon {
+  flex-shrink: 0;
+  opacity: 0.82;
 }
 
 .sidebar-sandbox-toggle {
@@ -4267,20 +4291,63 @@ button:disabled {
   padding: 6px 8px;
 }
 
-/* Stacked Horizontal Token Bar + Dual Markers */
+/* Honest Linear Window Gauge + 100% Composition Breakdown Bar */
 .ctx-bar-wrap {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 8px;
 }
 
-.ctx-bar-track {
+.ctx-window-gauge {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ctx-window-track {
   position: relative;
-  height: 13px;
+  height: 7px;
   border-radius: 999px;
   background: var(--surface-2);
   border: 1px solid var(--line);
   overflow: visible;
+}
+
+.ctx-window-fill {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
+.ctx-window-fill.warn {
+  background: var(--warn);
+}
+
+.ctx-window-fill.bad {
+  background: var(--bad);
+}
+
+.ctx-breakdown-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ctx-breakdown-caption {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.ctx-bar-track {
+  position: relative;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  overflow: hidden;
 }
 
 .ctx-bar-segments {
@@ -6524,6 +6591,15 @@ button:disabled {
   .dest-cards-grid {
     grid-template-columns: 1fr;
   }
+
+  /* Prevent iOS Safari (e.g. iPhone 15 Plus 430×932) from auto-zooming on input focus (<16px). */
+  #composer-input,
+  #search-palette-input,
+  .modal-card .form-input,
+  .modal-card .form-textarea,
+  .modal-card .form-select {
+    font-size: 16px;
+  }
 }
 
 @media (max-width: 520px) {
@@ -6558,7 +6634,7 @@ button:disabled {
     padding: 0 7px;
     gap: 4px;
     font-size: 11.5px;
-    max-width: 158px;
+    max-width: clamp(156px, 46vw, 212px);
     min-width: 0;
   }
 
@@ -6587,7 +6663,7 @@ button:disabled {
   }
 
   .composer-model-select {
-    width: 104px;
+    width: clamp(104px, 30vw, 138px);
   }
 
   .composer-mode-select {

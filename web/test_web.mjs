@@ -2952,25 +2952,28 @@ test("Context Inspector rendering: smart 45k/1M scale-break vs near-limit, ~esti
   };
 
   const wideLayout = computeContextBarLayout(wideData);
-  assert.equal(wideLayout.scaleBroken, true);
+  assert.equal(wideLayout.scaleBroken, false, "window gauge is strictly linear against limit (never axis-broken)");
   assert.equal(wideLayout.limitPct, 100);
-  const totalSegWidth = wideLayout.segments.reduce((acc, s) => acc + s.widthPct, 0);
-  assert.ok(totalSegWidth > 45 && totalSegWidth < 90, `expected readable bar width, got ${totalSegWidth}`);
-  assert.ok(wideLayout.foldPct > totalSegWidth && wideLayout.foldPct < 100);
+  assert.ok(Math.abs(wideLayout.usedPct - 4.521) < 0.01, `expected linear 4.521% fill, got ${wideLayout.usedPct}`);
+  assert.ok(Math.abs(wideLayout.foldPct - 6.18) < 0.01, `expected linear 6.18% fold tick, got ${wideLayout.foldPct}`);
+  const totalCompWidth = wideLayout.segments.reduce((acc, s) => acc + s.compPct, 0);
+  assert.ok(Math.abs(totalCompWidth - 100) < 0.1, `expected 100% composition breakdown bar, got ${totalCompWidth}`);
   assert.equal(wideLayout.foldDue, false);
 
-  // Near-limit uses exact linear scale (scaleBroken: false) + foldDue when fold_at_tokens <= used_tokens
+  // Near-limit uses exact linear scale + foldDue omits bogus fold marker tick (including when fold_at_tokens === 0)
   const nearLimit = computeContextBarLayout({
     used_tokens: 80000,
     limit: 100000,
-    fold_at_tokens: 60000,
+    fold_at_tokens: 0,
     sections: [{ key: "messages", tokens: 80000 }],
   });
   assert.equal(nearLimit.scaleBroken, false);
   assert.equal(nearLimit.limitPct, 100);
-  assert.equal(nearLimit.foldPct, 60);
+  assert.equal(nearLimit.usedPct, 80);
+  assert.equal(nearLimit.foldPct, null, "never draw a 0px fold tick when foldDue");
   assert.equal(nearLimit.foldDue, true);
   assert.equal(Math.round(nearLimit.segments[0].widthPct), 80);
+  assert.equal(Math.round(nearLimit.segments[0].compPct), 100);
 
   // Null limit omits limit marker
   const noLimit = computeContextBarLayout({
@@ -3003,7 +3006,9 @@ test("Context Inspector rendering: smart 45k/1M scale-break vs near-limit, ~esti
   assert.match(html, /id="btn-context-fold-now"/);
   assert.match(html, /Last fold failed: the provider answered with an error \(HTTP 400\)/);
   assert.match(html, /class="ctx-inline-notice muted"[^>]*>Nothing to fold — recent turns stay verbatim\./);
-  assert.match(html, /ctx-scale-break/);
+  assert.doesNotMatch(html, /ctx-scale-break/);
+  assert.match(html, /4\.5% of 1\.00M limit/);
+  assert.match(html, /Breakdown of 45\.2k in context/);
   assert.match(html, /ctx-tl-recall[^>]*data-open-recall="itm_r2"[^>]*>L2</);
   assert.match(html, /ctx-tl-cut[^>]*>cut</);
   assert.match(html, /ctx-tl-raw[^>]*data-jump-seq-from="31"[^>]*>raw</);
