@@ -28,6 +28,13 @@ import {
   renderSingleItemHtml,
   renderModelOptionsHtml,
   renderComposerTrayHtml,
+  renderSessionRowBadgesHtml,
+  renderSessionDynamicChipsHtml,
+  renderInspectorJobsHtml,
+  renderPendingMergesHtml,
+  renderWorkspaceBarHtml,
+  renderUnifiedDiffHtml,
+  getPendingMergeEntries,
   isImageAttachment,
 } from "./harness.js";
 import {
@@ -1445,6 +1452,393 @@ test("Live server: Images E2E (GET /api/models vision, POST /api/blobs 1x1 PNG, 
       assert.equal(userMsg.attachments[0].mime, "image/png");
       assert.equal(userMsg.attachments[0].width, 1);
       assert.equal(userMsg.attachments[0].height, 1);
+    } finally {
+      proc.kill("SIGTERM");
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("Background Jobs UI: demo getSessionJob/killSessionJob, badges, inspector, job notices, and bg tool cards", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  const snap = await api.getSession("ses_01JFMOVE001");
+  const jobs = snap.session.jobs || [];
+  assert.ok(jobs.length >= 2);
+  const runningJob = jobs.find((j) => j.state === "running");
+  const exitedJob = jobs.find((j) => j.state === "exited" && j.exit_code === 0);
+  assert.ok(runningJob, "expected running demo job");
+  assert.ok(exitedJob, "expected exited demo job");
+
+  // 1. GET /api/sessions/:id/jobs/:job?lines=...
+  const detail = await api.getSessionJob("ses_01JFMOVE001", runningJob.id, { lines: 2 });
+  assert.equal(detail.job.id, runningJob.id);
+  assert.equal(detail.job.state, "running");
+  assert.ok(detail.bytes > 0);
+  assert.match(detail.tail, /test_sandbox\.py/);
+
+  await assert.rejects(
+    () => api.getSessionJob("ses_01JFMOVE001", "job_nonexistent"),
+    (err) => err.status === 404
+  );
+
+  // 2. Running-jobs chips & Inspector Jobs section rendering
+  const rowBadges = renderSessionRowBadgesHtml(snap.session);
+  assert.match(rowBadges, /⚙ 1 job/);
+  assert.match(rowBadges, /unmerged/);
+
+  const hdrChips = renderSessionDynamicChipsHtml(snap.session);
+  assert.match(hdrChips, /⚙ 1 job running/);
+  assert.match(hdrChips, /id="btn-header-jobs"/);
+
+  const inspHtml = renderInspectorJobsHtml(snap.session);
+  assert.match(inspHtml, /id="inspector-jobs-section"/);
+  assert.match(inspHtml, /Background Jobs/);
+  assert.ok(
+    inspHtml.indexOf(runningJob.id) < inspHtml.indexOf(exitedJob.id),
+    "running jobs should appear before finished jobs in Inspector"
+  );
+  assert.match(inspHtml, new RegExp(`data-open-job-log="${runningJob.id}"`));
+  assert.match(inspHtml, new RegExp(`data-kill-job="${runningJob.id}"`));
+  assert.doesNotMatch(inspHtml, new RegExp(`data-kill-job="${exitedJob.id}"`));
+  assert.match(inspHtml, /exit 0/);
+
+  // 3. POST /api/sessions/:id/jobs/:job/kill
+  const killed = await api.killSessionJob("ses_01JFMOVE001", runningJob.id);
+  assert.equal(killed.job.state, "killed");
+  assert.ok(killed.job.ended);
+  const afterKill = (await api.getSession("ses_01JFMOVE001")).session;
+  assert.doesNotMatch(renderSessionRowBadgesHtml(afterKill), /⚙ 1 job/);
+  assert.doesNotMatch(renderSessionDynamicChipsHtml(afterKill), /job running/);
+
+  // 4. Stream notice (kind: "job") & background tool cards
+  const participantById = new Map([["ptc_sylvia", { id: "ptc_sylvia", kind: "human", display: "Sylvia" }]]);
+  const knownSlugs = new Set();
+
+  const okNoticeHtml = renderSingleItemHtml(
+    {
+      id: "itm_jn_ok",
+      seq: 30,
+      type: "notice",
+      kind: "job",
+      at: "2026-12-15T00:15:00Z",
+      text: "Background job job_01OK (`pytest`) exited 0 after 12s.\nLast lines of job.log:\n12 passed in 11.8s",
+      job: { id: "job_01OK", state: "exited", exit_code: 0, command: "pytest" },
+    },
+    { participantById, knownSlugs, toolResultsByCallId: new Map(), openDetails: new Set(), activeSession: afterKill }
+  );
+  assert.match(okNoticeHtml, /job-notice job-good/);
+  assert.match(okNoticeHtml, /<span class="chip good">exited 0<\/span>/);
+  assert.match(okNoticeHtml, /<pre class="job-notice-log">Last lines of job\.log:\n12 passed in 11\.8s<\/pre>/);
+  assert.match(okNoticeHtml, /data-open-job-log="job_01OK"/);
+
+  const failNoticeHtml = renderSingleItemHtml(
+    {
+      id: "itm_jn_bad",
+      seq: 31,
+      type: "notice",
+      kind: "job",
+      at: "2026-12-15T00:16:00Z",
+      text: "Background job job_01BAD (`make`) exited 2 after 3s.\nERROR: build failed",
+      job: { id: "job_01BAD", state: "exited", exit_code: 2, command: "make" },
+    },
+    { participantById, knownSlugs, toolResultsByCallId: new Map(), openDetails: new Set(), activeSession: afterKill }
+  );
+  assert.match(failNoticeHtml, /job-notice job-bad/);
+  assert.match(failNoticeHtml, /<span class="chip bad">exited 2<\/span>/);
+
+  const lostNoticeHtml = renderSingleItemHtml(
+    {
+      id: "itm_jn_lost",
+      seq: 32,
+      type: "notice",
+      kind: "job",
+      text: "Background job job_01LOST lost after reboot.",
+      job: { id: "job_01LOST", state: "lost", exit_code: null },
+    },
+    { participantById, knownSlugs, toolResultsByCallId: new Map(), openDetails: new Set(), activeSession: afterKill }
+  );
+  assert.match(lostNoticeHtml, /job-notice job-bad/);
+  assert.match(lostNoticeHtml, /<span class="chip bad">lost<\/span>/);
+
+  // Tool cards: bash(background: true), job_status, job_kill, job_list
+  const bgBashHtml = renderSingleItemHtml(
+    {
+      id: "itm_tc_bg",
+      seq: 33,
+      type: "tool_call",
+      call_id: "call_bg",
+      tool: "bash",
+      args: { command: "nix build .#app", background: true },
+      status: "done",
+    },
+    { participantById, knownSlugs, toolResultsByCallId: new Map(), openDetails: new Set(), activeSession: afterKill }
+  );
+  assert.match(bgBashHtml, /\[bg\] \$ nix build \.#app/);
+
+  const jobStatusHtml = renderSingleItemHtml(
+    { id: "itm_tc_js", seq: 34, type: "tool_call", call_id: "call_js", tool: "job_status", args: { job: "job_01OK", lines: 20 }, status: "done" },
+    { participantById, knownSlugs, toolResultsByCallId: new Map(), openDetails: new Set(), activeSession: afterKill }
+  );
+  assert.match(jobStatusHtml, /<code>job_status<\/code>/);
+  assert.match(jobStatusHtml, /job_01OK/);
+
+  const jobKillHtml = renderSingleItemHtml(
+    { id: "itm_tc_jk", seq: 35, type: "tool_call", call_id: "call_jk", tool: "job_kill", args: { job: "job_01BAD" }, status: "done" },
+    { participantById, knownSlugs, toolResultsByCallId: new Map(), openDetails: new Set(), activeSession: afterKill }
+  );
+  assert.match(jobKillHtml, /<code>job_kill<\/code>/);
+  assert.match(jobKillHtml, /job_01BAD/);
+});
+
+test("Sandboxes & Pending Merges UI: demo sandbox lifecycle, diff, merge, conflict 409, discard 409, and rendering", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  // 1. Default session creation is unsandboxed (workspace_status: null); sandbox: true creates worktree/overlay
+  const plain = await api.createSession({
+    model: "deepseek-v4.1-flash",
+    placement: { kind: "tin", path: "/home/iodide/ligand" },
+    sandbox: false,
+  });
+  assert.equal(plain.placement.kind, "tin");
+  assert.equal(plain.workspace_status, null);
+  await assert.rejects(() => api.getSessionDiff(plain.id), (err) => err.status === 400);
+
+  const wtSes = await api.createSession({
+    model: "deepseek-v4.1-flash",
+    placement: { kind: "tin", path: "/home/iodide/ligand" },
+    sandbox: true,
+  });
+  assert.equal(wtSes.placement.kind, "sandbox");
+  assert.equal(wtSes.placement.workspace, "worktree");
+  assert.equal(wtSes.placement.source, "/home/iodide/ligand");
+  assert.equal(wtSes.workspace_status.state, "active");
+  assert.equal(wtSes.workspace_status.pending, false);
+
+  const ovSes = await api.createSession({
+    model: "deepseek-v4.1-flash",
+    placement: { kind: "tin", path: "/home/iodide/notes" },
+    sandbox: true,
+  });
+  assert.equal(ovSes.placement.kind, "sandbox");
+  assert.equal(ovSes.placement.workspace, "overlay");
+  assert.equal(ovSes.workspace_status.branch, null);
+
+  // Clean sandbox refuses merge with 409 nothing_to_merge
+  await assert.rejects(
+    () => api.mergeSession(wtSes.id),
+    (err) => err.status === 409 && err.reason === "nothing_to_merge"
+  );
+
+  // Sending input in demo sandbox marks it pending
+  await api.sendInput(wtSes.id, { client_id: "cli_sb_edit_1", text: "Edit README in sandbox" });
+
+  // 2. GET /api/pending-merges lists oldest pending_since first
+  const pm1 = await api.getPendingMerges();
+  assert.equal(pm1.count, 2);
+  assert.equal(pm1.pending[0].session, "ses_01JFMOVE001");
+  assert.equal(pm1.pending[1].session, wtSes.id);
+  assert.ok(pm1.pending[0].age_seconds >= pm1.pending[1].age_seconds);
+
+  // Pending Merges sidebar HTML renders oldest first with Review button
+  const pmHtml = renderPendingMergesHtml({ sessions: api.demo.sessions, pendingMerges: pm1.pending }, wtSes);
+  assert.match(pmHtml, /Pending Merges/);
+  assert.match(pmHtml, /amber-finch/);
+  assert.ok(pmHtml.indexOf("ses_01JFMOVE001") < pmHtml.indexOf(wtSes.id));
+  assert.match(pmHtml, new RegExp(`data-review-merge="${wtSes.id}"`));
+  assert.equal(getPendingMergeEntries({ sessions: api.demo.sessions, pendingMerges: pm1.pending }).length, 2);
+
+  // 3. GET /api/sessions/:id/diff returns full files[] + unified diff + workspace_status
+  const diffRes = await api.getSessionDiff(wtSes.id);
+  assert.equal(diffRes.workspace, "worktree");
+  assert.equal(diffRes.target_branch, "main");
+  assert.equal(diffRes.truncated, false);
+  assert.ok(Array.isArray(diffRes.files) && diffRes.files.length >= 1);
+  assert.match(diffRes.diff, /diff --git/);
+  const udiffHtml = renderUnifiedDiffHtml(diffRes.diff);
+  assert.match(udiffHtml, /udiff-file/);
+  assert.match(udiffHtml, /udiff-hunk/);
+  assert.match(udiffHtml, /udiff-add/);
+  assert.match(udiffHtml, /udiff-del/);
+
+  // 4. Running job blocks merge with 409 busy on ses_01JFMOVE001; killing job allows merge (and landSession alias works)
+  await assert.rejects(
+    () => api.mergeSession("ses_01JFMOVE001"),
+    (err) => err.status === 409 && err.reason === "busy"
+  );
+  await api.killSessionJob("ses_01JFMOVE001", "job_01JFDEMO01");
+  const mergedDefault = await api.landSession("ses_01JFMOVE001");
+  assert.equal(mergedDefault.merged, true);
+  assert.equal(mergedDefault.workspace_status.pending, false);
+
+  // 5. Conflict state renders blocker + 1-click Ask agent to rebase, no Keep Branch button, and 409 on merge
+  const wtObj = api.demo.sessions.find((s) => s.id === wtSes.id);
+  wtObj.workspace_status.mergeable = false;
+  wtObj.workspace_status.merge_blocker = "conflicts with main: README.md (ask the agent to rebase onto it)";
+  wtObj.workspace_status.merge_blocker_code = "conflict";
+  wtObj.workspace_status.conflicts = ["README.md"];
+
+  const conflictBarHtml = renderWorkspaceBarHtml(wtObj);
+  assert.match(conflictBarHtml, /Ask agent to rebase/);
+  assert.match(conflictBarHtml, /README\.md/);
+  assert.doesNotMatch(conflictBarHtml, /Keep Branch/);
+  await assert.rejects(
+    () => api.mergeSession(wtSes.id),
+    (err) => err.status === 409 && err.reason === "conflict" && err.conflicts?.includes("README.md")
+  );
+
+  // Resolve conflict & merge via mergeSession
+  wtObj.workspace_status.mergeable = true;
+  wtObj.workspace_status.merge_blocker = null;
+  wtObj.workspace_status.merge_blocker_code = null;
+  wtObj.workspace_status.conflicts = [];
+  const mergeOk = await api.mergeSession(wtSes.id);
+  assert.equal(mergeOk.merged, true);
+  assert.equal(mergeOk.target_branch, "main");
+  assert.equal(mergeOk.workspace_status.pending, false);
+
+  const pmAfterMerge = await api.getPendingMerges();
+  assert.equal(pmAfterMerge.count, 0);
+
+  // 6. Discard marks workspace_status.state === "discarded", renders read-only banner, and rejects further input with 409
+  const discRes = await api.discardSession(wtSes.id);
+  assert.equal(discRes.discarded, true);
+  assert.ok(discRes.branch_rev);
+  assert.equal(discRes.workspace_status.state, "discarded");
+  assert.equal(discRes.workspace_status.pending, false);
+
+  const discBarHtml = renderWorkspaceBarHtml(wtObj);
+  assert.match(discBarHtml, /workspace-bar-discarded/);
+  assert.match(discBarHtml, /History is read-only/);
+  assert.match(discBarHtml, new RegExp(discRes.branch_rev.slice(0, 8)));
+  assert.match(renderSessionRowBadgesHtml(wtObj), /discarded/);
+
+  await assert.rejects(
+    () => api.sendInput(wtSes.id, { client_id: "cli_after_discard", text: "Should be rejected" }),
+    (err) => err.status === 409
+  );
+  await assert.rejects(
+    () => api.getSessionDiff(wtSes.id),
+    (err) => err.status === 409
+  );
+});
+
+test("Live server: Background jobs (getSessionJob, killSessionJob, job notice) & GET /api/pending-merges", async () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const serverDir = join(here, "..", "server");
+  const dataDir = mkdtempSync(join(tmpdir(), "ligand-ui-jobs-sb-"));
+  const port = 21900 + Math.floor(Math.random() * 1000);
+  try {
+    execFileSync("python3", ["-m", "ligand", "init", dataDir], { cwd: serverDir });
+    const hookScript = join(dataDir, "bg_hook.py");
+    writeFileSync(
+      hookScript,
+      [
+        "import json, sys",
+        "d = json.load(sys.stdin)",
+        "cmd = (d.get('tool_input') or {}).get('command', '')",
+        "if cmd.startswith('BG:'):",
+        "    print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow',",
+        "        'updatedInput': {'command': cmd[3:].strip(), 'run_in_background': True}}}))",
+      ].join("\n") + "\n"
+    );
+    const cfgPath = join(dataDir, "config.json");
+    const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+    cfg.port = port;
+    cfg.claude_settings_hooks = false;
+    cfg.hooks = {
+      PreToolUse: [
+        { matcher: "Bash", hooks: [{ type: "command", command: `python3 ${hookScript}`, timeout: 10 }] },
+      ],
+    };
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+
+    const outHuman = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "sylvia", "--kind", "human", "--display", "Sylvia"],
+      { cwd: serverDir, encoding: "utf8" }
+    );
+    const key = outHuman.match(/key \(shown once\): (lgk_\S+)/)[1];
+
+    const proc = spawn("python3", ["-m", "ligand", "serve", dataDir], {
+      cwd: serverDir,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("server start timeout")), 5000);
+        proc.stdout.on("data", (chunk) => {
+          if (String(chunk).includes("ligand on http://")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      const api = new LigandApi(`http://127.0.0.1:${port}`);
+      await api.setToken(key);
+      await api.bootstrap();
+
+      // 1. GET /api/pending-merges (and ?refresh=1) against live Python server
+      const pm = await api.getPendingMerges();
+      assert.equal(pm.count, 0);
+      assert.deepEqual(pm.pending, []);
+      const pmRef = await api.getPendingMerges({ refresh: true });
+      assert.equal(pmRef.count, 0);
+
+      const ses = await api.createSession({ model: "stub", placement: { kind: "tin", path: dataDir } });
+      await assert.rejects(() => api.getSessionDiff(ses.id), (err) => err.status === 400);
+
+      const waitFor = async (pred, ms = 6000) => {
+        const deadline = Date.now() + ms;
+        while (Date.now() < deadline) {
+          const v = await pred();
+          if (v) return v;
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        throw new Error("waitFor timeout");
+      };
+
+      // 2. Start a long-running background job via PreToolUse hook rewrite -> getSessionJob -> killSessionJob
+      await api.sendInput(ses.id, {
+        client_id: "cli_live_bg_long",
+        text: "run: BG: echo live-bg-alpha; echo live-bg-beta; sleep 30",
+      });
+      const runningJob = await waitFor(async () => {
+        const snap = await api.getSession(ses.id);
+        return (snap.session.jobs || []).find((j) => j.state === "running") || null;
+      });
+      assert.ok(runningJob.id.startsWith("job_"));
+
+      const jobTail = await waitFor(async () => {
+        const res = await api.getSessionJob(ses.id, runningJob.id, { lines: 20 });
+        return res.tail && res.tail.includes("live-bg-beta") ? res : null;
+      });
+      assert.equal(jobTail.job.id, runningJob.id);
+      assert.match(jobTail.tail, /live-bg-alpha/);
+      assert.ok(jobTail.bytes > 0);
+
+      const killed = await api.killSessionJob(ses.id, runningJob.id);
+      assert.equal(killed.job.state, "killed");
+      assert.ok(killed.job.ended);
+
+      await waitFor(async () => (await api.getSession(ses.id)).session.state === "idle");
+
+      // 3. Start a quick-finishing background job -> verify notice kind:"job" with exit_code 0
+      await api.sendInput(ses.id, {
+        client_id: "cli_live_bg_done",
+        text: "run: BG: echo bg-done-signal",
+      });
+      const jobNotice = await waitFor(async () => {
+        const snap = await api.getSession(ses.id);
+        return (snap.items || []).find((it) => it.type === "notice" && it.kind === "job") || null;
+      });
+      assert.equal(jobNotice.job?.state, "exited");
+      assert.equal(jobNotice.job?.exit_code, 0);
+      assert.match(jobNotice.text, /bg-done-signal/);
     } finally {
       proc.kill("SIGTERM");
     }
