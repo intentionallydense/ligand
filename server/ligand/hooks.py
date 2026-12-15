@@ -179,6 +179,7 @@ class Hooks:
         self._cache: tuple[float, dict] | None = None
         self._lock = threading.Lock()
         self.stop_blocks: dict[str, int] = {}   # session -> consecutive Stop continuations
+        self.cache_root: str | None = None       # sessions' cache root for sandbox specs (None = loop.SPILL_DIR)
 
     # ---- config ----
     def load(self) -> dict:
@@ -229,7 +230,7 @@ class Hooks:
         return {"session_id": session["id"], "transcript_path": "", "cwd": session["placement"]["path"],
                 "permission_mode": PERMISSION_MODE.get(session.get("mode"), "default"), "hook_event_name": event}
 
-    def _run_one(self, h: dict, payload: dict, cwd: str, event: str, cancelled) -> dict:
+    def _run_one(self, h: dict, payload: dict, cwd: str, event: str, cancelled, sandbox: dict | None = None) -> dict:
         t = h.get("timeout")
         timeout = float(t) if isinstance(t, (int, float)) and t > 0 else EVENT_TIMEOUT.get(event, DEFAULT_TIMEOUT)
         args = None
@@ -239,7 +240,7 @@ class Hooks:
         try:
             r = self.executor("run_hook", {"command": cmd, "stdin": json.dumps(payload, ensure_ascii=False),
                                            "args": args, "env": {"CLAUDE_PROJECT_DIR": cwd}},
-                              T.Ctx(cwd=cwd, timeout=timeout, cancelled=cancelled))
+                              T.Ctx(cwd=cwd, timeout=timeout, cancelled=cancelled, sandbox=sandbox))
             if not r.ok and not r.text.startswith("{"):
                 return {"code": None, "stdout": "", "stderr": "", "error": r.text}
             return json.loads(r.text)
@@ -254,10 +255,12 @@ class Hooks:
             return out
         payload = {**self._common(session, event), **payload}
         cwd = session["placement"]["path"]
+        from . import sandbox as SB
+        sandbox = SB.spec(session, self.cache_root)   # a sandboxed session's hooks run in its sandbox too
         results: list = [None] * len(hs)
 
         def go(i):
-            results[i] = self._run_one(hs[i], payload, cwd, event, cancelled)
+            results[i] = self._run_one(hs[i], payload, cwd, event, cancelled, sandbox)
         threads = [threading.Thread(target=go, args=(i,), daemon=True) for i in range(len(hs))]
         for th in threads:
             th.start()

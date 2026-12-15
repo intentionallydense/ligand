@@ -34,6 +34,7 @@ class Ctx:
     env: dict = field(default_factory=dict)
     timeout: float = 600
     cancelled: callable = lambda: False
+    sandbox: dict | None = None   # sandboxed session: where tools may write (sandbox.py); None = unsandboxed
 
 
 def _path(ctx: Ctx, p: str) -> str:
@@ -285,7 +286,8 @@ def hook_settings(ctx: Ctx, path: str | None = None) -> ToolResult:
 # <job>.exit (exit code written by the wrapper shell, or "killed"). The worker keeps no state, so a restarted
 # worker (or server) re-adopts running jobs from these files; a job whose process is gone with no exit file
 # is "lost" (e.g. the machine rebooted).
-JOB_WRAP = 'bash -lc "$1" >>"$2" 2>&1 </dev/null; echo $? >"$3.tmp"; mv -f "$3.tmp" "$3"'
+# Arguments after $3 are a sandbox prefix (bwrap ... --) for the command itself; the wrapper stays outside it.
+JOB_WRAP = '"${@:4}" bash -lc "$1" >>"$2" 2>&1 </dev/null; echo $? >"$3.tmp"; mv -f "$3.tmp" "$3"'
 JOB_ID = re.compile(r"job_[A-Za-z0-9]{1,40}")
 TAIL_BYTES = 64 * 1024
 
@@ -364,9 +366,14 @@ def _job_state(dir: str, job: str, lines: int = 0) -> dict:
 def job_start(ctx: Ctx, dir: str, job: str, command: str) -> ToolResult:
     import json as _json
     d, meta_p, log, exit_p = _job_files(dir, job)
+    from .sandbox import job_prefix
+    try:
+        prefix = job_prefix(ctx)   # sandboxed session: the job runs in bwrap too (never outside it)
+    except RuntimeError as e:
+        return ToolResult(False, str(e), "no sandbox")
     os.makedirs(d, mode=0o700, exist_ok=True)
     env = {**os.environ, **ctx.env}
-    p = subprocess.Popen(["bash", "-c", JOB_WRAP, "ligand-job", command, log, exit_p], cwd=ctx.cwd, env=env,
+    p = subprocess.Popen(["bash", "-c", JOB_WRAP, "ligand-job", command, log, exit_p, *prefix], cwd=ctx.cwd, env=env,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)   # own session + process group (pgid = pid): outlives the call
     meta = {"job": job, "pid": p.pid, "start_ticks": _proc_start(p.pid), "command": command, "cwd": ctx.cwd,
@@ -483,3 +490,6 @@ def risk_flags(name: str, args: dict) -> list[str]:
 from . import ctxfiles as _ctxfiles  # noqa: E402 - instruction-file internals (it imports ToolResult/Ctx from here)
 
 INTERNAL.update(_ctxfiles.INTERNAL)
+
+from . import workspace as _ws  # noqa: E402 - sandbox workspaces (git worktree / overlay); imports this module
+INTERNAL.update(_ws.INTERNAL)

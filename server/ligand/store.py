@@ -100,6 +100,7 @@ class Store:
         self.db.executescript(SCHEMA)
         self.lock = threading.RLock()
         self.cv = threading.Condition(self.lock)
+        self._reserved: set[str] = set()   # session handles handed out by reserve_session_handle, not yet used
         row = self.db.execute("SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
         self.last_seq, self.last_hash = (row if row else (0, GENESIS))
 
@@ -242,12 +243,37 @@ class Store:
                 return h
         raise RuntimeError("could not find a free session handle")
 
+    def reserve_session_handle(self) -> str:
+        """A fresh handle for a session about to be created with it (sandboxes name their branch / worktree
+        after the handle before the session row exists). create_session(s) keeps s["handle"] if it's free."""
+        with self.lock:
+            h = self._new_session_handle(None, self._session_handles() | self._reserved)
+            self._reserved.add(h)
+            return h
+
     def create_session(self, s: dict, actor: str) -> dict:
         with self.lock:
-            s = {**s, "handle": self._new_session_handle(s.get("agent"), self._session_handles())}
+            taken = self._session_handles()
+            want = s.get("handle")
+            if want and want in taken:
+                raise ValueError(f"session handle {want!r} is taken")
+            self._reserved.discard(want)
+            s = {**s, "handle": want or self._new_session_handle(s.get("agent"), taken | self._reserved)}
             with self._tx():
                 self.db.execute("INSERT INTO sessions VALUES(?,?,?)", (s["id"], canon(s), s["updated"]))
                 self._append("session.created", s, session=s["id"], actor=actor)
+            self.cv.notify_all()
+        return s
+
+    def set_workspace_status(self, sid: str, status: dict | None) -> dict:
+        """Store a sandbox session's recomputed workspace_status (docs/wire.md, Sandboxes) and emit
+        session.updated {workspace_status}. Like usage, `updated` is left alone so refreshes don't reorder lists."""
+        with self.lock:
+            s = self.session(sid)
+            s["workspace_status"] = status
+            with self._tx():
+                self.db.execute("UPDATE sessions SET data=? WHERE id=?", (canon(s), sid))
+                self._append("session.updated", {"id": sid, "patch": {"workspace_status": status}}, session=sid)
             self.cv.notify_all()
         return s
 

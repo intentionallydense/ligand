@@ -177,8 +177,7 @@ def _view_image(runner, session: dict, path: str) -> T.ToolResult:
         return T.ToolResult(False, f"{model} can't see images, so nothing was attached. Inspect the file another way "
                                    "(e.g. `file`, `identify`, metadata), or ask the user to switch this session to an "
                                    "image-capable model.", "model can't see images")
-    r = runner.executor("read_image", {"path": path, "max_bytes": media.VIEW_MAX},
-                        T.Ctx(cwd=session["placement"]["path"]))
+    r = runner.executor("read_image", {"path": path, "max_bytes": media.VIEW_MAX}, runner.tool_ctx(session))
     if not r.ok:
         return T.ToolResult(False, r.text, r.summary or "error")
     import base64
@@ -317,6 +316,11 @@ class Runner:
                                              "finish": finish, **U.normalize(raw)})
                 except Exception:  # noqa: BLE001 - accounting must never break a turn
                     pass
+
+    def tool_ctx(self, session: dict, **kw) -> T.Ctx:
+        """Ctx for a call the session's agent makes: its folder, and its sandbox if it has one (sandbox.py)."""
+        from . import sandbox as SB
+        return T.Ctx(cwd=session["placement"]["path"], sandbox=SB.spec(session, self.jobs.root), **kw)
 
     def supports_images(self, model_id: str) -> bool:
         """Config `vision: true|false` wins; then what the provider's /models says; then media's table; else False."""
@@ -553,6 +557,12 @@ class Runner:
             st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice", {"kind": "info", "text": f"error: {e}"})
         finally:
             st.end_turn(turn["id"])
+            if (st.session(sid).get("placement") or {}).get("kind") == "sandbox":
+                try:   # sandboxed: recompute workspace_status after every turn (docs/wire.md, Sandboxes)
+                    from . import sandbox as SB
+                    SB.refresh(self, sid)
+                except Exception:  # noqa: BLE001 - a status hiccup must not wedge the session
+                    pass
             s = st.session(sid)
             if s["state"] != "rate_limited":
                 st.update_session(sid, {"state": "idle"})
@@ -804,7 +814,7 @@ class Runner:
                 st.update_item(sid, item["id"], patch={"hook_args": args})
         st.update_item(sid, item["id"], patch={"status": "running"})
         t0 = time.monotonic()
-        ctx = T.Ctx(cwd=session["placement"]["path"], cancelled=cancel.is_set)
+        ctx = self.tool_ctx(session, cancelled=cancel.is_set)
         try:
             if name == "bash" and args.get("background"):
                 res = self.jobs.start(session, args.get("command"), call_id)

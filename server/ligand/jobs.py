@@ -94,7 +94,7 @@ class Jobs:
                                            f"{MAX_RUNNING}); wait for one or job_kill it", "too many jobs")
             jid = new_id("job")
             r = self.runner.executor("job_start", {"dir": self.job_dir(sid), "job": jid, "command": command},
-                                     T.Ctx(cwd=session["placement"]["path"]))
+                                     self.runner.tool_ctx(session))   # sandboxed sessions: the job runs in bwrap
             if not r.ok:
                 return T.ToolResult(False, f"could not start the job: {r.text}", "error")
             info = json.loads(r.text)

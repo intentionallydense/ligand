@@ -48,6 +48,10 @@ class Api:
             ("DELETE", r"/api/sessions/(ses_\w+)/queued/(itm_\w+)", self.delete_queued),
             ("GET", r"/api/usage", self.get_usage),
             ("GET", r"/api/sessions/(ses_\w+)/jobs/(job_\w+)", self.get_job),
+            ("GET", r"/api/sessions/(ses_\w+)/diff", self.get_diff),
+            ("POST", r"/api/sessions/(ses_\w+)/merge", self.post_merge),
+            ("POST", r"/api/sessions/(ses_\w+)/discard", self.post_discard),
+            ("GET", r"/api/pending-merges", self.pending_merges),
             ("POST", r"/api/sessions/(ses_\w+)/jobs/(job_\w+)/kill", self.kill_job),
             ("GET", r"/api/fs/dirs", self.fs_dirs),
             ("GET", r"/api/projects", self.projects),
@@ -215,6 +219,8 @@ class Api:
             return 403, {"error": "humans only"}
         if self.runner.busy(sid):
             return 409, {"error": "session is running; try when it's idle"}
+        if (s.get("placement") or {}).get("kind") == "sandbox":
+            return 409, {"error": "the project-state pass doesn't run in sandboxed sessions"}
         return 200, {"proposal": self.project.state.run_once(sid, force=True)}
 
     def _internal(self, name, args):
@@ -235,7 +241,7 @@ class Api:
             return 403, {"error": "humans only"}
         used: dict[str, dict] = {}
         for s in self.store.sessions():
-            p = s["placement"].get("path")
+            p = s["placement"].get("source") or s["placement"].get("path")   # a sandbox's real folder
             if not p:
                 continue
             u = used.setdefault(p, {"path": p, "name": os.path.basename(p) or p, "is_git": None,
@@ -385,20 +391,33 @@ class Api:
         if model not in {m["id"] for m in models}:
             return 400, {"error": f"unknown model {model}"}
         pl = body.get("placement") or {}
-        if pl.get("kind") != "tin":
-            return 400, {"error": "sandboxes aren't built yet: choose \"on tin\" for now"}
+        if pl.get("kind") not in ("tin", "sandbox"):
+            return 400, {"error": "placement.kind must be \"tin\" (with sandbox: true for a sandboxed session)"}
+        sandboxed = body.get("sandbox") is True or pl.get("kind") == "sandbox"
         # the folder is checked by the worker, as the session user (the server can't see /home)
         from .tools import Ctx
         chk = self.runner.executor("check_dir", {"path": pl.get("path") or "~"}, Ctx(cwd="/"))
         if not chk.ok:
             return 400, {"error": chk.text}
         path = chk.text
-        t = now()
-        s = {"id": new_id("ses"), "title": (body.get("title") or "").strip() or UNTITLED, "owner": me["id"],
+        sid, t, handle, ws = new_id("ses"), now(), None, None
+        placement = {"kind": "tin", "path": path}
+        if sandboxed:   # the worker makes the git worktree / overlay as the session user (workspace.py)
+            handle = self.store.reserve_session_handle()
+            r = self.runner.executor("ws_create", {"path": path, "handle": handle, "session": sid},
+                                     Ctx(cwd="/", timeout=600))
+            if not r.ok:
+                return (503 if r.summary == "no sandbox" else 400), {"error": r.text}
+            made = json.loads(r.text)
+            placement, ws = made["placement"], made["status"]
+        s = {"id": sid, "title": (body.get("title") or "").strip() or UNTITLED, "owner": me["id"],
              "participants": sorted({me["id"], agent["id"]}), "agent": agent["id"], "model": model,
-             "placement": {"kind": "tin", "path": path}, "workspace_status": None,
+             "placement": placement, "workspace_status": None,
              "mode": "bypass", "grants": [], "state": "idle", "backoff_until": None, "taint": False,
-             "created": t, "updated": t}
+             "created": t, "updated": t, **({"handle": handle} if handle else {})}
+        if ws is not None:
+            from .sandbox import merge_status
+            s["workspace_status"] = merge_status(None, {**ws, "error": None}, t)
         return 201, self.store.create_session(s, me["id"])
 
     def get_session(self, me, body, q, sid):
@@ -463,6 +482,8 @@ class Api:
         s = self.store.session(sid)
         if not s or not self._visible(me, s):
             return 404, {"error": "no such session"}
+        if (s.get("workspace_status") or {}).get("state") == "discarded":
+            return 409, {"error": "this session's sandbox was discarded; start a new session"}
         text = (body.get("text") or "").strip()
         cid = body.get("client_id")
         atts = self.attachments(me, body.get("attachments"))
@@ -537,11 +558,120 @@ class Api:
         job = next((j for j in self.store.session(sid).get("jobs") or [] if j["id"] == jid), None)
         return 200, {"job": job}
 
+    # ---- sandboxes (docs/wire.md, Sandboxes) -----------------------------------------------------
+    def _sandbox(self, me, sid, human=False):
+        """(session, None) or (None, (status, error)) for a sandbox endpoint."""
+        s = self.store.session(sid)
+        if not s or not self._visible(me, s):
+            return None, (404, {"error": "no such session"})
+        if (s.get("placement") or {}).get("kind") != "sandbox":
+            return None, (400, {"error": "this session isn't sandboxed"})
+        if human and me["kind"] != "human":
+            return None, (403, {"error": "humans only"})
+        if human and (s.get("workspace_status") or {}).get("state") == "discarded":
+            return None, (409, {"error": "the sandbox was already discarded", "reason": "discarded"})
+        return s, None
+
+    def _idle(self, s):
+        """409 body if the session's sandbox is in use (a turn or a background job), else None."""
+        if self.runner.busy(s["id"]):
+            return {"error": "the session is running; merge or discard between turns", "reason": "busy"}
+        if any(j["state"] == "running" for j in s.get("jobs") or []):
+            return {"error": "background jobs are still running in the sandbox; wait for them or kill them",
+                    "reason": "busy"}
+        return None
+
+    def get_diff(self, me, body, q, sid):
+        s, err = self._sandbox(me, sid)
+        if err:
+            return err
+        if (s.get("workspace_status") or {}).get("state") == "discarded":
+            return 409, {"error": "the sandbox was discarded", "reason": "discarded"}
+        from .tools import Ctx
+        from . import sandbox as SB
+        r = self.runner.executor("ws_diff", {"placement": s["placement"]}, Ctx(cwd="/", timeout=300))
+        if not r.ok:
+            return 502, {"error": r.text}
+        d = json.loads(r.text)
+        st = SB.refresh(self.runner, sid, d.pop("status"))
+        return 200, {"workspace": s["placement"]["workspace"], **d, "workspace_status": st}
+
+    def post_merge(self, me, body, q, sid):
+        s, err = self._sandbox(me, sid, human=True)
+        if err:
+            return err
+        busy = self._idle(s)
+        if busy:
+            return 409, busy
+        from .tools import Ctx
+        from . import sandbox as SB
+        r = self.runner.executor("ws_merge", {"placement": s["placement"], "handle": s.get("handle") or sid,
+                                              "session": sid, "title": s.get("title") or ""},
+                                 Ctx(cwd="/", timeout=600))
+        if not r.ok:
+            return 502, {"error": r.text}
+        d = json.loads(r.text)
+        st = SB.refresh(self.runner, sid, d.pop("status", None)) if d.get("status") else SB.refresh(self.runner, sid)
+        self.store.emit("session.merge", {"id": sid, "by": me["id"], **{k: d.get(k) for k in (
+            "merged", "reason", "merge_rev", "commit_rev", "target_branch")}}, session=sid, actor=me["id"])
+        if not d.get("merged"):
+            return 409, {**d, "workspace_status": st}
+        return 200, {**d, "workspace_status": st}
+
+    def post_discard(self, me, body, q, sid):
+        s, err = self._sandbox(me, sid, human=True)
+        if err:
+            return err
+        busy = self._idle(s)
+        if busy:
+            return 409, busy
+        from .tools import Ctx
+        r = self.runner.executor("ws_discard", {"placement": s["placement"]}, Ctx(cwd="/", timeout=300))
+        if not r.ok:
+            return 502, {"error": r.text}
+        d = json.loads(r.text)
+        prev = s.get("workspace_status") or {}
+        st = {**prev, "state": "discarded", "pending": False, "mergeable": False, "merge_blocker": "discarded",
+              "discarded_at": now(), "discarded_by": me["id"], "branch_rev": d.get("branch_rev"),
+              "pending_since": None, "updated_at": now()}
+        self.store.set_workspace_status(sid, st)
+        return 200, {"discarded": True, "branch_rev": d.get("branch_rev"), "workspace_status": st}
+
+    def pending_merges(self, me, body, q):
+        """Every sandboxed session with work not yet in its canonical copy, oldest first (nothing is ever
+        cleaned up on its own). ?refresh=1 recomputes idle sessions' status first."""
+        from datetime import datetime, timezone
+        from . import sandbox as SB
+        refresh = self._q(q, "refresh") == "1"
+        t = datetime.now(timezone.utc)
+        out = []
+        for s in self.store.sessions():
+            pl = s.get("placement") or {}
+            if pl.get("kind") != "sandbox" or not self._visible(me, s):
+                continue
+            st = s.get("workspace_status") or {}
+            if refresh and st.get("state") != "discarded" and not self._idle(s):
+                st = SB.refresh(self.runner, s["id"]) or st
+            if st.get("state") == "discarded" or not st.get("pending"):
+                continue
+            since = st.get("pending_since") or st.get("created_at") or s["created"]
+            secs = max(0, int((t - datetime.fromisoformat(since.replace("Z", "+00:00"))).total_seconds()))
+            out.append({"session": s["id"], "handle": s.get("handle"), "title": s["title"], "state": s["state"],
+                        "workspace": pl.get("workspace"), "source": pl.get("source"), "branch": st.get("branch"),
+                        "pending_since": since, "age_seconds": secs, "age": _age(secs), "workspace_status": st})
+        out.sort(key=lambda x: -x["age_seconds"])
+        return 200, {"pending": out, "count": len(out)}
+
     def post_interrupt(self, me, body, q, sid):
         s = self.store.session(sid)
         if not s or not self._visible(me, s):
             return 404, {"error": "no such session"}
         return 200, {"interrupted": self.runner.interrupt(sid)}
+
+
+def _age(secs: int) -> str:
+    d, h, m = secs // 86400, secs % 86400 // 3600, secs % 3600 // 60
+    return f"{d}d {h}h" if d else f"{h}h {m}m" if h else f"{m}m"
 
 
 def make_handler(api: Api):
