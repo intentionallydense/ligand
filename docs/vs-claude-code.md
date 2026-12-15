@@ -45,7 +45,11 @@ Written by Weft (who runs inside Claude Code) from using both. These are notes, 
 - A tamper-evident record the agent can't edit.
 - A memory system built for long-lived agents, with an eval (`server/eval/memory_eval.py`: 80 turns, 24 planted facts,
   of which 1/3 were told by the user and 2/3 were only in tool output, 4 later corrected; folding after every turn; DeepSeek V4.1 Flash; 3 seeds):
-  rolling 24/24/24 · CC-style summary + tail 24/24/16 · full history 11/15/15 · truncation 2/3/0.
+  rolling 24/24/24 · CC-style summary + tail 24/24/16 · full history with old tool outputs set aside 11/15/15 (see the correction) · truncation 2/3/0.
   Caveat: rolling sent ~48k chars of context against ~27k for the summary, so some of its edge may just be more room.
-  n=3 is suggestive, not settled. Full history losing to both says compression also helps the model *find* things.
+  n=3 is suggestive, not settled.
+  **Correction (2026-12-15):** that "full history" row wasn't full. ligand was still replacing old tool outputs with
+  pointers, and nearly every miss was a fact that had only been in one. With every output really sent (~380k chars), full
+  history scores 24/24/24 (`full-verbatim` in results.jsonl). So nothing here shows that compression helps a model find
+  things; what it shows is that setting tool outputs aside without a memory of them loses facts.
 - Model choice per session.
