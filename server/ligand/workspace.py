@@ -11,12 +11,14 @@ Two kinds (docs/wire.md, Sandboxes):
 
 The clone's .git (config included) is the sandbox's to write, so no git ligand runs ever opens it as a repository:
 repo-local config can name code to run (filter/diff/merge drivers, hooks, fsmonitor, include.path, ...) and there
-is no way to switch it off wholesale. Instead each sandbox has a ligand-owned "shadow": a bare repo in
-~/.cache/ligand/shadows/<handle> (never mounted in any sandbox) with ligand's own config and an index, whose
-alternates are the clone's objects and the canonical repo's. Status, diff, snapshots of uncommitted work and trial
-merges run there (--git-dir=<shadow> --work-tree=<clone>); the clone's branch tip is read as a plain file (never
-through a symlink). Merge = snapshot the clone's files (a commit in the shadow), fetch it from the shadow into the
-canonical repo (fsck on, so every object is hash-checked), check it is what was reviewed, `git merge --no-ff`.
+is no way to switch it off wholesale; nor are its objects ever read (the sandbox can forge them, or point its
+alternates at any repo the user can read). Instead each sandbox has a ligand-owned "shadow": a bare repo in
+~/.cache/ligand/shadows/<handle> (never mounted in any sandbox) with ligand's own config and an index, whose only
+alternate is the canonical repo. The snapshot is the clone's *files* (`git add -A` on top of a canonical base
+commit, --git-dir=<shadow> --work-tree=<clone>); the agent's commits are never imported. What ligand needs from
+the agent's git (HEAD, the fork point, commit subjects) comes from git run inside the sandbox (_probe), as text.
+Merge = a squash: one commit with the reviewed result tree and the reviewed target tip as its only parent, made in
+the shadow, fetched into the canonical repo (fsck on), checked, fast-forwarded with filters off.
 Nothing here deletes anything except ws_discard, which only a human can trigger.
 """
 from __future__ import annotations
@@ -152,7 +154,7 @@ def _create_worktree(src: str, top: str, handle: str, cache: str, session: str =
             raise WsError(f"{p} already exists")
     try:
         # From the common .git itself (it's what the sandbox can see, read-only: the clone's `origin`). No template
-        # (no hooks, not even samples); the files ref format, which ligand reads as plain files (_clone_ref).
+        # (no hooks, not even samples); the files ref format.
         argv = ["clone", "-q", "--shared", "--no-checkout", "--template=", "--ref-format=files", common, clone]
         r = _git(argv, check=False)
         if r.returncode and "ref-format" in r.stderr:   # git < 2.45: files is the only format anyway
@@ -168,7 +170,7 @@ def _create_worktree(src: str, top: str, handle: str, cache: str, session: str =
                 _git(["config", k, v], gd=cgd)
         _git(["init", "-q", "--bare", "--template=", shadow])
         with open(os.path.join(shadow, "objects", "info", "alternates"), "w") as f:
-            f.write(os.path.join(clone, ".git", "objects") + "\n" + os.path.join(common, "objects") + "\n")
+            f.write(os.path.join(common, "objects") + "\n")   # never the clone's: they're the sandbox's to forge
         _git(["read-tree", head], gd=shadow, wt=clone)   # the shadow's index (stat cache for snapshots)
         cwd = os.path.join(clone, prefix).rstrip("/") if prefix else clone
         os.makedirs(cwd, exist_ok=True)   # an untracked subfolder isn't in the clone: it starts empty
@@ -199,6 +201,15 @@ def _create_overlay(src: str, handle: str, cache: str) -> dict:
 
 # ---- clone internals ------------------------------------------------------------------------------------
 SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+SUBJECTS_MAX = 50         # agent commit subjects listed in a squash commit's message
+
+
+class Refused(Exception):
+    """The sandbox's files can't be snapshotted as they are (reason code + a message for the human)."""
+
+    def __init__(self, code: str, msg: str):
+        super().__init__(msg)
+        self.code = code
 
 
 def _open_nf(p: str):
@@ -234,93 +245,98 @@ def _shadow(pl: dict) -> dict:
         _no_symlinks(p)
     if not os.path.isdir(pl["root"]) or not os.path.isdir(pl["shadow"]):
         raise WsError(f"the sandbox {pl['root']} is gone")
+    with open(os.path.join(pl["shadow"], "objects", "info", "alternates")) as f:   # ligand's file; checked anyway
+        if [ln for ln in f.read().split("\n") if ln] != [os.path.join(pl["git_dir"], "objects")]:
+            raise WsError("the shadow repo's alternates aren't the canonical repo's objects only; refusing")
     return {"gd": pl["shadow"], "wt": pl["root"]}
 
 
-def _clone_file(pl: dict, rel: str) -> str | None:
-    """A file in the clone's .git, read as data: every path component opened without following symlinks (the
-    sandbox can write all of it). None if it doesn't exist."""
-    parts = rel.split("/")
-    if any(x in ("", ".", "..") for x in parts):
-        raise WsError(f"bad ref path {rel!r}")
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+def _probe(pl: dict, args: list) -> str | None:
+    """git on the clone, run INSIDE the sandbox (bwrap, like the agent's own tools): the clone's .git is the
+    sandbox's, so only git confined like the agent may open it. Read-only plumbing; its output is only parsed
+    as text (commit ids are checked against the canonical repo before use). None if it fails."""
+    err = SB.RUNNER.unavailable()
+    if err:
+        raise WsError(err)
+    handle = pl["branch"].split("/", 1)[1]
+    sp = SB.prepare({"workspace": "worktree", "root": pl["root"], "git_dir": pl["git_dir"], "branch": pl["branch"],
+                     "cache": os.path.join(SB.CACHE_ROOT, "probes", handle)})
+    argv = SB.RUNNER.argv(sp, ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                               "--no-replace-objects", *args], chdir=pl["root"])
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.path.expanduser("~"), "LC_ALL": "C",
+           "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CEILING_DIRECTORIES": os.path.dirname(pl["root"])}
     try:
-        fd = os.open(os.path.join(pl["root"], ".git"), flags | os.O_DIRECTORY)
-    except FileNotFoundError:
+        r = subprocess.run(argv, cwd=pl["root"], env=env, capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
         return None
-    except OSError as e:
-        raise WsError(f"the sandbox's .git isn't a plain directory ({e.strerror})")
-    try:
-        for part in parts[:-1]:
-            nfd = os.open(part, flags | os.O_DIRECTORY, dir_fd=fd)
-            os.close(fd)
-            fd = nfd
-        ffd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=fd)
-    except FileNotFoundError:
-        return None
-    except OSError as e:
-        raise WsError(f"can't read {rel} in the sandbox ({e.strerror}); refusing to go on")
-    finally:
-        os.close(fd)
-    with os.fdopen(ffd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-            raise WsError(f"{rel} in the sandbox isn't a regular file")
-        return f.read(1 << 24).decode(errors="replace")
+    return r.stdout.decode(errors="replace") if r.returncode == 0 else None
 
 
-def _clone_ref(pl: dict, ref: str) -> str | None:
-    """The commit id a ref in the clone points at (loose file, else packed-refs), or None."""
-    v = _clone_file(pl, ref)
-    if v is not None:
-        v = v.strip()
-        if not SHA.fullmatch(v):
-            raise WsError(f"{ref} in the sandbox isn't a plain commit id")
-        return v
-    for line in (_clone_file(pl, "packed-refs") or "").splitlines():
-        sha, _, name = line.partition(" ")
-        if name == ref and SHA.fullmatch(sha):
-            return sha
+def _sha(v: str | None) -> str | None:
+    v = (v or "").strip()
+    return v if SHA.fullmatch(v) else None
+
+
+def _in_canon(gd: str, rev: str | None, tgt: str) -> bool:
+    """rev is a commit of the canonical repo's (the shadow's only alternate) and an ancestor of tgt."""
+    return bool(rev) and _git(["merge-base", "--is-ancestor", rev, tgt], gd=gd, check=False).returncode == 0
+
+
+def _clone_facts(pl: dict, S: dict, tgt: str) -> dict:
+    """What the agent's git says (from inside the sandbox): HEAD, where it forked from the canonical branch, the
+    commit subjects since. base is only ever a canonical commit that is an ancestor of tgt."""
+    lines = (_probe(pl, ["rev-parse", "HEAD", "HEAD^{tree}"]) or "").split("\n")
+    head, head_tree = _sha(lines[0] if lines else None), _sha(lines[1] if len(lines) > 1 else None)
+    base = _sha(_probe(pl, ["merge-base", "HEAD", tgt])) if head else None
+    if not _in_canon(S["gd"], base, tgt):
+        base = pl["base_rev"] if _in_canon(S["gd"], pl["base_rev"], tgt) else None
+    subjects = []
+    if head:
+        out = _probe(pl, ["log", "--no-decorate", "--format=%s", "-n", "10000", "HEAD", "--not", tgt]) or ""
+        subjects = [ln for ln in out.split("\n") if ln]
+    return {"head": head, "head_tree": head_tree, "base": base, "subjects": subjects}
+
+
+def _nested_git(root: str) -> str | None:
+    """The first `.git` (dir, file or symlink) below the clone's top level, found without following symlinks.
+    `git add` would record it as a gitlink, reading that repo's HEAD, wherever its gitdir points."""
+    for d, dirs, files in os.walk(root, followlinks=False):
+        if d == root and ".git" in dirs:
+            dirs.remove(".git")
+        elif ".git" in dirs or ".git" in files:
+            return os.path.relpath(os.path.join(d, ".git"), root)
     return None
 
 
-def _tip(pl: dict, S: dict) -> str:
-    """The sandbox branch's commit, checked to exist (in the clone's objects or the canonical repo's)."""
-    tip = _clone_ref(pl, f"refs/heads/{pl['branch']}")
-    if not tip:
-        raise WsError(f"the sandbox's branch {pl['branch']} is gone (or isn't in a format ligand reads)")
-    if _git(["cat-file", "-e", f"{tip}^{{commit}}"], gd=S["gd"], check=False).returncode:
-        raise WsError(f"the sandbox's branch {pl['branch']} points at a commit that doesn't exist")
-    return tip
+def _gitlinks(gd: str, tree: str) -> set:
+    out = _git(["ls-tree", "-r", "-z", "--full-tree", tree], gd=gd).stdout.split("\0")
+    return {e for e in out if e.startswith("160000 ")}
 
 
-def _snapshot(pl: dict, S: dict, tip: str, msg: str | None = None) -> tuple[str, str]:
-    """(tree, commit) of the clone's files as they are now, uncommitted and untracked (not ignored) files
-    included: `git add -A` into a copy of the shadow's index (never the clone's). commit == tip when clean.
-    The uncommitted-work commit (author: the session) is made in the shadow and reused while tip and files stay
-    the same, so a merged snapshot reads as merged. msg: a one-off commit with that message instead."""
+def _snapshot(pl: dict, S: dict, base: str) -> str:
+    """The tree of the clone's files as they are now (uncommitted and untracked, not ignored, included), on top
+    of `base` (a canonical commit): `git add -A` into a copy of the shadow's index, with the shadow's config. Not
+    one object of the clone's is read: only its files. Refused when there is a nested repo (see _nested_git),
+    and if the result has a gitlink the base didn't."""
+    nested = _nested_git(S["wt"])
+    if nested:
+        raise Refused("nested_repo", f"the sandbox has a nested git repo at {nested}; ligand won't snapshot "
+                                     "it (it would record that repo's HEAD). Ask the agent to remove it.")
     with tempfile.TemporaryDirectory(prefix="snap-", dir=S["gd"]) as td:
         idx = os.path.join(td, "index")
         if os.path.exists(os.path.join(S["gd"], "index")):
             shutil.copyfile(os.path.join(S["gd"], "index"), idx)
         env = {"GIT_INDEX_FILE": idx}
-        _git(["read-tree", "--reset", tip], **S, env=env)   # one tree: stat info kept where content matches
+        _git(["read-tree", "--reset", base], **S, env=env)   # one tree: stat info kept where content matches
         _git(["add", "-A"], **S, env=env)
         tree = _out(["write-tree"], **S, env=env)
         os.replace(idx, os.path.join(S["gd"], "index"))
-    if tree == _out(["rev-parse", f"{tip}^{{tree}}"], gd=S["gd"]):
-        return tree, tip
-    handle = pl["branch"].split("/", 1)[1]
-    if msg is None:
-        old = _git(["rev-parse", "-q", "--verify", "refs/ligand/snapshot"], gd=S["gd"], check=False).stdout.strip()
-        if old and _out(["log", "-1", "--format=%T %P", old], gd=S["gd"]) == f"{tree} {tip}":
-            return tree, old
-    env, conf = _identity(_canon(pl)["wt"], handle)
-    text = msg or (f"ligand: uncommitted work from session {handle}\n\nCommitted by ligand from the files in the "
-                   f"sandbox.\n\nLigand-Session: {pl.get('session', '')}")
-    commit = _out(["commit-tree", tree, "-p", tip, "-m", text], gd=S["gd"], env=env, conf=conf)
-    if msg is None:
-        _git(["update-ref", "refs/ligand/snapshot", commit], gd=S["gd"])
-    return tree, commit
+    new = _gitlinks(S["gd"], tree) - _gitlinks(S["gd"], base)
+    if new:
+        raise Refused("nested_repo", "the sandbox's files include a git submodule entry that isn't in the "
+                                     f"canonical repo ({sorted(new)[0].split(chr(9))[-1]}); refusing it")
+    return tree
 
 
 def _fetch(pl: dict, S: dict, rev: str, ref: str) -> None:
@@ -330,11 +346,40 @@ def _fetch(pl: dict, S: dict, rev: str, ref: str) -> None:
     _git(["update-ref", "refs/ligand/out", rev], gd=S["gd"])
     _git(["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-auto-gc", "--no-recurse-submodules",
           S["gd"], f"+refs/ligand/out:{ref}"], **CN,
-         conf=["-c", "fetch.fsckObjects=true", "-c", "protocol.file.allow=always"])
+         conf=["-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true", "-c", "protocol.file.allow=always"])
     got = _out(["rev-parse", "-q", "--verify", ref], **CN)
     if got != rev:
         _git(["update-ref", "-d", ref], **CN, check=False)
         raise WsError(f"fetched {got[:12]} instead of {rev[:12]}; nothing merged")
+
+
+def _no_filters(CN: dict) -> list:
+    """-c overrides that switch off every filter driver the canonical repo configures (and git-lfs), for a
+    checkout of merged files: the files come from a sandbox, and filters are programs."""
+    conf = ["-c", "filter.lfs.process=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.clean=",
+            "-c", "filter.lfs.required=false"]
+    r = _git(["config", "--get-regexp", r"^filter\."], **CN, check=False)
+    for line in r.stdout.splitlines():
+        key = line.split(" ", 1)[0]
+        name = key[len("filter."):].rsplit(".", 1)[0]
+        conf += ["-c", f"{key}=", "-c", f"filter.{name}.required=false"]
+    return conf
+
+
+def _squash(pl: dict, S: dict, st: dict, title: str, subjects: list, msg_head: str) -> str:
+    """One new commit (in the shadow): the result tree, parent = the target tip. No agent commit in it."""
+    handle = pl["branch"].split("/", 1)[1]
+    clean = [re.sub(r"[\x00-\x1f\x7f]", " ", s)[:200] for s in subjects]
+    listing = "\n".join(f"- {s}" for s in clean[:SUBJECTS_MAX])
+    if len(clean) > SUBJECTS_MAX:
+        listing += f"\n- ... and {len(clean) - SUBJECTS_MAX} more"
+    msg = (f"{msg_head} {handle}" + (f" ({title})" if title else "")
+           + "\n\nSquashed by ligand from the sandbox's files (reviewed as one diff)."
+           + (f"\n\nThe agent's commits:\n{listing}" if listing else "")
+           + f"\n\nLigand-Session: {pl.get('session', '')}")
+    env, conf = _identity(_canon(pl)["wt"], handle)
+    return _out(["commit-tree", st["result_tree"], "-p", st["target_rev"], "-m", msg], gd=S["gd"], env=env,
+                conf=conf)
 
 
 def _numstat(gd: str, a: str, b: str) -> list[dict]:
@@ -353,51 +398,86 @@ def _numstat(gd: str, a: str, b: str) -> list[dict]:
     return out
 
 
+def _diff_pair(st: dict) -> tuple[str, str] | None:
+    """What a review shows: target tip -> the tree a squash merge would commit (or, on conflict, base -> the
+    sandbox's files)."""
+    if st.get("result_tree"):
+        return st["target_rev"], st["result_tree"]
+    if st.get("base_rev") and st.get("tree"):
+        return st["base_rev"], st["tree"]
+    return None
+
+
+def _diff_text(gd: str, pair: tuple[str, str] | None) -> str:
+    if not pair:
+        return ""
+    return _git(["diff", "--no-renames", "--no-color", *NO_DRIVERS, *pair], gd=gd).stdout
+
+
+def _dirty(pl: dict, S: dict, facts: dict, tree: str) -> int:
+    """Files in the clone that differ from its HEAD commit (HEAD's tree listed by the agent's git, in the sandbox)."""
+    if not facts["head_tree"] or facts["head_tree"] == tree:
+        return 0
+    def entries(text):
+        return {e.split("\t", 1)[1]: e.split("\t", 1)[0] for e in text.split("\0") if "\t" in e}
+    theirs = entries(_probe(pl, ["ls-tree", "-r", "-z", "--full-tree", "HEAD"]) or "")
+    ours = entries(_git(["ls-tree", "-r", "-z", "--full-tree", tree], gd=S["gd"]).stdout)
+    return len([p for p in set(theirs) | set(ours) if theirs.get(p) != ours.get(p)])
+
+
 def _worktree_status(pl: dict) -> dict:
     S = _shadow(pl)
     gd, branch = S["gd"], pl["branch"]
     CN = _canon(pl)
-    head = _tip(pl, S)
-    on_branch = (_clone_file(pl, "HEAD") or "").strip() == f"ref: refs/heads/{branch}"
     tgt_branch = _git(["symbolic-ref", "--short", "-q", "HEAD"], **CN, check=False).stdout.strip() or None
     tgt = _out(["rev-parse", "HEAD"], **CN)
-    tree, snap = _snapshot(pl, S, head)
-    base = _git(["merge-base", tgt, snap], gd=gd, check=False).stdout.strip() or None
-    ahead = int(_out(["rev-list", "--count", f"{tgt}..{head}"], gd=gd))
-    behind = int(_out(["rev-list", "--count", f"{snap}..{tgt}"], gd=gd))
-    dirty = len([p for p in _git(["diff", *NO_DRIVERS, "--name-only", "--no-renames", "-z", head, tree],
-                                 gd=gd).stdout.split("\0") if p])
-    files = _numstat(gd, base, tree) if base else []
-    pending = int(_out(["rev-list", "--count", f"{tgt}..{snap}"], gd=gd)) > 0   # not yet in the canonical branch
-    blocker, code, conflicts = None, None, []
-    if not on_branch:
-        code, blocker = "not_on_branch", (f"the sandbox isn't on {branch}; ask the agent to check it out")
-    elif not tgt_branch:
+    facts = _clone_facts(pl, S, tgt)
+    base = facts["base"]
+    st = {"state": "active", "workspace": "worktree", "branch": branch, "base_rev": base, "target_branch": tgt_branch,
+          "target_rev": tgt, "head_rev": facts["head"], "ahead": len(facts["subjects"]), "behind": 0,
+          "dirty_files": 0, "files": 0, "insertions": 0, "deletions": 0, "pending": False, "mergeable": False,
+          "merge_blocker": None, "merge_blocker_code": None, "conflicts": [], "tree": None, "result_tree": None,
+          "fingerprint": None}
+    if base is None:
+        return {**st, "pending": True, "merge_blocker_code": "unrelated",
+                "merge_blocker": f"the sandbox shares no history with {tgt_branch or 'the canonical checkout'}"}
+    try:
+        tree = _snapshot(pl, S, base)
+    except Refused as e:
+        return {**st, "pending": True, "merge_blocker_code": e.code, "merge_blocker": str(e)}
+    st.update(tree=tree, behind=int(_out(["rev-list", "--count", f"{base}..{tgt}"], gd=gd)),
+              dirty_files=_dirty(pl, S, facts, tree))
+    if tgt == base:
+        result, conflicts, mt_err = tree, [], None
+    else:   # 3-way in the shadow's object store only: nothing checked out changes
+        r = _git(["merge-tree", "--write-tree", "--name-only", "--no-messages", f"--merge-base={base}", tgt, tree],
+                 gd=gd, check=False)
+        result = _sha(r.stdout.split("\n", 1)[0]) if r.returncode == 0 else None
+        conflicts = [ln for ln in r.stdout.split("\n")[1:] if ln][:200] if r.returncode == 1 else []
+        mt_err = None if r.returncode in (0, 1) else r.stderr.strip()[:300]
+    st["result_tree"] = result
+    pending = result != _out(["rev-parse", f"{tgt}^{{tree}}"], gd=gd) if result else True
+    files = _numstat(gd, *_diff_pair(st)) if pending else []
+    blocker, code = None, None
+    if not tgt_branch:
         code, blocker = "detached", "the canonical checkout isn't on a branch (detached HEAD)"
     elif _git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], **CN, check=False).returncode == 0:
         code, blocker = "canonical_dirty", "the canonical checkout has a merge in progress"
     elif _out(["status", "--porcelain", "--untracked-files=no"], **CN):
         code, blocker = "canonical_dirty", "the canonical checkout has uncommitted changes"
-    elif base is None:
-        code, blocker = "unrelated", f"{branch} shares no history with {tgt_branch}"
-    elif pending:   # a trial merge in the shadow's object store only: nothing checked out changes
-        r = _git(["merge-tree", "--write-tree", "--name-only", "--no-messages", tgt, snap], gd=gd, check=False)
-        if r.returncode == 1:
-            conflicts = [ln for ln in r.stdout.split("\n")[1:] if ln][:200]
-            code = "conflict"
-            blocker = f"conflicts with {tgt_branch}: " + ", ".join(conflicts[:10]) + \
-                      (f" and {len(conflicts) - 10} more" if len(conflicts) > 10 else "") + \
-                      " (ask the agent to rebase onto it)"
-        elif r.returncode != 0:   # e.g. git < 2.38: unknown; the real merge will tell
-            code, blocker = "unknown", f"git merge-tree failed: {r.stderr.strip()[:300]}"
-    return {"state": "active", "workspace": "worktree", "branch": branch, "base_rev": base,
-            "target_branch": tgt_branch, "target_rev": tgt, "head_rev": head, "ahead": ahead, "behind": behind,
-            "dirty_files": dirty, "files": len(files), "insertions": sum(f["insertions"] for f in files),
-            "deletions": sum(f["deletions"] for f in files), "pending": pending,
-            "mergeable": blocker is None, "merge_blocker": blocker, "merge_blocker_code": code,
-            "conflicts": conflicts, "tree": tree, "snapshot_rev": snap,
-            # what a review saw: the content a merge would bring, and where it would be measured from
-            "fingerprint": hashlib.sha1(f"{base}:{tree}".encode()).hexdigest()}
+    elif conflicts:
+        code = "conflict"
+        blocker = f"conflicts with {tgt_branch}: " + ", ".join(conflicts[:10]) + \
+                  (f" and {len(conflicts) - 10} more" if len(conflicts) > 10 else "") + \
+                  f" (ask the agent to `git fetch origin` and rebase onto origin/{tgt_branch})"
+    elif mt_err is not None:
+        code, blocker = "unknown", f"git merge-tree failed: {mt_err}"
+    return {**st, "files": len(files), "insertions": sum(f["insertions"] for f in files),
+            "deletions": sum(f["deletions"] for f in files), "pending": pending, "conflicts": conflicts,
+            "mergeable": pending and blocker is None, "merge_blocker": blocker, "merge_blocker_code": code,
+            # what a review saw: the sandbox's files, where they were measured from, and the exact tree a merge
+            # would commit on top of exactly this target tip
+            "fingerprint": hashlib.sha1(f"{base}:{tree}:{tgt}:{result}".encode()).hexdigest()}
 
 
 # ---- overlay base record (conflict check) ------------------------------------------------------------------
@@ -728,39 +808,52 @@ def ws_status(ctx: T.Ctx, placement: dict) -> T.ToolResult:
 
 def ws_diff(ctx: T.Ctx, placement: dict) -> T.ToolResult:
     """{"files": [{path, status, insertions, deletions, binary}], "diff": unified text, "truncated", "base_rev"}:
-    everything a merge would bring, uncommitted work included, against the merge base with the canonical branch."""
+    worktree: exactly what a merge would commit (target tip -> the squashed result tree), uncommitted work
+    included; {"refused": {reason, error}} when the sandbox can't be snapshotted (nested_repo, unrelated)."""
     pl = placement
     try:
         if pl["workspace"] == "worktree":
             st = _worktree_status(pl)
+            if st["merge_blocker_code"] in ("nested_repo", "unrelated"):
+                return _ok({"refused": {"reason": st["merge_blocker_code"], "error": st["merge_blocker"]},
+                            "status": st})
             gd = _shadow(pl)["gd"]
-            files, diff = [], ""
-            if st["base_rev"]:
-                files = _numstat(gd, st["base_rev"], st["tree"])
-                diff = _git(["diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", st["base_rev"],
-                             st["tree"]], gd=gd).stdout
+            pair = _diff_pair(st) if st["pending"] else None
+            files = _numstat(gd, *pair) if pair else []
+            diff = _diff_text(gd, pair)
         else:
             st = _overlay_status(pl)
             files, diff = _overlay_diff(pl)
     except (WsError, OSError, ValueError) as e:
         return T.ToolResult(False, str(e), "error")
     return _ok({"base_rev": st["base_rev"], "target_branch": st["target_branch"], "head_rev": st.get("head_rev"),
-                "fingerprint": st["fingerprint"], "files": files,
+                "target_rev": st.get("target_rev"), "fingerprint": st["fingerprint"], "files": files,
                 "diff": diff[:DIFF_MAX], "truncated": len(diff) > DIFF_MAX, "status": st})
 
 
 def _moved(st: dict, expect: str | None) -> dict | None:
     if expect is not None and st["fingerprint"] != expect:
         return {"merged": False, "reason": "changed_since_review", "conflicts": [], "status": st,
-                "error": "the sandbox changed since that diff was loaded; review the new diff, then merge"}
+                "error": "the sandbox (or the canonical branch) changed since that diff was loaded; review the new "
+                         "diff, then merge"}
+    return None
+
+
+def _truncated(diff_len: int, force: bool) -> dict | None:
+    if diff_len > DIFF_MAX and not force:
+        return {"merged": False, "reason": "diff_truncated", "conflicts": [],
+                "error": f"the diff is over {DIFF_MAX // 1_000_000} MB and was cut short, so it wasn't reviewed in "
+                         "full; inspect the sandbox, then merge with force_truncated"}
     return None
 
 
 def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str = "",
-             expect: str | None = None) -> T.ToolResult:
+             expect: str | None = None, force_truncated: bool = False) -> T.ToolResult:
     """Merge the session's work into the canonical copy. {"merged": true, ...} or {"merged": false, "reason",
     "error", "conflicts"} (the server answers 409); a ToolResult error means something broke.
-    expect: the fingerprint the reviewed diff had; anything else is refused (changed_since_review)."""
+    expect: the fingerprint the reviewed diff had; anything else is refused (changed_since_review).
+    Worktree: a squash: one new commit on the canonical branch whose tree is exactly the reviewed result and
+    whose only parent is the reviewed target tip; none of the agent's commit objects reach the canonical repo."""
     pl = placement
     try:
         if pl["workspace"] == "overlay":
@@ -769,6 +862,9 @@ def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str 
                 return _ok({"merged": False, "reason": "nothing_to_merge", "error": "no changes to merge"})
             if _moved(st, expect):
                 return _ok(_moved(st, expect))
+            tr = _truncated(len(_overlay_diff(pl)[1]), force_truncated)
+            if tr:
+                return _ok({**tr, "status": st})
             if st["conflicts"]:   # never let the sandbox's version silently overwrite a newer real file
                 return _ok({"merged": False, "reason": "conflict", "conflicts": st["conflicts"], "status": st,
                             "error": st["merge_blocker"] + ". Nothing was copied; reconcile those files (or ask "
@@ -778,38 +874,33 @@ def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str 
         st = _worktree_status(pl)
         S, CN, branch = _shadow(pl), _canon(pl), pl["branch"]
         handle = handle or branch.split("/", 1)[1]
+        if st["merge_blocker_code"] in ("nested_repo", "unrelated"):
+            return _ok({"merged": False, "reason": st["merge_blocker_code"], "error": st["merge_blocker"],
+                        "conflicts": [], "status": st})
         if not st["pending"]:
             return _ok({"merged": False, "reason": "nothing_to_merge", "error": "no changes to merge"})
         if _moved(st, expect):
             return _ok(_moved(st, expect))
-        if st["merge_blocker_code"] not in (None, "conflict", "unknown"):
+        if st["merge_blocker_code"]:
             return _ok({"merged": False, "reason": st["merge_blocker_code"], "error": st["merge_blocker"],
-                        "conflicts": []})
-        snap = st["snapshot_rev"]   # exactly what was reviewed: its tree is the fingerprinted one
-        commit = snap if snap != st["head_rev"] else None
+                        "conflicts": st["conflicts"], "status": st})
+        tr = _truncated(len(_diff_text(S["gd"], _diff_pair(st))), force_truncated)
+        if tr:
+            return _ok({**tr, "status": st})
+        facts = _clone_facts(pl, S, st["target_rev"])
+        commit = _squash(pl, S, st, title, facts["subjects"], "ligand: merge session")
         incoming = f"refs/ligand-incoming/{handle}"
-        _fetch(pl, S, snap, incoming)
-        try:
-            ident = _identity(pl["repo"], handle)
-            msg = f"ligand: merge session {handle}" + (f" ({title})" if title else "") + \
-                  f"\n\nLigand-Session: {session}"
-            r = _git(["merge", "--no-ff", "--no-edit", "-m", msg, snap], **CN, conf=ident[1], check=False)
-            if r.returncode:
-                conflicts = [p for p in _git(["diff", *NO_DRIVERS, "--name-only", "--diff-filter=U"], **CN,
-                                             check=False).stdout.splitlines() if p]
-                if _git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], **CN, check=False).returncode == 0:
-                    _git(["merge", "--abort"], **CN, check=False)
-                detail = (r.stdout + r.stderr).strip()[-1500:]
-                return _ok({"merged": False, "reason": "conflict" if conflicts else "merge_failed",
-                            "error": (f"merging {branch} into {st['target_branch']} conflicts in "
-                                      + ", ".join(conflicts[:20]) if conflicts else f"git merge failed: {detail}")
-                            + "; the canonical checkout was left as it was. Ask the agent to rebase onto "
-                              f"{st['target_branch']} in its sandbox (`git fetch origin`, then rebase onto "
-                              f"origin/{st['target_branch']}).",
-                            "conflicts": conflicts, "commit_rev": commit, "status": _worktree_status(pl)})
+        _fetch(pl, S, commit, incoming)
+        try:   # a fast-forward of the reviewed tip only; filters off for the checkout of sandbox-made files
+            r = _git(["merge", "--ff-only", "-q", commit], **CN, conf=_no_filters(CN), check=False)
         finally:
             _git(["update-ref", "-d", incoming], **CN, check=False)
-        return _ok({"merged": True, "merge_rev": _out(["rev-parse", "HEAD"], **CN), "commit_rev": commit,
+        if r.returncode:
+            return _ok({"merged": False, "reason": "merge_failed", "conflicts": [],
+                        "error": "the canonical checkout couldn't be moved to the merge commit (did it change "
+                                 f"just now?): {(r.stdout + r.stderr).strip()[-500:]}; it was left as it was",
+                        "status": _worktree_status(pl)})
+        return _ok({"merged": True, "merge_rev": commit, "commit_rev": None,
                     "target_branch": st["target_branch"], "status": _worktree_status(pl)})
     except (WsError, OSError, ValueError) as e:
         return T.ToolResult(False, str(e), "error")
@@ -817,9 +908,10 @@ def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str 
 
 def ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
     """Remove the session's workspace, keeping everything recoverable (nothing in ligand deletes work):
-    worktree: the work, uncommitted files included, is committed (a snapshot commit, not on any branch), fetched
-    into the canonical repo as refs/ligand-discarded/<handle>; then the clone and its shadow are removed. Recover
-    with `git branch <name> refs/ligand-discarded/<handle>`.
+    worktree: the clone's files (uncommitted ones included) are kept as one squashed commit on top of the base
+    it forked from, fetched into the canonical repo as refs/ligand-discarded/<handle> (never the agent's
+    commits); then the clone and its shadow are removed. Recover with
+    `git branch <name> refs/ligand-discarded/<handle>`.
     overlay: the overlay dir (upper = the changes, base.json) moves to ~/.cache/ligand/trash/<time>-<handle>."""
     import time as _time
     pl = placement
@@ -834,25 +926,23 @@ def ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
             return _ok({"discarded": True, "branch_rev": None, "kept_ref": None, "kept_rev": None, "trash": trash})
         branch = pl["branch"]
         handle = handle or branch.split("/", 1)[1]
-        kept_ref, rev, keep = f"refs/ligand-discarded/{handle}", None, None
+        kept_ref, head, keep = f"refs/ligand-discarded/{handle}", None, None
         if os.path.lexists(pl["root"]):
             S = _shadow(pl)
             try:
-                rev = _tip(pl, S)
-                _, keep = _snapshot(pl, S, rev, f"ligand: work of session {handle} when it was discarded "
-                                                "(uncommitted files included)")
+                tgt = _out(["rev-parse", "HEAD"], **_canon(pl))
+                facts = _clone_facts(pl, S, tgt)
+                head, base = facts["head"], facts["base"] or pl["base_rev"]
+                tree = _snapshot(pl, S, base)
+                st = {"result_tree": tree, "target_rev": base}
+                keep = _squash(pl, S, st, "", facts["subjects"], "ligand: discarded work of session")
                 _fetch(pl, S, keep, kept_ref)
-            except (WsError, OSError) as e:   # broken clone: keep the branch tip at least
-                try:
-                    if not rev:
-                        raise
-                    _fetch(pl, S, rev, kept_ref)
-                    keep = rev
-                except (WsError, OSError):
-                    raise WsError(f"couldn't keep the sandbox's work before discarding it ({e}); nothing removed")
+            except (WsError, OSError, Refused) as e:
+                raise WsError(f"couldn't keep the sandbox's work before discarding it ({e}); nothing removed")
         _rmtree(pl["root"])
         _rmtree(pl["shadow"])
-        return _ok({"discarded": True, "branch_rev": rev, "kept_ref": kept_ref if keep else None,
+        _rmtree(os.path.join(os.path.expanduser(SB.CACHE_ROOT), "probes", handle))
+        return _ok({"discarded": True, "branch_rev": head, "kept_ref": kept_ref if keep else None,
                     "kept_rev": keep, "trash": None})
     except (WsError, OSError, ValueError, KeyError) as e:
         return T.ToolResult(False, str(e), "error")
