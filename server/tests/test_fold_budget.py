@@ -248,6 +248,8 @@ class Budget(TC.Context):
 
     def test_what_cant_be_shortened_isnt_sent(self):
         self.due_at(60_000)
+        self.go()
+        self.sent.clear()
         u, _ = self.turn(size=1500)
         self.assertEqual(self.api.post_pin(self.human, {}, {}, self.sid, u["id"])[0], 200)
         big = self.runner.fold_budget
@@ -268,6 +270,14 @@ class Budget(TC.Context):
         self.model.model_info["m"] = {"limit": {"context": big, "output": 1000}}
         self.go("and now?")
         self.assertIn("what now?", json.dumps(self.sent[-1]))
+
+    def test_what_was_never_counted_is_sent(self):
+        """3 chars a token is a guess: only the provider knows yet."""
+        self.rate = lambda n: 6
+        self.turn()
+        self.runner.fold_budget = round(self.tokens(self.msgs()) * .6)
+        self.go()
+        self.assertEqual((self.said(), len(self.sent)), ("fine " * 20, 1))
 
     # ---- images
     def shots(self, n, size=30_000):
@@ -320,6 +330,28 @@ class Budget(TC.Context):
         self.assertEqual(len(self.shown()), 1)
         self.assertNotIn(ids[0], [e["call_id"] for e in self.ctx()["elided"]])
 
+    def test_the_image_cut_never_moves_back(self):
+        for k, v in (("IMAGES_MAX", 400_000), ("IMAGES_KEEP", 330_000)):
+            self.addCleanup(setattr, M, k, getattr(M, k))
+            setattr(M, k, v)
+        ids = self.shots(10)
+        self.go()
+        old = self.memory()["images_to"]
+        self.assertEqual(self.api.post_restore(self.human, {}, {}, self.sid, ids[0])[0], 200)
+        while sum(self.shown()) + 41_000 < 400_000:
+            self.shots(1)
+            self.msgs()
+        self.assertEqual(len(self.shown()), 9)
+        self.shots(1)
+        self.go()
+        self.assertLessEqual(sum(self.shown(self.sent[-1])), 400_000)
+        self.assertGreater(self.memory()["images_to"], old)
+        # again, with one large one
+        self.assertEqual(self.api.post_restore(self.human, {}, {}, self.sid, ids[1])[0], 200)
+        self.shots(1, size=100_000)
+        self.go()
+        self.assertEqual([len(self.shown()) > 1, sum(self.shown(self.sent[-1])) <= 400_000], [True, True])
+
     def test_images_of_one_message_are_dropped_one_by_one(self):
         self.addCleanup(setattr, M, "IMAGES_MAX", M.IMAGES_MAX)
         self.addCleanup(setattr, M, "IMAGES_KEEP", M.IMAGES_KEEP)
@@ -355,59 +387,77 @@ class Budget(TC.Context):
         while self.unrailed() < tokens:
             self.turn(size=1000, tool=True, out=3000)
 
-    def test_a_stated_limit_is_learned(self):
-        self.model.model_info = {}
-        asked = self.window(20_000)
-        self.go()
-        self.grow(40_000)
-        self.go()
-        self.assertEqual(self.said(), "fine " * 20)      # within the same turn
-        self.assertEqual([n > 20_000 for n, turn in asked if turn], [False, True, False])
-        self.assertEqual(self.memory()["learned"]["context"], 20_000)
-        self.assertEqual(self.ctx()["budget"], 20_000)
-        self.assertTrue(any("20000 tokens" in str(i.get("text")) for i in self.store.items(self.sid) if i["type"] == "notice"))
-        n = len(asked)
-        for _ in range(5):
-            self.go(steps=2)
-        self.assertLess(max(asked[n:])[0], 20_000)
-        self.restart()
-        self.assertEqual(self.ctx()["budget"], 20_000)
-        # it was for this model in this session, and what's configured wins
-        self.assertEqual(self.runner.limits(self.store.session(self.session())).budget, 128_000)
-        self.runner.models["other"] = "p"
-        self.store.update_session(self.sid, {"model": "other"})
-        self.assertEqual(self.ctx()["budget"], 128_000)
-        self.store.update_session(self.sid, {"model": "m"})
-        self.runner.model_meta[0]["limit"] = {"context": 50_000}
-        self.assertEqual(self.ctx()["budget"], 50_000)
-        self.runner.model_meta[0].pop("limit")
-        self.model.model_info = {"m": {"limit": {"context": 300_000}}}      # the provider says now
-        self.assertEqual(self.ctx()["budget"], 300_000)
-        self.store.update_session(self.sid, {"model": "other"})
-        self.go()
-        self.assertIsNone(self.memory()["learned"])      # dropped for good
+    def turns(self, asked):
+        return [n for n, turn in asked if turn]
 
-    def test_an_unstated_limit_is_guessed_below_what_failed(self):
-        self.model.model_info = {}
-        self.window(30_000, "HTTP 400: context_length_exceeded")
+    def flaky(self, *errors):
+        """The provider answers the next requests with these errors. Returns every turn request."""
+        good, asked, errors = self.model.stream, [], list(errors)
+
+        def stream(model, messages, tools, session_id=None):
+            if tools:
+                asked.append(json.loads(json.dumps(messages)))
+                if errors:
+                    raise ProviderError(errors.pop(0))
+            yield from good(model, messages, tools, session_id)
+        self.model.stream = stream
+        return asked
+
+    def test_one_transient_error_changes_nothing(self):
+        asked = self.flaky()
         self.go()
-        self.grow(33_000)
+        self.grow(294_000)      # 1M window, budget 400k
+        self.go("one")
+        self.flaky("HTTP 400: context_length_exceeded")
+        before = self.memory()
+        self.go("two")
+        self.assertEqual((self.said(), self.fold_calls, self.recalls()), ("fine " * 20, 0, []))
+        self.go("three")
+        self.assertEqual((asked[-2][:len(asked[-3])], asked[-1][:len(asked[-2])]), (asked[-3], asked[-2]))
+        self.assertEqual((self.memory(), self.ctx()["budget"], self.covered()), (before, 400_000, ["raw"]))
+        self.assertEqual((self.prefix_changes, [i for i in self.store.items(self.sid) if i["type"] == "notice"]), (0, []))
+
+    def test_a_smaller_number_from_one_backend_shortens_one_request(self):
+        said = "HTTP 400: This model's maximum context length is 131072 tokens; the prompt has 294000 tokens"
         self.go()
+        self.grow(290_000)
+        self.go()
+        asked = self.flaky(said, said)
+        self.go("two")
         self.assertEqual(self.said(), "fine " * 20)
-        self.assertTrue(20_000 < self.memory()["learned"]["context"] < 30_000, self.memory())
+        self.assertEqual((len(asked), asked[0]), (3, asked[1]))
+        self.assertLess(self.tokens(asked[2]), 131_072)
+        self.assertIn("two", json.dumps(asked[2][-1]))
+        self.go("three")
+        self.assertEqual(asked[3][:len(asked[0])], asked[0])      # in full again
+        self.assertEqual((self.fold_calls, self.ctx()["budget"], self.covered()), (0, 400_000, ["raw"]))
+        self.assertFalse([k for k in ("rail", "images_to", "learned", "pass") if self.memory().get(k)])
 
-    def test_a_failed_retry_teaches_nothing(self):
-        self.model.model_info = {}
-        asked = self.window(1000, "HTTP 400: prompt is too long")
-        self.grow(40_000)
-        before = self.store.session(self.sid)
+    def test_at_most_three_sends(self):
         self.go()
-        self.assertEqual([turn for _, turn in asked], [True, True])      # once, and no more
+        self.grow(100_000)
+        asked = self.flaky(*["HTTP 400: prompt is too long"] * 9)
+        self.go()
+        self.assertEqual(len(asked), 3)
         self.assertIn("provider error: HTTP 400: prompt is too long", self.said())
-        self.assertEqual(self.runner.limits(before).budget, self.ctx()["budget"])
-        self.assertFalse(self.memory().get("learned") or self.memory().get("rail"))
+        self.assertFalse([v for v in self.memory().values() if v])
 
-    def test_a_wrong_estimate_is_corrected_not_the_window(self):
+    def test_a_crash_during_the_retry_leaves_nothing(self):
+        self.go()
+        self.grow(100_000)
+        seen, good = [], self.model.stream
+
+        def stream(model, messages, tools, session_id=None):
+            if tools:
+                seen.append({k: v for k, v in self.memory().items() if v})
+                if len(seen) < 3:
+                    raise ProviderError("HTTP 400: prompt is too long")
+            yield from good(model, messages, tools, session_id)
+        self.model.stream = stream
+        self.go()
+        self.assertEqual(seen, [{}, {}, {}])
+
+    def test_the_count_of_the_shorter_request_corrects_the_estimate(self):
         for error in ("HTTP 400: prompt is too long: {got} tokens > {n} maximum", "HTTP 400: context_length_exceeded"):
             with self.subTest(error):
                 self.sid = self.session()
@@ -417,10 +467,73 @@ class Budget(TC.Context):
                 self.grow(33_000)
                 self.go()
                 self.assertEqual(self.said(), "fine " * 20)
-                self.assertEqual(len([1 for _, turn in asked if turn]), 2)
-                self.assertNotIn("context", self.memory()["learned"])
+                self.assertEqual([n > 40_000 for n in self.turns(asked)], [True, True, False])
+                self.assertFalse(self.memory().get("learned"))
                 self.assertEqual(self.ctx()["budget"], 40_000)
+                self.assertTrue(self.recalls())      # it was really over 80%, by the provider's own count
+                self.go()
+                self.assertEqual(len(self.turns(asked)), 4)
                 self.model.stream = good
+
+    def test_a_stated_limit_is_learned(self):
+        self.model.model_info = {}
+        asked = self.window(20_000)
+        self.go()
+        self.grow(40_000)
+        self.go()
+        self.assertEqual(self.said(), "fine " * 20)      # within the same turn
+        self.assertEqual([n > 20_000 for n in self.turns(asked)], [False, True, True, False])
+        self.assertEqual(self.memory()["learned"], {"model": "m", "context": 20_000})
+        self.assertEqual(self.ctx()["budget"], 20_000)
+        self.assertTrue(any("20000 tokens" in str(i.get("text")) for i in self.store.items(self.sid) if i["type"] == "notice"))
+        n = len(asked)
+        for _ in range(5):
+            self.go(steps=2)
+        self.assertLess(max(asked[n:])[0], 20_000)
+        self.restart()
+        self.assertEqual(self.ctx()["budget"], 20_000)
+        # it was for this model in this session, and what's known of the window wins
+        self.assertEqual(self.runner.limits(self.store.session(self.session())).budget, 128_000)
+        self.runner.models["other"] = "p"
+        self.store.update_session(self.sid, {"model": "other"})
+        self.assertEqual(self.ctx()["budget"], 128_000)
+        self.store.update_session(self.sid, {"model": "m"})
+        self.runner.model_meta[0]["limit"] = {"context": 50_000}
+        self.assertEqual(self.ctx()["budget"], 50_000)
+        self.go()
+        self.assertIsNone(self.memory()["learned"])      # dropped for good
+
+    def test_a_guessed_limit_goes_down_until_it_works(self):
+        self.model.model_info = {}
+        asked = self.window(30_000, "HTTP 400: context_length_exceeded")
+        self.go()
+        self.grow(33_000)
+        self.go()
+        self.assertEqual(self.said(), "fine " * 20)
+        self.assertTrue(20_000 < self.memory()["learned"]["context"] < 30_000, self.memory())
+        self.assertTrue(self.memory()["learned"]["guess"])
+        # a large paste into a model with a window far below the 128k assumed
+        self.sid = self.session()
+        self.grow(100_000)
+        asked = self.window(10_000, "HTTP 400: context_length_exceeded")
+        guesses = []
+        for _ in range(4):
+            self.go()
+            guesses.append(self.memory()["learned"]["context"])
+        self.assertEqual(self.said(), "fine " * 20)
+        self.assertLess(guesses[1], guesses[0])
+        self.assertLess(len(self.turns(asked)), 10)
+        self.assertEqual(guesses[-1], guesses[-2])      # it works, so it stays
+        self.model.model_info = {"m": {"limit": {"context": 300_000}}}      # the provider says now
+        self.assertEqual(self.ctx()["budget"], 300_000)
+
+    def test_a_guess_has_a_floor(self):
+        self.model.model_info = {}
+        self.window(1, "HTTP 400: prompt is too long")
+        self.grow(40_000)
+        for _ in range(9):
+            self.go()
+        self.assertEqual(self.memory()["learned"]["context"], 8000)
 
     def test_a_body_too_large_drops_images(self):
         self.model.model_info = {}
@@ -434,13 +547,12 @@ class Budget(TC.Context):
         self.model.stream = stream
         self.shots(10)
         self.go()
-        self.assertEqual((self.said(), len(asked)), ("fine " * 20, 2))
+        self.assertEqual((self.said(), len(asked)), ("fine " * 20, 3))
         self.assertEqual(self.ctx()["budget"], 128_000)
         self.assertTrue(self.ctx()["elided"])
-        for _ in range(6):      # and it stays under that
-            self.shots(1)
-            self.go()
-        self.assertLess(max(asked[1:]), 300_000)
+        self.shots(1)
+        self.go()
+        self.assertEqual(len(asked), 4)      # refused twice, so those images stay out
 
     def test_errors_that_teach_nothing(self):
         self.model.model_info = {}

@@ -40,6 +40,7 @@ FOLD_BUDGET_TOKENS = 400_000   # default of config fold_budget_tokens
 HIGH, LOW = 0.80, 0.65     # a turn that ends at HIGH * budget starts a pass, which folds until LOW * budget
 UNKNOWN_LIMIT = 128_000    # tokens: a model's window if its provider doesn't say
 LEARN_MIN = 2_000          # tokens: an error that states a smaller window than this is taken to mean something else
+GUESS_MIN = 8_000          # tokens: ... and a window that has to be guessed is never taken to be smaller than this
 RESERVE_TOKENS = 32_000    # most room kept free in the window for the model's reply (see Limits)
 CHARS_PER_TOKEN = 3        # assumed for text the provider hasn't counted yet. Prose has ~4, code and tool output ~3
 MAX_CHARS_PER_TOKEN = 8    # a count that comes to more is wrong (some providers leave out what they had cached)

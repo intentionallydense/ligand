@@ -8,6 +8,7 @@ Invariants (Mica #204):
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import re
@@ -292,7 +293,6 @@ class Runner:
         if not isinstance(self.fold_budget, int) or isinstance(self.fold_budget, bool) or self.fold_budget <= 0:
             raise ValueError("config fold_budget_tokens must be a positive whole number")
         self.windows: dict[str, int | None] = {}      # model id -> its context window, as last known
-        self.trying: dict[str, dict] = {}             # session -> what a refused request taught, while it's sent again (learn)
         self.folder = M.Folder(self)
         self.project = P.Project(self, house_rules, state_model, owner)   # system prompt files + AGENTS.md pass
         self.connection_meta: dict = {}
@@ -398,61 +398,43 @@ class Runner:
         """When this session folds, and how large its requests may be (memory.Limits)."""
         model = session["model"]
         window, last = self.known_window(model), self.store.last_prompt(session["id"])
-        learned = self.trying.get(session["id"]) or (session.get("memory") or {}).get("learned") or {}
-        if (learned.get("model"), learned.get("window")) != (model, window):
-            learned = {}      # another model's, or what's known of this one has changed since (the config, the provider)
-        if learned.get("counted_after", "") == (last or {}).get("id"):      # nothing was counted since
-            last = learned["count"]
-        lim = M.Limits(self.fold_budget, learned.get("context") or window, self._window(model)[1], last, model)
-        lim.images = learned.get("images") or lim.images
-        return lim
+        if not window:   # learned from the provider's refusals (shorter)
+            learned = (session.get("memory") or {}).get("learned") or {}
+            window = learned.get("context") if learned.get("model") == model else None
+        return M.Limits(self.fold_budget, window, self._window(model)[1], last, model)
 
-    def learn(self, session: dict, error: Exception, msgs: list, tools: list) -> dict | None:
-        """What a provider's error teaches about requests that are too long, for session.memory.learned: {model, window:
-        what was known of it, context?: its real window, count? + counted_after?: what the request took, images?: most
-        bytes of them}. None if it isn't about that, or nothing can be done."""
+    def shorter(self, session: dict, items: list[dict], error: Exception, msgs: list, tools: list) -> tuple[list, dict] | None:
+        """For a request that the provider refused twice as too long: (its messages with less of the history, what to keep
+        in session.memory if that goes through). None if there's nothing to leave out. Only this one request is shortened:
+        one error, or one backend with a smaller window, is no reason to fold. Its token count then corrects the estimate.
+        Only if the model's window isn't known is one kept, as session.memory.learned {model, context, guess?}: what the
+        error states, else a guess that goes down with each refusal, whether or not the shorter request works."""
         kind, limit, sent = M.too_long(str(error))
-        sid, model = session["id"], session["model"]
-        lim, window = self.limits(session), self.known_window(model)
-        old = (self.store.session(sid).get("memory") or {}).get("learned") or {}
-        new = {**(old if (old.get("model"), old.get("window")) == (model, window) else {}), "model": model, "window": window}
+        lim = self.limits(session)
+        short, keep = copy.copy(lim), {}
         if kind == "body":
-            pics = [len(p["image_url"]["url"]) for m in msgs if isinstance(m["content"], list)
-                    for p in m["content"] if p.get("type") == "image_url"]
-            return {**new, "images": sum(pics) * 3 // 4} if len(pics) > 1 else None
-        if kind != "context":
-            return None
-        chars = self.chars(msgs) + CX.tools_size(tools)
-        guess = lim.tokens(chars)
-        if limit and (limit < M.LEARN_MIN or sent and sent <= limit):
-            limit = sent = None      # misread
-        known = new.get("context") or window
-        own = next((m for m in self.model_meta if m["id"] == model), {}).get("limit")
-        fixed = isinstance(own, dict) and own.get("context")      # configured: not to be learned otherwise
-        if limit and not fixed and (not known or limit < known):
-            new["context"] = known = limit
-        elif not limit and not fixed and (not known or known > 2 * guess):      # too far off for a wrong estimate
-            new["context"], known = int(guess * 0.8), None
-        took = sent or int((limit or known or 0) * 1.05)      # the window is right, so it took more than that
-        if sent or took > guess:
-            new["count"] = {"prompt_tokens": took, "prompt_bytes": chars, "model": model}
-            new["counted_after"] = (self.store.last_prompt(sid) or {}).get("id")
-        return new
-
-    def _learned(self, sid: str, turn: dict) -> None:
-        """The request that was made shorter went through: keep what that took, and say so."""
-        new = self.trying.pop(sid)
-        was = (self.store.session(sid).get("memory") or {}).get("learned") or {}
-        self.store.update_memory(sid, {"learned": new})
-        if new.get("context") != was.get("context"):
-            what = f"its context window counts as {new['context']} tokens in this session from now on"
-        elif new.get("images") != was.get("images"):
-            what = f"requests carry at most {new['images'] / 1e6:.1f} MB of images from now on"
+            short.images = sum(self.image_sizes(msgs)) * 3 // 4
         else:
-            what = "its tokens had been underestimated"
-        self.store.add_item(sid, turn["id"], self.store.session(sid)["agent"], "notice", {
-            "kind": "info", "text": f"{new['model']} refused a request as too large, so it was sent again with less of the "
-                                    f"history; {what}"})
+            took = lim.tokens(self.chars(msgs) + CX.tools_size(tools))
+            if limit and (limit < M.LEARN_MIN or sent and sent <= limit):
+                limit = sent = None      # misread
+            # in our tokens, which the provider's may outnumber; with some room for the reply
+            short.budget = short.rail = int(min(took * 0.8, limit * 0.9 * min(1, took / (sent or took)) if limit else took))
+            if not self.known_window(session["model"]):
+                if limit:
+                    keep["learned"] = {"model": session["model"], "context": limit}
+                else:
+                    self.store.update_memory(session["id"], {"learned": {
+                        "model": session["model"], "context": max(M.GUESS_MIN, int(took * 0.8)), "guess": True}})
+        new, _, mem = self._fitted(session, items=items, lim=short)
+        if kind == "body":
+            keep["images_to"] = mem.get("images_to")      # (what was refused for its bytes would be again)
+        return (new, keep) if self.chars(new) < self.chars(msgs) else None
+
+    @staticmethod
+    def image_sizes(msgs: list) -> list[int]:
+        return [len(p["image_url"]["url"]) for m in msgs if isinstance(m["content"], list)
+                for p in m["content"] if p.get("type") == "image_url"]
 
     def known_window(self, model: str) -> int | None:
         """context_limit(), or if it isn't known now, what it last was, in any session: a model list that can't be read
@@ -729,13 +711,15 @@ class Runner:
         """The messages of the session's next request. `trace` (context.Trace) is told what each piece is."""
         return self._fitted(session, trace, items)[0]
 
-    def _fitted(self, session: dict, trace=CX.OFF, items: list | None = None) -> tuple[list, dict, dict]:
-        """(messages, what the rail does to them, session.memory: with `images_to` as this request needs it)."""
+    def _fitted(self, session: dict, trace=CX.OFF, items: list | None = None,
+                lim: M.Limits | None = None) -> tuple[list, dict, dict]:
+        """(messages, what the rail does to them, session.memory: with `images_to` as this request needs it). `lim`:
+        instead of the session's own limits."""
         images = self.supports_images(session["model"], refresh=trace is CX.OFF)   # may read the model list: limits next
         items = M.live(self.store.items(session["id"]) if items is None else items)
         # read after the items: a memory among them was staged (memory.pass) before it was stored
         mem = self.store.session(session["id"]).get("memory") or {}
-        rail, msgs, mem = self.fit(session, items, mem, images)
+        rail, msgs, mem = self.fit(session, items, mem, images, lim)
         return (msgs if trace is CX.OFF else self.compose(session, items, mem, rail, images, trace)), rail, mem
 
     @staticmethod
@@ -748,7 +732,8 @@ class Runner:
         msgs = self.compose(session, items, {**mem, "pass": None}, {}, self.supports_images(session["model"], refresh=False))
         return self.limits(session).tokens(self.chars(msgs) + CX.tools_size(self.tool_schemas()))
 
-    def fit(self, session: dict, items: list[dict], mem: dict, images: bool) -> tuple[dict, list, dict]:
+    def fit(self, session: dict, items: list[dict], mem: dict, images: bool,
+            lim: M.Limits | None = None) -> tuple[dict, list, dict]:
         """(what has to be condensed for the next request to stay under the rail, its messages, `mem`). {} if nothing has: the
         usual case. Starts from what the last request needed (session.memory.rail, unless the budget has changed), so it
         stays put until that isn't enough, then goes through the steps again. Keys, all optional: `upto` staged memories
@@ -756,7 +741,7 @@ class Runner:
         memory.remembered; `from_seq` where the raw history starts; `cap` the longest output or message, in chars.
         Before that, images: over IMAGES_MAX bytes, the oldest are dropped until IMAGES_KEEP is left (the newest always
         stays). `mem` comes back with the new `images_to`: that cut only moves when there are too many again."""
-        lim = self.limits(session)
+        lim = lim or self.limits(session)
         rail = dict(mem.get("rail") or {}) if (mem.get("rail") or {}).get("budget") == lim.budget else {}
         fixed = CX.tools_size(self.tool_schemas())
 
@@ -770,13 +755,13 @@ class Runner:
             return lim.tokens(size()) <= goal
         pics: list = []
         msgs = self.compose(session, items, mem, rail, images, pics=pics)
-        left = sum(n for _, n in pics)
-        if left > lim.images and len(pics) > 1:
-            pics.sort()
-            for at, n in pics[:-1]:
-                if left <= min(M.IMAGES_KEEP, lim.images // 2):
+        old, newest = mem.get("images_to") or [0, 0], max((at for at, _ in pics), default=[0, 0])
+        if sum(n for _, n in pics) > lim.images and newest > old:
+            # the cut only moves on. Just past the old one: that takes the images restored since (see image_parts)
+            for at in [[old[0], old[1] + .5]] + sorted(at for at, _ in pics if old < at < newest):
+                mem = {**mem, "images_to": at}
+                if sum(n for a, n in pics if a > at) <= min(M.IMAGES_KEEP, lim.images // 2):
                     break
-                left, mem = left - n, {**mem, "images_to": at}
             msgs = self.compose(session, items, mem, rail, images)
         if lim.tokens(size()) <= lim.rail or not items:
             return rail, msgs, mem
@@ -813,8 +798,11 @@ class Runner:
         return rail, msgs, mem
 
     def _too_heavy(self, session: dict, items: list[dict], msgs: list, tools: list) -> str | None:
-        """If a fitted request is still over the rail: what to tell people, the largest of its fixed parts first."""
+        """If a fitted request is still over the rail: what to tell people, the largest of its fixed parts first. Not while
+        nothing was counted for this model: the provider knows better than a guess."""
         lim = self.limits(session)
+        if not lim.counted:
+            return None
         total = lim.tokens(self.chars(msgs) + CX.tools_size(tools))
         if total <= lim.rail:
             return None
@@ -1028,30 +1016,26 @@ class Runner:
 
         items = st.items(sid)
         self.saw[sid] = items[-1]["seq"] if items else 0
-        refused = undo = None
         try:
-            while True:
-                msgs, rail, mem = self._fitted(session, items=items)
-                size = self.chars(msgs)
-                heavy = self._too_heavy(session, items, msgs, schemas)
-                if refused and (heavy or size >= refused[1]):
-                    raise refused[0]   # nothing more to leave out
-                if heavy:
-                    raise TooHeavy(heavy)
-                # the next requests start from what this one needed, so the prefix stays put
-                was = st.session(sid).get("memory") or {}
-                new = {k: v for k, v in (("rail", rail or None), ("images_to", mem.get("images_to"))) if v != was.get(k)}
-                if (was.get("learned") or {}).get("model", model) != model:
-                    new["learned"] = None
-                if new:
-                    st.update_memory(sid, new)
-                answered = False
+            msgs, rail, mem = self._fitted(session, items=items)
+            heavy = self._too_heavy(session, items, msgs, schemas)
+            if heavy:
+                raise TooHeavy(heavy)
+            # the next requests start from what this one needed, so the prefix stays put
+            was = st.session(sid).get("memory") or {}
+            new = {k: v for k, v in (("rail", rail or None), ("images_to", mem.get("images_to"))) if v != was.get(k)}
+            if was.get("learned") and (was["learned"]["model"] != model or self.known_window(model)):
+                new["learned"] = None
+            if new:
+                st.update_memory(sid, new)
+            answered, less = False, None      # less: what shorter() did
+            for attempt in range(3):      # refused as too long: the same again (it may be a hiccup), then less
                 try:
                     with contextlib.closing(self.stream("turn", sid, turn["id"], model, msgs, schemas,
                                                         session_id=sid)) as events:
                         for kind, val in events:
-                            if not answered and sid in self.trying:
-                                self._learned(sid, turn)
+                            if less and not answered:
+                                self._sent_less(sid, turn, model, less[1])
                             answered = True
                             if cancel.is_set():
                                 break
@@ -1064,12 +1048,15 @@ class Runner:
                                 calls.append(val)
                             flush()
                     break
-                except ProviderError as e:   # too long? Then once more, with less
-                    learned = None if refused or answered or cancel.is_set() else self.learn(session, e, msgs, schemas)
-                    if not learned:
+                except ProviderError as e:
+                    why = M.too_long(str(e))[0]
+                    if not why or answered or cancel.is_set() or (why == "body" and len(self.image_sizes(msgs)) < 2):
                         raise
-                    refused, undo = (e, size), {k: was.get(k) for k in ("rail", "images_to")}
-                    self.trying[sid] = learned
+                    if attempt:
+                        less = self.shorter(session, items, e, msgs, schemas)
+                        if attempt == 2 or not less:
+                            raise
+                        msgs = less[0]
         except TooHeavy as e:
             self.failed[sid] = "error"
             st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text": str(e)})
@@ -1086,9 +1073,6 @@ class Runner:
             flush(force=True)
             st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text": f"provider error: {e}"})
             return False
-        finally:
-            if self.trying.pop(sid, None):   # the second try failed, too: as if there had been none
-                st.update_memory(sid, undo)
         flush(force=True)
         if cancel.is_set():
             return False
@@ -1104,6 +1088,16 @@ class Runner:
             if self._exec_call(session, turn, item, args, bad, cancel):
                 return False   # a hook returned continue: false
         return True
+
+    def _sent_less(self, sid: str, turn: dict, model: str, keep: dict) -> None:
+        """A request that was shortened after two refusals went through: say so, and keep what goes for the next ones."""
+        if keep:
+            self.store.update_memory(sid, keep)
+        new = (self.store.session(sid).get("memory") or {}).get("learned")
+        self.store.add_item(sid, turn["id"], self.store.session(sid)["agent"], "notice", {
+            "kind": "info", "text": f"{model} refused a request as too large, so it was sent with less of the history"
+                                    + (f". Its context window counts as {new['context']} tokens in this session from now on"
+                                       + (" (a guess)" if new.get("guess") else "") if new else "")})
 
     # ---- hooks (hooks.py) -------------------------------------------------------------------
     def _hook_notices(self, session, turn, event: str, o: H.Outcome):

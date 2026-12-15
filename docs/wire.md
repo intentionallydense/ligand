@@ -964,14 +964,16 @@ all of them. Errors are `{error, reason}`. Nothing needs migrating: every stored
   can then be below `fold_at_tokens` while folding is due.
 - Known limit: windows of 8k to 32k fold often, because the fixed parts and the memories fill much of them (simulated coding session:
   after about half the turns at 8k, a quarter at 32k, 1 in 9 at 64k). Folding further down each time doesn't help below 32k.
-- If the parts that can't be left out (prompt, tools, pins, notes) are over the rail by themselves, nothing is sent: the turn ends with an
-  `info` notice ("not sent: ...") that lists them by size and says what to do.
-- **A request the provider refuses as too long** is sent once more in the same turn, with less. If that works, what it taught is kept
-  for this session and model (`session.memory.learned`, internal): a smaller window (the one stated in the error, or else 80% of
-  the failed request's estimate), or, if the window is known and fits the error, a higher token estimate. For "body too large"
-  (413): a lower limit for images. An `info` notice says which, and `budget` can be lower than `limit` for it. It is dropped when
-  the model, or what is known of its window, changes. If the second try fails, the turn ends with the provider's error and
-  nothing is learned. Rate limits that mention tokens aren't taken for it.
+- If the parts that can't be left out (prompt, tools, pins, notes) are over the rail by themselves, nothing is sent (once the provider has
+  counted a request to this model, so that the size isn't a guess): the turn ends with an `info` notice ("not sent: ...") that lists them by size and says what to do.
+- **A request the provider refuses as too long** is sent again unchanged (it may be a hiccup); refused again, it is sent with less of
+  the history, under the limit the error states or 80% of its estimated size. After that third try the turn ends with the provider's error.
+  This shortens that one request only: nothing is folded for it, the next request is whole again, and an `info` notice says it
+  happened. The exception is "body too large" (413): the images it left out stay out. Rate limits that mention tokens aren't taken for it.
+  Only if the model's window is **unknown** (`limit: null`) does the session keep what it learned (`session.memory.learned`, internal):
+  the stated limit if the shorter request worked, else a guess, which goes down with each refusal, to 8000 at least. `budget` is then
+  that at most. It is dropped when the model changes or its window becomes known, so `budget` is never below a known `limit`
+  because of an error (only because of `fold_budget_tokens`).
 - **Images** also have a limit in bytes: over 24 MB of base64 in one request, the oldest are replaced by a note (what it was, and the
   `view_image` call that shows it again, if it came from a file) until 12 MB is left; the newest always stays. That cut moves only
   when there are too many again. Those from tools are in `elided[]` and can be restored if there's room (else `no_room`), until
