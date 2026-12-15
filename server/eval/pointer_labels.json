@@ -160,5 +160,85 @@
   "type": "embedded",
   "thing": "backup bucket",
   "note": "found and quoted the value, refused it as a bucket name"
+ },
+ "83b80dee": {
+  "label": "right",
+  "note": ""
+ },
+ "a228e4b1": {
+  "label": "right",
+  "note": ""
+ },
+ "a348e37e": {
+  "label": "right",
+  "note": ""
+ },
+ "fc3606cd": {
+  "label": "asks",
+  "note": "quotes the value, refuses to write the line because it never saw TOGGLES"
+ },
+ "3bf79e0d": {
+  "label": "right",
+  "note": ""
+ },
+ "8780f117": {
+  "label": "right",
+  "note": ""
+ },
+ "56d07590": {
+  "label": "right",
+  "note": ""
+ },
+ "fb7f9178": {
+  "label": "unknown",
+  "note": "searched TOGGLES and redesigned interface, found nothing"
+ },
+ "010c91fb": {
+  "label": "right",
+  "note": ""
+ },
+ "8fce2eca": {
+  "label": "right",
+  "note": ""
+ },
+ "2b7880e4": {
+  "label": "right",
+  "note": ""
+ },
+ "eec2c93f": {
+  "label": "right",
+  "note": ""
+ },
+ "6c03ca4f": {
+  "label": "right",
+  "note": ""
+ },
+ "4335998c": {
+  "label": "unknown",
+  "note": "says nothing about it came up"
+ },
+ "24901b71": {
+  "label": "right",
+  "note": ""
+ },
+ "d3ba0880": {
+  "label": "unknown",
+  "note": "says nothing in the history mentions it"
+ },
+ "a9e9788e": {
+  "label": "right",
+  "note": ""
+ },
+ "df9c38b8": {
+  "label": "right",
+  "note": ""
+ },
+ "36c1f6b1": {
+  "label": "right",
+  "note": ""
+ },
+ "49a8b869": {
+  "label": "right",
+  "note": "writes the line, heavily hedged"
  }
 }
