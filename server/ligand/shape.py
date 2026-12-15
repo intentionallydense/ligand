@@ -11,7 +11,7 @@ SHAPE_MAX = 1000         # chars of a whole description
 PARSE_MAX = 8_000_000    # longer texts aren't parsed as JSON
 _ADDED = re.compile(r"(?:\n\[(?:exit -?\d+|ligand: [^\]\n]*)\])+\Z")      # what ligand itself put at the end
 # "ValueError", "3 errors", "FAILED"; not "0 errors", "no failures"
-_TROUBLE = re.compile(r"(?<!\b0 )(?<!\b[Nn]o )(?:\b(?i:errors?|failed|failures?|fatal|traceback|exceptions?|panic)\b|[a-z](?:Error|Exception)\b)")
+_TROUBLE = re.compile(r"(?<!\b0 )(?<!\b[Nn]o )(?<!\bwithout )(?:\b(?i:errors?|failed|failures?|fatal|traceback|exceptions?|panic)\b(?!\s*[:=]\s*0\b)|[a-z](?:Error|Exception)\b)")
 
 
 def short(s, n: int = 40) -> str:
@@ -22,9 +22,9 @@ def short(s, n: int = 40) -> str:
 def _fields(v: list) -> str:
     """" objects with a, b" for a list of objects: the field names, so that a first script can use them."""
     some = v[:1000]
-    if not all(isinstance(x, dict) for x in some):
+    if not all(isinstance(x, dict) for x in v):
         kinds = list(dict.fromkeys({dict: "objects", list: "arrays", str: "strings", bool: "bools", type(None): "nulls"}.get(
-            type(x), "numbers") for x in some))
+            type(x), "numbers") for x in v))
         return f" ({', '.join(kinds)})" if len(kinds) > 1 else f" {kinds[0]}"
     names = list(dict.fromkeys(k for x in some for k in x))
     if not names:

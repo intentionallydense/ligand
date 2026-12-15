@@ -473,6 +473,7 @@ def main() -> None:
     """Inside the sandbox: run one tool call (see the module docstring)."""
     out = os.fdopen(os.dup(1), "w", encoding="utf-8")
     os.dup2(2, 1)   # anything a tool prints goes to stderr, never into the result line
+    T.IN_SANDBOX = True
     req = json.loads(sys.stdin.buffer.readline())
     cancelled = threading.Event()
 

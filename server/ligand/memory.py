@@ -111,7 +111,7 @@ def too_long(error: str) -> tuple[str | None, int | None, int | None]:
     return "context", first(_LIMIT), first(_SENT)
 
 
-_IMAGE = re.compile(r"(?<![a-z])(?:image|media|multimodal|vision)(?![a-z])|image_url|(?<![a-z])images(?![a-z])")
+_IMAGE = re.compile(r"(?<![a-z-])images?(?![a-z-])|image_url|multimodal|(?<![a-z@-])media (?:exceeds|type|is|could)")
 
 
 def may_be_an_image(error: str) -> bool:
@@ -122,7 +122,7 @@ def may_be_an_image(error: str) -> bool:
             r"overload|unavailable|billing|authentication|permission|credit balance", text):
         return False
     return bool(re.match(r"http (?:400|413|415|422)\b", text) or _IMAGE.search(text) or (
-        text.startswith("error in the stream:") and re.search(r"invalid_(?:request|param)|bad_request|\[400\]", text)))
+        text.startswith("error in the stream:") and re.search(r"invalid[_ ]?(?:api )?(?:request|param|argument)|bad_?request|\[400\]", text)))
 
 
 def text_size(s: str) -> int:

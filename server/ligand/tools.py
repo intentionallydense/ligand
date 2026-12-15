@@ -40,6 +40,7 @@ class Ctx:
 
 
 MARK = "LIGAND_SESSION"
+IN_SANDBOX = False   # True in the process that runs a call inside bwrap (sandbox.main)
 
 
 def _env(ctx: Ctx, more: dict | None = None) -> dict:
@@ -97,8 +98,9 @@ def bash(ctx: Ctx, command: str, timeout: float | None = None, background: bool 
     reader.join(2)
     done.set()
     if reader.is_alive() and not note:
-        note = "\n[ligand: something this command started is still running; its later output isn't shown. For servers and " \
-               "the like use background=true]"
+        note = "\n[ligand: something this command started was still running" + (
+            ", and is stopped now: in this sandbox nothing outlives its call" if IN_SANDBOX else "; its later output isn't shown"
+            ) + ". For servers and the like use background=true]"
     out = b"".join(chunks) + note.encode()
     code = p.returncode
     text = out.decode("utf-8", errors="replace")

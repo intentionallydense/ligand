@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -631,6 +632,55 @@ class Budget(TC.Context):
         self.assertEqual(len(self.shown(self.sent[-1])), 1)
         self.assertIn("The same file may well be refused again", json.dumps(self.sent[-1]))
 
+    def queue(self, n, size=30_000):
+        for _ in range(n):
+            ref = self.store.put_blob(png(8, 8) + os.urandom(size), "image/png")
+            turn = self.store.create_turn({"id": new_id("trn"), "session": self.sid, "actor": self.human["id"],
+                                           "client_id": new_id("cli"), "started": now(), "ended": None})
+            it = self.store.add_item(self.sid, turn["id"], self.human["id"], "message", {
+                "role": "user", "text": "late", "queued": True,
+                "attachments": [{"blob_id": ref["blob_id"], "name": "q.png", "width": 8, "height": 8, "size": size}]})
+            self.runner.queue.setdefault(self.sid, []).append((turn, it["id"]))
+
+    def test_a_refused_image_in_a_queued_message(self):
+        self.go()
+        good, asked = self.model.stream, []
+
+        def stream(model, messages, tools, session_id=None):
+            if tools:
+                asked.append(len(self.shown(messages)))
+                if asked[-1]:
+                    raise ProviderError(self.REFUSED[1])
+            if tools and len(asked) == 1:      # it comes in while the answer is being written: it's the newest item then
+                yield ("text", "so ")
+                while [i for i in self.store.items(self.sid)][-1].get("text", "")[:2] != "so":
+                    time.sleep(.05)
+                    yield ("text", "so ")
+                self.queue(1)
+            yield from good(model, messages, tools, session_id)
+        self.model.stream = stream
+        self.go()
+        self.assertEqual(asked[-1], 0, asked)
+        self.assertNotIn("provider error", self.said())
+
+    def test_queued_images_are_dropped_one_by_one(self):
+        for k, v in (("IMAGES_MAX", 700_000), ("IMAGES_KEEP", 350_000)):
+            self.addCleanup(setattr, M, k, getattr(M, k))
+            setattr(M, k, v)
+        self.go()
+        good, asked, did = self.model.stream, [], []
+
+        def stream(model, messages, tools, session_id=None):
+            if tools and not did:
+                did.append(1)
+                self.queue(4, 200_000)
+            asked.append(self.shown(messages))
+            yield from good(model, messages, tools, session_id)
+        self.model.stream = stream
+        self.go()
+        self.assertIn(len(asked[-1]), (1, 2, 3))
+        self.assertLessEqual(sum(asked[-1]), M.IMAGES_MAX)
+
     def test_another_model_gets_the_images_again(self):
         self.go()
         self.shots(2)
@@ -675,6 +725,8 @@ class Budget(TC.Context):
                 ("error in the stream: no (authentication_error)", False), ("HTTP 500: no", False),
                 ("HTTP 400: Your credit balance is too low", False), ("HTTP 429: image", False),
                 ("error in the stream: Internal error: failed to decode image", True), ("HTTP 422: no", True),
+                ("error in the stream: invalid params, 400 (2013)", True), ("error in the stream: no (BadRequestError)", True),
+                ("HTTP 500: upstream of llama-3.2-90b-vision-instruct", False), ("HTTP 504: <style>@media print</style>", False),
                 ("HTTP 404: No endpoints found that support image input", True), *((t, True) for t in self.REFUSED)):
             self.assertEqual(M.may_be_an_image(text), want, text)
 

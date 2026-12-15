@@ -76,7 +76,7 @@ def toolbox_look(ctx, dir: str):
 
 def _plain(s: str) -> str:
     """Scripts can be copied from anywhere: their text can't close this block or open one of ligand's. `<file>` stays."""
-    return re.sub(r"<(?=\s*/|\s*(?:session|system|project|house|toolbox|ligand)\b)", "\u2039", s, flags=re.I)
+    return re.sub(r"<(?=/|\s*(?:session|system|project|house|toolbox|ligand)\b)", "\u2039", s, flags=re.I)
 
 
 def shown(session: dict) -> str:

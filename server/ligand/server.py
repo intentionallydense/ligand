@@ -25,7 +25,7 @@ from .loop import Runner
 from .wiki import WikiError
 from .project import ProjectError
 from .loop import NOTES_MAX
-from .store import Store, new_id, now
+from .store import Store, clean, new_id, now
 
 SSE_PAGE = 500
 WEB_DIR = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "..", "web"))
@@ -832,7 +832,7 @@ def make_handler(api: Api):
             pass
 
         def _send(self, code: int, obj) -> None:
-            data = json.dumps(obj, ensure_ascii=False).encode()
+            data = clean(json.dumps(obj, ensure_ascii=False)).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))

@@ -974,10 +974,10 @@ class Runner:
                         self.unchecked[sid] = min(unchecked)
                 if queued:
                     # all queued messages go to the model together, as one turn (the first one's)
-                    nxt = queued[0][0]
-                    for t, iid in queued:
-                        # after everything so far: an image in it wasn't among those dropped or refused meanwhile
-                        st.update_item(sid, iid, patch={"queued": False, "live_from": st.items(sid)[-1]["seq"] + .5})
+                    nxt, last = queued[0][0], st.items(sid)[-1]["seq"]
+                    for k, (t, iid) in enumerate(queued, 1):
+                        # after everything so far, in their order: an image in it wasn't among those dropped or refused meanwhile
+                        st.update_item(sid, iid, patch={"queued": False, "live_from": last + k / (len(queued) + 1)})
                         if t["id"] != nxt["id"]:
                             st.end_turn(t["id"])
                     live = history()
@@ -1111,7 +1111,7 @@ class Runner:
                     if short and tried == "same":
                         tried, less = "less", short
                     elif pics and tried != "no images":
-                        cut = [items[-1]["seq"], self.REFUSED]      # past every image there is
+                        cut = [max(i.get("live_from") or i["seq"] for i in items), self.REFUSED]      # past every image there is
                         short = self.shorter(session, items, e, msgs, schemas, cut) if why == "context" else (
                             self._fitted(session, items=items, images_to=cut)[0], {})
                         if not short:

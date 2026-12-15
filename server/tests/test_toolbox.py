@@ -41,7 +41,7 @@ class Shape(unittest.TestCase):
                  "JSON Lines, 5 rows; the first has a (number); but 2 of the 7 lines are something else: lines 4, 5"),
                 ('{"a": 1}\n{"b": 2}\n[ligand: killed after 5s]\n[exit -9]', "JSON Lines, 2 rows; the first has a (number)"),
                 ('{"a": 1}\n[ligand: killed after 5s]\n[exit -9]', "JSON object with 1 keys: a (number)"),
-                ("0 errors, 0 failed\nno failures", "text"), ("10 errors", "text; 1 line mentions"),
+                ("0 errors, 0 failed\nno failures\nErrors: 0, failed=0\nwithout errors", "text"), ("10 errors", "text; 1 line mentions"),
                 ("x\nValueError: no", "line 2"), ("x\nKeyError: 'a'", "line 2"),
                 ("# a\n# b\n# c\nfatal: no", "1 line mentions an error or failure: line 4"),
                 ("a\rb\rc\nerror\n", "line 2")):      # a progress bar is one line, as for sed
@@ -220,7 +220,7 @@ class InSession(unittest.TestCase):
         t = time.monotonic()
         r = T.bash(T.Ctx(cwd=self.tmp), "echo hi; sleep 8 &", timeout=1)
         self.assertLess(time.monotonic() - t, 5)
-        self.assertTrue(r.ok and r.text.startswith("hi\n\n[ligand: something this command started"), r.text)
+        self.assertTrue(r.ok and r.text.startswith("hi\n\n[ligand: something this command started was still running; its"), r.text)
 
     def test_a_preview_is_never_longer_than_the_output(self):
         r = next(i for i in self.say("go", "for i in $(seq 290); do printf '%s\\n' 好好好好好好好好好好好好好好好好好好好; done")
