@@ -259,6 +259,8 @@ class Jobs:
         already been woken WAKE_CAP times (an agent looping on short jobs must not run forever unattended)."""
         st = self.runner.store
         s = st.session(sid)
+        if self.runner.sandbox_off(s):
+            return "sandboxes_disabled"
         items = [i for i in st.items(sid) if not (i.get("queued") or i.get("cancelled"))]
         humans = {p["id"] for p in st.participants() if p["kind"] == "human"}
         last = max((n for n, i in enumerate(items) if i["type"] == "message" and i.get("role") == "user"
@@ -282,7 +284,9 @@ class Jobs:
                 break
             if i["type"] == "notice" and i.get("kind") == "job_wake_paused":
                 return
-        text = {"interrupted": "Background job notices won't wake the agent: the session was interrupted. "
+        text = {"sandboxes_disabled": "Background job notices won't wake the agent: sandboxed sessions are turned "
+                                      "off on this server.",
+                "interrupted": "Background job notices won't wake the agent: the session was interrupted. "
                                "They will be seen with your next message.",
                 "cap": f"Background job notices won't wake the agent: it has been woken {WAKE_CAP} times in a "
                        "row without a message from you. They will be seen with your next message."}.get(why, why)

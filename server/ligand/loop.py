@@ -247,9 +247,10 @@ SYSTEM = P.BASE_DEFAULT   # the default base prompt; the live one is editable (p
 class Runner:
     def __init__(self, store: Store, providers: dict, models: dict, executor=None, wiki=None,
                  model_meta: list | None = None, auto_models: dict | None = None, house_rules: str | None = None,
-                 state_model: str | None = None, owner: str | None = None):
+                 state_model: str | None = None, owner: str | None = None, sandboxes: bool = False):
         from .worker import local_executor
         self.wiki = wiki
+        self.sandboxes = sandboxes is True   # config `sandboxes`: off unless it is exactly true
         self.folder = M.Folder(self)
         self.project = P.Project(self, house_rules, state_model, owner)   # system prompt files + AGENTS.md pass
         self.connection_meta: dict = {}
@@ -335,7 +336,14 @@ class Runner:
         return said if said is not None else media.table_says(model_id)
 
     # ---- public ----------------------------------------------------------------------------
+    def sandbox_off(self, session: dict | None) -> bool:
+        """A sandboxed session while the `sandboxes` config key is off: it can be viewed and discarded, not run."""
+        return not self.sandboxes and ((session or {}).get("placement") or {}).get("kind") == "sandbox"
+
     def start_turn(self, sid: str, turn: dict) -> bool:
+        if self.sandbox_off(self.store.session(sid)):   # whoever asks; post_input and job wakes say why
+            self.store.end_turn(turn["id"])
+            return False
         with self.lock:
             if sid in self.active:
                 return False

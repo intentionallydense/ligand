@@ -375,7 +375,7 @@ next human message):
 - after the user **interrupts** the session, no job notice wakes it until a human sends a message;
 - at most **5 job-woken turns in a row** without a human message (an agent looping on short jobs stops there).
 When a wake is withheld, ligand adds once per human message
-`{ "kind": "job_wake_paused", "reason": "interrupted" | "cap", "text": "Background job notices won't wake the agent: ..." }`
+`{ "kind": "job_wake_paused", "reason": "interrupted" | "cap" | "sandboxes_disabled", "text": "Background job notices won't wake the agent: ..." }`
 (a `notice`; show it as a system note). The interrupt's own `notice` (`kind: "info"`, text "interrupted") now
 carries `interrupted: true`.
 
@@ -488,6 +488,13 @@ Opt-in per session: an agent's changes land in a copy, and a human merges them i
 "canonical copy") or discards them. Designed so nothing stays forgotten in a sandbox: every session with unmerged
 work is listed by `GET /api/pending-merges` until a human merges or discards it. Nothing is ever deleted
 automatically; a session that ends (or is never used again) keeps its sandbox.
+
+**Switch:** config key `"sandboxes": true` (default `false`; anything but a literal `true` is off; read at server
+start). `GET /api/me` -> `{participant, features: {sandboxes: bool}}`: hide the sandbox option in the UI when it's
+false. While it's off, creating a sandboxed session, sending input to one and merging one answer `503 {error,
+reason: "sandboxes_disabled"}`, and nothing else starts a turn in one (a finishing background job leaves its notice
+and a `job_wake_paused` with `reason: "sandboxes_disabled"`). Existing sandboxed sessions can still be listed,
+read, diffed and discarded, and their background jobs killed.
 
 **Create:** `POST /api/sessions {model, placement: {kind: "tin", path}, sandbox: true}` (or `placement.kind:
 "sandbox"`). Default stays unsandboxed. The worker (as iodide) makes the workspace:

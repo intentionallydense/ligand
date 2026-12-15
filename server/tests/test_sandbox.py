@@ -62,7 +62,7 @@ class Base(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.human, _ = self.store.add_participant("sylvia", "human", "Sylvia")
         self.mica, _ = self.store.add_participant("mica", "agent", "Mica")
-        self.runner = Runner(self.store, {"s": Scripted()}, {"m": "s"})
+        self.runner = Runner(self.store, {"s": Scripted()}, {"m": "s"}, sandboxes=True)
         self.runner.jobs.root = os.path.join(self.tmp, "cache", "sessions")
         self.runner.jobs.interval = 0.05
         self.runner.project.house_path = os.path.join(self.tmp, "no-house-rules.md")   # hermetic
@@ -458,6 +458,93 @@ class Worktree(Base):
         self.assertLess(time.time() - t0, 10)
         self.assertFalse(r.ok)
         self.assertIn("interrupted", r.text)
+
+
+class Switch(Base):
+    """Config `sandboxes`, default false."""
+
+    def off(self, code, r):
+        self.assertEqual((code, r.get("reason")), (503, "sandboxes_disabled"), r)
+        self.assertIn("turned off", r["error"])
+
+    def me(self):
+        return next(h for m, p, h in self.api.routes if p == "/api/me")(self.human, {}, {})
+
+    def test_off_unless_exactly_true(self):
+        for v in (None, "false", "true", 1, False):
+            self.assertIs(Runner(self.store, {}, {"m": "s"}, sandboxes=v).sandboxes, False, v)
+        self.assertIs(Runner(self.store, {}, {"m": "s"}).sandboxes, False)
+        self.assertEqual(self.me(), (200, {"participant": self.human, "features": {"sandboxes": True}}))
+        self.runner.sandboxes = False
+        self.assertEqual(self.me()[1]["features"], {"sandboxes": False})
+
+    def test_create_refused_and_nothing_made(self):
+        r = self.repo()
+        self.runner.sandboxes = False
+        self.off(*self.create(r))
+        self.off(*self.api.create_session(self.human, {"model": "m", "placement": {"kind": "sandbox", "path": r}}, {}))
+        self.assertEqual(self.store.sessions(), [])
+        self.assertFalse(os.path.exists(SB.CACHE_ROOT))
+        code, s = self.create(r, sandbox=False)   # ordinary sessions are unaffected
+        self.assertEqual((code, s["placement"]["kind"]), (201, "tin"), s)
+        self.say(s["id"], "fg: echo hi")
+
+    def test_existing_session_is_view_and_discard_only(self):
+        r = self.repo()
+        sid = self.create(r)[1]["id"]
+        self.say(sid, "fg: echo new > n.txt")
+        fp = self.api.get_diff(self.human, {}, {}, sid)[1]["fingerprint"]
+        self.runner.sandboxes = False
+        n = len(self.store.items(sid))
+        self.off(*self.api.post_input(self.human, {"text": "fg: touch ran", "client_id": "cli_1"}, {}, sid))
+        self.off(*self.api.post_merge(self.human, {"fingerprint": fp}, {}, sid))
+        self.assertEqual(len(self.store.items(sid)), n)
+        self.assertFalse(os.path.exists(os.path.join(r, "n.txt")))
+        t = self.store.create_turn({"id": new_id("trn"), "session": sid, "actor": self.human["id"],
+                                    "client_id": None, "started": now(), "ended": None})
+        self.assertFalse(self.runner.start_turn(sid, t))   # no other caller can start one either
+        self.assertFalse(self.runner.busy(sid))
+        self.assertEqual(self.api.get_session(self.human, {}, {}, sid)[0], 200)
+        code, d = self.api.get_diff(self.human, {}, {}, sid)
+        self.assertEqual((code, [f["path"] for f in d["files"]]), (200, ["n.txt"]), d)
+        self.assertEqual(self.api.pending_merges(self.human, {}, {})[1]["count"], 1)
+        code, d = self.api.post_discard(self.human, {}, {}, sid)
+        self.assertEqual((code, d.get("discarded")), (200, True), d)
+
+    def test_job_notice_does_not_wake(self):
+        sid = self.create(self.repo())[1]["id"]
+        self.runner.sandboxes = False
+        self.runner.jobs.deliver(sid, "Background job job_1 exited", {"id": "job_1"})
+        self.assertFalse(self.runner.busy(sid))
+        kinds = [(i.get("kind"), i.get("reason")) for i in self.store.items(sid) if i["type"] == "notice"]
+        self.assertEqual(kinds, [("job", None), ("job_wake_paused", "sandboxes_disabled")])
+
+    def test_the_config_key_reaches_the_server(self):
+        import socket
+        import urllib.request
+        _, key = self.store.add_participant("h2", "human", "H")
+        for value, want in ((None, False), (True, True)):
+            with socket.socket() as k:
+                k.bind(("127.0.0.1", 0))
+                port = k.getsockname()[1]
+            cfg = {"host": "127.0.0.1", "port": port, "providers": {"stub": {"type": "stub"}},
+                   "models": [{"id": "stub", "provider": "stub", "label": "S"}],
+                   **({} if value is None else {"sandboxes": value})}
+            with open(os.path.join(self.tmp, "db", "config.json"), "w") as f:
+                json.dump(cfg, f)
+            p = subprocess.Popen([sys.executable, "-m", "ligand", "serve", self.store.dir], stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True,
+                                 cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+            try:
+                for line in p.stdout:
+                    if line.startswith("ligand on"):
+                        break
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/me", headers={"Authorization": f"Bearer {key}"})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    self.assertEqual(json.load(r)["features"], {"sandboxes": want})
+            finally:
+                p.terminate()
+                p.communicate(timeout=20)
 
 
 class Overlay(Base):
