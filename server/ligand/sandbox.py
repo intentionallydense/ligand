@@ -245,7 +245,7 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
     of reach); own IPC namespace; network shared (a deliberate choice). $HOME is an empty tmpfs with only `keep`
     (read-only), the session's spill dir (read-only) and the workspace bound back. /tmp is the session's own
     tmp dir (persists between calls; never the host's /tmp, never read by ligand). Secrets and sockets covered last.
-    sp["covered"]: the canonical checkout, if it is outside $HOME and /tmp: an empty tmpfs too.
+    sp["covered"]: the canonical checkout (unless it is in /tmp): an empty, read-only tmpfs.
     Worktree (a private clone, ~/.cache/ligand/sandboxes/<handle>): the clone, its .git included, is writable;
     the canonical repo's .git (its objects are the clone's alternates, and it's the clone's `origin`) is bound
     read-only with nothing writable in it, so a sandbox can neither corrupt the canonical repo nor touch another
@@ -255,10 +255,11 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
     Not mounted at all: the session's job files, other sessions' anything, ligand's cache."""
     a = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--new-session",
          "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-    if sp.get("covered"):   # the real checkout, outside $HOME: hidden like one in $HOME. First, so every bind below wins
-        a += ["--tmpfs", sp["covered"]]
     if home:
         a += ["--tmpfs", home]
+    if sp.get("covered"):   # before every bind, so those win; made read-only below, once their mount points exist
+        a += ["--tmpfs", sp["covered"]]
+    if home:
         for p in keep:
             a += ["--ro-bind", os.path.realpath(p), p]
         for src, dst in sp.get("ro") or []:
@@ -282,6 +283,8 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
         if home and _under(p, home) and p != home and not any(_under(p, m) or _under(m, p) for m in back):
             continue
         a += ["--tmpfs", p] if is_dir else ["--ro-bind", "/dev/null", p]
+    if sp.get("covered"):   # this one mount, not what is bound in it
+        a += ["--remount-ro", sp["covered"]]
     for v in UNSET_ENV:
         a += ["--unsetenv", v]
     if sp["workspace"] == "overlay":   # `git status` rewrites .git/index otherwise, and a changed .git can't merge
@@ -350,8 +353,9 @@ def prepare(sp: dict) -> dict:
     sp["spill"] = private_dir(os.path.join(sp["cache"], "spill"))
     sp["tmp"] = private_dir(os.path.join(sp["cache"], "tmp"))
     home, repo = os.path.realpath(os.path.expanduser("~")), sp.pop("repo", None)
-    # a canonical checkout that neither the empty $HOME nor the private /tmp covers; its .git is bound back on top
-    if repo and os.path.isdir(repo) and not any(_under(repo, d) for d in (home, "/tmp")):
+    # the canonical checkout: an empty folder that can't be written, so that a write to an old path fails instead of
+    # vanishing. Its .git is bound back on top. (One in /tmp is under the private /tmp.)
+    if repo and os.path.isdir(repo) and not _under(repo, "/tmp"):
         sp["covered"] = repo
     sp["ro"] = ro_mounts(sp.pop("ro_paths", ()), sp, home)
     return sp

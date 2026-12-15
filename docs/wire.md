@@ -77,8 +77,10 @@ Items are an ordered, append-only list; the UI renders by `type`:
 - `steps`: `{ "steps": [ { "text": "...", "state": "todo" | "doing" | "done" } ] }` (pinned checklist; latest item wins)
 - `notice`: `{ "kind": "grant_used" | "budget_warn" | "rate_limit" | "placement_snapshot" | "info" | "job" | "job_wake_paused" | "sandbox" | "late", "text": "..." }`
   (`job`: a background job ended; carries `"job": Job` too. See Background jobs. `sandbox`: a person switched the
-  sandbox on or off; see "Switching a live session" under Sandboxes. `late`: a job notice or steered message came in
-  while the model was writing its last answer; starts the turn that answers it. Small print.)
+  sandbox on or off; see "Switching a live session" under Sandboxes. `late`: a job notice, steered or
+  queued message came in while the model was working on its last answer, so it is above that answer; starts the turn that
+  answers it. Small print.) After a provider failure no turn starts by itself: a steer or job notice stays in the history
+  for the next turn; after a rate limit it is answered when `backoff_until` has passed, at most 3 failures in a row.
 
 ## Approval
 Persisted; survives restarts (Mica #204). Three-way domain-native card.
@@ -581,8 +583,8 @@ tests). Exactly:
   reads or writes anything in it.
 - Writable: the workspace only. Worktree: the clone, its `.git` included (objects, refs, packed-refs, config:
   all its own). The canonical repo's `.git` is bound back read-only with nothing writable in it (it holds the
-  objects the clone borrows and is its `origin`: `git fetch origin` works inside); its work tree isn't visible (one outside `$HOME` and /tmp is covered
-  with an empty tmpfs). So
+  objects the clone borrows and is its `origin`: `git fetch origin` works inside); its work tree isn't visible: an empty
+  read-only tmpfs is there, so writing to an old path fails. So
   a sandbox can't replace or delete canonical objects, and can't see or move another sandbox's branch.
   Overlay: the folder through the kernel overlay.
 - Never mounted: the session cache dir itself, its `jobs/` dir (job pid/exit/log files), other sessions' files,
@@ -755,7 +757,9 @@ change `session.updated` / list order):
     "stashes": {"count": 1, "names": ["On ligand/amber-finch: half an idea"]},
     "commits": {"count": 1, "names": ["1a2b3c4 an idea"]},     // the agent's commits that its HEAD doesn't have (other
                                                   // branches, tags, any ref, or only in the reflog) and whose content is
-                                                  // neither in its files or HEAD's history nor merged
+                                                  // neither in its files or HEAD's history nor merged. Known limits: not
+                                                  // found are commits made in a linked worktree that the agent has
+                                                  // removed, and dangling ones that nothing ever named (commit-tree)
     "replaced": {"count": 1, "names": ["5d6e7f8 wip"]} },   // older versions of commits it amended or rebased whose content
                                                   // isn't found: mention it, don't ask. Both keys only if any. null: unknown (no snapshot could be made:
                                                   // a discard keeps the whole clone in the trash then)

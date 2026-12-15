@@ -742,6 +742,11 @@ class Git(SwitchBase):
                 for k in ("text", "model_text"):
                     self.assertIn("doesn't exist any more", n[k])
 
+    def test_source_of_an_older_placement(self):
+        pl = dict(self.create(self.repo())[1]["placement"])
+        del pl["repo_git_dir"]
+        self.assertEqual(W.ws_source(T.Ctx(cwd="/"), pl).text, pl["source"])
+
     def test_resume_without_the_real_folder(self):
         self.addCleanup(setattr, SW, "RESUME_WAIT", SW.RESUME_WAIT)
         r = self.repo()
