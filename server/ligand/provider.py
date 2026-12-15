@@ -26,6 +26,15 @@ class ProviderError(Exception):
     pass
 
 
+def stream_error(error) -> Exception:
+    """The exception for an `error` sent as an event of a 200 stream: as if it had been an HTTP error, if that can be told."""
+    e = error if isinstance(error, dict) else {"message": error}
+    code, text = str(e.get("code") or ""), str(e.get("message") or e)[:500]
+    if code == "429" or re.search(r"rate.?limit|too many requests|tokens per (?:minute|day)", f"{e.get('type')} {code} {text}", re.I):
+        return RateLimited(60.0)
+    return ProviderError(f"HTTP {code}: {text}" if re.fullmatch(r"[45]\d\d", code) else f"error in the stream: {text}")
+
+
 def _read_key(spec: str) -> str:
     """spec: 'env:NAME' | 'file:/path' | 'secret:NAME' (tin's with-secret)."""
     kind, _, name = spec.partition(":")
@@ -94,6 +103,8 @@ class OpenAICompat:
                 if data == "[DONE]":
                     break
                 chunk = json.loads(data)
+                if chunk.get("error"):
+                    raise stream_error(chunk["error"])
                 if chunk.get("usage"):
                     usage = chunk["usage"]
                 for ch in chunk.get("choices") or []:

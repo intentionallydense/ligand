@@ -308,8 +308,9 @@ class Budget(TC.Context):
             self.assertEqual(self.ctx()["elided"] != [], i >= 9)      # 9 of them fit
         self.assertEqual((self.prefix_changes, self.fold_calls), (6, 0))      # 5 or 6 go at a time, not one a turn
         flat = json.dumps(self.sent[-1])
-        self.assertIn("[image: s1.png, 8x8 px, 30 KB: no longer sent, to keep requests small. "
-                      "view_image(path=\"/shots/s1.png\") shows it again]", flat.replace("\\", ""))
+        self.assertIn("[image: s1.png, 8x8 px, 30 KB: no longer sent (too much for one request, or the "
+                      "model refused an image). view_image(path=\"/shots/s1.png\") sends it again; if it was refused, make a "
+                      "smaller or converted copy first]", flat.replace("\\", ""))
         # what is set aside is listed, and can be restored while there's room; the cut takes it again later
         v = self.ctx()
         self.assertIsNone(self.memory().get("rail"))
@@ -361,7 +362,8 @@ class Budget(TC.Context):
             {"blob_id": self.store.put_blob(png(8, 8) + os.urandom(30_000), "image/png")["blob_id"], "name": f"u{i}.png"}
             for i in range(8)]})
         self.assertEqual(len(self.shown()), 2)
-        self.assertIn("[image: u5.png: no longer sent, to keep requests small. If you need it, ask for it again]",
+        self.assertIn("[image: u5.png: no longer sent (too much for one request, or the model refused an image). If you need "
+                      "it, ask for it again]",
                       json.dumps(self.msgs()))
 
     # ---- the provider says no
@@ -553,6 +555,85 @@ class Budget(TC.Context):
         self.shots(1)
         self.go()
         self.assertEqual(len(asked), 4)      # refused twice, so those images stay out
+
+    REFUSED = ["HTTP 400: Upstream request failed: " + t for t in (      # from the real providers, 2026-12-15
+        "[invalid_request_error] messages.0.content.1.image.source.base64: image exceeds 10 MB maximum: 19368912 bytes > "
+        "10485760 bytes",
+        "[invalid_request_error] Could not process image",
+        "[bad_request_error] media exceeds size limit: max 10485760 bytes (2013)",
+        "[bad_request_error] invalid params, 400 (2013)",
+        "[invalid_parameter_error] The image length and width do not meet the model restrictions. [height:2 or width:2 must be "
+        "larger than 10]",
+        "[invalid_request] Unable to process input image. Please retry or report in ...",
+        "[400] Native multimodal prefill failed")] + [
+        "error in the stream: Upstream request failed: [invalid_request_error] input_image image_url could not parse image: "
+        "unexpected end of file (server_error, upstream_error)"]
+
+    def picky(self, error, bad=lambda shown: shown > 0):
+        """A provider that refuses requests with images like that. Returns how many each turn request had."""
+        good, asked = self.model.stream, []
+
+        def stream(model, messages, tools, session_id=None):
+            if tools:
+                asked.append(len(self.shown(messages)))
+                if bad(asked[-1]):
+                    raise ProviderError(error)
+            yield from good(model, messages, tools, session_id)
+        self.model.stream = stream
+        return asked
+
+    def test_an_image_the_model_refuses_doesnt_lock_the_session(self):
+        good = self.model.stream
+        for error in self.REFUSED:
+            for n in (1, 3):
+                with self.subTest(error, images=n):
+                    self.model.stream, self.sid = good, self.session()
+                    self.go()
+                    self.shots(n)
+                    asked = self.picky(error)
+                    self.go()
+                    self.assertEqual(self.said(), "fine " * 20)
+                    self.assertEqual((asked[0], asked[-1]), (n, 0))
+                    self.assertLessEqual(len(asked), 4)
+                    self.assertTrue(any("refused an image" in str(i.get("text")) for i in self.store.items(self.sid)
+                                        if i["type"] == "notice"))
+                    asked.clear()
+                    self.go()      # nor does it come back
+                    self.assertEqual((asked, self.said(), self.fold_calls), ([0], "fine " * 20, 0))
+                    self.model.stream = good
+                    self.shots(1)      # a later one is sent
+                    self.go()
+                    self.assertEqual(len(self.shown(self.sent[-1])), 1)
+
+    def test_an_error_that_wasnt_about_the_images(self):
+        self.go()
+        self.shots(3)
+        before, good = self.memory(), self.model.stream
+        errors = [f"HTTP 400: Upstream request failed: number {i}" for i in range(9)]
+        asked = self.flaky(*errors)
+        self.go()
+        self.assertEqual([len(self.shown(m)) for m in asked], [3, 3, 0])
+        self.assertIn("number 0", self.said())      # the original one
+        self.assertEqual((self.memory(), len(self.shown())), (before, 3))
+        for text in ("HTTP 401: no", "HTTP 403: no", "HTTP 503: no", "HTTP 400: quota exceeded", "error in the stream: overloaded"):
+            self.model.stream = good
+            asked = self.flaky(text)
+            self.go()
+            self.assertEqual(len(asked), 1, text)
+        self.model.stream = good
+        self.flaky(self.REFUSED[1])      # once: a hiccup
+        self.go()
+        self.assertEqual((self.said(), len(self.shown())), ("fine " * 20, 3))
+
+    def test_a_shortened_request_doesnt_decide_about_folding(self):
+        self.rate = lambda n: 5
+        self.go()
+        while self.unrailed() < 285_000:
+            self.grow(295_000)
+            self.go()
+        asked = self.flaky(*["HTTP 400: context_length_exceeded"] * 2)
+        self.go()
+        self.assertEqual((len(asked), self.said(), self.fold_calls), (3, "fine " * 20, 0))
 
     def test_errors_that_teach_nothing(self):
         self.model.model_info = {}
