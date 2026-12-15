@@ -1295,7 +1295,11 @@ class Runner:
         if len(raw) > T.INLINE_LIMIT:
             body_ref = st.put_blob(raw)
             where = f"the file {spill}" if spill else f"session_recall(call_id={call_id!r}, offset=...)"
-            text = res.text[: T.INLINE_LIMIT // 2] + f"\n[... truncated; full output in {where}]"
+            # both ends: test summaries and the last lines of a traceback are at the bottom
+            head, tail = T.INLINE_LIMIT * 3 // 8, T.INLINE_LIMIT // 8
+            if len(res.text) > head + tail:
+                text = (res.text[:head] + f"\n[... truncated: {len(res.text) - head - tail} characters left out here; "
+                        f"full output in {where}. The end of it:]\n" + res.text[-tail:])
         extra, stop = [], bool(pre and pre.stop)
         if pre:
             extra += [H.reminder(f"PreToolUse:{H.cc_name(name)}", c) for c in pre.context]
