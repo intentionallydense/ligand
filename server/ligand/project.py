@@ -102,6 +102,25 @@ def transcript(items: list[dict]) -> str:
     return s if len(s) <= TRANSCRIPT_MAX else "[... earlier transcript omitted]\n" + s[-TRANSCRIPT_MAX:]
 
 
+def sandbox_note(pl: dict) -> str | None:
+    """The system-prompt note for a sandboxed session (docs/wire.md, Sandboxes); fixed for the session's life."""
+    if pl.get("kind") != "sandbox":
+        return None
+    if pl.get("workspace") == "worktree":
+        where = (f"a git worktree of {pl.get('repo')} on branch {pl.get('branch')}"
+                 + (f" (made from {pl['target_branch']})" if pl.get("target_branch") else "")
+                 + ". Commit your work on that branch; if a merge conflicts you may be asked to rebase onto "
+                   f"{pl.get('target_branch') or 'the canonical branch'}.")
+    else:
+        where = (f"an overlay of {pl.get('source')}: you see the real folder, but your changes are kept apart "
+                 "until merged.")
+    return ("<sandbox>\nThis session is sandboxed. Your workspace is " + f"{pl.get('path')}, " + where
+            + f"\nYour changes don't reach the canonical copy ({pl.get('source')}) until a human reviews and "
+              "merges them; everything outside your workspace, the session cache and /tmp is read-only. Secrets "
+              "(SSH and GPG keys, sops, credential files, the ssh-agent) aren't available here; the network is."
+              "\n</sandbox>")
+
+
 class Project:
     def __init__(self, runner, house_path: str | None = None, state_model: str | None = None,
                  owner_handle: str | None = None):
@@ -202,6 +221,9 @@ class Project:
         agent = self.store.participant(session["agent"]) or {"display": "Agent"}
         name = session.get("handle") if agent.get("internal") or not agent.get("display") else agent["display"]
         parts = [_render_base(snap["base"]["text"], name or "an agent", session["placement"]["path"]).rstrip()]
+        note = sandbox_note(session.get("placement") or {})
+        if note:
+            parts.append(note)
         for f in self.in_prompt(snap.get("files")):
             if f["kind"] == "house":
                 parts.append(f'<house-rules path="{f["path"]}">\n(Shared by every agent on tin.)\n'
@@ -337,6 +359,8 @@ class StatePass:
         """One pass. Returns the proposal made (already applied unless the session is tainted), or None."""
         p, st = self.p, self.p.store
         session = st.session(sid)
+        if (session.get("placement") or {}).get("kind") == "sandbox":
+            return None   # sandboxed: its files reach the project only through a human merge, so no pass here
         items = M.live(st.items(sid))
         since = session.get("project_state_seq") or 0
         new = [it for it in items if it["seq"] > since]

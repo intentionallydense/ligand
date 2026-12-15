@@ -65,6 +65,7 @@ class Base(unittest.TestCase):
         self.runner = Runner(self.store, {"s": Scripted()}, {"m": "s"})
         self.runner.jobs.root = os.path.join(self.tmp, "cache", "sessions")
         self.runner.jobs.interval = 0.05
+        self.runner.project.house_path = os.path.join(self.tmp, "no-house-rules.md")   # hermetic
         self.api = Api(self.store, self.runner, [{"id": "m", "provider": "s", "label": "m"}])
 
     def repo(self):
@@ -339,6 +340,50 @@ class Worktree(Base):
         self.assertFalse(r.ok)
         self.assertIn("refusing", r.text)
 
+    def test_moved_branch_refused(self):
+        """Sandboxes share refs/heads/ligand/: a branch moved off its base, or one another session made, isn't merged."""
+        repo = self.repo()
+        code, s = self.create(repo)
+        sid, pl = s["id"], s["placement"]
+        self.say(sid, "fg: echo x > new.txt && git add new.txt && git commit -qm x")
+        orphan = git(repo, "commit-tree", git(repo, "rev-parse", "HEAD^{tree}"), "-m", "elsewhere")
+        tip = git(repo, "rev-parse", pl["branch"])
+        git(repo, "update-ref", f"refs/heads/{pl['branch']}", orphan)
+        head = git(repo, "rev-parse", "HEAD")
+        code, m = self.api.post_merge(self.human, {}, {}, sid)
+        self.assertEqual((code, m["reason"]), (409, "branch_tampered"), m)
+        self.assertEqual(git(repo, "rev-parse", "HEAD"), head)
+        git(repo, "update-ref", f"refs/heads/{pl['branch']}", tip)
+        rec = os.path.join(pl["git_dir"], "ligand", "branches", s["handle"])
+        with open(rec) as f:
+            self.assertEqual(json.load(f)["session"], sid)
+        with open(rec, "w") as f:
+            json.dump({"branch": pl["branch"], "session": "ses_other", "base_rev": pl["base_rev"]}, f)
+        self.assertEqual(self.api.post_merge(self.human, {}, {}, sid)[1]["reason"], "branch_tampered")
+        with open(rec, "w") as f:
+            json.dump({"branch": pl["branch"], "session": sid, "base_rev": pl["base_rev"]}, f)
+        code, m = self.api.post_merge(self.human, {}, {}, sid)
+        self.assertEqual(code, 200, m)
+        self.api.post_discard(self.human, {}, {}, sid)
+        self.assertFalse(os.path.exists(rec))
+
+    def test_prompt_note_and_no_project_pass(self):
+        repo = self.repo()
+        code, s = self.create(repo)
+        sess = self.store.session(s["id"])
+        sysmsg = self.runner.system_message(sess)["content"]
+        self.assertIn("<sandbox>", sysmsg)
+        self.assertIn(sess["placement"]["path"], sysmsg)
+        self.assertIn(sess["placement"]["branch"], sysmsg)
+        self.assertIn("merges", sysmsg)
+        self.assertIn("Secrets", sysmsg)
+        self.say(s["id"], "fg: echo note > AGENTS.md")
+        self.assertIsNone(self.runner.project.state.run_once(s["id"], force=True))
+        self.assertEqual(self.api.run_state_pass(self.human, {}, {}, s["id"])[0], 409)
+        self.assertFalse(os.path.exists(os.path.join(repo, "AGENTS.md")))
+        plain = self.api.create_session(self.human, {"model": "m", "placement": {"kind": "tin", "path": repo}}, {})[1]
+        self.assertNotIn("<sandbox>", self.runner.system_message(plain)["content"])
+
     def test_busy_session_not_merged(self):
         repo = self.repo()
         code, s = self.create(repo)
@@ -465,6 +510,48 @@ class Overlay(Base):
         self.assertEqual(code, 200, d)
         self.assertFalse(os.path.exists(os.path.dirname(pl["upper"])))
         self.assertFalse(os.path.exists(os.path.join(lower, "z.txt")))
+
+    def test_real_folder_changed_meanwhile_is_a_conflict(self):
+        lower = os.path.join(self.tmp, "plain")
+        os.makedirs(lower)
+        for n in ("a.txt", "b.txt", "c.txt"):
+            with open(os.path.join(lower, n), "w") as f:
+                f.write(n + "\n")
+        code, s = self.create(lower)
+        sid, up = s["id"], s["placement"]["upper"]
+        for n in ("a.txt", "new.txt", "c.txt"):   # the sandbox edits a, c and adds new.txt
+            with open(os.path.join(up, n), "w") as f:
+                f.write("sandbox\n")
+        # meanwhile in the real folder: a.txt edited (same size, so the hash decides), new.txt created,
+        # b.txt (untouched by the sandbox) edited, c.txt only touched
+        time.sleep(0.01)
+        with open(os.path.join(lower, "a.txt"), "w") as f:
+            f.write("A.txt\n")
+        with open(os.path.join(lower, "new.txt"), "w") as f:
+            f.write("human\n")
+        with open(os.path.join(lower, "b.txt"), "w") as f:
+            f.write("human b\n")
+        os.utime(os.path.join(lower, "c.txt"))
+        code, m = self.api.post_merge(self.human, {}, {}, sid)
+        self.assertEqual(code, 409, m)
+        self.assertEqual(m["reason"], "conflict")
+        self.assertEqual(sorted(m["conflicts"]), ["a.txt", "new.txt"])
+        self.assertFalse(m["workspace_status"]["mergeable"])
+        with open(os.path.join(lower, "a.txt")) as f:
+            self.assertEqual(f.read(), "A.txt\n")   # nothing copied
+        with open(os.path.join(lower, "c.txt")) as f:
+            self.assertEqual(f.read(), "c.txt\n")
+        # once the sandbox's copies are reconciled, the merge goes through and later merges see the new base
+        os.unlink(os.path.join(up, "a.txt"))
+        os.unlink(os.path.join(up, "new.txt"))
+        code, m = self.api.post_merge(self.human, {}, {}, sid)
+        self.assertEqual(code, 200, m)
+        with open(os.path.join(up, "c.txt"), "w") as f:
+            f.write("sandbox again\n")
+        code, m = self.api.post_merge(self.human, {}, {}, sid)
+        self.assertEqual(code, 200, m)
+        with open(os.path.join(lower, "c.txt")) as f:
+            self.assertEqual(f.read(), "sandbox again\n")
 
     def test_char_device_whiteout_detected(self):
         from types import SimpleNamespace as NS

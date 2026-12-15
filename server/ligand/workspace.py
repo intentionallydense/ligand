@@ -74,7 +74,7 @@ def _identity(cwd: str, name: str) -> dict:
 
 
 # ---- creating -------------------------------------------------------------------------------------------
-def ws_create(ctx: T.Ctx, path: str, handle: str) -> T.ToolResult:
+def ws_create(ctx: T.Ctx, path: str, handle: str, session: str = "") -> T.ToolResult:
     """Make the session's workspace for folder `path`: {"placement": {...}, "status": {...}}."""
     if not HANDLE.fullmatch(handle or ""):
         return T.ToolResult(False, f"bad handle {handle!r}", "bad arguments")
@@ -88,7 +88,7 @@ def ws_create(ctx: T.Ctx, path: str, handle: str) -> T.ToolResult:
     try:
         top = _git(["rev-parse", "--show-toplevel"], cwd=src, check=False).stdout.strip()
         if top and _out(["rev-parse", "--is-inside-work-tree"], cwd=src) == "true":
-            pl = _create_worktree(src, top, handle, cache)
+            pl = _create_worktree(src, top, handle, cache, session)
         else:
             err = SB.RUNNER.overlay_unavailable()
             if err:
@@ -99,7 +99,7 @@ def ws_create(ctx: T.Ctx, path: str, handle: str) -> T.ToolResult:
         return T.ToolResult(False, f"couldn't create the sandbox: {e}", "error")
 
 
-def _create_worktree(src: str, top: str, handle: str, cache: str) -> dict:
+def _create_worktree(src: str, top: str, handle: str, cache: str, session: str = "") -> dict:
     prefix = _out(["rev-parse", "--show-prefix"], cwd=src)
     head = _git(["rev-parse", "--verify", "-q", "HEAD^{commit}"], cwd=top, check=False).stdout.strip()
     if not head:
@@ -124,6 +124,10 @@ def _create_worktree(src: str, top: str, handle: str, cache: str) -> dict:
             open(cfg, "a").close()
         cwd = os.path.join(wt, prefix).rstrip("/") if prefix else wt
         os.makedirs(cwd, exist_ok=True)   # an untracked subfolder isn't in the worktree: it starts empty
+        # who made this branch, from where: in the common .git, which no sandbox can write (checked at merge)
+        os.makedirs(os.path.join(common, "ligand", "branches"), exist_ok=True)
+        with open(os.path.join(common, "ligand", "branches", handle), "w") as f:
+            json.dump({"branch": branch, "session": session, "base_rev": head}, f)
     except Exception:
         _git(["worktree", "remove", "--force", wt], cwd=top, check=False)
         _git(["branch", "-D", branch], cwd=top, check=False)
@@ -142,6 +146,7 @@ def _create_overlay(src: str, handle: str, cache: str) -> dict:
         raise WsError(f"{ov} already exists")
     os.makedirs(os.path.join(ov, "upper"), mode=0o700)
     os.makedirs(os.path.join(ov, "work"), mode=0o700)
+    _write_manifest(ov, _manifest(src))   # the real folder as it was, for the merge-time conflict check
     return {"kind": "sandbox", "workspace": "overlay", "path": src, "source": src, "root": src,
             "upper": os.path.join(ov, "upper"), "work": os.path.join(ov, "work")}
 
@@ -235,6 +240,79 @@ def _worktree_status(pl: dict) -> dict:
             "deletions": sum(f["deletions"] for f in files), "pending": pending,
             "mergeable": blocker is None, "merge_blocker": blocker, "merge_blocker_code": code,
             "conflicts": conflicts, "fingerprint": tree}
+
+
+# ---- overlay base record (conflict check) ------------------------------------------------------------------
+def _fstate(p: str, with_sha: bool = True) -> list | None:
+    """[size, mtime_ns, sha256 | link target] of a file or symlink; None if missing or a directory."""
+    import hashlib
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return [0, 0, "link:" + os.readlink(p)]
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    h = None
+    if with_sha:
+        d = hashlib.sha256()
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                d.update(chunk)
+        h = d.hexdigest()
+    return [st.st_size, st.st_mtime_ns, h]
+
+
+def _manifest(src: str) -> dict:
+    """{rel path: [size, mtime_ns, sha]} of every file and symlink under the real folder (dir symlinks not followed)."""
+    out = {}
+    for dp, dns, fns in os.walk(src):
+        links = [d for d in dns if os.path.islink(os.path.join(dp, d))]
+        dns[:] = [d for d in dns if d not in links]
+        for n in fns + links:
+            p = os.path.join(dp, n)
+            st = _fstate(p)
+            if st is not None:
+                out[os.path.relpath(p, src)] = st
+    return out
+
+
+def _manifest_path(pl: dict) -> str:
+    return os.path.join(os.path.dirname(pl["upper"]), "base.json")
+
+
+def _write_manifest(ov: str, m: dict) -> None:
+    tmp = os.path.join(ov, "base.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(m, f)
+    os.replace(tmp, os.path.join(ov, "base.json"))
+
+
+def _read_manifest(pl: dict) -> dict:
+    try:
+        with open(_manifest_path(pl)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}   # no record: every touched file that exists now counts as changed (fail closed)
+
+
+def _overlay_conflicts(pl: dict, files: list[dict]) -> list[str]:
+    """Touched paths whose real-folder version differs from the one recorded when the overlay was made."""
+    base, out = _read_manifest(pl), []
+    for f in files:
+        rel = f["path"]
+        then, now_ = base.get(rel), _fstate(os.path.join(pl["root"], rel), with_sha=False)
+        if then is None and now_ is None:
+            continue
+        if then is None or now_ is None or then[0] != now_[0]:
+            out.append(rel)
+        elif then[1] != now_[1]:   # same size, new mtime: the content decides
+            if _fstate(os.path.join(pl["root"], rel))[2] != then[2]:
+                out.append(rel)
+        elif str(then[2]).startswith("link:") and _fstate(os.path.join(pl["root"], rel))[2] != then[2]:
+            out.append(rel)
+    return out
 
 
 # ---- overlay internals ----------------------------------------------------------------------------------
@@ -391,11 +469,16 @@ def _overlay_status(pl: dict) -> dict:
         raise WsError(f"the overlay {pl['upper']} is gone")
     files, diff = _overlay_diff(pl)
     import hashlib
+    conflicts = _overlay_conflicts(pl, files)
+    blocker = None
+    if conflicts:
+        blocker = "changed in the real folder since the sandbox was made: " + ", ".join(conflicts[:10]) + \
+                  (f" and {len(conflicts) - 10} more" if len(conflicts) > 10 else "")
     return {"state": "active", "workspace": "overlay", "branch": None, "base_rev": None, "target_branch": None,
             "ahead": 0, "behind": 0, "dirty_files": len(files), "files": len(files),
             "insertions": sum(f["insertions"] for f in files), "deletions": sum(f["deletions"] for f in files),
-            "pending": bool(files), "mergeable": True, "merge_blocker": None, "merge_blocker_code": None,
-            "conflicts": [],
+            "pending": bool(files), "mergeable": not conflicts, "merge_blocker": blocker,
+            "merge_blocker_code": "conflict" if conflicts else None, "conflicts": conflicts[:200],
             "fingerprint": hashlib.sha1(diff.encode()).hexdigest() if files else None}
 
 
@@ -425,6 +508,14 @@ def _overlay_apply(pl: dict) -> int:
             else:
                 shutil.copy2(up, tmp, follow_symlinks=False)
             os.replace(tmp, t)   # replaces a symlink at t rather than following it
+    base = _read_manifest(pl)   # the real folder now holds these versions: they are the new base
+    for f in files:
+        st = _fstate(os.path.join(lower, f["path"]))
+        if st is None:
+            base.pop(f["path"], None)
+        else:
+            base[f["path"]] = st
+    _write_manifest(os.path.dirname(upper), base)
     _empty(upper)
     _empty(pl["work"])
     return len(files)
@@ -497,6 +588,25 @@ def ws_diff(ctx: T.Ctx, placement: dict) -> T.ToolResult:
                 "diff": diff[:DIFF_MAX], "truncated": len(diff) > DIFF_MAX, "status": st})
 
 
+def _branch_tampered(pl: dict, handle: str, session: str) -> str | None:
+    """Sandboxes share refs/heads/ligand/ (git renames ref lock files into place, so one ref can't be bound alone).
+    Before merging, check the branch is this session's: the record written at creation (in the common .git, which
+    no sandbox can write) names the session, and the tip descends from the base it was created at."""
+    top, branch = pl["repo"], pl["branch"]
+    try:
+        with open(os.path.join(pl["git_dir"], "ligand", "branches", handle)) as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        return f"no creation record for {branch}; refusing to merge it"
+    if rec.get("branch") != branch or (session and rec.get("session") not in (session, "")):
+        return f"{branch} was created by another session ({rec.get('session')}); refusing to merge it"
+    base = rec.get("base_rev") or pl.get("base_rev")
+    if _git(["merge-base", "--is-ancestor", base, f"refs/heads/{branch}"], cwd=top, check=False).returncode:
+        return (f"{branch} no longer descends from {base[:12]}, where this session started: something rewrote or "
+                "moved it; refusing to merge it")
+    return None
+
+
 def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str = "") -> T.ToolResult:
     """Merge the session's work into the canonical copy. {"merged": true, ...} or {"merged": false, "reason",
     "error", "conflicts"} (the server answers 409); a ToolResult error means something broke."""
@@ -506,6 +616,10 @@ def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str 
             st = _overlay_status(pl)
             if not st["pending"]:
                 return _ok({"merged": False, "reason": "nothing_to_merge", "error": "no changes to merge"})
+            if st["conflicts"]:   # never let the sandbox's version silently overwrite a newer real file
+                return _ok({"merged": False, "reason": "conflict", "conflicts": st["conflicts"], "status": st,
+                            "error": st["merge_blocker"] + ". Nothing was copied; reconcile those files (or ask "
+                                     "the agent to redo them on top of the new versions), then merge again."})
             n = _overlay_apply(pl)
             return _ok({"merged": True, "files": n, "status": _overlay_status(pl)})
         st = _worktree_status(pl)
@@ -513,6 +627,9 @@ def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str 
         top, branch = pl["repo"], pl["branch"]
         if not st["pending"]:
             return _ok({"merged": False, "reason": "nothing_to_merge", "error": "no changes to merge"})
+        bad = _branch_tampered(pl, handle, session)
+        if bad:
+            return _ok({"merged": False, "reason": "branch_tampered", "error": bad, "conflicts": []})
         if st["merge_blocker_code"] not in (None, "conflict", "unknown"):   # refuse before committing anything
             return _ok({"merged": False, "reason": st["merge_blocker_code"], "error": st["merge_blocker"],
                         "conflicts": []})
@@ -563,6 +680,9 @@ def ws_discard(ctx: T.Ctx, placement: dict) -> T.ToolResult:
         _git(["worktree", "prune"], cwd=top, check=False)
         if rev:
             _git(["branch", "-D", branch], cwd=top)
+        rec = os.path.join(pl["git_dir"], "ligand", "branches", os.path.basename(branch))
+        if os.path.exists(rec):
+            os.unlink(rec)
         return _ok({"discarded": True, "branch_rev": rev or None})
     except (WsError, OSError, ValueError) as e:
         return T.ToolResult(False, str(e), "error")

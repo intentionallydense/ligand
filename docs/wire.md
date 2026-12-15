@@ -461,6 +461,8 @@ automatically; a session that ends (or is never used again) keeps its sandbox.
   sandbox's user namespace); every write lands in `~/.cache/ligand/overlays/<handle>/upper`. Chosen over
   fuse-overlayfs because it needs no setuid fusermount and no long-lived mount to keep alive across worker
   restarts and reboots: the upper dir is the whole state. A folder that contains `~/.cache/ligand` is refused.
+  At creation the worker records size, mtime and sha256 of every file in the real folder
+  (`overlays/<handle>/base.json`) for the merge-time conflict check.
 Errors: `503 {error}` when bubblewrap is missing (sandboxes are never silently created without it; the worker's
 path needs `pkgs.bubblewrap`), `400 {error}` for anything else.
 
@@ -488,6 +490,17 @@ gitdir are writable, so the agent can commit (and rebase) on its branch but can'
 `/run/credentials` (systemd LoadCredential), `/run/agenix`, `/run/keys`, `/var/lib/ligand`, `/run/user/<uid>`;
 `SSH_AUTH_SOCK` etc. are unset. setuid helpers (sudo) don't work inside. If bwrap is missing at call time the call
 fails with an error; it never runs unsandboxed. (server/ligand/sandbox.py; the runner is injectable for tests.)
+
+**System prompt:** sandboxed sessions get a fixed `<sandbox>` block after the base prompt: that the session is
+sandboxed, its workspace path and branch (or overlaid folder), that changes reach the canonical copy only when a
+human merges them, and that secrets aren't available (network is). **The project-state pass doesn't run** on
+sandboxed sessions (`POST /api/sessions/:id/project-state` -> 409): its AGENTS.md edits would bypass the merge
+(overlay) or need one anyway (worktree; the agent can edit AGENTS.md in its worktree like any file).
+
+**Branch ownership:** all sandboxes can write `refs/heads/ligand/` (git renames ref lock files into place, so one
+ref can't be bound alone). At creation the worker writes `<git common dir>/ligand/branches/<handle>`
+(`{branch, session, base_rev}`; not writable from any sandbox). Merge refuses with reason `branch_tampered` unless
+that record names this session and the branch tip descends from its `base_rev`. Discard removes the record.
 
 **`WorkspaceStatus`** (`session.workspace_status`, also on `GET /api/sessions` list items; recomputed after every
 turn and after diff/merge, and pushed as `session.updated` `{patch: {workspace_status}}`; recomputing does not
@@ -528,10 +541,14 @@ hooks and fsmonitor off) -> `200 {merged: true, merge_rev, commit_rev | null, ta
 branch ("ligand: uncommitted work from session <handle>", author = the session handle, trailer
 `Ligand-Session: <sid>`), then `git merge --no-ff` into the branch the canonical checkout is on ("ligand: merge
 session <handle> (<title>)"). Overlay: the upper dir is applied to the real folder (new/changed files and symlinks,
-deletions from whiteouts, opaque directories) and then emptied; the sandbox's version wins. Refusals are
+deletions from whiteouts, opaque directories) and then emptied. Overlay `conflict`: if any path the upper dir
+touches changed in the real folder since the overlay was made (size or content; created or deleted there), nothing
+is copied and `conflicts` lists them (also shown beforehand as `workspace_status.mergeable: false`,
+`merge_blocker_code: "conflict"`); after a merge the merged files become the new base. Refusals are
 `409 {merged: false, reason, error, conflicts, workspace_status}` with `reason`:
 `busy` (a turn or background job is running), `nothing_to_merge`, `canonical_dirty` (uncommitted tracked changes
 or a merge in progress there), `detached`, `not_on_branch` (the worktree isn't on its branch), `unrelated`,
+`branch_tampered` (see Branch ownership),
 `conflict` (the merge was aborted, the canonical checkout is untouched; the leftovers commit stays on the session
 branch so the agent can be asked to rebase onto the target branch in its sandbox), `merge_failed`.
 Before anything is committed, `canonical_dirty` / `detached` / `not_on_branch` refuse. Also emits an SSE event

@@ -219,6 +219,8 @@ class Api:
             return 403, {"error": "humans only"}
         if self.runner.busy(sid):
             return 409, {"error": "session is running; try when it's idle"}
+        if (s.get("placement") or {}).get("kind") == "sandbox":
+            return 409, {"error": "the project-state pass doesn't run in sandboxed sessions"}
         return 200, {"proposal": self.project.state.run_once(sid, force=True)}
 
     def _internal(self, name, args):
@@ -402,7 +404,8 @@ class Api:
         placement = {"kind": "tin", "path": path}
         if sandboxed:   # the worker makes the git worktree / overlay as the session user (workspace.py)
             handle = self.store.reserve_session_handle()
-            r = self.runner.executor("ws_create", {"path": path, "handle": handle}, Ctx(cwd="/", timeout=300))
+            r = self.runner.executor("ws_create", {"path": path, "handle": handle, "session": sid},
+                                     Ctx(cwd="/", timeout=600))
             if not r.ok:
                 return (503 if r.summary == "no sandbox" else 400), {"error": r.text}
             made = json.loads(r.text)
