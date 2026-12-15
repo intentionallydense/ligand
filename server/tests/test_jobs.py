@@ -459,8 +459,121 @@ if "rewrite-me" in cmd:
                 time.sleep(0.3)
                 self.assertEqual(len(seen), 2)
                 self.assertEqual([m["role"] for m in seen[1]][-2:], ["assistant", "user"])
-                self.assertIn("while you were writing", seen[1][-1]["content"])
+                self.assertIn("while you were working", seen[1][-1]["content"])
                 self.assertIn({"job": "job_1", "steer": "and this"}[what], str(seen[1]))
+
+    def steer(self, sid, text="and this"):
+        return self.store.add_item(sid, self.runner.active_turn[sid], self.human["id"], "message", {
+            "role": "user", "text": text, "attachments": [], "steered": True})
+
+    def failing(self, sid, error, then_ok=99, come_in=None):
+        """The provider fails with `error` until call number `then_ok`; during the first call something comes in."""
+        seen = []
+
+        def stream(model, messages, tools, session_id=None):
+            seen.append(messages)
+            if len(seen) == 1:
+                (come_in or (lambda: self.steer(sid)))()
+            if len(seen) < then_ok:
+                raise error
+            yield ("text", "ok")
+            yield ("done", {"finish": "stop", "usage": None})
+        self.prov.stream = stream
+        self.say(sid, "hello")
+        return seen
+
+    def test_provider_failures_never_loop(self):
+        from ligand import loop as L
+        from ligand.provider import ProviderError, RateLimited
+        notice = lambda sid: lambda: self.runner.jobs.deliver(sid, "Background job job_1 exited", {"id": "job_1"})  # noqa: E731
+        for name, error, most in (("error", ProviderError("HTTP 500"), 1), ("crash", RuntimeError("x"), 1),
+                                  ("429 without a wait", RateLimited(0), L.RETRIES)):
+            for what in ("steer", "job"):
+                with self.subTest(name, what=what):
+                    sid = self.session()["id"]
+                    seen = self.failing(sid, error, come_in=notice(sid) if what == "job" else None)
+                    time.sleep(0.8)
+                    self.assertFalse(self.runner.busy(sid))
+                    self.assertEqual(len(seen), most)
+                    # nothing is lost: the next turn has it
+                    self.prov.stream = lambda model, messages, tools, session_id=None: (
+                        seen.append(messages), iter([("text", "ok"), ("done", {"finish": "stop", "usage": None})]))[1]
+                    self.say(sid, "again")
+                    self.until(lambda: not self.runner.busy(sid))
+                    self.assertIn({"steer": "and this", "job": "job_1"}[what], str(seen[-1]))
+                    self.assertEqual(len(seen), most + 1)
+
+    def test_a_steer_waits_for_the_backoff(self):
+        from ligand.provider import RateLimited
+        sid = self.session()["id"]
+        seen = self.failing(sid, RateLimited(2), then_ok=2)
+        time.sleep(0.6)
+        self.assertEqual((len(seen), self.store.session(sid)["state"]), (1, "rate_limited"))
+        self.until(lambda: len(seen) == 2 and not self.runner.busy(sid), msg="the turn after the backoff")
+        self.assertIn("and this", str(seen[1][-1]))
+        time.sleep(0.3)
+        self.assertEqual(len(seen), 2)
+
+    def test_late_messages_go_through_the_prompt_hooks(self):
+        from ligand import hooks as H
+        hook = os.path.join(self.tmp, "guard.py")
+        with open(hook, "w") as f:
+            f.write("import json, sys\nif 'forbidden' in json.load(sys.stdin)['prompt']:\n"
+                    "    print('no', file=sys.stderr); sys.exit(2)\n")
+        self.runner.hooks = H.Hooks(self.runner.executor, {"UserPromptSubmit": [
+            {"hooks": [{"type": "command", "command": f"{sys.executable} {hook}"}]}]}, False)
+        for texts, calls in ((["forbidden a"], 1), (["forbidden b", "fine"], 2)):
+            with self.subTest(texts=texts):
+                sid, seen = self.session()["id"], []
+
+                def stream(model, messages, tools, session_id=None):
+                    seen.append(messages)
+                    if len(seen) == 1:
+                        for t in texts:
+                            self.steer(sid, t)
+                    yield ("text", "ok")
+                    yield ("done", {"finish": "stop", "usage": None})
+                self.prov.stream = stream
+                self.say(sid, "hello")
+                self.until(lambda: sum(bool(i.get("hook_blocked")) and i["type"] == "message" for i in self.store.items(sid))
+                           and not self.runner.busy(sid), msg="the hook's answer")
+                time.sleep(0.2)
+                self.say(sid, "next")
+                self.until(lambda: not self.runner.busy(sid))
+                self.assertNotIn("forbidden", str(seen))
+                self.assertEqual(len(seen), calls + 1)
+                self.assertEqual("while you were working" in str(seen[-1]), calls == 2)
+
+    def test_a_queued_message_is_what_the_request_ends_with(self):
+        from ligand.server import Api
+        api, sid, seen = Api(self.store, self.runner, []), self.session()["id"], []
+
+        def stream(model, messages, tools, session_id=None):
+            seen.append(messages)
+            if len(seen) == 1:
+                self.assertTrue(api.post_input(self.human, {"text": "queued one", "client_id": "q"}, {}, sid)[1]["queued"])
+            yield ("text", "ok")
+            yield ("done", {"finish": "stop", "usage": None})
+        self.prov.stream = stream
+        self.say(sid, "hello")
+        self.until(lambda: len(seen) == 2 and not self.runner.busy(sid))
+        self.assertNotIn("queued one", str(seen[0]))
+        self.assertIn("queued one", str(seen[1]))
+        self.assertEqual(seen[1][-1]["role"], "user")
+
+    def test_a_capped_late_notice_still_folds(self):
+        sid, kicked = self.session()["id"], []
+        self.runner.folder.kick = kicked.append
+        self.runner.jobs.wake_blocked = lambda s: "cap"
+
+        def stream(model, messages, tools, session_id=None):
+            self.runner.jobs.deliver(sid, "Background job job_1 exited", {"id": "job_1"})
+            yield ("text", "ok")
+            yield ("done", {"finish": "stop", "usage": None})
+        self.prov.stream = stream
+        self.say(sid, "hello")
+        self.until(lambda: not self.runner.busy(sid))
+        self.until(lambda: kicked == [sid], msg="folding")
 
     def test_interrupt_stops_wakeups_until_human(self):
         s = self.session()

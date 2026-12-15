@@ -1965,7 +1965,7 @@ def ws_source(ctx: T.Ctx, placement: dict) -> T.ToolResult:
         return T.ToolResult(True, src, "ok") if os.path.isdir(src) else \
             T.ToolResult(False, f"{src} is not an existing directory", "missing")
     top = pl["repo"]
-    if not os.path.isdir(top) or not os.path.isdir(pl["repo_git_dir"]):   # e.g. its disk isn't mounted
+    if not os.path.isdir(top) or not os.path.isdir(pl.get("repo_git_dir") or pl["git_dir"]):   # e.g. its disk isn't mounted
         return T.ToolResult(False, f"the git repo {top} isn't there", "missing")
     rel = os.path.relpath(src, top)
     while rel not in (".", "") and not rel.startswith(".."):

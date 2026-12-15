@@ -252,9 +252,17 @@ class BwrapArgv(unittest.TestCase):
         cover = self.pos(a, "--tmpfs", repo)
         for p in (repo + "/.git", repo + "/guard.sh", repo + "/lib", repo + "/server"):
             self.assertGreater(self.pos(a, "--ro-bind", p, p), cover)
-        s["placement"]["repo"] = home + "/repo"   # in $HOME: covered by that already
-        os.makedirs(home + "/repo")
-        self.assertNotIn("covered", SB.prepare(SB.spec(s, home + "/cache")))
+        # a write to an old path fails instead of vanishing: read-only, after the last mount; the clone stays writable
+        ro = self.pos(a, "--remount-ro", repo)
+        self.assertGreater(ro, max(i for i, x in enumerate(a) if x in ("--bind", "--ro-bind", "--tmpfs")))
+        self.assertIn(["--bind", home + "/c", home + "/c"], [a[i:i + 3] for i in range(len(a))])
+        s["placement"].update(repo=home + "/repo", git_dir=home + "/repo/.git")   # in $HOME: the same
+        os.makedirs(home + "/repo/.git")
+        a = SB.bwrap_argv(SB.prepare(SB.spec(s, home + "/cache")), [], home=home)
+        order = [self.pos(a, *x) for x in (("--tmpfs", home), ("--tmpfs", home + "/repo"),
+                                           ("--ro-bind", home + "/repo/.git", home + "/repo/.git"),
+                                           ("--bind", home + "/c", home + "/c"), ("--remount-ro", home + "/repo"))]
+        self.assertEqual(order, sorted(order))
 
     def test_missing_bwrap_refuses(self):
         """No silent fallback: without bwrap a sandboxed call runs nothing, and no sandbox can be created."""

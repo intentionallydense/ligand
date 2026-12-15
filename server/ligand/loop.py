@@ -27,6 +27,7 @@ from .provider import ProviderError, RateLimited
 from .store import Store, now
 
 MAX_STEPS = 60
+RETRIES = 3       # rate-limited turns in a row after which nothing but a person starts another one
 FLUSH_CHARS = 120
 FLUSH_SECS = 0.25
 
@@ -266,6 +267,9 @@ class Runner:
         self.hooks: H.Hooks | None = None             # Claude-Code-compatible hooks (__main__ sets them up)
         self.hook_started: set[str] = set()           # sessions whose SessionStart hooks ran in this process
         self.saw: dict[str, int] = {}                 # session -> last item seq in the running turn's latest request
+        self.failed: dict[str, str] = {}              # session -> why the running turn's last model call failed
+        self.fails: dict[str, int] = {}               # session -> failed turns in a row since a person started one
+        self.unchecked: dict[str, int] = {}           # session -> seq of the oldest steer that no prompt hook has seen
         self.hook_floor: dict[str, int] = {}          # session -> first item seq of the running turn
         self.store = store
         self.providers = providers          # name -> provider object
@@ -401,6 +405,9 @@ class Runner:
                 return False
             cancel = threading.Event()
             self.active[sid] = cancel
+            self.jobs.deferred.discard(sid)   # this turn sees what that was for
+            if turn.get("client_id"):
+                self.fails.pop(sid, None)
             self.active_turn[sid] = turn["id"]
         self.store.spawn(self._run, (sid, turn, cancel), name=f"turn-{sid}")   # not started while closing: recover() ends it
         return True
@@ -639,6 +646,7 @@ class Runner:
             items = st.items(sid)   # prompt hooks look at user messages from here on (queued and steered too)
             self.hook_floor[sid] = min((it["seq"] for it in items if it.get("turn") == turn["id"]), default=None) \
                 or max((it["seq"] for it in items if it["type"] == "message" and it.get("role") == "user"), default=0)
+            self.hook_floor[sid] = min(self.hook_floor[sid], self.unchecked.pop(sid, self.hook_floor[sid]))
             self.project.turn_start(st.session(sid))   # re-read prompt files now; fixed for the rest of the turn
             for _ in range(MAX_STEPS):
                 if cancel.is_set():
@@ -654,6 +662,7 @@ class Runner:
                 st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice",
                             {"kind": "info", "text": "interrupted", "interrupted": True})
         except Exception as e:  # noqa: BLE001 - surface every loop failure in the session
+            self.failed[sid] = "error"
             st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice", {"kind": "info", "text": f"error: {e}"})
         finally:
             st.end_turn(turn["id"])
@@ -667,13 +676,29 @@ class Runner:
             if s["state"] != "rate_limited":
                 st.update_session(sid, {"state": "idle"})
             nxt = None
-            self.hook_floor.pop(sid, None)
+            floor = self.hook_floor.pop(sid, 0)
             if self.hooks:
                 self.hooks.stop_blocks.pop(sid, None)
             with self.lock:
                 self.active.pop(sid, None)
                 self.active_turn.pop(sid, None)
                 queued = self.queue.pop(sid, [])
+                failed = self.failed.pop(sid, None)
+                self.fails[sid] = self.fails.get(sid, 0) + 1 if failed else 0
+
+                def history():   # what the next request is made of, for its end
+                    return [i for i in M.live(st.items(sid)) if i["type"] in ("message", "tool_call", "tool_result")
+                            or _is_job_notice(i)]
+
+                def say_late(tid):   # the next request has to end with something new to answer, not with its own answer
+                    st.add_item(sid, tid, st.session(sid)["agent"], "notice", {
+                        "kind": "late", "text": "Something came in while you were working on your last answer, so it is "
+                                                "above that answer: deal with what you haven't yet."})
+                if self.hooks:   # a steer that no step looked at: the next turn's prompt hooks start there
+                    unchecked = [i["seq"] for i in M.live(st.items(sid)) if i["type"] == "message" and i.get("steered")
+                                 and i["seq"] >= floor and not i.get("hooks_checked")]
+                    if unchecked:
+                        self.unchecked[sid] = min(unchecked)
                 if queued:
                     # all queued messages go to the model together, as one turn (the first one's)
                     nxt = queued[0][0]
@@ -681,47 +706,43 @@ class Runner:
                         st.update_item(sid, iid, patch={"queued": False})
                         if t["id"] != nxt["id"]:
                             st.end_turn(t["id"])
+                    live = history()
+                    if live and live[-1]["type"] == "message" and live[-1].get("role") == "assistant":
+                        say_late(nxt["id"])
                     self.start_turn(sid, nxt)
                 else:
-                    # a steer that arrived after the model's last call would go unanswered: answer it now
-                    # (likewise a background job's exit notice)
-                    live = [i for i in st.items(sid) if not i.get("queued") and not i.get("cancelled")
-                            and (i["type"] in ("message", "tool_call", "tool_result") or _is_job_notice(i))]
-                    # ...but only if the model got to run this turn: a turn that failed (provider error) must not
-                    # restart itself forever on the same notice
-                    ran = any(i["turn"] == turn["id"] and i["type"] in ("message", "tool_call") for i in live)
-                    # it may also have come during that last call, so that the answer is recorded after it
-                    late = [i for i in live if i["seq"] > self.saw.get(sid, i["seq"]) and (
-                        _is_job_notice(i) or (i["type"] == "message" and i.get("steered")))]
-                    if late and ran and not cancel.is_set() and live[-1] not in late:
-                        live.append(late[-1])
-                    else:
-                        late = []
-                    job_note = bool(live) and _is_job_notice(live[-1]) and ran
-
-                    def say_late(tid):   # the next request has to end with something new to answer
-                        if late:
-                            what = ", ".join("a background job notice" if _is_job_notice(i) else "a message from the user"
-                                             for i in late)
-                            st.add_item(sid, tid, live[-1]["actor"], "notice", {
-                                "kind": "late", "text": "Came in while you were writing your last answer, so it is above "
-                                                        f"it: {what}."})
-                    if live and not cancel.is_set() and (job_note or (
-                            live[-1]["type"] == "message" and live[-1]["role"] == "user" and live[-1].get("steered"))):
-                        why = self.jobs.wake_blocked(sid) if job_note else None
+                    # a steer or a job's exit notice that came after the model's last call, or during it (its answer is
+                    # recorded after it then), would go unanswered: answer it now. Never again and again: only if the
+                    # model hasn't seen it or said something this turn, and not after a provider failure. Then it stays
+                    # in the history for the next turn; after a rate limit that is started when the backoff ends, unless
+                    # RETRIES turns in a row have failed
+                    live = history()
+                    saw = self.saw.get(sid)
+                    late = [i for i in live if saw is not None and i["seq"] > saw and (
+                        _is_job_notice(i) or i.get("steered"))]
+                    new = late[-1] if late else live[-1] if live and (_is_job_notice(live[-1]) or live[-1].get("steered")) \
+                        else None
+                    above = bool(late) and live[-1] not in late
+                    ran = any(i["turn"] == turn["id"] and (i["type"] == "tool_call" or i.get("role") == "assistant")
+                              for i in live)
+                    retry = failed == "rate_limited" and self.fails[sid] < RETRIES
+                    if new and not cancel.is_set() and (retry or (not failed and (ran or late))):
+                        why = self.jobs.wake_blocked(sid) if _is_job_notice(new) else None
                         if why:
                             self.jobs.note_not_woken(sid, turn["id"], why)
-                        elif job_note and self.jobs._backing_off(st.session(sid)):
-                            say_late(turn["id"])
+                        elif failed:
+                            if above:
+                                say_late(turn["id"])
                             self.jobs.deferred.add(sid)
                             self.jobs.ensure_watcher()
                         else:
                             from .store import new_id, now as _now
-                            t = st.create_turn({"id": new_id("trn"), "session": sid, "actor": live[-1]["actor"],
+                            t = st.create_turn({"id": new_id("trn"), "session": sid, "actor": new["actor"],
                                                 "client_id": None, "started": _now(), "ended": None})
-                            say_late(t["id"])
+                            if above:
+                                say_late(t["id"])
                             self.start_turn(sid, t)
-                    elif st.session(sid).get("state") != "rate_limited":
+                    if sid not in self.active and st.session(sid).get("state") != "rate_limited":
                         self.folder.kick(sid)   # idle: fold older history into memories, a few units at a time
                         self.project.state.kick(sid)   # and, if files changed, revise the project's AGENTS.md
                 if sid not in self.active:
@@ -778,12 +799,14 @@ class Runner:
                         calls.append(val)
                     flush()
         except RateLimited as e:
+            self.failed[sid] = "rate_limited"
             flush(force=True)
             until = (datetime.now(timezone.utc) + timedelta(seconds=e.retry_after)).isoformat(timespec="seconds")
             st.update_session(sid, {"state": "rate_limited", "backoff_until": until.replace("+00:00", "Z")})
             st.add_item(sid, turn["id"], agent, "notice", {"kind": "rate_limit", "text": str(e)})
             return False
         except ProviderError as e:
+            self.failed[sid] = "error"
             flush(force=True)
             st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text": f"provider error: {e}"})
             return False
@@ -852,8 +875,14 @@ class Runner:
         if not todo:
             return True
         # live() drops blocked messages: is there anything left in this turn for the model to answer?
-        return any(it["type"] in ("message", "tool_call", "tool_result")
-                   for it in M.live(st.items(sid)) if it["seq"] >= floor)
+        left = [it for it in M.live(st.items(sid)) if it["seq"] >= floor]
+        if any((it["type"] in ("message", "tool_call", "tool_result") and it["turn"] == turn["id"]) or _is_job_notice(it)
+               or (it["type"] == "message" and it.get("role") == "user") for it in left):
+            return True
+        for it in left:   # what it points at was blocked, so it goes too
+            if it["type"] == "notice" and it.get("kind") == "late" and it["turn"] == turn["id"]:
+                st.update_item(sid, it["id"], patch={"hook_blocked": "the message was blocked"})
+        return False
 
     def _stop_hooks(self, session: dict, turn: dict, said: str, cancel) -> bool:
         """Stop hooks when the model ends its turn. True = a hook sent it back to work (its reason becomes a
