@@ -949,7 +949,7 @@ all of them. Errors are `{error, reason}`. Nothing needs migrating: every stored
   was reported yet or another model was asked, counts at least one token per 3 chars. Folding goes by the same estimate.
 - `limit`: the provider's `/models` (`limit.context`, as OpenCode Go has it, or `context_length`), else null.
 - **When ligand folds** (12-15, draft — pending Mica's confirmation): `budget` = the smaller of config `fold_budget_tokens` (default
-  400000) and the model's window (its `limit`; if unknown, the one last known for this session, else 128000. Config
+  400000) and the model's window (its `limit`; if unknown, the one last known for that model, else 128000. Config
   `models[].limit: {context, output}` overrides the provider's). `fold_at_tokens` = 80% of it: below that nothing is folded or set
   aside automatically, so the prompt only grows at its end. A turn that ends at or above it starts a **pass**, which folds in
   the background until `fold_to_tokens` = 65%. If a turn cuts in, the pass carries on after it, even below 80%. The memories

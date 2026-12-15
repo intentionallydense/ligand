@@ -648,6 +648,14 @@ class Store:
                     return rec
         return None
 
+    def last_context_limit(self, model: str) -> int | None:
+        """The model's window as of the latest turn call, in any session, that knew it."""
+        with self.lock:
+            r = self.db.execute("SELECT json_extract(data, '$.context_limit') FROM usage WHERE model=? AND kind='turn' AND "
+                                "json_extract(data, '$.context_limit') IS NOT NULL ORDER BY started DESC, rowid DESC "
+                                "LIMIT 1", (model,)).fetchone()
+        return r[0] if r else None
+
     def usage_rows(self, since: str | None = None, until: str | None = None,
                    session: str | None = None) -> list[dict]:
         q, args = "SELECT data FROM usage WHERE 1=1", []

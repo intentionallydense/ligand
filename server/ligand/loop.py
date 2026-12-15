@@ -287,6 +287,7 @@ class Runner:
         self.fold_budget = M.FOLD_BUDGET_TOKENS if fold_budget_tokens is None else fold_budget_tokens   # see memory.py
         if not isinstance(self.fold_budget, int) or isinstance(self.fold_budget, bool) or self.fold_budget <= 0:
             raise ValueError("config fold_budget_tokens must be a positive whole number")
+        self.windows: dict[str, int | None] = {}      # model id -> its context window, as last known
         self.folder = M.Folder(self)
         self.project = P.Project(self, house_rules, state_model, owner)   # system prompt files + AGENTS.md pass
         self.connection_meta: dict = {}
@@ -345,7 +346,7 @@ class Runner:
         conn = self.models[model]
         prov = self.providers[conn]
         started, answered, raw, finish = now(), False, None, None
-        # what the reported prompt_tokens measure; and the window, for when the provider's model list can't be read
+        # what the reported prompt_tokens measure; and the window, for when the provider's model list can't be read (known)
         size = {**CX.measure(messages, tools, model), "context_limit": self.context_limit(model)} if kind == "turn" else {}
         try:
             for ev in prov.stream(model, messages, tools, session_id=session_id):
@@ -390,11 +391,17 @@ class Runner:
 
     def limits(self, session: dict) -> M.Limits:
         """When this session folds, and how large its requests may be (memory.Limits)."""
-        model, last = session["model"], self.store.last_prompt(session["id"])
-        context, output = self._window(model)
-        if not context and last and last.get("model") == model:
-            context = last.get("context_limit")   # known when that request was sent: don't fold for a lost model list
-        return M.Limits(self.fold_budget, context, output, last, model)
+        model = session["model"]
+        _, output = self._window(model)
+        return M.Limits(self.fold_budget, self.known_window(model), output, self.store.last_prompt(session["id"]), model)
+
+    def known_window(self, model: str) -> int | None:
+        """context_limit(), or if it isn't known now, what it last was, in any session: a model list that can't be read
+        must not make ligand fold for a small window."""
+        now_ = self.context_limit(model)
+        if now_ or model not in self.windows:
+            self.windows[model] = now_ or self.store.last_context_limit(model)
+        return self.windows[model]
 
     def supports_images(self, model_id: str, refresh: bool = True) -> bool:
         """Config `vision: true|false` wins; then what the provider's /models says; then media's table; else False.

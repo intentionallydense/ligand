@@ -54,6 +54,12 @@ class Budget(TC.Context):
         self.say(text)
         self.settle()
 
+    def restart(self):
+        self.runner = Runner(self.store, {"p": self.model}, self.runner.models, house_rules=self.house,
+                             executor=self.runner.executor, model_meta=self.runner.model_meta,
+                             fold_budget_tokens=self.runner.fold_budget)
+        self.api = Api(self.store, self.runner, [])
+
     def unrailed(self):
         return self.runner.unrailed(self.store.session(self.sid), M.live(self.store.items(self.sid)))
 
@@ -122,9 +128,8 @@ class Budget(TC.Context):
         self.assertTrue(self.runner.folder.fold_once(self.sid))
         self.assertTrue(self.memory()["pass"]["auto"])
         self.assertEqual(self.covered(), ["raw"])
-        runner = Runner(self.store, {"p": self.model}, {"m": "p"}, house_rules=self.house,
-                        model_meta=self.runner.model_meta, fold_budget_tokens=self.runner.fold_budget)
-        self.runner, self.api = runner, Api(self.store, runner, [])
+        self.restart()
+        runner = self.runner
         self.assertLess(self.unrailed(), runner.limits(self.store.session(self.sid)).high)
         self.assertGreater(self.unrailed(), runner.limits(self.store.session(self.sid)).low)
         self.go()
@@ -294,6 +299,16 @@ class Budget(TC.Context):
         self.assertIsNone(self.ctx()["limit"])
         self.assertEqual(self.runner.limits(s).budget, 400_000)
         self.assertEqual(self.runner.limits({**s, "model": "other"}).budget, 128_000)
+        for other in ("other", "m", "m"):      # later requests, while it is still down: none of them knows the window
+            self.store.update_session(self.sid, {"model": other})
+            self.runner.models["other"] = "p"
+            self.go()
+        s = self.store.session(self.sid)
+        self.assertEqual(self.runner.limits(s).budget, 400_000)
+        self.assertEqual(self.runner.limits({**s, "model": "other"}).budget, 128_000)
+        self.restart()
+        self.assertEqual(self.runner.limits(s).budget, 400_000)
+        self.assertEqual(self.runner.limits({**s, "id": self.session()}).budget, 400_000)      # a new session, too
         self.runner.model_meta[0]["limit"] = {"context": 50_000}      # the config wins
         self.assertEqual((self.runner.limits(s).budget, self.ctx()["limit"]), (50_000, 50_000))
 
