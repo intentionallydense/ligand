@@ -201,6 +201,36 @@ class BwrapArgv(unittest.TestCase):
         self.assertNotIn(os.path.join(home, "src"), got)
         self.assertNotIn(os.path.join(home, ".aws"), got)                # only what exists (mount points)
 
+    def test_hook_scripts_and_ro_paths(self):
+        home = os.path.realpath(tempfile.mkdtemp(dir="/var/tmp"))
+        self.addCleanup(shutil.rmtree, home, True)
+        self.addCleanup(os.environ.__setitem__, "HOME", os.environ["HOME"])
+        os.environ["HOME"] = home
+        for p in (".claude/hooks/g.py", ".claude/hooks/other.py", ".claude/.credentials.json", ".claude/history.jsonl",
+                  "lib/x", "proj/in.py", ".netrc"):
+            os.makedirs(os.path.dirname(os.path.join(home, p)), exist_ok=True)
+            open(os.path.join(home, p), "w").close()
+        os.symlink(os.path.join(home, ".netrc"), os.path.join(home, "innocent"))
+        sp = {"workspace": "overlay", "root": home + "/proj", "upper": "/c/u", "work": "/c/w", "spill": "/c/s", "tmp": "/c/t"}
+        sp["ro"] = SB.ro_mounts(["~/lib", "~/nope", "/usr"], sp, home)
+        self.assertEqual(sp["ro"], [(home + "/lib", home + "/lib")])
+        cmd = "/usr/bin/env python3 -I ~/.claude/hooks/g.py ~/lib/x ~/.claude ~/innocent ~/.claude/.credentials.json > ~/log"
+        mounts, unseen, unsafe = SB.hook_mounts(sp, cmd, None, home + "/proj", home)
+        g = home + "/.claude/hooks/g.py"
+        self.assertEqual((mounts, unsafe), ([(g, g)], []))
+        self.assertEqual([u.split(" ")[0] for u in unseen],
+                         [home + "/.claude", home + "/innocent", home + "/.claude/.credentials.json"])
+        self.assertEqual(len(SB.hook_mounts(sp, "$CLAUDE_PROJECT_DIR/in.py", None, home + "/proj", home)[2]), 1)
+        sp["ro"] += mounts
+        hide = [(home + "/.claude/.credentials.json", False), ("/run/user/1", True)]
+        a = SB.bwrap_argv(sp, hide, home=home)
+        for p in (g, home + "/lib"):
+            self.assertGreater(self.pos(a, "--ro-bind", p, p), self.pos(a, "--tmpfs", home))
+            self.assertLess(self.pos(a, "--ro-bind", p, p), self.pos(a, "--tmpfs", "/run/user/1"))
+        dests = [a[i + 2] for i, x in enumerate(a) if x in ("--bind", "--ro-bind")]
+        self.assertEqual([d for d in dests if ".claude" in d], [g])
+        self.assertNotIn(g, [a[i + 2] for i, x in enumerate(a) if x == "--bind"])
+
     def test_missing_bwrap_refuses(self):
         """No silent fallback: without bwrap a sandboxed call runs nothing, and no sandbox can be created."""
         old = SB.RUNNER
@@ -462,6 +492,147 @@ class Worktree(Base):
         self.assertLess(time.time() - t0, 10)
         self.assertFalse(r.ok)
         self.assertIn("interrupted", r.text)
+
+
+# A stand-in for bwrap where user namespaces aren't allowed. It does what matters for hooks, for real: for the length
+# of the call $HOME holds only what the argv mounts there. (HOME is the test's own, and nothing else uses it then.)
+FAKE_BWRAP = r"""
+import os, shutil, subprocess, sys
+a, home, env, binds, cwd = sys.argv[1:], os.environ["HOME"], dict(os.environ), [], "/"
+n = {"--ro-bind": 2, "--bind": 2, "--setenv": 2, "--overlay": 3, "--tmpfs": 1, "--dev": 1, "--proc": 1,
+     "--unsetenv": 1, "--overlay-src": 1, "--chdir": 1}
+while a[0] != "--":
+    k = a.pop(0)
+    v = [a.pop(0) for _ in range(n.get(k, 0))]
+    if k == "--ro-bind" and v[1].startswith(home + "/"):
+        binds.append(v)
+    elif k == "--setenv":
+        env[v[0]] = v[1]
+    elif k == "--unsetenv":
+        env.pop(v[0], None)
+    elif k == "--chdir":
+        cwd = v[0]
+real = home + ".real"
+os.rename(home, real)
+try:
+    os.mkdir(home)
+    for src, dst in binds:
+        if src.startswith(home + "/"):
+            src = real + src[len(home):]
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        (shutil.copytree if os.path.isdir(src) else shutil.copy)(src, dst)
+    rc = subprocess.run(a[1:], env=env, cwd=cwd).returncode
+finally:
+    shutil.rmtree(home)
+    os.rename(real, home)
+sys.exit(rc)
+"""
+
+
+def real_bwrap():
+    b = shutil.which("bwrap")
+    ok = b and subprocess.run([b, "--ro-bind", "/", "/", "--unshare-pid", "true"], capture_output=True).returncode == 0
+    return b if ok else None
+
+
+class HooksInTheSandbox(Base):
+    """The user's own settings.json hooks in a sandboxed session, through the real config path: a HOME with
+    ~/.claude/settings.json and a guard script, and everything run by (real, else a stand-in) bwrap."""
+    GUARD = ("import json, os, sys\n"
+             "cmd = json.load(sys.stdin)['tool_input'].get('command', '')\n"
+             "if 'FORBIDDEN' in cmd:\n    sys.exit(print('guard says no', file=sys.stderr) or 2)\n"
+             "if os.path.exists(os.path.expanduser('~/.claude/settings.json')):\n"
+             "    sys.exit(print('~/.claude is mounted', file=sys.stderr) or 2)\n")
+
+    def setUp(self):
+        old = tempfile.tempdir
+        tempfile.tempdir = "/var/tmp"   # a sandbox's /tmp is its own: a HOME below /tmp wouldn't be visible in there
+        try:
+            super().setUp()
+        finally:
+            tempfile.tempdir = old
+        self.home = os.path.join(self.tmp, "home")
+        self.hooks_dir = os.path.join(self.home, ".claude", "hooks")
+        os.makedirs(self.hooks_dir)
+        self.addCleanup(os.environ.__setitem__, "HOME", os.environ["HOME"])
+        os.environ["HOME"] = self.home
+        self.write(os.path.join(self.hooks_dir, "guard.py"), self.GUARD)
+        self.write(os.path.join(self.home, ".claude", ".credentials.json"), "FAKE SECRET\n")
+        self.write(os.path.join(self.home, ".claude", "history.jsonl"), "FAKE HISTORY\n")
+        bw = real_bwrap()
+        if not bw:
+            bw = os.path.join(self.tmp, "bwrap")
+            self.write(bw, f"#!{sys.executable}\n{FAKE_BWRAP}")
+            os.chmod(bw, 0o755)
+        SB.RUNNER = SB.Bwrap(bw)
+        self.guard_cmd(f"{sys.executable} -I {self.hooks_dir}/guard.py")
+        self.sid = self.create(self.repo())[1]["id"]
+
+    def write(self, p, text):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+
+    def guard_cmd(self, cmd, ro_paths=(), **handler):
+        self.write(os.path.join(self.home, ".claude", "settings.json"), json.dumps({"hooks": {"PreToolUse": [
+            {"matcher": "Bash|Read", "hooks": [{"type": "command", "command": cmd, **handler}]}]}}))
+        self.runner.hooks = Hooks(self.runner.executor)   # as __main__ makes it: hooks from ~/.claude/settings.json
+        self.runner.hooks.ro_paths = self.runner.sandbox_ro_paths = list(ro_paths)
+
+    def call(self, cmd):
+        """(the tool_call item, its result's text)"""
+        items = self.say(self.sid, f"fg: {cmd}")
+        return next(it for it in items if it["type"] == "tool_call"), self.result(items)["text"]
+
+    def test_the_users_guard_works(self):
+        c, out = self.call("echo ran; ls -A ~; cat ~/.claude/.credentials.json ~/.claude/history.jsonl")
+        self.assertNotEqual(c["status"], "denied", c)
+        self.assertIn("ran", out)
+        self.assertNotIn("FAKE", out)
+        self.assertNotIn(".claude\n", out)   # the script is there for the hook only
+        c, out = self.call("echo FORBIDDEN")
+        self.assertEqual((c["status"], c["denied_by"]), ("denied", "hook"))
+        self.assertIn("guard says no", c["denied_reason"])
+        self.assertNotIn("isn't visible", c["denied_reason"])
+
+    def test_ways_to_name_the_script(self):
+        os.symlink(os.path.join(self.hooks_dir, "guard.py"), os.path.join(self.home, "link.py"))
+        for cmd in (f"{sys.executable} ~/.claude/hooks/guard.py", f'{sys.executable} "$HOME/.claude/hooks/guard.py"',
+                    f"bash -c '{sys.executable} -I ~/.claude/hooks/guard.py'", f"{sys.executable} ~/link.py 2>/dev/null"):
+            with self.subTest(cmd):
+                self.guard_cmd(cmd)
+                self.assertNotEqual(self.call("echo fine")[0]["status"], "denied")
+                self.assertEqual(self.call("echo FORBIDDEN")[0]["status"], "denied")
+        self.guard_cmd(sys.executable, args=["-I", os.path.join(self.hooks_dir, "guard.py")])
+        self.assertNotEqual(self.call("echo fine")[0]["status"], "denied")
+
+    def test_a_guard_that_cant_run_denies_and_says_why(self):
+        shutil.copy(os.path.join(self.hooks_dir, "guard.py"), os.path.join(self.tmp, "repo", "guard.py"))
+        self.write(os.path.join(self.home, ".ssh", "guard.py"), self.GUARD)
+        py = sys.executable
+        for cmd, why in ((f"{py} ~/.claude/hooks/gone.py", "/gone.py isn't visible in the sandbox (there is no such file)"),
+                         ("~/.claude/hooks/gone.sh", "/gone.sh isn't visible in the sandbox"),   # exit 127
+                         (f"cd ~/.claude/hooks && {py} guard.py", "sandbox_ro_paths adds folders"),   # exit 1
+                         (f"{py} ~/.ssh/guard.py", "which sandboxes hide"),
+                         (f"{py} /tmp/guard.py", "where the sandboxed agent can change it"),
+                         (f"{py} $CLAUDE_PROJECT_DIR/guard.py", "where the sandboxed agent can change it"),
+                         ("exit 3", "exit 3")):
+            with self.subTest(cmd):
+                self.guard_cmd(cmd)
+                c, _ = self.call("echo ran")
+                self.assertEqual(c["status"], "denied", c)
+                self.assertIn(why, c["denied_reason"])
+
+    def test_sandbox_ro_paths(self):
+        self.write(os.path.join(self.home, "lib", "rules.txt"), "SHOWN\n")
+        self.guard_cmd(f"{sys.executable} -I ~/.claude/hooks/guard.py", ["~/lib", "~/missing"])
+        self.assertIn("SHOWN", self.call("cat ~/lib/rules.txt")[1])
+        for bad in ("~/.claude", "~/.claude/.credentials.json", "~", "/", "~/.ssh", "/tmp", "relative"):
+            with self.subTest(bad):
+                self.guard_cmd("true", [bad])
+                c, out = self.call("echo ran")
+                self.assertIn("sandbox_ro_paths", (c.get("denied_reason") or "") + out)
+                self.assertNotIn("ran\n", out)
 
 
 class Switch(Base):

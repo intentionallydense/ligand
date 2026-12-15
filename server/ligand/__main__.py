@@ -90,11 +90,12 @@ def main(argv=None):
     runner = Runner(store, provs, {m["id"]: m["provider"] for m in cfg["models"]}, executor, wiki,
                     model_meta=cfg["models"], auto_models=cfg.get("auto_models"),
                     house_rules=cfg.get("house_rules"), state_model=cfg.get("project_state_model"),
-                    owner=cfg.get("owner"), sandboxes=cfg.get("sandboxes", False))
+                    owner=cfg.get("owner"), sandboxes=cfg.get("sandboxes", False),
+                    sandbox_ro_paths=cfg.get("sandbox_ro_paths"))
     runner.connection_meta = cfg["providers"]
     from .hooks import Hooks   # Claude-Code-compatible hooks: ligand's "hooks" + the session user's ~/.claude/settings.json
     runner.hooks = Hooks(runner.executor, cfg.get("hooks"), cfg.get("claude_settings_hooks", True),
-                         cfg.get("claude_settings_events"))   # default: PreToolUse + PostToolUse only
+                         cfg.get("claude_settings_events"), runner.sandbox_ro_paths)   # default: PreToolUse + PostToolUse only
     if not cfg.get("owner"):
         runner.project.owner()   # logs the fallback warning once, at startup
     store.internal_agent()

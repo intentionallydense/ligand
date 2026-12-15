@@ -247,10 +247,14 @@ SYSTEM = P.BASE_DEFAULT   # the default base prompt; the live one is editable (p
 class Runner:
     def __init__(self, store: Store, providers: dict, models: dict, executor=None, wiki=None,
                  model_meta: list | None = None, auto_models: dict | None = None, house_rules: str | None = None,
-                 state_model: str | None = None, owner: str | None = None, sandboxes: bool = False):
+                 state_model: str | None = None, owner: str | None = None, sandboxes: bool = False,
+                 sandbox_ro_paths: list | None = None):
         from .worker import local_executor
         self.wiki = wiki
         self.sandboxes = sandboxes is True   # config `sandboxes`: off unless it is exactly true
+        if not isinstance(sandbox_ro_paths or [], list):
+            raise ValueError("config sandbox_ro_paths must be a list of paths")
+        self.sandbox_ro_paths = sandbox_ro_paths or []   # shown read-only in every sandbox (sandbox.ro_mounts)
         self.folder = M.Folder(self)
         self.project = P.Project(self, house_rules, state_model, owner)   # system prompt files + AGENTS.md pass
         self.connection_meta: dict = {}
@@ -325,7 +329,8 @@ class Runner:
     def tool_ctx(self, session: dict, **kw) -> T.Ctx:
         """Ctx for a call the session's agent makes: its folder, and its sandbox if it has one (sandbox.py)."""
         from . import sandbox as SB
-        return T.Ctx(cwd=session["placement"]["path"], sandbox=SB.spec(session, self.jobs.root), **kw)
+        return T.Ctx(cwd=session["placement"]["path"], sandbox=SB.spec(session, self.jobs.root, self.sandbox_ro_paths),
+                     **kw)
 
     def supports_images(self, model_id: str) -> bool:
         """Config `vision: true|false` wins; then what the provider's /models says; then media's table; else False."""
