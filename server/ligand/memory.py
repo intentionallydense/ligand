@@ -18,6 +18,7 @@ message stays verbatim next to the recall that covers it; an edited recall is ma
 """
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import threading
@@ -37,7 +38,6 @@ IMAGE_CHARS = 4_000        # an image shown to the model counts as this many cha
 IMAGE_STUB_CHARS = 40      # ... and as "[image: name]" once elided
 PIN_MAX_CHARS = 40_000     # all pinned messages of a session together (they count toward HARD_CHARS too)
 PIN_OVERHEAD = 250         # framing sent with one pinned message
-NOW_UNITS = 100            # fold work one "Fold now" may do
 NOW_MIN_CHARS = CHUNK_CHARS // 4   # "Fold now" leaves less raw history than this alone (a recall would be no smaller)
 
 L1_PROMPT = (
@@ -144,11 +144,13 @@ def select(recalls: list[dict]) -> list[dict]:
 
 def exchange(r: dict, items: list[dict] | None = None) -> list[dict]:
     q = f"[ligand memory] What do you remember from earlier in this session (user turns {r['from_turn']}-{r['to_turn']})?"
-    if r.get("edited"):
-        q += (f"\n(Note: {r['edited'].get('handle') or 'a person'} edited this memory on {r['edited']['at'][:10]}; it is "
-              "as they left it, not exactly as you wrote it.)")
-    if r.get("edits"):
-        q += f"\n(Note: merged from memories that {editors([{'edits': r['edits']}])} had edited.)"
+    own = [e for e in edits(r) if e["recall_id"] == r.get("id")]
+    if own:
+        q += (f"\n(Note: {names(own)} edited this memory, last on {own[-1]['at'][:10]}; it is as they left it, not exactly "
+              "as you wrote it.)")
+    merged = [e for e in edits(r) if e not in own]
+    if merged:
+        q += f"\n(Note: merged from memories that {names(merged)} had edited.)"
     said = ledger(r, items) if items and not r.get("no_ledger") else ""
     if said:
         q += "\n(What the user wrote in those turns, verbatim, for reference:)\n" + said
@@ -156,13 +158,14 @@ def exchange(r: dict, items: list[dict] | None = None) -> list[dict]:
 
 
 def edits(r: dict) -> list[dict]:
-    """Every human edit a recall carries: its own, and those of the memories it was merged from."""
+    """Every human edit a recall carries, oldest first: its own (each person's latest; the last one is `edited`) and
+    those of the memories it was merged from."""
     own = r.get("edited")
     return (r.get("edits") or []) + ([{**{k: own.get(k) for k in ("by", "handle", "at")}, "recall_id": r["id"]}] if own else [])
 
 
-def editors(recalls: list[dict]) -> str:
-    return ", ".join(dict.fromkeys(e.get("handle") or "a person" for r in recalls for e in edits(r)))
+def names(marks: list[dict]) -> str:
+    return ", ".join(dict.fromkeys(e.get("handle") or "a person" for e in marks))
 
 
 def pinned(items: list[dict]) -> list[dict]:
@@ -259,11 +262,15 @@ def last_user_before(items: list[dict], seq: int) -> dict | None:
     return u
 
 
-def continuing(items: list[dict], first: dict, tn: dict) -> dict | None:
-    """When a stretch starts mid-turn, the user message it continues (as a synthetic, verbatim reminder)."""
+def continuing(items: list[dict], first: dict, tn: dict, before: list[dict]) -> dict | None:
+    """When a stretch starts mid-turn, the user message it continues (as a synthetic, verbatim reminder). `before`:
+    the messages ahead of it in this request; if they hold that message as a pin, it isn't repeated."""
     if is_user(first) or notice_text(first):   # a user-side message either way
         return None
     u = last_user_before(items, first["seq"])
+    if u and u.get("pinned") and pin_exchange(u, tn[u["seq"]])[0] in before:
+        return {"role": "user", "content": f"[ligand memory] (continuing user turn {tn.get(first['seq'], '?')}; the "
+                                           f"request was the pinned message from user turn {tn[u['seq']]}, above.)"}
     text = (u or {}).get("text", "")
     if len(text) > LEDGER_ITEM * 2:
         text = text[:LEDGER_ITEM * 2] + " [...]"
@@ -357,7 +364,7 @@ class Folder:
         def run():
             asked = False
             try:
-                for i in range(NOW_UNITS):
+                for i in itertools.count():   # every unit leaves less raw history or fewer memories, so it ends
                     if self._blocked(sid):
                         break
                     manual = sid in self.manual
@@ -368,8 +375,6 @@ class Folder:
                         if manual:
                             self.manual.discard(sid)
                         break
-                else:
-                    self.manual.discard(sid)
             except Exception as e:  # noqa: BLE001 - folding is best-effort; the raw history is still there
                 self.manual.discard(sid)
                 if st.closing.is_set():
@@ -387,7 +392,21 @@ class Folder:
                         changed(st, sid)
                     if again and not self._blocked(sid):
                         self.kick(sid)
+                    elif again:
+                        self.runner.jobs.ensure_watcher()   # see parked()
         st.spawn(run, name=f"fold-{sid}")
+
+    def parked(self) -> list[str]:
+        """Sessions whose "Fold now" was cut short and which nothing is working on: a turn that ended in a rate limit
+        doesn't kick(). The jobs watcher calls resume() on them."""
+        return [sid for sid in list(self.manual) if sid not in self.busy and sid not in self.runner.active]
+
+    def resume(self, sid: str) -> None:
+        """Carry on a parked pass, once the backoff is over."""
+        if self.runner.store.session(sid).get("state") == "ended":
+            self.manual.discard(sid)
+        elif not self._blocked(sid):
+            self.kick(sid)
 
     def _blocked(self, sid: str) -> bool:
         r = self.runner
@@ -396,17 +415,23 @@ class Folder:
 
     def over_hard(self, sid: str) -> bool:
         items = live(self.runner.store.items(sid))
-        _, raw = split(items)
+        sel, raw = split(items)
         cut, offset = self.runner.elision(items, raw, self.runner.store.session(sid))
         sizes, pins = load(items, raw, cut, offset, self.runner.ELIDE_MIN)
-        return sum(sizes) + pins > HARD_CHARS
+        recalls = sum(len(m["content"]) for r in sel for m in exchange(r, items))
+        return sum(sizes) + pins + recalls > HARD_CHARS
 
     def plan(self, sid: str, manual: bool = False) -> dict | None:
-        """The next unit of work: fold the oldest raw stretch, else merge the oldest run of same-level recalls.
+        """The next unit of work: merge the oldest run of same-level recalls if there are enough, else fold the oldest
+        raw stretch. Merging goes first, so a long backlog never puts more than FANOUT + KEEP_FINE recalls of a level
+        into a request (nothing else limits what they take).
         manual ("Fold now"): don't wait for the thresholds, but leave the last KEEP_TURNS user turns alone."""
         items = live(self.runner.store.items(sid))
         sel, raw = split(items)
         unit = {"items": items, "sel": sel}
+        group = self._mergeable(sel, FANOUT)
+        if group:
+            return {**unit, "group": group}
         sizes = [_size(it) for it in raw]
         total, pos, acc = sum(sizes), [], 0
         for s in sizes:
@@ -428,7 +453,11 @@ class Folder:
             end = next((b for b in bounds if pos[b] >= CHUNK_CHARS), None)   # so chunks stay bounded
             if end is not None and total - pos[end] >= keep:
                 return {**unit, "chunk": raw[:end]}
-        fewest = min(FANOUT, max(2, FANOUT // 2)) if manual else FANOUT
+        group = self._mergeable(sel, min(FANOUT, max(2, FANOUT // 2))) if manual else None
+        return {**unit, "group": group} if group else None
+
+    @staticmethod
+    def _mergeable(sel: list[dict], fewest: int) -> list[dict] | None:
         for level in sorted({r["level"] for r in sel}):
             run: list[dict] = []
             for r in sel:   # oldest consecutive run of this level
@@ -437,7 +466,7 @@ class Folder:
                 elif run:
                     break
             if len(run) >= fewest + KEEP_FINE:
-                return {**unit, "group": run[:min(FANOUT, len(run) - KEEP_FINE)]}
+                return run[:min(FANOUT, len(run) - KEEP_FINE)]
         return None
 
     def fold_once(self, sid: str, manual: bool = False) -> bool:
@@ -462,7 +491,7 @@ class Folder:
         if "chunk" in unit:
             chunk = unit["chunk"]
             a, b = tn[chunk[0]["seq"]], tn[chunk[-1]["seq"]]
-            lead = continuing(items, chunk[0], tn)
+            lead = continuing(items, chunk[0], tn, remembered(sel, items))   # what _call() puts before it
             msgs = ([lead] if lead else []) \
                 + self.runner.render(chunk, cut=None, result_cap=RESULT_CAP, text_cap=TEXT_CAP)
             prompt = L1_PROMPT.format(a=a, b=b, w=RECALL_WORDS[1])
@@ -478,7 +507,7 @@ class Folder:
         before = [r for r in sel if r["to_seq"] < group[0]["from_seq"]]
         msgs = [m for r in group for m in exchange(r)]
         prompt = LN_PROMPT.format(n=len(group), a=a, b=b, w=RECALL_WORDS.get(level, 600))
-        who = editors(group)
+        who = names([e for r in group for e in edits(r)])
         if who:
             prompt += (f" Some of them were edited by {who} (marked above): those corrections are deliberate. Keep what "
                        "they say, and say in the merged memory which part was corrected by whom.")

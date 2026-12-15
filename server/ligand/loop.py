@@ -614,7 +614,7 @@ class Runner:
                         {"role": "assistant", "content": "(noted)"}] + M.pin_messages(M.pinned(skipped), tn, trace)
                 trace.stretch("cut", skipped, tn)
             trace.stretch("raw", raw, tn)
-            lead = M.continuing(items, raw[0], tn)
+            lead = M.continuing(items, raw[0], tn, out)
             if lead:   # raw starts mid-turn (assistant or tool call), so a user message goes first
                 out.append(lead)
                 trace.add("messages", lead["content"])
@@ -639,6 +639,8 @@ class Runner:
             items = st.items(sid)   # prompt hooks look at user messages from here on (queued and steered too)
             self.hook_floor[sid] = min((it["seq"] for it in items if it.get("turn") == turn["id"]), default=None) \
                 or max((it["seq"] for it in items if it["type"] == "message" and it.get("role") == "user"), default=0)
+            self.hook_floor[sid] = min([self.hook_floor[sid]] + [   # and at any that a restart had held up
+                it["seq"] for it in items if it.get("recovered") and not it.get("hooks_checked")])
             self.project.turn_start(st.session(sid))   # re-read prompt files now; fixed for the rest of the turn
             for _ in range(MAX_STEPS):
                 if cancel.is_set():
@@ -724,6 +726,8 @@ class Runner:
                     elif st.session(sid).get("state") != "rate_limited":
                         self.folder.kick(sid)   # idle: fold older history into memories, a few units at a time
                         self.project.state.kick(sid)   # and, if files changed, revise the project's AGENTS.md
+                    elif sid in self.folder.manual:
+                        self.jobs.ensure_watcher()   # resumes the interrupted "Fold now" after the backoff
                 if sid not in self.active:
                     self.saw.pop(sid, None)
             M.changed(self.store, sid)

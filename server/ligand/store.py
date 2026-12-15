@@ -507,8 +507,9 @@ class Store:
 
     def recover(self) -> int:
         """After a restart nothing is running: close open turns, set running sessions idle. Returns count.
-        Also gives older sessions a handle."""
+        Also gives older sessions a handle, and puts messages that were still queued into the conversation."""
         self.backfill_session_handles()
+        self._recover_queued()
         with self.lock:
             open_turns = [json.loads(r[0]) for r in self.db.execute("SELECT data FROM turns")]
             open_turns = [t for t in open_turns if not t.get("ended")]
@@ -522,6 +523,37 @@ class Store:
                 self.update_session(s["id"], {"state": "idle"})
                 n += 1
         return n
+
+    def _recover_queued(self) -> None:
+        """The queue is in memory, so after a restart nothing would ever send a queued message. Starting a turn for it
+        now could surprise whoever wrote it long ago; instead it joins the conversation unanswered, and the next turn
+        includes it. It goes in as a new item at the end (the old one is cancelled, with `moved_to`): at its old place
+        it could be in a stretch that has been folded or answered since."""
+        with self.lock:
+            rows = [json.loads(r[0]) for r in self.db.execute(
+                "SELECT data FROM items WHERE data LIKE '%\"queued\":true%' ORDER BY session, seq")]
+        for it in rows:
+            if not it.get("queued") or it.get("cancelled"):
+                continue
+            sid, t = it["session"], now()
+            with self.lock:
+                top = self.db.execute("SELECT MAX(seq) FROM items WHERE session=?", (sid,)).fetchone()[0]
+                new = {**it, "id": new_id("itm"), "seq": top + 1, "at": t, "queued": False, "recovered": True}
+                note = {"id": new_id("itm"), "session": sid, "turn": it["turn"], "seq": top + 2, "actor": it["actor"],
+                        "at": t, "type": "notice", "kind": "info",
+                        "text": "ligand restarted while this message was queued, so it wasn't answered. The agent will "
+                                "read it with the next message."}
+                patch = {"queued": False, "cancelled": True, "moved_to": new["id"]}
+                with self._tx():   # all or nothing: a crash here must neither lose the message nor double it
+                    for i in (new, note):
+                        self.db.execute("INSERT INTO items VALUES(?,?,?,?)", (i["id"], sid, i["seq"], canon(i)))
+                        self._append("item.created", i, session=sid, actor=i["actor"])
+                    self.db.execute("UPDATE items SET data=? WHERE id=?", (canon({**it, **patch}), it["id"]))
+                    self._append("item.updated", {"id": it["id"], "patch": patch}, session=sid)
+                self.cv.notify_all()
+            r = self.db.execute("SELECT data FROM turns WHERE id=?", (it["turn"],)).fetchone()
+            if r and not json.loads(r[0]).get("ended"):
+                self.end_turn(it["turn"])
 
     def instance_owner(self, handle: str | None = None) -> dict | None:
         """The human who owns this ligand: the configured handle if given, else the first human ever added

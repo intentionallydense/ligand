@@ -14,10 +14,13 @@ from ligand import context as CX  # noqa: E402
 from ligand import memory as M  # noqa: E402
 from ligand import usage as U  # noqa: E402
 from ligand.loop import Runner  # noqa: E402
-from ligand.provider import ProviderError  # noqa: E402
+from ligand.provider import ProviderError, RateLimited  # noqa: E402
 from ligand.server import Api, serve  # noqa: E402
 from ligand.store import Store, new_id, now  # noqa: E402
 from tests.test_images import png  # noqa: E402
+
+
+REAL = {k: getattr(M, k) for k in ("RAW_KEEP_CHARS", "CHUNK_CHARS", "FANOUT", "KEEP_FINE", "NOW_MIN_CHARS")}
 
 
 class Scribe:
@@ -121,7 +124,7 @@ class Context(unittest.TestCase):
 
     def settle(self):
         t0 = time.time()
-        while self.sid in self.runner.folder.busy or self.runner.busy(self.sid):
+        while self.runner.busy(self.sid) or self.sid in self.runner.folder.busy:     # in this order: a turn ends in a fold
             self.assertLess(time.time() - t0, 10)
             time.sleep(0.01)
 
@@ -305,6 +308,127 @@ class Context(unittest.TestCase):
         for i in range(3):
             self.turn(size=300, tool=True, out=800)
         self.assertEqual(self.fold()[1]["reason"], "nothing_to_fold")
+
+    def real_sizes(self):
+        for k, v in REAL.items():
+            setattr(M, k, v)      # setUp's cleanups put them back too
+
+    def limit(self, most):
+        """A provider that refuses requests over `most` chars. Returns the list of every request's size."""
+        good, sizes = self.model.stream, []
+
+        def stream(model, messages, tools, session_id=None):
+            sizes.append(sum(map(CX.message_size, messages)) + CX.tools_size(tools))
+            if sizes[-1] > most:
+                raise ProviderError("HTTP 400: prompt is too long")
+            for ev, val in good(model, messages, tools, session_id):
+                yield ev, val + " m" * 1100 if ev == "text" and val.startswith("I remember") else val
+        self.model.stream = stream
+        return sizes
+
+    def test_long_backlog_never_outgrows_the_window(self):
+        """Merging goes first: folding the whole backlog before any merge left 100 memories in every request."""
+        self.real_sizes()
+        sizes = self.limit(512_000)
+        for i in range(420):
+            self.turn(size=2000)
+        self.assertEqual(self.fold()[0], 202)
+        self.assertIsNone(self.ctx()["last_fold_error"])
+        self.assertFalse(self.runner.folder.plan(self.sid, manual=True))      # the whole pass, however long
+        self.say()
+        self.settle()
+        self.assertGreater(len(sizes), 100)
+        self.assertLess(max(sizes), 400_000)
+        self.assertGreater(max(r["level"] for r in self.ctx()["recalls"]), 2)
+
+    def stuck(self):
+        """A session as the old order left it: every stretch a level-1 recall, the request far over the window."""
+        self.real_sizes()
+        for i in range(90):
+            first = self.turn(size=1400)[0]
+            for _ in range(3):
+                last = self.turn(size=1400)[1]
+            self.assertTrue(self.runner.folder._store(self.sid, 1, first["seq"], last["seq"], 4 * i + 1, 4 * i + 4,
+                                                      "I remember " + "m" * 2200, expect_first=first["seq"]))
+        sizes = self.limit(512_000)
+        self.assertGreater(sum(map(CX.message_size, self.msgs())), 512_000)
+        return sizes
+
+    def test_stuck_session_gets_out_by_fold_now(self):
+        sizes = self.stuck()
+        self.assertEqual(self.fold()[0], 202)
+        self.say()
+        self.settle()
+        self.assertLess(max(sizes), 400_000)
+        self.assertEqual([i["text"] for i in self.store.items(self.sid) if i["type"] == "message"][-1], "ok")
+
+    def test_stuck_session_gets_out_by_itself(self):
+        sizes = self.stuck()
+        for _ in range(3):      # the first turn fails, but folding after it works
+            self.say()
+            self.settle()
+        self.assertEqual([i["text"] for i in self.store.items(self.sid) if i["type"] == "message"][-1], "ok")
+        self.assertLess(max(sizes[1:]), 512_000)
+
+    def test_fold_now_resumes_after_a_rate_limit(self):
+        self.runner.jobs.interval = 0.02
+        for i in range(14):
+            self.turn()
+        good = self.model.stream
+
+        def limited(model, messages, tools, session_id=None):
+            if tools:
+                raise RateLimited(1)
+            yield from good(model, messages, tools, session_id)
+        self.model.stream = limited
+        with self.folding():
+            self.say("in the middle")
+            t0 = time.time()
+            while self.runner.busy(self.sid):
+                self.assertLess(time.time() - t0, 5)
+                time.sleep(0.01)
+        self.assertEqual(len(self.recalls()), 1)
+        self.assertEqual(self.store.session(self.sid)["state"], "rate_limited")
+        t0 = time.time()
+        while self.runner.folder.manual or self.sid in self.runner.folder.busy:     # nobody writes anything
+            self.assertLess(time.time() - t0, 8)
+            time.sleep(0.02)
+        self.assertIsNone(self.runner.folder.plan(self.sid, manual=True))
+
+    def test_old_images_are_work_for_fold_now(self):
+        M.NOW_MIN_CHARS = 10**9
+        ref = self.store.put_blob(png(8, 8), "image/png")
+        u, _ = self.turn()
+        self.store.update_item(self.sid, u["id"], patch={"attachments": [{"blob_id": ref["blob_id"], "name": "a.png"}]})
+        for i in range(3):
+            self.turn()
+        self.assertIn("image_url", json.dumps(self.msgs()))
+        self.assertEqual(self.fold(), (202, {"folding": False, "set_aside": 1}))
+        self.assertNotIn("image_url", json.dumps(self.msgs()))
+        self.assertEqual(self.fold()[1]["reason"], "nothing_to_fold")
+
+    def test_pinned_request_is_not_repeated(self):
+        """Raw history starting mid-turn restates the request, unless that is in the same request as a pin."""
+        self.n += 1
+        t = self.store.create_turn({"id": new_id("trn"), "session": self.sid, "actor": self.human["id"],
+                                    "client_id": "long", "started": now(), "ended": now()})
+        u = self.store.add_item(self.sid, t["id"], self.human["id"], "message", {"role": "user", "text": "THE JOB " * 40})
+        for i in range(40):
+            self.store.add_item(self.sid, t["id"], self.agent["id"], "message", {"role": "assistant", "text": f"s{i} " + "a" * 300})
+        self.assertEqual(self.api.post_pin(self.human, {}, {}, self.sid, u["id"])[0], 200)
+        while self.runner.folder.fold_once(self.sid):
+            pass
+        later = [c[0] for c in self.model.calls if "continuing user turn" in json.dumps(c[0])]
+        self.assertTrue(later)
+        for msgs in later + [self.msgs()]:      # fold calls and the real request
+            self.assertEqual(json.dumps(msgs).count(u["text"].strip()), 1)
+            self.assertIn("the pinned message from user turn 1, above", json.dumps(msgs))
+        self.api.delete_pin(self.human, {}, {}, self.sid, u["id"])
+        self.assertIn("the request was, verbatim", json.dumps(self.msgs()))
+        # pinned, but the request it's in doesn't hold the pin: restated
+        items = M.live(self.store.items(self.sid))
+        items[0]["pinned"] = {"by": "x"}
+        self.assertIn("THE JOB", M.continuing(items, items[5], M.turn_numbers(items), [])["content"])
 
     def test_fold_now_vs_turn_start(self):
         for i in range(12):
@@ -523,6 +647,47 @@ class Context(unittest.TestCase):
         self.assertEqual(self.edit({**r, "text": "The door code is 4417."}, "late")[1]["reason"], "merged")
         self.assertEqual(self.store.item(self.sid, r["id"])["edited"]["original_text"], r["text"])
         self.assertTrue(self.store.verify_chain()[0])
+
+    def test_every_editor_stays_on_record(self):
+        for i in range(6):
+            self.turn()
+        self.fold()
+        mo, _ = self.store.add_participant("mo", "human", "Mo")
+        r = self.ctx()["recalls"][0]
+        one = self.edit(r, "A wrote this")[1]["recall"]
+        two = self.edit(one, "A wrote this.", me=mo)[1]["recall"]
+        self.assertEqual((two["edited"]["handle"], [e["handle"] for e in two["edits"]]), ("mo", ["sylvia"]))
+        self.assertEqual(two["edited"]["original_text"], r["text"])
+        self.assertIn("sylvia, mo edited this memory", json.dumps(self.msgs()))
+        three = self.edit(two, "A again")[1]["recall"]      # each person once, with their latest
+        self.assertEqual((three["edited"]["handle"], [e["handle"] for e in three["edits"]]), ("sylvia", ["mo"]))
+        for i in range(12):
+            self.turn()
+        self.fold()
+        self.assertEqual([e["handle"] for e in next(x for x in self.ctx()["recalls"] if x["active"])["edits"]], ["mo", "sylvia"])
+        self.assertIn("merged from memories that mo, sylvia had edited", json.dumps(self.msgs()))
+        self.assertIn("edited by mo, sylvia", json.dumps([c[0][-1] for c in self.model.calls]))
+
+    def test_restoring_the_original_clears_its_editors(self):
+        for i in range(6):
+            self.turn()
+        self.fold()
+        mo, _ = self.store.add_participant("mo", "human", "Mo")
+        r = self.ctx()["recalls"][0]
+        b = self.edit(self.edit(r, "one")[1]["recall"], "two", me=mo)[1]["recall"]
+        back = self.edit(b, None)[1]["recall"]
+        self.assertEqual((back["text"], back["edited"], back["edits"]), (r["text"], None, []))
+        self.assertNotIn("edited this memory", json.dumps(self.msgs()))
+
+    def test_recall_length_limit(self):
+        for i in range(6):
+            self.turn()
+        self.fold()
+        r = self.ctx()["recalls"][0]
+        self.assertEqual(self.edit(r, "x" * 8001)[1]["reason"], "too_long")
+        self.store.update_item(self.sid, r["id"], patch={"text": "y" * 9000})      # longer already
+        self.assertEqual(self.edit({**r, "text": "y" * 9000}, "x" * 9001)[0], 400)
+        self.assertEqual(self.edit({**r, "text": "y" * 9000}, "x" * 9000)[0], 200)
 
     def test_no_edit_while_folding(self):
         for i in range(8):
