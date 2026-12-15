@@ -18,6 +18,7 @@ from ligand.provider import ProviderError, RateLimited  # noqa: E402
 from ligand.server import Api, serve  # noqa: E402
 from ligand.store import Store, new_id, now  # noqa: E402
 from tests.test_images import png  # noqa: E402
+from tests.test_memory import due_at  # noqa: E402
 
 
 REAL = {k: getattr(M, k) for k in ("RAW_KEEP_CHARS", "CHUNK_CHARS", "FANOUT", "KEEP_FINE", "NOW_MIN_CHARS")}
@@ -28,7 +29,7 @@ class Scribe:
     rate = 3
 
     def __init__(self):
-        self.calls, self.model_info = [], {"m": {"limit": {"context": 1000, "output": 9}}}
+        self.calls, self.model_info = [], {"m": {"limit": {"context": 1_000_000, "output": 9}}}
         self.gate = threading.Event()
         self.gate.set()
         self.entered = threading.Event()
@@ -89,6 +90,14 @@ class Context(unittest.TestCase):
         return sid
 
     # ---- helpers
+    def due_at(self, chars):
+        due_at(self.runner, self.sid, chars)
+
+    def tokens(self, msgs):
+        """What the server takes a request to be, in tokens."""
+        return self.runner.limits(self.store.session(self.sid)).tokens(
+            sum(map(CX.message_size, msgs)) + CX.tools_size(self.runner.tool_schemas()))
+
     def turn(self, size=300, tool=False, out=1500, spill=None, **result):
         """One stored turn (no model call). Returns (user item, assistant item)."""
         self.n += 1
@@ -168,7 +177,6 @@ class Context(unittest.TestCase):
 
     # ---- the breakdown
     def test_sections_match_the_real_request(self):
-        M.RAW_KEEP_CHARS = 100_000
         self.store.update_session(self.sid, {"notes": "note " * 40})
         self.turn()
         ref = self.store.put_blob(png(8, 8), "image/png")
@@ -210,7 +218,7 @@ class Context(unittest.TestCase):
         v = self.ctx()
         self.assertTrue(v["estimated"])       # nothing reported yet
         self.assertIsNone(v["cache"])
-        self.assertEqual(v["limit"], 1000)
+        self.assertEqual(v["limit"], 1_000_000)
         self.say("hello " * 100)
         self.settle()
         v = self.ctx()
@@ -236,17 +244,19 @@ class Context(unittest.TestCase):
         self.store.record_usage({"session": self.sid, "turn": None, "kind": "turn", "model": "m", "connection": "p",
                                  "started": now(), "ended": now(), **U.normalize({"prompt_tokens": 777})})
         v = self.ctx()
-        self.assertEqual((v["used_tokens"], v["estimated"], v["cache"]), (777, True, None))
+        self.assertTrue(v["estimated"])      # 777 of how many chars isn't known
+        self.assertIsNone(v["cache"])
         self.assertEqual(v["timeline"], [{"from_seq": 1, "to_seq": 6, "from_turn": 1, "to_turn": 3, "fidelity": "raw",
                                           "level": 0}])
 
     def test_fold_at_is_where_folding_starts(self):
-        for i in range(4):
-            self.turn()
+        self.due_at(4000)
         while True:
             v = self.ctx()
             will = self.runner.folder.plan(self.sid) is not None
             self.assertEqual(v["fold_at_tokens"] <= v["used_tokens"], will, v)
+            self.assertEqual((v["budget"], v["fold_at_tokens"], v["fold_to_tokens"]),
+                             (self.runner.fold_budget, int(v["budget"] * .8), int(v["budget"] * .65)))
             if will:
                 break
             self.turn(size=100)
@@ -261,8 +271,7 @@ class Context(unittest.TestCase):
         self.assertEqual(self.model.list_calls, 1)
 
     def test_hidden_stretch_is_reported(self):
-        self.addCleanup(setattr, M, "HARD_CHARS", M.HARD_CHARS)
-        M.HARD_CHARS = 6000
+        self.due_at(6000)
         for i in range(20):
             self.turn()
         kinds = [t["fidelity"] for t in self.ctx()["timeline"]]
@@ -316,6 +325,7 @@ class Context(unittest.TestCase):
     def limit(self, most):
         """A provider that refuses requests over `most` chars. Returns the list of every request's size."""
         good, sizes = self.model.stream, []
+        self.model.model_info["m"] = {"limit": {"context": most // self.model.rate, "output": 8000}}
 
         def stream(model, messages, tools, session_id=None):
             sizes.append(sum(map(CX.message_size, messages)) + CX.tools_size(tools))
@@ -351,7 +361,8 @@ class Context(unittest.TestCase):
             self.assertTrue(self.runner.folder._store(self.sid, 1, first["seq"], last["seq"], 4 * i + 1, 4 * i + 4,
                                                       "I remember " + "m" * 2200, expect_first=first["seq"]))
         sizes = self.limit(512_000)
-        self.assertGreater(sum(map(CX.message_size, self.msgs())), 512_000)
+        s = self.store.session(self.sid)
+        self.assertGreater(self.runner.unrailed(s, M.live(self.store.items(self.sid))), self.runner.context_limit("m"))
         return sizes
 
     def test_stuck_session_gets_out_by_fold_now(self):
@@ -364,11 +375,12 @@ class Context(unittest.TestCase):
 
     def test_stuck_session_gets_out_by_itself(self):
         sizes = self.stuck()
-        for _ in range(3):      # the first turn fails, but folding after it works
-            self.say()
-            self.settle()
+        self.say()      # the first request fits already: the oldest memories are left out of it
+        self.settle()
         self.assertEqual([i["text"] for i in self.store.items(self.sid) if i["type"] == "message"][-1], "ok")
-        self.assertLess(max(sizes[1:]), 512_000)
+        self.assertLess(max(sizes), 512_000)
+        self.assertLess(self.ctx()["used_tokens"], self.ctx()["fold_to_tokens"])
+        self.assertGreater(max(r["level"] for r in self.ctx()["recalls"]), 1)
 
     def test_fold_now_resumes_after_a_rate_limit(self):
         self.runner.jobs.interval = 0.02
@@ -416,6 +428,7 @@ class Context(unittest.TestCase):
         for i in range(40):
             self.store.add_item(self.sid, t["id"], self.agent["id"], "message", {"role": "assistant", "text": f"s{i} " + "a" * 300})
         self.assertEqual(self.api.post_pin(self.human, {}, {}, self.sid, u["id"])[0], 200)
+        self.due_at(5000)
         while self.runner.folder.fold_once(self.sid):
             pass
         later = [c[0] for c in self.model.calls if "continuing user turn" in json.dumps(c[0])]
@@ -473,7 +486,12 @@ class Context(unittest.TestCase):
                 turn = self.runner.active.pop(self.sid)
                 self.runner.active_turn.pop(self.sid)
         self.assertIsNotNone(turn)
+        self.assertEqual(self.msgs(), before)     # nor between units: the prefix moves once, when the pass is over
+        self.assertEqual([(r["active"], r["pending"]) for r in self.ctx()["recalls"]], [(False, True)])
+        self.runner.folder.kick(self.sid)         # as the end of a turn does
+        self.settle()
         self.assertNotEqual(self.msgs(), before)
+        self.assertEqual({r["pending"] for r in self.ctx()["recalls"]}, {False})
 
     def test_fold_now_refused_when_rate_limited(self):
         for i in range(8):
@@ -571,32 +589,17 @@ class Context(unittest.TestCase):
         self.assertEqual(pin(a["id"])[1]["reason"], "running")
         self.runner.active_turn.clear()
 
-    def test_hard_cap_holds_with_pins(self):
-        self.addCleanup(setattr, M, "HARD_CHARS", M.HARD_CHARS)
-        M.HARD_CHARS = 12_000
-        first = [self.turn(size=700)[1] for i in range(2)]
+    def test_rail_holds_with_pins(self):
+        self.due_at(9000)
+        first = [self.turn(size=600)[1] for i in range(2)]
         for it in first:
             self.assertEqual(self.api.post_pin(self.human, {}, {}, self.sid, it["id"])[0], 200)
-        cuts = set()
         for i in range(30):
             self.turn(tool=True, out=800)
             msgs = self.msgs()
-            sent = sum(CX.content_size(m["content"]) for m in msgs[1:])
-            self.assertLessEqual(sent, M.HARD_CHARS + 300)     # 300: the "not folded yet" note
+            self.assertLessEqual(self.tokens(msgs), self.runner.fold_budget)
             for it in first:
                 self.assertEqual(json.dumps(msgs).count(it["text"]), 1)
-            cuts.add(next((m["content"] for m in msgs if "aren't folded" in str(m["content"])), None))
-        self.assertGreater(len(cuts), 2)
-        self.assertLess(len(cuts), 20)      # the cut moves in jumps, not every turn
-
-    def test_hard_cut_when_the_last_step_is_over_the_target(self):
-        self.addCleanup(setattr, M, "HARD_CHARS", M.HARD_CHARS)
-        M.HARD_CHARS = 8000
-        self.turn(size=1000)
-        self.turn(size=10, tool=True, out=6500)
-        self.turn(size=1000)      # (the newest cut can't get below 3/4 of the cap without dropping it all)
-        sent = sum(CX.content_size(m["content"]) for m in self.msgs()[1:])
-        self.assertLessEqual(sent, M.HARD_CHARS + 300)
 
     # ---- edited recalls
     def edit(self, r, text, sha=None, me=None):
@@ -719,14 +722,16 @@ class Context(unittest.TestCase):
         spill = os.path.join(self.tmp, "spill.txt")
         with open(spill, "w") as f:
             f.write("x")
-        M.RAW_KEEP_CHARS = 100_000
         for i in range(8):
             self.turn(tool=True, spill=spill)
+        self.assertEqual(self.ctx()["elided"], [])      # nothing is set aside by itself
+        M.NOW_MIN_CHARS = 10**9      # setting aside alone, so the outputs aren't folded away
+        self.store.update_memory(self.sid, {"elide_to": 4})
         v = self.ctx()
         self.assertEqual([e["call_id"] for e in v["elided"]], [f"functions.bash:{i}" for i in (1, 2, 3, 4)])
         e = v["elided"][0]
         self.assertEqual(self.store.items(self.sid)[e.pop("seq") - 1]["text"][:5], "OUT1 ")
-        self.assertAlmostEqual(e.pop("tokens") + e.pop("saved_tokens"), 1505 / 4, delta=2)
+        self.assertAlmostEqual(e.pop("tokens") + e.pop("saved_tokens"), 1505 / 3, delta=2)
         self.assertEqual(e, {"call_id": "functions.bash:1", "tool": "bash", "summary": "sum 1", "bytes": 1500,
                                           "path": spill, "restored": False})
         restore = lambda c: self.api.post_restore(self.human, {}, {}, self.sid, c)   # noqa: E731
@@ -737,7 +742,7 @@ class Context(unittest.TestCase):
         self.assertNotIn("OUT1 ", json.dumps(msgs))
         self.assertEqual([e["restored"] for e in self.ctx()["elided"]], [False, True, False, False])
         e = self.ctx()["elided"][1]
-        self.assertEqual((e["saved_tokens"], e["tokens"]), (0, round(1505 / 4)))
+        self.assertEqual((e["saved_tokens"], e["tokens"]), (0, round(1505 / 3)))
         for _ in range(2):      # undo, and again
             self.assertEqual(self.api.delete_restore(self.human, {}, {}, self.sid, "functions.bash%3A2"),
                              (200, {"call_id": "functions.bash:2", "restored": False}))
@@ -752,7 +757,6 @@ class Context(unittest.TestCase):
                                              "truncated": False})
         self.assertIsNone(self.ctx()["elided"][0]["path"])
         self.assertIn("OUT1 ", json.dumps(self.msgs()))
-        M.NOW_MIN_CHARS = 10**9      # setting aside alone, so the outputs aren't folded away
         code, r = self.fold()
         self.assertEqual((code, r), (202, {"folding": False, "set_aside": 3}))      # 1, 2 and turn 5's
         v = self.ctx()
@@ -765,16 +769,18 @@ class Context(unittest.TestCase):
         self.assertEqual(restore("functions.bash:1")[1]["reason"], "folded")
 
     def test_restore_refused_without_room(self):
-        self.addCleanup(setattr, M, "HARD_CHARS", M.HARD_CHARS)
         for i in range(8):
             self.turn(size=10, tool=True, out=3000)
-        M.HARD_CHARS = 14_500
+        self.store.update_memory(self.sid, {"elide_to": 4})
+        used = self.ctx()["used_tokens"]
+        self.runner.fold_budget = used + 500
         self.assertEqual(self.api.post_restore(self.human, {}, {}, self.sid, "functions.bash:4")[1]["reason"], "no_room")
         self.assertFalse(any(i.get("restored") for i in self.store.items(self.sid)))
+        self.runner.fold_budget = used + 1100
+        self.assertEqual(self.api.post_restore(self.human, {}, {}, self.sid, "functions.bash:4")[0], 200)
 
     # ---- stable prefix, auth, unusable sessions
     def test_controls_leave_a_stable_prefix(self):
-        M.RAW_KEEP_CHARS = 100_000
         pairs = [self.turn(tool=True) for i in range(9)]
         self.fold()
         for i in range(2):
@@ -811,8 +817,8 @@ class Context(unittest.TestCase):
     def test_over_http(self):
         from urllib.request import Request, urlopen
         from urllib.error import HTTPError
-        M.RAW_KEEP_CHARS = 100_000
         pairs = [self.turn(tool=True) for i in range(8)]
+        self.store.update_memory(self.sid, {"elide_to": 4})
         _, key = self.store.add_participant("w", "human", "W")
         httpd = serve(self.store, self.runner, [], "127.0.0.1", 0)
         self.addCleanup(httpd.server_close)

@@ -45,9 +45,16 @@ class Scribe:
         yield ("done", {"finish": "stop", "usage": None})
 
 
+def due_at(runner, sid, chars):
+    """Set the budget so that folding starts once the conversation takes `chars` more than an empty one."""
+    base = runner.chars([runner.system_message(runner.store.session(sid))]) + len(json.dumps(runner.tool_schemas(), ensure_ascii=False))
+    runner.fold_budget = round((base + chars) / M.CHARS_PER_TOKEN / M.HIGH)
+
+
 class Memory(unittest.TestCase):
     def setUp(self):
-        self.saved = {k: getattr(M, k) for k in ("RAW_KEEP_CHARS", "CHUNK_CHARS", "FANOUT", "KEEP_FINE")}
+        self.saved = {k: getattr(M, k) for k in ("RAW_KEEP_CHARS", "CHUNK_CHARS", "FANOUT", "KEEP_FINE", "LEDGER_ITEM")}
+        M.LEDGER_ITEM = 60
         M.RAW_KEEP_CHARS, M.CHUNK_CHARS, M.FANOUT, M.KEEP_FINE = 2000, 1000, 3, 1
         self.store = Store(tmpdir())
         self.addCleanup(self.store.close)
@@ -60,6 +67,7 @@ class Memory(unittest.TestCase):
         self.store.create_session({"id": self.sid, "title": "t", "agent": self.agent["id"], "model": "m",
                                    "placement": {"kind": "tin", "path": "/tmp"}, "mode": "bypass",
                                    "state": "idle", "updated": now(), "created": now()}, self.human["id"])
+        due_at(self.runner, self.sid, 3000)
 
     def tearDown(self):
         for k, v in self.saved.items():
@@ -103,7 +111,7 @@ class Memory(unittest.TestCase):
         self.assertNotIn('"fact 0: ', flat)
         # raw tail stays at or above the keep budget
         _, raw = M.split([it for it in self.store.items(self.sid)])
-        self.assertGreaterEqual(sum(M._size(it) for it in raw), M.RAW_KEEP_CHARS)
+        self.assertGreater(sum(M._size(it) for it in raw), M.CHUNK_CHARS)
         # every tool call still has its result right after it
         for i, m in enumerate(msgs):
             for c in m.get("tool_calls") or []:
@@ -214,37 +222,25 @@ class Memory(unittest.TestCase):
         self.assertIn("fact 0: ", first_q)
         self.check_valid(msgs)
 
-    def test_elision_stable_across_fold(self):
-        from ligand import loop
-        for i in range(19):
-            self.turn(i, size=100, tool=True, out=1500)
-        before = self.runner.messages(self.store.session(self.sid))
-        full_before = {m["tool_call_id"] for m in before if m["role"] == "tool" and "elided" not in m["content"]}
-        self.runner.folder.fold_once(self.sid)
-        after = self.runner.messages(self.store.session(self.sid))
-        full_after = {m["tool_call_id"] for m in after if m["role"] == "tool" and "elided" not in m["content"]}
-        self.assertTrue(any(m["role"] == "tool" and "elided" in m["content"] for m in before))
-        self.assertTrue([it for it in self.store.items(self.sid) if it["type"] == "recall"])
-        self.assertTrue(full_after <= full_before, (full_before, full_after))
+    def tokens(self, msgs):
+        return self.runner.limits(self.store.session(self.sid)).tokens(
+            self.runner.chars(msgs) + len(json.dumps(self.runner.tool_schemas(), ensure_ascii=False)))
 
-    def test_hard_cap(self):
-        saved = M.HARD_CHARS
-        M.HARD_CHARS = 5000
-        self.addCleanup(setattr, M, "HARD_CHARS", saved)
+    def test_rail(self):
+        due_at(self.runner, self.sid, 4000)
         for i in range(30):
             self.turn(i)
         msgs = self.runner.messages(self.store.session(self.sid))   # nothing folded yet
         self.assertIn("aren't folded into memory yet", json.dumps(msgs))
-        self.assertLess(sum(len(m.get("content") or "") for m in msgs), 9000)
+        self.assertIn("fact 29", json.dumps(msgs))
+        self.assertLessEqual(self.tokens(msgs), self.runner.fold_budget)
         self.check_valid(msgs)
 
-    def test_hard_cap_counts_what_is_sent(self):
-        saved = M.HARD_CHARS
-        M.HARD_CHARS = 20000
-        self.addCleanup(setattr, M, "HARD_CHARS", saved)
-        self.long_turn(12, size=6000)     # recent, unelided outputs: _size would count each as ~4k
+    def test_rail_counts_what_is_sent(self):
+        due_at(self.runner, self.sid, 15_000)
+        self.long_turn(12, size=6000)     # recent outputs in full: _size would count each as ~4k
         msgs = self.runner.messages(self.store.session(self.sid))
-        self.assertLessEqual(sum(len(m.get("content") or "") for m in msgs), M.HARD_CHARS + 2000)
+        self.assertLessEqual(self.tokens(msgs), self.runner.fold_budget)
         self.check_valid(msgs)
 
     def test_internal_handle_reserved(self):
