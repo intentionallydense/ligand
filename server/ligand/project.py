@@ -122,10 +122,12 @@ def sandbox_note(pl: dict) -> str | None:
     if pl.get("kind") != "sandbox":
         return None
     if pl.get("workspace") == "worktree":
-        where = (f"a git worktree of {pl.get('repo')} on branch {pl.get('branch')}"
-                 + (f" (made from {pl['target_branch']})" if pl.get("target_branch") else "")
-                 + ". Commit your work on that branch; if a merge conflicts you may be asked to rebase onto "
-                   f"{pl.get('target_branch') or 'the canonical branch'}.")
+        tb = pl.get("target_branch")
+        where = (f"a private git clone of {pl.get('repo')} on branch {pl.get('branch')}"
+                 + (f" (made from {tb})" if tb else "")
+                 + ". Commit your work on that branch; the canonical repo is the clone's `origin` (read-only), so "
+                   "if a merge conflicts you may be asked to `git fetch origin` and rebase onto "
+                   f"{'origin/' + tb if tb else 'the canonical branch'}.")
     else:
         where = (f"an overlay of {pl.get('source')}: you see the real folder, but your changes are kept apart "
                  "until merged.")

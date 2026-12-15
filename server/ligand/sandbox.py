@@ -2,7 +2,7 @@
 
 Server side: `spec(session)` turns a sandbox placement into the spec that rides on `Ctx.sandbox` to the worker.
 Worker side: `dispatch()` runs a tool. With a spec, model-facing tools (and hooks, view_image) run in a fresh
-`bwrap ... python -m ligand.sandbox` whose only writable places are the workspace (git worktree or overlay upper
+`bwrap ... python -m ligand.sandbox` whose only writable places are the workspace (private git clone or overlay upper
 dir), the session cache dir and /tmp; secrets are covered with empty tmpfs. Background jobs get the same bwrap
 argv as a prefix to their command (tools.job_start), since a job must outlive the call that starts it.
 
@@ -70,7 +70,7 @@ def spec(session: dict, cache_root: str | None = None) -> dict | None:
     if cache_root is None:
         from .loop import SPILL_DIR
         cache_root = SPILL_DIR
-    keys = ("workspace", "root", "upper", "work", "git_dir", "wt_git_dir", "branch")
+    keys = ("workspace", "root", "upper", "work", "git_dir", "branch")
     return {**{k: pl[k] for k in keys if k in pl}, "cache": cache_dir(session["id"], cache_root)}
 
 
@@ -116,11 +116,10 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
     of reach); own IPC namespace; network shared (a deliberate choice). $HOME is an empty tmpfs with only `keep`
     (read-only), the session's spill dir (read-only) and the workspace bound back. /tmp is the session's own
     tmp dir (persists between calls; never the host's /tmp, never read by ligand). Secrets and sockets covered last.
-    Worktree: the worktree is writable, and so is its own git dir (index, HEAD, logs), which ligand keeps in its
-    cache (~/.cache/ligand/gitdirs/<handle>), not in the repo's .git; of the repo's .git only objects/,
-    refs/heads/ligand/ and logs/refs/heads/ligand/ are writable. The pointer and config files (the worktree's .git
-    file, commondir, gitdir, config.worktree) stay read-only, so nothing in the sandbox can redirect or configure
-    the git that ligand runs outside it (status, diff, merge, discard; see workspace.SAFE_GIT).
+    Worktree (a private clone, ~/.cache/ligand/sandboxes/<handle>): the clone, its .git included, is writable;
+    the canonical repo's .git (its objects are the clone's alternates, and it's the clone's `origin`) is bound
+    read-only with nothing writable in it, so a sandbox can neither corrupt the canonical repo nor touch another
+    sandbox. ligand never runs git on the clone's .git (workspace.py: shadow repos), so its config is harmless.
     Overlay: the real folder is mounted at its own path as a kernel overlay whose upper dir records every change.
     Not mounted at all: the session's job files, other sessions' anything, ligand's cache."""
     a = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--new-session",
@@ -133,13 +132,8 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
     if pkg:   # ligand's own code (the in-sandbox runner), read-only, wherever it lives (/nix/store in production)
         a += ["--ro-bind", pkg, pkg]
     if sp["workspace"] == "worktree":
-        root, gd, wgd = sp["root"], sp["git_dir"], sp["wt_git_dir"]
-        a += ["--ro-bind", gd, gd, "--bind", root, root, "--ro-bind", f"{root}/.git", f"{root}/.git",
-              "--bind", wgd, wgd]
-        for f in ("commondir", "gitdir", "config.worktree"):
-            a += ["--ro-bind", f"{wgd}/{f}", f"{wgd}/{f}"]
-        for d in ("objects", "refs/heads/ligand", "logs/refs/heads/ligand"):
-            a += ["--bind", f"{gd}/{d}", f"{gd}/{d}"]
+        root, gd = sp["root"], sp["git_dir"]
+        a += ["--ro-bind", gd, gd, "--bind", root, root]
     elif sp["workspace"] == "overlay":
         src = sp["root"]
         a += ["--overlay-src", src, "--overlay", sp["upper"], sp["work"], src]
