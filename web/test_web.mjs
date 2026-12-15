@@ -56,6 +56,19 @@ import {
   formatArchiveToastMessage,
   toggleSessionArchive,
   switchActiveSessionSandbox,
+  renderHarnessView,
+  tildePath,
+  buildRecoverCommand,
+  renderHeaderJobsPillHtml,
+  renderHeaderContextRingHtml,
+  renderLocationPillHtml,
+  renderLocationPopoverHtml,
+  renderComposerReadOnlyBarHtml,
+  renderDestinationCardsHtml,
+  isSessionReadOnly,
+  prefillComposer,
+  makeSteppedModal,
+  renderRateLimitBannerHtml,
 } from "./harness.js";
 import {
   formatTokenCount,
@@ -2090,7 +2103,9 @@ test("Project-State proposals (pending/tainted/accept/dismiss/revert), badges, u
     openDetails: new Set(),
   };
   const inspHtml = renderInspectorProjectStateHtml(ses, mockState);
-  assert.match(inspHtml, /Project State/);
+  assert.match(inspHtml, /Project &amp; Prompts/);
+  assert.match(inspHtml, /id="btn-open-prompts"/);
+  assert.match(inspHtml, /Prompts…/);
   assert.match(inspHtml, /2 pending/);
   assert.match(inspHtml, /1 stale/);
   assert.match(inspHtml, /From tainted session — verify carefully/);
@@ -2479,7 +2494,10 @@ test("#272 features.sandboxes=false: hides sandbox UI toggles, ignores remembere
   const offState = { features: { sandboxes: false }, preferSandbox: true };
   assert.equal(areSandboxesEnabled(offState), false);
   assert.equal(renderSidebarSandboxToggleHtml(offState), "");
-  assert.match(renderSidebarSandboxToggleHtml({ features: { sandboxes: true }, preferSandbox: true }), /chk-prefer-sandbox/);
+  const onToggleHtml = renderSidebarSandboxToggleHtml({ features: { sandboxes: true }, preferSandbox: true });
+  assert.match(onToggleHtml, /id="sidebar-dest-toggle"/);
+  assert.match(onToggleHtml, /data-prefer-sandbox="1"[^>]*aria-checked="true"/);
+  assert.doesNotMatch(onToggleHtml, /bwrap/i);
 
   const existingObj = api.demo.sessions.find((s) => s.id === existing.id);
   const barOffHtml = renderWorkspaceBarHtml(existingObj, offState);
@@ -3864,7 +3882,7 @@ test("Demo POST /api/sessions/:id/sandbox & switchActiveSessionSandbox controlle
   assert.match(modalHtml, /uncommitted\.md/);
 });
 
-test("Live server: Session Archiving (7551aa9) & Mid-Session Sandbox Switch + Revival (aa60e86) E2E", async () => {
+test("Live server: Session Archiving (7551aa9) & Mid-Session Sandbox Switch + Revival (aa60e86) E2E", async (t) => {
   const here = dirname(fileURLToPath(import.meta.url));
   const serverDir = join(here, "..", "server");
   const dataDir = mkdtempSync(join(tmpdir(), "ligand-sw-e2e-"));
@@ -3953,11 +3971,25 @@ test("Live server: Session Archiving (7551aa9) & Mid-Session Sandbox Switch + Re
       assert.equal(afterMsg.session.archived, null);
 
       // 2. Make canonical repo dirty -> POST /sandbox {on:true} returns 409 canonical_dirty, then allow_dirty:true succeeds
+      //    (On hosts without bubblewrap installed, POST /sandbox {on:true} returns 503 no_sandbox — skip cleanly.)
       writeFileSync(join(repoDir, "untracked.txt"), "dirty\n");
-      await assert.rejects(
-        () => api.switchSessionSandbox(ses.id, { on: true }),
-        (err) => err.status === 409 && err.reason === "canonical_dirty" && err.details?.count >= 1
-      );
+      let noSandboxHost = false;
+      try {
+        await api.switchSessionSandbox(ses.id, { on: true });
+        assert.fail("expected 409 canonical_dirty or 503 no_sandbox");
+      } catch (err) {
+        if (err.status === 503 && err.reason === "no_sandbox") {
+          noSandboxHost = true;
+        } else {
+          assert.equal(err.status, 409);
+          assert.equal(err.reason, "canonical_dirty");
+          assert.ok(err.details?.count >= 1);
+        }
+      }
+      if (noSandboxHost) {
+        t.skip("bubblewrap (bwrap) unavailable on this host (503 no_sandbox); live archiving assertions passed");
+        return;
+      }
       const onRes = await api.switchSessionSandbox(ses.id, { on: true, allow_dirty: true });
       assert.equal(onRes.session.placement.kind, "sandbox");
       assert.equal(onRes.session.taint, true);
@@ -4486,4 +4518,743 @@ test("Live server: GET /api/search E2E (word, quoted phrase, role=user|tool, mor
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+// ============================================================================
+// Option A: 1-Line 44px Header, Unified Location Pill & Popover, Composer Run
+// Controls, Read-Only Footer Bar, Inspector Prompts/+Grant, & 2-Card Choice
+// ============================================================================
+
+function makeFakeHarnessContainer() {
+  const container = {
+    _html: "",
+    get innerHTML() {
+      return this._html;
+    },
+    set innerHTML(val) {
+      this._html = String(val || "");
+    },
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+  };
+  return container;
+}
+
+test("Option A 1-line header & Unified Location Pill states, context mini-ring, and no top bypass banner or header tainted chip", () => {
+  const humanState = {
+    me: { id: "ptc_sylvia", kind: "human" },
+    features: { sandboxes: true },
+    contextBySession: new Map(),
+  };
+
+  assert.equal(tildePath("/home/iodide/projects/ligand"), "~/projects/ligand");
+  assert.equal(tildePath("/home/agent"), "~");
+  assert.equal(tildePath("/opt/work"), "/opt/work");
+
+  // 1. Direct editing pill
+  const directSes = {
+    id: "ses_direct",
+    title: "Refactor parser",
+    state: "idle",
+    mode: "bypass",
+    taint: true,
+    taint_reasons: ["web_fetch"],
+    placement: { kind: "tin", path: "/home/iodide/projects/ligand" },
+    usage: { context_tokens: 18400 },
+  };
+  const directPill = renderLocationPillHtml(directSes, humanState);
+  assert.match(directPill, /location-pill-direct/);
+  assert.match(directPill, /Editing/);
+  assert.match(directPill, /~\/projects\/ligand/);
+  assert.match(directPill, /ligand/);
+  assert.doesNotMatch(directPill, /bwrap/i);
+
+  // 2. Clean isolated copy pill
+  const cleanCopySes = {
+    id: "ses_copy_clean",
+    title: "Clean copy",
+    state: "idle",
+    placement: { kind: "sandbox", workspace: "worktree", source: "/home/iodide/projects/ligand", path: "/tmp/sbx" },
+    workspace_status: { state: "active", workspace: "worktree", pending: false, files: 0, branch: "ligand/clean", target_branch: "main" },
+  };
+  const cleanCopyPill = renderLocationPillHtml(cleanCopySes, humanState);
+  assert.match(cleanCopyPill, /location-pill-copy/);
+  assert.match(cleanCopyPill, /Copy of/);
+  assert.match(cleanCopyPill, /~\/projects\/ligand/);
+  assert.doesNotMatch(cleanCopyPill, /to merge/);
+  assert.doesNotMatch(cleanCopyPill, /conflict/);
+
+  // 3. Pending changes copy pill (N to merge + 0-file fallback "to merge")
+  const pendingCopySes = {
+    ...cleanCopySes,
+    workspace_status: { ...cleanCopySes.workspace_status, pending: true, files: 4, mergeable: true },
+  };
+  const pendingPill = renderLocationPillHtml(pendingCopySes, humanState);
+  assert.match(pendingPill, /· 4 to merge/);
+
+  const zeroFilePendingPill = renderLocationPillHtml(
+    { ...cleanCopySes, workspace_status: { ...cleanCopySes.workspace_status, pending: true, files: 0, mergeable: true } },
+    humanState
+  );
+  assert.match(zeroFilePendingPill, /· to merge/);
+
+  // 4. Conflict copy pill
+  const conflictCopySes = {
+    ...cleanCopySes,
+    workspace_status: { ...cleanCopySes.workspace_status, pending: true, files: 2, mergeable: false, merge_blocker_code: "conflict" },
+  };
+  const conflictPill = renderLocationPillHtml(conflictCopySes, humanState);
+  assert.match(conflictPill, /· ⚠ conflict/);
+
+  // 5. Discarded copy pill
+  const discardedSes = {
+    ...cleanCopySes,
+    workspace_status: { state: "discarded", workspace: "worktree", kept_ref: "refs/ligand-discarded/foo" },
+  };
+  assert.match(renderLocationPillHtml(discardedSes, humanState), /Copy discarded/);
+
+  // 6. Switching workspace pill
+  const switchingSes = {
+    ...discardedSes,
+    sandbox_switch: { to: "off", by: "ptc_sylvia" },
+  };
+  assert.match(renderLocationPillHtml(switchingSes, humanState), /Switching workspace…/);
+
+  // 7. Context mini-ring: fallback to usage.context_tokens, then contextBySession with ~estimated
+  const ringFallback = renderHeaderContextRingHtml(directSes, humanState);
+  assert.match(ringFallback, /id="btn-header-context"/);
+  assert.match(ringFallback, /<svg class="ctx-mini-ring"/);
+  assert.match(ringFallback, /18\.4k/);
+
+  humanState.contextBySession.set(directSes.id, { used_tokens: 45200, limit: 200000, estimated: true });
+  const ringLive = renderHeaderContextRingHtml(directSes, humanState);
+  assert.match(ringLive, /~45\.2k/);
+
+  // 8. Running jobs pill only when running jobs > 0
+  assert.equal(renderHeaderJobsPillHtml({ jobs: [{ id: "j1", state: "exited", exit_code: 0 }] }), "");
+  const jobsPill = renderHeaderJobsPillHtml({ jobs: [{ id: "j1", state: "running" }, { id: "j2", state: "running" }] });
+  assert.match(jobsPill, /id="btn-header-jobs"/);
+  assert.match(jobsPill, /⚙ 2/);
+
+  // 9. Full renderHarnessView: NO top warn-banner for bypass/tin, NO #workspace-bar-slot, NO header tainted chip
+  const container = makeFakeHarnessContainer();
+  const fullState = {
+    me: { id: "ptc_sylvia", kind: "human" },
+    features: { sandboxes: true },
+    sessions: [directSes],
+    activeSessionId: directSes.id,
+    itemsBySession: new Map([[directSes.id, []]]),
+    participants: [{ id: "ptc_sylvia", display: "Sylvia", kind: "human" }],
+    models: [{ id: "claude-opus", label: "Claude Opus" }],
+    connections: [],
+    projects: [],
+    pendingMerges: [],
+    knownWikiSlugs: new Set(),
+    contextBySession: humanState.contextBySession,
+    inspectorOpen: true,
+    locationPopoverOpen: false,
+    locationThrowAwayExpanded: false,
+  };
+  renderHarnessView(container, {
+    state: fullState,
+    api: { getSessionContext: async () => null },
+  });
+  const html = container.innerHTML;
+  const headerSlice = html.slice(html.indexOf('<div class="session-header"'), html.indexOf('<div class="steps-compact-slot"'));
+  assert.doesNotMatch(html, /sys-banner warn-banner/, "no permanent top bypass/tin warn banner");
+  assert.doesNotMatch(html, /id="workspace-bar-slot"/, "workspace-bar-slot removed from above turn-stream");
+  assert.match(headerSlice, /id="btn-location-pill"/);
+  assert.match(headerSlice, /id="btn-header-context"/);
+  assert.match(headerSlice, /id="btn-toggle-inspector"/);
+  assert.doesNotMatch(headerSlice, /session-taint-chip/, "no tainted chip on header bar");
+  assert.doesNotMatch(headerSlice, /id="btn-open-prompts"/, "Prompts moved out of header");
+  assert.doesNotMatch(headerSlice, /id="btn-manage-grants"/, "+ Grant moved out of header");
+});
+
+test("Option A Anchored Location Popover: plain-words taint, Review & merge, inline Throw away sub-tray with lost_on_discard, direct & discarded modes", () => {
+  const humanState = {
+    me: { id: "ptc_sylvia", kind: "human" },
+    features: { sandboxes: true },
+    locationPopoverOpen: true,
+    locationThrowAwayExpanded: false,
+  };
+
+  // 1. Active isolated copy with pending changes, taint, conflict, and lost_on_discard
+  const copySes = {
+    id: "ses_pop_1",
+    handle: "web-ui",
+    state: "idle",
+    taint: true,
+    taint_reasons: ["web_fetch"],
+    placement: { kind: "sandbox", workspace: "worktree", source: "/home/iodide/projects/ligand", path: "/tmp/sbx" },
+    workspace_status: {
+      state: "active",
+      workspace: "worktree",
+      pending: true,
+      files: 3,
+      insertions: 42,
+      deletions: 7,
+      branch: "ligand/web-ui",
+      target_branch: "main",
+      ahead: 2,
+      behind: 1,
+      mergeable: false,
+      merge_blocker_code: "conflict",
+      merge_blocker: "Merge conflicts in web/app.js",
+      conflicts: ["web/app.js"],
+      note: "Overlay sync note",
+      lost_on_discard: {
+        ignored: { count: 1, names: [".env.local"] },
+        commits: { count: 2, names: ["abc1234", "def5678"] },
+      },
+    },
+  };
+
+  const popCollapsed = renderLocationPopoverHtml(copySes, humanState);
+  assert.match(popCollapsed, /Working in an isolated copy/);
+  assert.match(popCollapsed, /~\/projects\/ligand/);
+  assert.match(popCollapsed, /3 files changed/);
+  assert.match(popCollapsed, /merges → <code>main<\/code>/);
+  assert.match(popCollapsed, /2 ahead · 1 behind/);
+  assert.match(popCollapsed, /Ask agent to rebase/);
+  assert.match(popCollapsed, /Read web\/outside content \("tainted"\) \(web_fetch\) — instruction-file edits ask for review\./);
+  assert.match(popCollapsed, /Review &amp; merge…/);
+  assert.match(popCollapsed, /id="btn-toggle-throw-away"/);
+  assert.match(popCollapsed, /Throw away these changes/);
+  assert.doesNotMatch(popCollapsed, /id="loc-throw-away-tray"/, "throw-away sub-tray collapsed until clicked");
+
+  // Expanded throw-away sub-tray
+  const popExpanded = renderLocationPopoverHtml(copySes, { ...humanState, locationThrowAwayExpanded: true });
+  assert.match(popExpanded, /id="loc-throw-away-tray"/);
+  assert.match(popExpanded, /Session stays open \(safety ref saved\)\. Continue in:/);
+  assert.match(popExpanded, /\.env\.local/);
+  assert.match(popExpanded, /2 unmerged branch commits/);
+  assert.match(popExpanded, /id="loc-btn-fresh-copy"[^>]*>Start a fresh copy</);
+  assert.match(popExpanded, /id="loc-btn-discard-real"[^>]*>Work in real folder</);
+
+  // 2. Clean copy shows Work in real folder + Start a fresh copy + View diff…
+  const cleanCopy = {
+    ...copySes,
+    taint: false,
+    workspace_status: { state: "active", workspace: "overlay", pending: false, files: 0 },
+  };
+  const cleanPop = renderLocationPopoverHtml(cleanCopy, humanState);
+  assert.match(cleanPop, /No unmerged changes/);
+  assert.match(cleanPop, /applies to folder/);
+  assert.match(cleanPop, /id="loc-btn-work-real"[^>]*>Work in real folder</);
+  assert.match(cleanPop, /id="loc-btn-fresh-copy"[^>]*>Start a fresh copy</);
+  assert.match(cleanPop, /View diff…/);
+  assert.doesNotMatch(cleanPop, /id="loc-pop-taint"/);
+
+  // 3. Direct mode shows Work in an isolated copy
+  const directSes = {
+    id: "ses_pop_direct",
+    state: "idle",
+    placement: { kind: "tin", path: "/home/iodide/projects/ligand" },
+  };
+  const directPop = renderLocationPopoverHtml(directSes, humanState);
+  assert.match(directPop, /Editing real folder directly/);
+  assert.match(directPop, /File edits and commands run live inside <code>~\/projects\/ligand<\/code>\./);
+  assert.match(directPop, /id="loc-btn-switch-copy"[^>]*>Work in an isolated copy</);
+
+  // 4. Discarded copy shows recover command + Continue in real folder
+  const discSes = {
+    id: "ses_pop_disc",
+    handle: "my-branch",
+    state: "idle",
+    placement: { kind: "sandbox", workspace: "worktree", source: "/home/iodide/projects/ligand" },
+    workspace_status: { state: "discarded", workspace: "worktree", kept_ref: "refs/ligand-discarded/my-branch" },
+  };
+  assert.equal(buildRecoverCommand(discSes), "git branch recovered-my-branch refs/ligand-discarded/my-branch");
+  const discPop = renderLocationPopoverHtml(discSes, humanState);
+  assert.match(discPop, /Copy git recover command/);
+  assert.match(discPop, /id="loc-btn-revive-in-folder"[^>]*>Continue in real folder</);
+});
+
+test("Option A Composer footer Model + amber Bypass mode select vs Read-Only Replacement Bar (discarded, sandbox-off, ended)", () => {
+  const baseState = {
+    me: { id: "ptc_sylvia", kind: "human" },
+    features: { sandboxes: true },
+    participants: [{ id: "ptc_sylvia", display: "Sylvia", kind: "human" }],
+    models: [{ id: "claude-opus", label: "Claude Opus" }],
+    connections: [],
+    projects: [],
+    pendingMerges: [],
+    knownWikiSlugs: new Set(),
+    contextBySession: new Map(),
+    inspectorOpen: true,
+  };
+
+  // 1. Writable bypass session: #composer-form has Model + amber mode-select-bypass #sel-session-mode
+  const bypassSes = {
+    id: "ses_w_bypass",
+    title: "Writable Bypass",
+    state: "idle",
+    mode: "bypass",
+    model: "claude-opus",
+    placement: { kind: "tin", path: "/home/iodide/projects/ligand" },
+  };
+  assert.equal(isSessionReadOnly(bypassSes, baseState), false);
+  const c1 = makeFakeHarnessContainer();
+  renderHarnessView(c1, {
+    state: { ...baseState, sessions: [bypassSes], activeSessionId: bypassSes.id, itemsBySession: new Map([[bypassSes.id, []]]) },
+    api: { getSessionContext: async () => null },
+  });
+  assert.match(c1.innerHTML, /id="composer-form"/);
+  assert.match(c1.innerHTML, /id="composer-model-select"/);
+  assert.match(c1.innerHTML, /id="sel-session-mode"[^>]*mode-select-bypass/);
+  assert.match(c1.innerHTML, /⚠ Bypass/);
+  assert.match(c1.innerHTML, /Ask \(default\)/);
+  assert.doesNotMatch(c1.innerHTML, /id="composer-readonly-bar"/);
+
+  // 2. Writable default mode session: NO mode-select-bypass class
+  const defaultSes = { ...bypassSes, id: "ses_w_def", mode: "default" };
+  const c2 = makeFakeHarnessContainer();
+  renderHarnessView(c2, {
+    state: { ...baseState, sessions: [defaultSes], activeSessionId: defaultSes.id, itemsBySession: new Map([[defaultSes.id, []]]) },
+    api: { getSessionContext: async () => null },
+  });
+  assert.match(c2.innerHTML, /id="sel-session-mode"/);
+  assert.doesNotMatch(c2.innerHTML, /mode-select-bypass/);
+
+  // 3. Discarded session -> #composer-readonly-bar replaces #composer-form
+  const discSes = {
+    id: "ses_ro_disc",
+    handle: "old-run",
+    title: "Discarded Run",
+    state: "idle",
+    placement: { kind: "sandbox", workspace: "worktree", source: "/home/iodide/projects/ligand" },
+    workspace_status: { state: "discarded", workspace: "worktree", kept_ref: "refs/ligand-discarded/old-run" },
+  };
+  assert.equal(isSessionReadOnly(discSes, baseState), true);
+  const c3 = makeFakeHarnessContainer();
+  renderHarnessView(c3, {
+    state: { ...baseState, sessions: [discSes], activeSessionId: discSes.id, itemsBySession: new Map([[discSes.id, []]]) },
+    api: { getSessionContext: async () => null },
+  });
+  assert.doesNotMatch(c3.innerHTML, /id="composer-form"/);
+  assert.match(c3.innerHTML, /id="composer-readonly-bar"/);
+  assert.match(c3.innerHTML, /This copy was discarded, so the session is read-only\. Its work was kept\./);
+  assert.match(c3.innerHTML, /id="btn-copy-recover-cmd"[^>]*>Copy recover command</);
+  assert.match(c3.innerHTML, /id="btn-revive-in-folder"[^>]*>Continue in real folder</);
+
+  // 4. Sandboxes turned off on server -> read-only bar with Review diff… + Switch to real folder
+  const sbOffState = { ...baseState, features: { sandboxes: false } };
+  const sbOffSes = {
+    id: "ses_ro_sboff",
+    state: "idle",
+    placement: { kind: "sandbox", workspace: "worktree", source: "/repo" },
+    workspace_status: { state: "active", workspace: "worktree", pending: true, files: 2 },
+  };
+  assert.equal(isSessionReadOnly(sbOffSes, sbOffState), true);
+  const sbOffBar = renderComposerReadOnlyBarHtml(sbOffSes, sbOffState);
+  assert.match(sbOffBar, /Sandboxes are turned off on this server — switch to the real folder to continue\./);
+  assert.match(sbOffBar, /id="btn-readonly-review-diff"[^>]*>Review diff…</);
+  assert.match(sbOffBar, /id="btn-switch-to-folder"[^>]*>Switch to real folder</);
+
+  // 5. Ended session -> read-only bar with Review & merge… when pending & sandboxes enabled
+  const endedSes = {
+    id: "ses_ro_ended",
+    state: "ended",
+    placement: { kind: "sandbox", workspace: "worktree", source: "/repo" },
+    workspace_status: { state: "active", workspace: "worktree", pending: true, files: 1 },
+  };
+  assert.equal(isSessionReadOnly(endedSes, baseState), true);
+  const endedBar = renderComposerReadOnlyBarHtml(endedSes, baseState);
+  assert.match(endedBar, /This session has ended and is read-only\./);
+  assert.match(endedBar, /id="btn-readonly-review-merge"[^>]*>Review &amp; merge…</);
+});
+
+test("Option A Inspector houses Prompts… (#btn-open-prompts) and + Grant (#btn-manage-grants)", () => {
+  const ses = {
+    id: "ses_insp_opt_a",
+    title: "Inspector Check",
+    state: "idle",
+    mode: "default",
+    model: "claude-opus",
+    placement: { kind: "tin", path: "/home/iodide/projects/ligand" },
+    project_status: { pending_proposals: 2, stale_refs: 0 },
+    grants: [],
+  };
+  const container = makeFakeHarnessContainer();
+  renderHarnessView(container, {
+    state: {
+      me: { id: "ptc_sylvia", kind: "human" },
+      features: { sandboxes: true },
+      sessions: [ses],
+      activeSessionId: ses.id,
+      itemsBySession: new Map([[ses.id, []]]),
+      participants: [{ id: "ptc_sylvia", display: "Sylvia", kind: "human" }],
+      models: [{ id: "claude-opus", label: "Claude Opus" }],
+      connections: [],
+      projects: [],
+      pendingMerges: [],
+      knownWikiSlugs: new Set(),
+      contextBySession: new Map(),
+      inspectorOpen: true,
+    },
+    api: { getSessionContext: async () => null },
+  });
+  const html = container.innerHTML;
+  const inspIdx = html.indexOf('id="harness-inspector"');
+  assert.ok(inspIdx > 0);
+  const inspectorSlice = html.slice(inspIdx);
+  assert.match(inspectorSlice, /Project &amp; Prompts/);
+  assert.match(inspectorSlice, /id="btn-open-prompts"/);
+  assert.match(inspectorSlice, /Prompts…/);
+  assert.match(inspectorSlice, /id="prompts-btn-badge-slot"/);
+  assert.match(inspectorSlice, /id="btn-manage-grants"[^>]*>\+ Grant</);
+});
+
+test("Option A 2-card New Session destination choice: direct first & default, no Default badge on copy, zero bwrap jargon, hidden when sandboxes=false", () => {
+  // 1. Default (preferSandbox: false) -> Edit this folder directly is first & selected
+  const cardsDefault = renderDestinationCardsHtml({
+    preferSandbox: false,
+    sandboxesEnabled: true,
+    folderLabel: "~/projects/ligand",
+  });
+  const directIdx = cardsDefault.indexOf('data-dest-choice="direct"');
+  const copyIdx = cardsDefault.indexOf('data-dest-choice="copy"');
+  assert.ok(directIdx > 0 && copyIdx > directIdx, "Edit this folder directly must appear first");
+  assert.match(cardsDefault, /data-dest-choice="direct"[^>]*aria-checked="true"/);
+  assert.match(cardsDefault, /data-dest-choice="copy"[^>]*aria-checked="false"/);
+  assert.match(cardsDefault, /Edit this folder directly/);
+  assert.match(cardsDefault, /Work in an isolated copy/);
+  assert.match(cardsDefault, /~\/projects\/ligand/);
+  assert.doesNotMatch(cardsDefault, /Default/i, "no Default badge on copy card");
+  assert.doesNotMatch(cardsDefault, /bwrap/i, "no bwrap jargon in destination cards");
+
+  // 2. Remembered sandbox pick (preferSandbox: true) -> Work in an isolated copy is selected
+  const cardsCopy = renderDestinationCardsHtml({
+    preferSandbox: true,
+    sandboxesEnabled: true,
+    folderLabel: "~/projects/ligand",
+  });
+  assert.match(cardsCopy, /data-dest-choice="direct"[^>]*aria-checked="false"/);
+  assert.match(cardsCopy, /data-dest-choice="copy"[^>]*aria-checked="true"/);
+  assert.doesNotMatch(cardsCopy, /Default/i);
+
+  // 3. sandboxesEnabled: false -> hides isolated-copy creation choice cleanly (#272)
+  const cardsOff = renderDestinationCardsHtml({
+    preferSandbox: true,
+    sandboxesEnabled: false,
+    folderLabel: "~/projects/ligand",
+  });
+  assert.doesNotMatch(cardsOff, /data-dest-choice="copy"/);
+  assert.doesNotMatch(cardsOff, /Work in an isolated copy/);
+  assert.match(cardsOff, /File edits and commands run directly in <code>~\/projects\/ligand<\/code>\./);
+
+  // 4. Zero "bwrap" in web/harness.js UI labels
+  const harnessSrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "harness.js"), "utf8");
+  assert.doesNotMatch(harnessSrc, /bwrap/i, "harness.js must contain zero bwrap jargon");
+});
+
+test("#295 c74bf52 contracts: lost_on_discard.replaced informational-only, quiet kind='late' notice, and sandbox-on processes metadata", async () => {
+  // 1. lost_on_discard.replaced is rendered in confirm dialogs / summaries, but excluded when includeReplaced: false
+  const replacedOnly = { replaced: { count: 1, names: ["5d6e7f8 wip"] } };
+  const infoParts = summarizeLostCategories(replacedOnly, { maxNames: 6 });
+  assert.equal(infoParts.length, 1);
+  assert.match(infoParts[0], /1 older version of amended\/rebased commit: 5d6e7f8 wip/);
+  const blockingParts = summarizeLostCategories(replacedOnly, { maxNames: 6, includeReplaced: false });
+  assert.equal(blockingParts.length, 0, "replaced never blocks switch-off by itself");
+
+  const confirmTxt = buildDiscardConfirmText({ lost_on_discard: replacedOnly });
+  assert.match(confirmTxt, /5d6e7f8 wip/);
+
+  // Clean sandbox with ONLY lost_on_discard.replaced keeps 1-click "Work in real folder" available in Option A popover
+  const cleanWithReplacedSes = {
+    id: "ses_replaced_only",
+    state: "idle",
+    placement: { kind: "sandbox", workspace: "worktree", path: "/home/iodide/src/ligand", source: "/home/iodide/src/ligand", branch: "ligand/amber-finch" },
+    workspace_status: {
+      state: "clean",
+      workspace: "worktree",
+      pending: false,
+      files: 0,
+      branch: "ligand/amber-finch",
+      target_branch: "main",
+      lost_on_discard: replacedOnly,
+    },
+  };
+  const popHtml = renderLocationPopoverHtml(cleanWithReplacedSes, {
+    me: { id: "ptc_sylvia", kind: "human" },
+    features: { sandboxes: true },
+  });
+  assert.match(popHtml, /id="loc-btn-work-real"/, "1-click Work in real folder remains unblocked when only replaced is present");
+  assert.match(popHtml, /5d6e7f8 wip/, "informational callout mentions replaced commit");
+
+  // Demo POST /sandbox {on: false} does NOT 409 unmerged when ONLY lost_on_discard.replaced is present
+  const api = new LigandApi("http://127.0.0.1:0");
+  api.demoMode = true;
+  const created = await api.createSession({
+    title: "Replaced non-blocking",
+    model: "stub",
+    agent: "ptc_mica",
+    placement: { kind: "sandbox", path: "/home/iodide/src/ligand" },
+  });
+  created.workspace_status.pending = false;
+  created.workspace_status.lost_on_discard = replacedOnly;
+  const switchedOff = await api.switchSessionSandbox(created.id, { on: false });
+  assert.equal(switchedOff.session.placement.kind, "tin");
+  assert.equal(switchedOff.session.workspace_status, null);
+
+  // 2. Sandbox-on notice renders processes: [{pid, cmd}]
+  const procNoticeHtml = renderSandboxNoticeHtml({
+    id: "itm_sbx_proc",
+    type: "notice",
+    kind: "sandbox",
+    on: true,
+    text: "Sandbox on",
+    processes: [{ pid: 4120, cmd: "npm run dev" }],
+  });
+  assert.match(procNoticeHtml, /1 earlier process still running outside copy/);
+  assert.match(procNoticeHtml, /PID 4120 npm run dev/);
+
+  // 3. Quiet notice kind: "late" ({text}) renders small-print .late-notice
+  const lateHtml = renderSingleItemHtml(
+    {
+      id: "itm_late_1",
+      seq: 1,
+      turn: "trn_1",
+      type: "notice",
+      kind: "late",
+      text: "A background job finished while the previous answer was being written.",
+      at: "2026-12-15T15:18:00Z",
+    },
+    {
+      participantById: new Map(),
+      knownSlugs: new Set(),
+      toolResultsByCallId: new Map(),
+      openDetails: new Set(),
+      activeSession: { id: "ses_late", state: "idle", placement: { kind: "tin", path: "/home/iodide/src/ligand" } },
+    }
+  );
+  assert.match(lateHtml, /notice-row late-notice/);
+  assert.match(lateHtml, /A background job finished while the previous answer was being written\./);
+});
+
+// ---------------------------------------------------------------------------
+// Option A pre-push audit regressions
+// ---------------------------------------------------------------------------
+const AUDIT_HUMAN = { me: { id: "ptc_sylvia", kind: "human" }, features: { sandboxes: true } };
+// The exact shape server/ligand/workspace.py sends for a git copy with nothing to merge.
+const auditCopy = (ws = {}, extra = {}) => ({
+  id: "ses_audit",
+  handle: "amber-finch",
+  state: "idle",
+  placement: { kind: "sandbox", workspace: "worktree", source: "/home/iodide/projects/ligand", path: "/tmp/sbx" },
+  workspace_status: {
+    state: "active", workspace: "worktree", branch: "ligand/amber-finch", target_branch: "main", files: 0,
+    pending: false, mergeable: false, merge_blocker: null, merge_blocker_code: null, conflicts: [], would_overwrite: [],
+    in_progress: null, lost_on_discard: null, error: null, ...ws,
+  },
+  ...extra,
+});
+
+test("Audit: a clean copy (server sends mergeable: false) is not a conflict; other blockers say blocked", () => {
+  assert.doesNotMatch(renderLocationPillHtml(auditCopy(), AUDIT_HUMAN), /conflict|blocked|to merge/);
+  // Clean copy while the human has uncommitted edits in the real folder: nothing to merge, so nothing is blocked.
+  const dirty = auditCopy({ merge_blocker_code: "canonical_dirty", merge_blocker: "the canonical checkout has uncommitted changes" });
+  assert.doesNotMatch(renderLocationPillHtml(dirty, AUDIT_HUMAN), /conflict|blocked/);
+  assert.doesNotMatch(renderLocationPopoverHtml(dirty, AUDIT_HUMAN), /id="loc-pop-blocker"/);
+
+  const pendingDirty = auditCopy({ ...dirty.workspace_status, pending: true, files: 2 });
+  assert.match(renderLocationPillHtml(pendingDirty, AUDIT_HUMAN), /· ⚠ blocked/);
+  assert.match(renderLocationPopoverHtml(pendingDirty, AUDIT_HUMAN), /id="loc-pop-blocker"/);
+  const conflict = auditCopy({ pending: true, merge_blocker_code: "conflict", conflicts: ["a"] });
+  assert.match(renderLocationPillHtml(conflict, AUDIT_HUMAN), /· ⚠ conflict/);
+});
+
+test("Audit: popover never claims a copy is clean when its status check failed, explains disabled actions, keeps its error", () => {
+  const unknown = renderLocationPopoverHtml(auditCopy({ error: "status timed out" }), AUDIT_HUMAN);
+  assert.doesNotMatch(unknown, /No unmerged changes/);
+  assert.match(unknown, /Couldn(&#39;|')t check for unmerged changes/);
+  assert.match(unknown, /id="btn-toggle-throw-away"/);
+  assert.doesNotMatch(unknown, /id="loc-btn-work-real"/);
+
+  assert.match(renderLocationPopoverHtml(auditCopy({}, { state: "running" }), AUDIT_HUMAN), /Available once the running turn finishes\./);
+  assert.doesNotMatch(renderLocationPopoverHtml(auditCopy(), AUDIT_HUMAN), /id="loc-pop-busy"/);
+
+  const errState = { ...AUDIT_HUMAN, locationPopoverError: { sessionId: "ses_audit", message: "worker <down>" } };
+  assert.match(renderLocationPopoverHtml(auditCopy(), errState), /class="loc-pop-callout warn " role="alert">⚠ worker &lt;down&gt;</);
+  assert.match(
+    renderLocationPopoverHtml(auditCopy(), { ...errState, locationPopoverError: { sessionId: "ses_other", message: "x" } }),
+    /id="loc-pop-error" class="loc-pop-callout warn hidden"/
+  );
+
+  // "Ask agent…" needs a composer; ended and sandbox-off sessions have none.
+  const conflict = { pending: true, merge_blocker_code: "conflict", merge_blocker: "conflicts with main: a", conflicts: ["a"] };
+  assert.match(renderLocationPopoverHtml(auditCopy(conflict), AUDIT_HUMAN), /id="loc-btn-ask-rebase"/);
+  for (const html of [
+    renderLocationPopoverHtml(auditCopy(conflict, { state: "ended" }), AUDIT_HUMAN),
+    renderLocationPopoverHtml(auditCopy(conflict), { ...AUDIT_HUMAN, features: { sandboxes: false } }),
+  ]) {
+    assert.match(html, /conflicts with main: a/);
+    assert.doesNotMatch(html, /id="loc-btn-ask-rebase"/);
+  }
+});
+
+test("Audit: 'Start a fresh copy' from a clean-looking copy lets the server re-check instead of forcing the discard", async () => {
+  const run = async (opts) => {
+    const calls = [];
+    const opened = [];
+    const ses = auditCopy();
+    const fresh = auditCopy({ pending: true, files: 1, lost_on_discard: { ignored: { count: 1, names: [".env"] } } }).workspace_status;
+    const ctx = {
+      state: { ...AUDIT_HUMAN, sessions: [ses], activeSessionId: ses.id },
+      openModal: (title, html) => opened.push(title + html),
+      closeModal() {},
+      api: {
+        switchSessionSandbox: async (id, body) => {
+          calls.push(body);
+          if (body.on === false && !body.discard) {
+            throw Object.assign(new Error("unmerged work"), { status: 409, reason: "unmerged", workspace_status: fresh });
+          }
+          return { session: ses };
+        },
+      },
+    };
+    const res = await switchActiveSessionSandbox(null, ctx, ses, opts);
+    return { calls, opened, res };
+  };
+  const unsure = await run({ freshCopy: true, confirmUnmerged: true });
+  assert.deepEqual(unsure.calls, [{ on: false }]);
+  assert.equal(unsure.res.reason, "unmerged");
+  assert.match(unsure.opened[0], /\.env/);
+  const confirmed = await run({ freshCopy: true });
+  assert.deepEqual(confirmed.calls, [{ on: false, discard: true }, { on: true }]);
+});
+
+test("Audit: read-only footer for ended sessions, agents, and discards that kept no ref", () => {
+  const off = { ...AUDIT_HUMAN, features: { sandboxes: false } };
+  const endedOff = renderComposerReadOnlyBarHtml(auditCopy({ pending: true }, { state: "ended" }), off);
+  assert.match(endedOff, /This session has ended and is read-only\./);
+  assert.match(endedOff, /id="btn-readonly-review-diff"/);
+  assert.doesNotMatch(endedOff, /switch to the real folder to continue/);
+  // GET /diff is humans-only.
+  const agentBar = renderComposerReadOnlyBarHtml(auditCopy({ pending: true }), { ...off, me: { id: "ptc_a", kind: "agent" } });
+  assert.doesNotMatch(agentBar, /<button/);
+
+  const trash = renderComposerReadOnlyBarHtml(auditCopy({ state: "discarded", trash: "/home/iodide/.cache/ligand/trash/x" }), AUDIT_HUMAN);
+  assert.match(trash, />Copy trash path</);
+  const nothingKept = renderComposerReadOnlyBarHtml(auditCopy({ state: "discarded" }), AUDIT_HUMAN);
+  assert.doesNotMatch(nothingKept, /Its work was kept/);
+});
+
+test("Audit: ready-made prompts keep the typed draft and never leak out of a read-only session", () => {
+  const ses = { id: "s", state: "idle", placement: { kind: "tin", path: "/r" } };
+  const state = { ...AUDIT_HUMAN, sessions: [ses], activeSessionId: "s", composerDraft: "half a thought" };
+  prefillComposer(null, { state }, "PROMPT");
+  assert.equal(state.composerDraft, "PROMPT\n\nhalf a thought");
+  prefillComposer(null, { state }, "PROMPT");
+  assert.equal(state.composerDraft, "PROMPT\n\nhalf a thought", "asking twice doesn't repeat it");
+  ses.state = "ended";
+  prefillComposer(null, { state }, "OTHER");
+  assert.equal(state.composerDraft, "PROMPT\n\nhalf a thought");
+});
+
+test("Audit: a stepped modal dismissed while loading stays closed (Escape / ⌘K during 'Loading diff…')", () => {
+  // Same contract as app.js openModal/onModalClose: opening anything first fires the previous close callback.
+  let onClose = null;
+  const shown = [];
+  const fire = () => { const f = onClose; onClose = null; f?.(); };
+  const ctx = {
+    openModal: (t) => { fire(); shown.push(t); },
+    onModalClose: (f) => { onClose = f; },
+  };
+  const a = makeSteppedModal(ctx);
+  a.open("loading");
+  assert.equal(a.open("loaded"), true, "replacing its own content is not a dismissal");
+  ctx.openModal("search");
+  assert.equal(a.dismissed, true);
+  assert.equal(a.open("late"), false);
+  assert.deepEqual(shown, ["loading", "loaded", "search"]);
+});
+
+function makeListenerHub() {
+  const on = { click: [], keydown: [] };
+  return {
+    on,
+    addEventListener: (t, f) => on[t]?.push(f),
+    removeEventListener: (t, f) => { if (on[t]) on[t] = on[t].filter((x) => x !== f); },
+  };
+}
+const fakeEl = (extra = {}) => {
+  const cls = new Set(extra.cls || []);
+  return {
+    classList: { add: (c) => cls.add(c), remove: (c) => cls.delete(c), contains: (c) => cls.has(c), toggle() {} },
+    setAttribute() {}, addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], contains: () => false, ...extra,
+  };
+};
+
+test("Audit: Escape and outside clicks go to the topmost layer (modal / ⌘K before the location popover); session switch closes it", () => {
+  const hub = makeListenerHub();
+  const backdrop = fakeEl();
+  const pop = fakeEl();
+  const wrap = fakeEl({ querySelector: (s) => (s === "#location-pill-popover" ? pop : null) });
+  const layout = { getAttribute: () => "ses_audit" };
+  const container = {
+    innerHTML: "",
+    querySelector: (s) =>
+      ({ "#location-pill-wrap": wrap, "#location-pill-popover": pop, ".harness-layout": layout })[s] || null,
+    querySelectorAll: () => [],
+  };
+  const a = auditCopy();
+  const state = {
+    ...AUDIT_HUMAN, sessions: [a, { ...auditCopy(), id: "ses_b" }], activeSessionId: a.id, itemsBySession: new Map(), participants: [],
+    models: [], connections: [], projects: [], pendingMerges: [], knownWikiSlugs: new Set(), contextBySession: new Map([[a.id, {}], ["ses_b", {}]]),
+    inspectorOpen: false, locationPopoverOpen: true, locationThrowAwayExpanded: true,
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = { ...hub, activeElement: null, getElementById: (id) => (id === "modal-backdrop" ? backdrop : null) };
+  try {
+    const ctx = { state, api: {} };
+    renderHarnessView(container, ctx);
+    assert.equal(hub.on.keydown.length, 1);
+    const key = (e = {}) => hub.on.keydown.forEach((f) => f({ key: "Escape", ...e }));
+    key();
+    assert.equal(state.locationPopoverOpen, true, "modal on top: Escape leaves the popover");
+    hub.on.click.forEach((f) => f({ target: {}, composedPath: () => [backdrop] }));
+    assert.equal(state.locationPopoverOpen, true, "modal click leaves the popover");
+    assert.equal(state.locationThrowAwayExpanded, true);
+    backdrop.classList.add("hidden");
+    key({ defaultPrevented: true });
+    assert.equal(state.locationPopoverOpen, true, "Escape already used (rename, notes editor)");
+    key();
+    assert.equal(state.locationPopoverOpen, false);
+    state.locationPopoverOpen = true;
+    hub.on.click.forEach((f) => f({ target: {}, composedPath: () => [] }));
+    assert.equal(state.locationPopoverOpen, false, "outside click");
+
+    // Any path that changes the session (Pending Merges "Review" never reset it) closes the popover; a re-render of the same one doesn't.
+    state.locationPopoverOpen = true;
+    renderHarnessView(container, ctx);
+    assert.equal(state.locationPopoverOpen, true);
+    state.activeSessionId = "ses_b";
+    renderHarnessView(container, ctx);
+    assert.equal(state.locationPopoverOpen, false);
+    assert.equal(hub.on.keydown.length, 1, "re-renders don't pile up document listeners");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("Audit: rate-limit banner is live, unknown context isn't shown as 0, and web/ has no bwrap/bubblewrap wording", () => {
+  assert.equal(renderRateLimitBannerHtml({ state: "running", backoff_until: "2026-12-15T00:00:00Z" }), "");
+  assert.match(renderRateLimitBannerHtml({ state: "rate_limited", backoff_until: "2026-12-15T00:00:00Z" }), /rate-limit backoff/);
+  const ring = renderHeaderContextRingHtml({ id: "x" }, { contextBySession: new Map() });
+  assert.match(ring, /header-context-label">—</);
+
+  const dir = dirname(fileURLToPath(import.meta.url));
+  for (const f of ["app.js", "api.js", "harness.js", "context.js", "search.js", "prompts.js", "index.html", "styles.css"]) {
+    assert.doesNotMatch(readFileSync(join(dir, f), "utf8"), /bwrap|bubblewrap/i, f);
+  }
+  // Geometry that headless Chrome checked: header above the drawer and inspector, which open below it.
+  const css = readFileSync(join(dir, "styles.css"), "utf8");
+  assert.doesNotMatch(css, /top: 96px/, "mobile popover is anchored to the header, not to a guessed offset");
+  assert.match(css, /\.harness-inspector \{\s*position: absolute;\s*top: 44px;/);
 });

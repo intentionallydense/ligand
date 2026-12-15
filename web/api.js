@@ -3369,7 +3369,7 @@ export class LigandApi {
         deletions: 0,
         pending: false,
         pending_since: null,
-        mergeable: true,
+        mergeable: ws.workspace !== "worktree", // as the server: a git copy with nothing to merge isn't "mergeable"
         merge_blocker: null,
         merge_blocker_code: null,
         conflicts: [],
@@ -3622,6 +3622,10 @@ export class LigandApi {
           source: srcPath,
           uncommitted:
             dirtyFiles && dirtyFiles.length > 0 ? { count: dirtyFiles.length, files: [...dirtyFiles] } : null,
+          processes:
+            runningProcs && runningProcs.length > 0
+              ? runningProcs.map((p) => ({ pid: p.pid, cmd: p.cmd }))
+              : null,
         };
         items.push(notice);
         this._emitDemo("item.created", { ...notice, session: ses.id });
@@ -3648,8 +3652,9 @@ export class LigandApi {
       const hasLostOnDiscard = Boolean(
         lostObj &&
           typeof lostObj === "object" &&
-          Object.values(lostObj).some(
-            (v) => Number(v?.count || 0) > 0 || (Array.isArray(v?.unknown) && v.unknown.length > 0)
+          Object.entries(lostObj).some(
+            ([k, v]) =>
+              k !== "replaced" && (Number(v?.count || 0) > 0 || (Array.isArray(v?.unknown) && v.unknown.length > 0))
           )
       );
       if (!wasDiscarded && (ws?.pending || ws?.error || hasLostOnDiscard) && !body.discard) {
@@ -5095,10 +5100,10 @@ export class LigandApi {
       if (
         !body ||
         !Object.prototype.hasOwnProperty.call(body, "text") ||
-        !(text === null || (typeof text === "string" && text.trim().length > 0 && text.length <= 20000))
+        !(text === null || (typeof text === "string" && text.trim().length > 0))
       ) {
         throw this._demoError(400, {
-          error: "text must be a non-empty string of at most 20000 chars, or null for the original",
+          error: "text must be a non-empty string, or null for the original",
         });
       }
       if (ses._demoFolding) {
@@ -5110,6 +5115,14 @@ export class LigandApi {
       const items = this.demo.itemsBySession[sid] || [];
       const r = items.find((it) => it.id === rid && it.type === "recall");
       if (!r) throw this._demoError(404, { error: "no such memory" });
+      const limitChars = Math.max(8000, String(r.text || "").length);
+      if (typeof text === "string" && text.length > limitChars) {
+        throw this._demoError(400, {
+          error: `text is too long (max ${limitChars} chars)`,
+          reason: "too_long",
+          limit_chars: limitChars,
+        });
+      }
       const activeIds = new Set(this._demoSelectActiveRecalls(items).map((x) => x.id));
       if (!activeIds.has(rid)) {
         throw this._demoError(409, {

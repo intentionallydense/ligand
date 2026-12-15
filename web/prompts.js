@@ -475,15 +475,17 @@ export function renderInspectorProjectStateHtml(active, state) {
       ? `<div class="inspector-empty">No pending <code>AGENTS.md</code> proposals. Click <strong>↻ Update state</strong> to run a pass now.</div>`
       : "";
 
+  const badgeHtml = renderPromptButtonBadgeHtml(active);
+
   return `
     <div class="inspector-section" id="inspector-project-state-section">
       <div class="inspector-heading">
         <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
-          <span>Project State</span>
+          <span>Project &amp; Prompts</span>
           ${statusChips}
         </span>
         <span class="project-state-head-actions">
-          <button type="button" class="ghost-btn compact-btn job-mini-btn" id="btn-inspector-edit-files" title="Edit AGENTS.md, CLAUDE.md, House Rules & Base Prompt">Edit files</button>
+          <button type="button" class="secondary-btn compact-btn" id="btn-open-prompts" title="System prompt, house rules, AGENTS.md &amp; exact model view">Prompts…<span id="prompts-btn-badge-slot">${badgeHtml}</span></button>
           <button type="button" class="secondary-btn compact-btn job-mini-btn" id="btn-run-project-state" ${runDisabled ? "disabled" : ""} title="${escapeHtml(runTitle)}">↻ Update state</button>
         </span>
       </div>
@@ -526,12 +528,14 @@ export function wireInspectorProjectState(root, container, ctx, active, { onUpda
   if (!root || !active) return;
   const { api, state, refreshSession } = ctx;
 
-  const editBtn = root.querySelector("#btn-inspector-edit-files");
-  if (editBtn && !editBtn._ligandWired) {
-    editBtn._ligandWired = true;
-    editBtn.addEventListener("click", () => {
-      openPromptsModal(ctx, { session: active, initialTab: "project", container });
-    });
+  for (const sel of ["#btn-open-prompts", "#btn-inspector-edit-files"]) {
+    const btn = root.querySelector(sel);
+    if (btn && !btn._ligandWired) {
+      btn._ligandWired = true;
+      btn.addEventListener("click", () => {
+        openPromptsModal(ctx, { session: active, initialTab: "project", container });
+      });
+    }
   }
 
   const runBtn = root.querySelector("#btn-run-project-state");

@@ -27,7 +27,8 @@ export const CONTEXT_SECTION_LABELS = {
   other: "Other",
 };
 
-const RECALL_TEXT_MAX = 20000;
+const RECALL_TEXT_MAX = 8000;
+const recallMaxChars = (rec) => Math.max(RECALL_TEXT_MAX, String(rec?.text || "").length);
 
 function formatClock(iso) {
   if (!iso) return "";
@@ -91,7 +92,7 @@ export function canWriteSessionContext(active, state) {
   return true;
 }
 
-export function summarizeLostCategories(lostObj, { maxNames = 5 } = {}) {
+export function summarizeLostCategories(lostObj, { maxNames = 5, includeReplaced = true } = {}) {
   if (!lostObj || typeof lostObj !== "object") return [];
   const defs = [
     ["ignored", "ignored"],
@@ -99,6 +100,9 @@ export function summarizeLostCategories(lostObj, { maxNames = 5 } = {}) {
     ["stashes", "stash"],
     ["commits", "unmerged branch commit"],
   ];
+  if (includeReplaced) {
+    defs.push(["replaced", "older version of amended/rebased commit"]);
+  }
   const parts = [];
   for (const [key, label] of defs) {
     const entry = lostObj[key];
@@ -114,6 +118,10 @@ export function summarizeLostCategories(lostObj, { maxNames = 5 } = {}) {
           ? count === 1
             ? "ignored item"
             : "ignored items"
+          : key === "replaced"
+          ? count === 1
+            ? "older version of amended/rebased commit"
+            : "older versions of amended/rebased commits"
           : count === 1
           ? label
           : `${label}s`;
@@ -147,6 +155,22 @@ export function renderSandboxNoticeHtml(it, { openDetails = null, seqAttr = "", 
     extraHtml += `
       <div class="sandbox-notice-meta warn">
         ⚠ ${count} uncommitted change${count === 1 ? "" : "s"} in the real folder not in copy${preview ? `: <code>${escapeHtml(preview)}</code>${escapeHtml(more)}` : ""}
+      </div>
+    `;
+  }
+  if (isOn && Array.isArray(it?.processes) && it.processes.length > 0) {
+    const procs = it.processes
+      .map((p) => {
+        const pid = p?.pid !== undefined && p?.pid !== null ? `PID ${p.pid}` : "";
+        const cmd = p?.cmd ? String(p.cmd) : "";
+        return [pid, cmd].filter(Boolean).join(" ");
+      })
+      .filter(Boolean);
+    const preview = procs.slice(0, 5).join(", ");
+    const more = procs.length > 5 ? ` (+${procs.length - 5} more)` : "";
+    extraHtml += `
+      <div class="sandbox-notice-meta warn">
+        ⚠ ${it.processes.length} earlier process${it.processes.length === 1 ? "" : "es"} still running outside copy${preview ? `: <code>${escapeHtml(preview)}</code>${escapeHtml(more)}` : ""}
       </div>
     `;
   }
@@ -599,6 +623,7 @@ export function ensureSessionContext(container, ctx, sessionId, { force = false,
     if (container && active) {
       patchInspectorContextSlot(container, ctx, active, { onPatchStream });
       syncStreamContextBadges(container, ctx, active);
+      syncHeaderContextRing(container, ctx, active);
       onPatchStream?.(sessionId);
     }
     if (openReader?.sessionId === sessionId) openReader.onContext();
@@ -611,6 +636,79 @@ export function ensureSessionContext(container, ctx, sessionId, { force = false,
     patchInspectorContextSlot(container, ctx, { id: sessionId }, { onPatchStream }); // "Measuring…" instead of "Retry"
   }
   return entry.promise;
+}
+
+// ============================================================================
+// Header Context Mini-Ring Button (Option A 1-Line Header)
+// ============================================================================
+export function renderHeaderContextRingHtml(active, state) {
+  if (!active) return "";
+  const ctxData = state?.contextBySession?.get?.(active.id) || null;
+  const rawUsed = ctxData?.used_tokens ?? active?.usage?.context_tokens;
+  const hasUsed = rawUsed !== null && rawUsed !== undefined && Number.isFinite(Number(rawUsed));
+  const usedTokens = hasUsed ? Math.max(0, Number(rawUsed)) : 0;
+  const rawDenom = ctxData?.limit || ctxData?.fold_at_tokens || 100000;
+  const denom = Number(rawDenom) > 0 ? Number(rawDenom) : 100000;
+  const pct = Math.max(0, Math.min(1, usedTokens / denom));
+  const estimated = Boolean(ctxData?.estimated);
+  const label = hasUsed ? `${estimated ? "~" : ""}${formatTokenCount(usedTokens)}` : "—";
+  const r = 6;
+  const circ = 2 * Math.PI * r;
+  const dashOffset = circ * (1 - pct);
+  const foldAt = ctxData?.fold_at_tokens != null ? Number(ctxData.fold_at_tokens) : null;
+  const toneCls =
+    pct >= 0.85
+      ? "ctx-ring-bad"
+      : pct >= 0.65 || (foldAt !== null && foldAt > 0 && usedTokens >= foldAt)
+      ? "ctx-ring-warn"
+      : "ctx-ring-accent";
+  const pctLabel = Math.round(pct * 100);
+  const tooltip = hasUsed
+    ? `Context: ${estimated ? "~" : ""}${formatExactTokens(usedTokens)} / ${formatExactTokens(denom)} tokens (${pctLabel}%) — click to inspect`
+    : "Context window — click to inspect";
+
+  return `
+    <button type="button" class="header-context-btn ${toneCls}" id="btn-header-context" title="${escapeHtml(tooltip)}" aria-label="${hasUsed ? `Context ${escapeHtml(label)} tokens` : "Context window"}">
+      <svg class="ctx-mini-ring" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+        <circle class="ctx-mini-ring-track" cx="8" cy="8" r="${r}" fill="none" stroke-width="2" />
+        <circle class="ctx-mini-ring-fill" cx="8" cy="8" r="${r}" fill="none" stroke-width="2" stroke-linecap="round"
+          stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90 8 8)" />
+      </svg>
+      <span class="header-context-label">${escapeHtml(label)}</span>
+    </button>
+  `;
+}
+
+export function wireHeaderContextRing(container, ctx, active) {
+  const btn = container?.querySelector?.("#btn-header-context");
+  if (!btn || btn._ligandWired) return;
+  btn._ligandWired = true;
+  btn.addEventListener("click", () => {
+    const state = ctx?.state;
+    if (state && !state.inspectorOpen) {
+      state.inspectorOpen = true;
+      ctx?.setInspectorOpen?.(true);
+      container.querySelector(".harness-layout")?.classList.remove("inspector-collapsed");
+      container.querySelector("#harness-inspector")?.classList.remove("hidden");
+      const toggleBtn = container.querySelector("#btn-toggle-inspector");
+      toggleBtn?.classList.add("active-toggle");
+      toggleBtn?.setAttribute("aria-pressed", "true");
+    }
+    const sec = container.querySelector("#inspector-context-slot");
+    if (sec && typeof sec.scrollIntoView === "function") {
+      sec.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+    if (active?.id && state && !state.contextBySession?.has?.(active.id)) {
+      ensureSessionContext(container, ctx, active.id);
+    }
+  });
+}
+
+export function syncHeaderContextRing(container, ctx, active) {
+  const slot = container?.querySelector?.("#header-context-slot");
+  if (!slot || !active) return;
+  slot.innerHTML = renderHeaderContextRingHtml(active, ctx?.state);
+  wireHeaderContextRing(container, ctx, active);
 }
 
 // ============================================================================
@@ -1015,6 +1113,9 @@ export async function toggleMessagePin(ctx, container, active, itemId, currently
           : "Pin message verbatim in model context";
       }
     }
+    if (currentlyPinned && !nextPinned && target && findCoveringRecall(target, state.contextBySession.get(active.id), list)) {
+      showContextToast("Unpinned — if folded while pinned, its summary omitted it (re-pin or use session_recall to restore).");
+    }
     onChanged?.(nextPinned);
     await ensureSessionContext(container, ctx, active.id, { force: true });
     return { ok: true, pinned: nextPinned };
@@ -1349,6 +1450,15 @@ function renderVerbatimItemsHtml(items, { active, state, ctxData, participantByI
         );
         continue;
       }
+      if (it.kind === "late") {
+        out.push(`
+          <div class="rr-item rr-item-notice rr-item-late">
+            <span>↳ ${escapeHtml(it.text || "Arrived while the previous answer was finishing.")}</span>
+            <span class="rr-late-meta">${seqBadge} ${escapeHtml(timeLabel)}</span>
+          </div>
+        `);
+        continue;
+      }
       out.push(`
         <div class="rr-item rr-item-notice">
           <div class="rr-item-head">
@@ -1574,8 +1684,8 @@ export function openRecallReaderModal(ctx, container, openedFor, initialRecallId
       Array.isArray(r.edits) && r.edits.length > 0
         ? `
           <div class="rr-carried-edits">
-            Contains human edits carried up from merged memories (${escapeHtml(
-              r.edits.map((e) => `@${e.handle || e.by || "human"}`).join(", ")
+            Earlier human edits (${escapeHtml(
+              [...new Set(r.edits.map((e) => `@${e.handle || e.by || "human"}`))].join(", ")
             )})
           </div>
         `
@@ -1602,15 +1712,16 @@ export function openRecallReaderModal(ctx, container, openedFor, initialRecallId
       : "";
 
     let leftBodyHtml;
+    const maxChars = recallMaxChars(r);
     if (editMode) {
       const charCount = draftText.length;
-      const overMax = charCount > RECALL_TEXT_MAX;
+      const overMax = charCount > maxChars;
       leftBodyHtml = `
         ${conflictHtml}
         <div class="rr-editor-wrap">
-          <textarea id="rr-edit-textarea" class="form-textarea rr-edit-textarea" maxlength="${RECALL_TEXT_MAX}" rows="12" aria-label="Edit memory text" ${saving ? "readonly" : ""}></textarea>
+          <textarea id="rr-edit-textarea" class="form-textarea rr-edit-textarea" maxlength="${maxChars}" rows="12" aria-label="Edit memory text" ${saving ? "readonly" : ""}></textarea>
           <div class="rr-editor-foot">
-            <span class="rr-char-count ${overMax ? "bad" : ""}" id="rr-char-count">${charCount.toLocaleString("en-US")} / ${RECALL_TEXT_MAX.toLocaleString("en-US")}</span>
+            <span class="rr-char-count ${overMax ? "bad" : ""}" id="rr-char-count">${charCount.toLocaleString("en-US")} / ${maxChars.toLocaleString("en-US")}</span>
             <div class="rr-editor-btns">
               <button type="button" class="secondary-btn compact-btn" id="rr-cancel-btn" ${saving ? "disabled" : ""}>Cancel</button>
               <button type="button" class="primary-btn compact-btn" id="rr-save-btn" ${saving || !draftText.trim() || overMax ? "disabled" : ""}>${saving ? "Saving…" : "Save"}</button>
@@ -1767,11 +1878,11 @@ export function openRecallReaderModal(ctx, container, openedFor, initialRecallId
       recallDrafts.set(draftKey(), { text: draftText, baseSha });
       const len = draftText.length;
       if (countEl) {
-        countEl.textContent = `${len.toLocaleString("en-US")} / ${RECALL_TEXT_MAX.toLocaleString("en-US")}`;
-        countEl.classList.toggle("bad", len > RECALL_TEXT_MAX);
+        countEl.textContent = `${len.toLocaleString("en-US")} / ${maxChars.toLocaleString("en-US")}`;
+        countEl.classList.toggle("bad", len > maxChars);
       }
       if (saveBtn) {
-        saveBtn.disabled = saving || !draftText.trim() || len > RECALL_TEXT_MAX;
+        saveBtn.disabled = saving || !draftText.trim() || len > maxChars;
       }
     });
 
@@ -1784,7 +1895,7 @@ export function openRecallReaderModal(ctx, container, openedFor, initialRecallId
     });
 
     const submitSave = async (shaOverride = null) => {
-      if (saving || !draftText.trim() || draftText.length > RECALL_TEXT_MAX) return;
+      if (saving || !draftText.trim() || draftText.length > maxChars) return;
       const key = draftKey();
       const useSha = shaOverride ?? baseSha;
       recallDrafts.set(key, { text: draftText, baseSha: useSha });

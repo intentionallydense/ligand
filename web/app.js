@@ -96,6 +96,9 @@ const state = {
   streamPinnedToBottom: true,
   inspectorOpen: loadInspectorOpen(),
   mobileSidebarOpen: false,
+  locationPopoverOpen: false,
+  locationThrowAwayExpanded: false,
+  locationPopoverError: null,
   notesEditingSessionId: null,
   notesDraft: "",
   notesBaseValue: "",
@@ -266,6 +269,11 @@ function showToast({ message = "", actionLabel = "", onAction = null, durationMs
   }
   toast.querySelector(".toast-dismiss-btn")?.addEventListener("click", dismiss);
 
+  // The composer / read-only footer holds Send and the recovery buttons: sit above it, not on top of it.
+  const footer = mainView?.querySelector(".composer-wrap");
+  const footerTop = footer ? footer.getBoundingClientRect().top : 0;
+  stack.style.bottom = footerTop > 0 ? `${Math.round(window.innerHeight - footerTop + 10)}px` : "";
+
   stack.appendChild(toast);
   if (durationMs > 0) {
     timer = setTimeout(dismiss, durationMs);
@@ -287,7 +295,7 @@ if (hasDom) {
       toggleSearchModal(buildCtx());
       return;
     }
-    if (e.key === "Escape" && !modalBackdrop.classList.contains("hidden")) closeModal();
+    if (e.key === "Escape" && !e.isComposing && !modalBackdrop.classList.contains("hidden")) closeModal();
   });
 }
 
@@ -689,6 +697,9 @@ async function selectSession(sessionId, { pinToBottom = true } = {}) {
   if (!sessionId) return;
   state.activeSessionId = sessionId;
   state.mobileSidebarOpen = false;
+  state.locationPopoverOpen = false;
+  state.locationThrowAwayExpanded = false;
+  state.locationPopoverError = null;
   state.streamPinnedToBottom = Boolean(pinToBottom);
   if (typeof window !== "undefined" && parseHashRoute(window.location.hash).tab !== "harness") {
     window.location.hash = "#/harness";
@@ -738,6 +749,12 @@ async function renderCurrentRoute() {
 
   // Viewport-locked shell only for the harness (its panes scroll internally); wiki/calendar use window scroll.
   document.getElementById("app")?.classList.toggle("route-harness", route.tab === "harness");
+
+  if (route.tab !== "harness") {
+    state.locationPopoverOpen = false;
+    state.locationThrowAwayExpanded = false;
+    state.locationPopoverError = null;
+  }
 
   const ctx = buildCtx();
   if (route.tab === "wiki") {
@@ -1000,6 +1017,7 @@ if (hasDom) document.getElementById("reconnect-btn")?.addEventListener("click", 
     return;
   }
   state.me = boot.me;
+  state.features = boot.features || { sandboxes: false };
   state.participants = boot.participants;
   state.connections = boot.connections || [];
   state.models = boot.models;

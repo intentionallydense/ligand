@@ -29,10 +29,18 @@ import {
   syncStreamContextBadges,
   summarizeLostCategories,
   renderSandboxNoticeHtml,
+  renderHeaderContextRingHtml,
+  wireHeaderContextRing,
+  syncHeaderContextRing,
 } from "./context.js";
 import { openSearchModal } from "./search.js";
 
-export { renderUnifiedDiffHtml, summarizeLostCategories, renderSandboxNoticeHtml };
+export {
+  renderUnifiedDiffHtml,
+  summarizeLostCategories,
+  renderSandboxNoticeHtml,
+  renderHeaderContextRingHtml,
+};
 
 function formatClock(iso) {
   if (!iso) return "";
@@ -160,6 +168,8 @@ function renderApprovalPreview(preview) {
   return `<div class="approval-preview">${escapeHtml(JSON.stringify(preview))}</div>`;
 }
 
+const BRANCH_ICON_SVG = `<svg class="loc-branch-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.75" stroke="currentColor" stroke-width="1.4"/><circle cx="11.5" cy="5.5" r="1.75" stroke="currentColor" stroke-width="1.4"/><circle cx="4.5" cy="12.5" r="1.75" stroke="currentColor" stroke-width="1.4"/><path d="M4.5 5.25V10.75M11.5 7.25C11.5 9.6 9.5 10.25 6.25 10.25H4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+
 function normalizeProjectPath(raw) {
   const s = String(raw || "").trim();
   if (!s) return "/home/iodide";
@@ -171,6 +181,60 @@ function projectDisplayName(path) {
   const norm = normalizeProjectPath(path);
   if (norm === "/") return "/";
   return norm.split("/").pop() || norm;
+}
+
+export function tildePath(rawPath) {
+  const norm = normalizeProjectPath(rawPath);
+  const m = norm.match(/^\/(?:home|Users)\/[^/]+(\/.*)?$/);
+  if (m) return `~${m[1] || ""}`;
+  return norm;
+}
+
+export function buildRecoverCommand(active) {
+  const ws = active?.workspace_status || {};
+  if (ws.kept_ref) {
+    const slug =
+      String(active?.handle || "work")
+        .replace(/[^a-zA-Z0-9._-]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "work";
+    return `git branch recovered-${slug} ${ws.kept_ref}`;
+  }
+  if (ws.trash) return String(ws.trash);
+  return "";
+}
+
+async function copyRecoverCommand(ctx, btn, active) {
+  const cmd = btn?.getAttribute("data-recover-cmd") || buildRecoverCommand(active);
+  if (!cmd) return;
+  const what = cmd.startsWith("git ") ? "recovery command" : "trash path";
+  const ok = await copyTextToClipboard(cmd);
+  ctx.showToast?.({ message: ok ? `Copied ${what}` : `Could not copy — the ${what} is: ${cmd}` });
+}
+
+async function copyTextToClipboard(text) {
+  const str = String(text || "");
+  if (!str) return false;
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(str);
+      return true;
+    }
+  } catch (_) {}
+  try {
+    if (typeof document !== "undefined" && document.body) {
+      const ta = document.createElement("textarea");
+      ta.value = str;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand?.("copy");
+      ta.remove();
+      return Boolean(ok);
+    }
+  } catch (_) {}
+  return false;
 }
 
 export function buildProjectGroups(state) {
@@ -212,18 +276,107 @@ export function areSandboxesEnabled(state) {
   return state.features.sandboxes === true;
 }
 
+export function renderDestinationCardsHtml({
+  preferSandbox = false,
+  sandboxesEnabled = true,
+  folderLabel = "this folder",
+  idPrefix = "ns-dest",
+} = {}) {
+  const safeFolder = escapeHtml(folderLabel || "this folder");
+  if (!sandboxesEnabled) {
+    return `<div class="dest-direct-only-note">File edits and commands run directly in <code>${safeFolder}</code>.</div>`;
+  }
+  const copySelected = Boolean(preferSandbox);
+  const directSelected = !copySelected;
+  return `
+    <div class="dest-cards-grid" role="radiogroup" aria-label="Session workspace destination">
+      <button
+        type="button"
+        role="radio"
+        id="${escapeHtml(idPrefix)}-direct"
+        class="dest-card ${directSelected ? "is-selected" : ""}"
+        data-dest-choice="direct"
+        aria-checked="${directSelected ? "true" : "false"}"
+      >
+        <div class="dest-card-head">
+          <span class="dest-card-title-row">
+            <span class="loc-dot-direct" aria-hidden="true"></span>
+            <span class="dest-card-title">Edit this folder directly</span>
+          </span>
+          <span class="dest-card-radio" aria-hidden="true"></span>
+        </div>
+        <div class="dest-card-desc">
+          File edits and commands run live inside <code class="dest-folder-label">${safeFolder}</code>. You can switch into an isolated copy mid-session.
+        </div>
+      </button>
+      <button
+        type="button"
+        role="radio"
+        id="${escapeHtml(idPrefix)}-copy"
+        class="dest-card ${copySelected ? "is-selected" : ""}"
+        data-dest-choice="copy"
+        aria-checked="${copySelected ? "true" : "false"}"
+      >
+        <div class="dest-card-head">
+          <span class="dest-card-title-row">
+            <span class="dest-icon-copy" aria-hidden="true">${BRANCH_ICON_SVG}</span>
+            <span class="dest-card-title">Work in an isolated copy</span>
+          </span>
+          <span class="dest-card-radio" aria-hidden="true"></span>
+        </div>
+        <div class="dest-card-desc">
+          Your real folder stays untouched while the agent runs. Review the diff and merge (or switch) whenever ready.
+        </div>
+      </button>
+    </div>
+  `;
+}
+
 export function renderSidebarSandboxToggleHtml(state) {
   if (!areSandboxesEnabled(state)) return "";
+  const copyOn = Boolean(state?.preferSandbox);
   return `
-    <label class="sidebar-sandbox-toggle" title="Create new sessions in an isolated bwrap sandbox (git worktree or overlay)">
-      <input type="checkbox" id="chk-prefer-sandbox" ${state?.preferSandbox ? "checked" : ""}>
-      <span>Sandbox</span>
-    </label>
+    <div class="dest-seg-toggle" id="sidebar-dest-toggle" role="radiogroup" aria-label="New session destination">
+      <button
+        type="button"
+        role="radio"
+        class="dest-seg-btn ${!copyOn ? "is-active" : ""}"
+        data-prefer-sandbox="0"
+        aria-checked="${!copyOn ? "true" : "false"}"
+        title="New sessions edit the real folder directly"
+      ><span class="loc-dot-direct" aria-hidden="true"></span><span>Direct</span></button>
+      <button
+        type="button"
+        role="radio"
+        class="dest-seg-btn ${copyOn ? "is-active" : ""}"
+        data-prefer-sandbox="1"
+        aria-checked="${copyOn ? "true" : "false"}"
+        title="New sessions work in an isolated copy (review &amp; merge when ready)"
+      >${BRANCH_ICON_SVG}<span>Copy</span></button>
+    </div>
   `;
+}
+
+function syncSidebarDestToggleDom(container, preferSandbox) {
+  const toggle = container?.querySelector?.("#sidebar-dest-toggle");
+  if (!toggle) return;
+  const copyOn = Boolean(preferSandbox);
+  toggle.querySelectorAll("[data-prefer-sandbox]").forEach((btn) => {
+    const isCopy = btn.getAttribute("data-prefer-sandbox") === "1";
+    const active = isCopy === copyOn;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-checked", active ? "true" : "false");
+  });
 }
 
 function isSessionSandboxOffLocked(active, state) {
   return active?.placement?.kind === "sandbox" && !areSandboxesEnabled(state) && !isSessionDiscarded(active);
+}
+
+export function isSessionReadOnly(active, state) {
+  return Boolean(
+    !active || active.state === "ended" || isSessionDiscarded(active) || isSessionSandboxOffLocked(active, state)
+  );
 }
 
 async function quickCreateSessionInPath(rawPath, container, ctx, { sandbox } = {}) {
@@ -248,7 +401,7 @@ async function quickCreateSessionInPath(rawPath, container, ctx, { sandbox } = {
       if (err?.reason === "sandboxes_disabled") {
         throw new Error(`Sandboxes are disabled on this server: ${err.message}`);
       }
-      throw new Error(`Sandbox unavailable (bubblewrap missing on worker): ${err.message}`);
+      throw new Error(`Isolated copies are unavailable on this server: ${err.message}`);
     }
     throw err;
   }
@@ -257,6 +410,8 @@ async function quickCreateSessionInPath(rawPath, container, ctx, { sandbox } = {
   }
   state.activeSessionId = created.id;
   state.mobileSidebarOpen = false;
+  state.locationPopoverOpen = false;
+  state.locationThrowAwayExpanded = false;
   state.collapsedProjects?.delete(path);
   await refreshSession(created.id);
   container.querySelector("#composer-input")?.focus();
@@ -758,16 +913,26 @@ export function renderSingleItemHtml(
       : "";
     const statusChips = [
       isQueued ? `<span class="chip accent queued-pill">queued</span>` : "",
-      isCancelled ? `<span class="chip muted-chip">cancelled</span>` : "",
+      isCancelled
+        ? it.moved_to
+          ? `<span class="chip muted-chip" title="Moved to the end of the conversation after server restart">moved after restart</span>`
+          : `<span class="chip muted-chip">cancelled</span>`
+        : "",
+      it.recovered && !isCancelled
+        ? `<span class="chip subtle-chip" title="Queued before server restart; included on the next turn">recovered</span>`
+        : "",
       isHookBlocked ? `<span class="chip bad">blocked by hook</span>` : "",
       isSteer ? `<span class="chip warn">steer</span>` : "",
       foldedChipHtml,
     ]
       .filter(Boolean)
       .join("");
+    const unpinTitle = covRecall
+      ? "Pinned verbatim — unpinning a folded message may leave a gap in the summary (re-pin to restore)"
+      : "Pinned verbatim in model context — click to unpin";
     const pinControlHtml = isLiveMsg
       ? writable && !isGrowingReply(it, activeTurnId)
-        ? `<button type="button" class="ghost-btn compact-btn msg-pin-btn ${isPinned ? "is-pinned" : ""}" data-toggle-pin="${escapeHtml(it.id)}" data-pinned="${isPinned ? "1" : "0"}" title="${isPinned ? "Pinned verbatim in model context — click to unpin" : "Pin message verbatim in model context"}">${isPinned ? "📌 Pinned" : "📌 Pin"}</button>`
+        ? `<button type="button" class="ghost-btn compact-btn msg-pin-btn ${isPinned ? "is-pinned" : ""}" data-toggle-pin="${escapeHtml(it.id)}" data-pinned="${isPinned ? "1" : "0"}" title="${isPinned ? unpinTitle : "Pin message verbatim in model context"}">${isPinned ? "📌 Pinned" : "📌 Pin"}</button>`
         : isPinned
         ? `<span class="chip accent msg-pinned-chip" title="Pinned verbatim in model context">📌 Pinned</span>`
         : ""
@@ -1020,6 +1185,9 @@ export function renderSingleItemHtml(
     }
     if (it.interrupted === true) {
       return `<div class="notice-row interrupted-notice" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span>⏹ ${escapeHtml(it.text || "interrupted")}</span></div>`;
+    }
+    if (it.kind === "late") {
+      return `<div class="notice-row late-notice" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span>↳ ${escapeHtml(it.text || "Arrived while the previous answer was finishing.")}</span></div>`;
     }
     const isWarn = it.kind === "budget_warn" || it.kind === "rate_limit";
     return `<div class="notice-row ${isWarn ? "warn" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span>ℹ ${escapeHtml(it.text || "")}</span></div>`;
@@ -1446,6 +1614,442 @@ export function renderWorkspaceBarHtml(active, state) {
   `;
 }
 
+// ============================================================================
+// Option A: 1-Line Header Location Pill, Anchored Popover & Read-Only Footer
+// ============================================================================
+export function renderHeaderJobsPillHtml(active) {
+  const runningJobs = getRunningJobs(active);
+  if (!runningJobs.length) return "";
+  return `<button type="button" class="header-jobs-pill" id="btn-header-jobs" title="${runningJobs.length} running background job${runningJobs.length === 1 ? "" : "s"} — open in Inspector" aria-label="${runningJobs.length} running background job${runningJobs.length === 1 ? "" : "s"}">⚙ ${runningJobs.length}</button>`;
+}
+
+export function renderRateLimitBannerHtml(active) {
+  if (active?.state !== "rate_limited" || !active.backoff_until) return "";
+  const secs = Math.max(0, Math.ceil((new Date(active.backoff_until).getTime() - Date.now()) / 1000));
+  return `<div class="sys-banner info-banner"><span>⏳ Provider rate-limit backoff (${secs}s remaining — resumes at ${escapeHtml(formatClock(active.backoff_until))})</span></div>`;
+}
+
+function renderResponsiveLocationPathHtml(sourcePath) {
+  const full = tildePath(sourcePath);
+  const short = projectDisplayName(sourcePath);
+  if (full === short) {
+    return `<span class="loc-path-single">${escapeHtml(full)}</span>`;
+  }
+  return `<span class="loc-path-full">${escapeHtml(full)}</span><span class="loc-path-short" aria-hidden="true">${escapeHtml(short)}</span>`;
+}
+
+export function renderLocationPillHtml(active, state) {
+  if (!active) return "";
+  const place = active.placement || { kind: "tin", path: "" };
+  const sourcePath = place.source || place.path || "/home/iodide";
+  const ws = active.workspace_status || null;
+  const isOpen = Boolean(state?.locationPopoverOpen);
+  const openCls = isOpen ? " is-open" : "";
+  const expandedAttr = isOpen ? "true" : "false";
+
+  if (isSessionSwitchingSandbox(active)) {
+    return `
+      <button type="button" class="location-pill location-pill-muted${openCls}" id="btn-location-pill" aria-haspopup="dialog" aria-expanded="${expandedAttr}" title="Switching workspace…">
+        <span class="loc-spinner" aria-hidden="true">↻</span>
+        <span class="loc-label">Switching workspace…</span>
+      </button>
+    `;
+  }
+
+  if (isSessionDiscarded(active)) {
+    return `
+      <button type="button" class="location-pill location-pill-discarded${openCls}" id="btn-location-pill" aria-haspopup="dialog" aria-expanded="${expandedAttr}" title="This isolated copy was discarded — click for recovery options">
+        <span class="loc-label">Copy discarded</span>
+        <span class="loc-caret" aria-hidden="true">▾</span>
+      </button>
+    `;
+  }
+
+  const pathHtml = renderResponsiveLocationPathHtml(sourcePath);
+  const fullPath = tildePath(sourcePath);
+
+  if (place.kind === "tin") {
+    return `
+      <button type="button" class="location-pill location-pill-direct${openCls}" id="btn-location-pill" aria-haspopup="dialog" aria-expanded="${expandedAttr}" title="Editing ${escapeHtml(fullPath)} directly — click for workspace options">
+        <span class="loc-dot-direct" aria-hidden="true"></span>
+        <span class="loc-label">Editing ${pathHtml}</span>
+        <span class="loc-caret" aria-hidden="true">▾</span>
+      </button>
+    `;
+  }
+
+  const fileCount = Number(ws?.files ?? ws?.dirty_files ?? 0);
+  // `mergeable` is also false when there is simply nothing to merge, so it only means "blocked" on pending work.
+  const hasPending = Boolean(ws?.pending);
+  const hasConflict = hasPending && ws?.mergeable === false;
+  const isOtherBlocker = Boolean(ws?.merge_blocker_code) && ws.merge_blocker_code !== "conflict" && !ws?.conflicts?.length;
+  const badgeHtml = hasConflict
+    ? `<span class="loc-pending-badge loc-pending-conflict">· ⚠ ${isOtherBlocker ? "blocked" : "conflict"}</span>`
+    : hasPending
+    ? `<span class="loc-pending-badge">· ${fileCount > 0 ? `${fileCount} to merge` : "to merge"}</span>`
+    : "";
+  const extraCls = hasConflict ? " has-conflict" : hasPending ? " has-pending" : "";
+  const tip = `Working in an isolated copy of ${fullPath}${ws?.branch ? ` (${ws.branch})` : ""} — click to review, merge, or switch`;
+
+  return `
+    <button type="button" class="location-pill location-pill-copy${extraCls}${openCls}" id="btn-location-pill" aria-haspopup="dialog" aria-expanded="${expandedAttr}" title="${escapeHtml(tip)}">
+      <span class="loc-icon-copy" aria-hidden="true">${BRANCH_ICON_SVG}</span>
+      <span class="loc-label"><span class="loc-prefix">Copy of </span>${pathHtml}</span>
+      ${badgeHtml}
+      <span class="loc-caret" aria-hidden="true">▾</span>
+    </button>
+  `;
+}
+
+function renderPopoverTaintRowHtml(active) {
+  if (!active?.taint) return "";
+  const reasons = formatTaintReasons(active);
+  return `
+    <div class="loc-pop-taint" id="loc-pop-taint">
+      ⚠ Read web/outside content ("tainted")${reasons ? ` (${escapeHtml(reasons)})` : ""} — instruction-file edits ask for review.
+    </div>
+  `;
+}
+
+export function renderLocationPopoverHtml(active, state) {
+  if (!active) return "";
+  const place = active.placement || { kind: "tin", path: "" };
+  const sourcePath = place.source || place.path || "/home/iodide";
+  const displayPath = tildePath(sourcePath);
+  const ws = active.workspace_status || null;
+  const isHuman = state?.me?.kind === "human";
+  const isLive = active.state !== "ended";
+  const sbEnabled = areSandboxesEnabled(state);
+  const isSwitching = isSessionSwitchingSandbox(active);
+  const runningJobs = getRunningJobs(active);
+  const isBusy = active.state === "running" || runningJobs.length > 0 || isSwitching;
+  const taintHtml = renderPopoverTaintRowHtml(active);
+  const canPrompt = !isSessionReadOnly(active, state) && !isSwitching;
+  const errText = state?.locationPopoverError?.sessionId === active.id ? state.locationPopoverError.message : "";
+  const errorHtml = `<div id="loc-pop-error" class="loc-pop-callout warn ${errText ? "" : "hidden"}" role="alert">${errText ? escapeHtml(`⚠ ${errText}`) : ""}</div>`;
+  const busyHtml =
+    isBusy && !isSwitching && isHuman && isLive
+      ? `<div class="loc-pop-busy" id="loc-pop-busy">Available once the running ${active.state === "running" ? "turn" : `background job${runningJobs.length === 1 ? "" : "s"}`} finish${active.state === "running" || runningJobs.length === 1 ? "es" : ""}.</div>`
+      : "";
+
+  // 1. Legacy discarded copy
+  if (isSessionDiscarded(active)) {
+    const recoverCmd = buildRecoverCommand(active);
+    return `
+      <div class="loc-pop-body">
+        <div class="loc-pop-head">
+          <div class="loc-pop-title">Copy discarded</div>
+          <div class="loc-pop-subtitle">The isolated copy for <code>${escapeHtml(displayPath)}</code> was removed.</div>
+        </div>
+        <div class="loc-pop-summary loc-pop-summary-muted">
+          <div>${renderDiscardKeptHtml(ws)}</div>
+        </div>
+        ${taintHtml}
+        ${errorHtml}
+        <div class="loc-pop-actions">
+          ${
+            recoverCmd
+              ? `<button type="button" class="secondary-btn compact-btn" id="loc-btn-copy-recover" data-recover-cmd="${escapeHtml(recoverCmd)}">${ws?.kept_ref ? "Copy git recover command" : "Copy trash path"}</button>`
+              : ""
+          }
+          ${
+            isHuman && isLive
+              ? `<button type="button" class="primary-btn compact-btn" id="loc-btn-revive-in-folder" ${isBusy ? "disabled" : ""}>Continue in real folder</button>`
+              : ""
+          }
+        </div>
+        ${busyHtml}
+      </div>
+    `;
+  }
+
+  // 2. Direct in real folder
+  if (place.kind === "tin") {
+    const canSwitchToCopy = sbEnabled && isHuman && isLive;
+    return `
+      <div class="loc-pop-body">
+        <div class="loc-pop-head">
+          <div class="loc-pop-title"><span class="loc-dot-direct" aria-hidden="true"></span> Editing real folder directly</div>
+          <div class="loc-pop-subtitle">File edits and commands run live inside <code>${escapeHtml(displayPath)}</code>.</div>
+        </div>
+        ${taintHtml}
+        ${errorHtml}
+        ${
+          canSwitchToCopy
+            ? `
+              <div class="loc-pop-actions">
+                <button type="button" class="secondary-btn compact-btn" id="loc-btn-switch-copy" ${isBusy ? "disabled" : ""}>Work in an isolated copy</button>
+              </div>
+              ${busyHtml}
+            `
+            : ""
+        }
+      </div>
+    `;
+  }
+
+  // 3. Active isolated copy (sandbox)
+  const isWorktree = (ws?.workspace || place.workspace) !== "overlay";
+  const fileCount = Number(ws?.files ?? ws?.dirty_files ?? 0);
+  const hasPending = Boolean(ws?.pending);
+  const hasChangesText =
+    fileCount > 0
+      ? `${fileCount} file${fileCount === 1 ? "" : "s"} changed`
+      : hasPending
+      ? "Unmerged changes"
+      : !ws || ws.error
+      ? "Couldn't check for unmerged changes"
+      : "No unmerged changes";
+  const targetMetaHtml = isWorktree
+    ? `merges → <code>${escapeHtml(ws?.target_branch || place.target_branch || "main")}</code>`
+    : `applies to folder`;
+  const branchMetaHtml = ws?.branch ? `<div class="loc-pop-meta-line">Branch <code>${escapeHtml(ws.branch)}</code></div>` : "";
+  const aheadBehindParts = [];
+  if (Number(ws?.ahead || 0) > 0) aheadBehindParts.push(`${Number(ws.ahead)} ahead`);
+  if (Number(ws?.behind || 0) > 0) aheadBehindParts.push(`${Number(ws.behind)} behind`);
+  const diffCountParts = [];
+  if (Number(ws?.insertions || 0) > 0 || Number(ws?.deletions || 0) > 0) {
+    diffCountParts.push(
+      `<span class="diff-ins">+${Number(ws?.insertions || 0)}</span> <span class="diff-del">-${Number(ws?.deletions || 0)}</span>`
+    );
+  }
+  const extraStatusChips = [
+    isSwitching ? `<span class="chip" id="ws-switching-chip">Switching workspace…</span>` : "",
+    ws?.stale && !isSwitching ? `<span class="chip">stale</span>` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const inProgressOp = ws?.in_progress ? String(ws.in_progress) : "";
+  const blockerText =
+    ws?.merge_blocker ||
+    ws?.error ||
+    (inProgressOp ? `git ${inProgressOp} in progress in sandbox — ask the agent to finish or abort it` : "") ||
+    (ws?.mergeable === false ? ws?.merge_blocker_code : "");
+  const showBlocker =
+    (((hasPending && ws?.mergeable === false) || Boolean(inProgressOp)) && Boolean(blockerText)) || Boolean(ws?.error);
+  const conflicts = Array.isArray(ws?.conflicts) ? ws.conflicts : [];
+  const overwritePaths = Array.isArray(ws?.would_overwrite) ? ws.would_overwrite : [];
+  const isInProgress = ws?.merge_blocker_code === "in_progress" || Boolean(inProgressOp);
+  const isConflict = !isInProgress && (ws?.merge_blocker_code === "conflict" || conflicts.length > 0);
+  const isOverwrite = !isInProgress && (ws?.merge_blocker_code === "would_overwrite" || overwritePaths.length > 0);
+
+  const blockerHtml = showBlocker
+    ? `
+      <div class="loc-pop-callout warn" id="loc-pop-blocker">
+        <div class="loc-pop-callout-text">⚠ ${escapeHtml(blockerText)}${
+          isOverwrite && overwritePaths.length && !String(blockerText).includes(overwritePaths[0])
+            ? ` (${escapeHtml(overwritePaths.slice(0, 8).join(", "))})`
+            : ""
+        }</div>
+        ${
+          !canPrompt
+            ? ""
+            : isInProgress
+            ? `<button type="button" class="secondary-btn compact-btn" id="loc-btn-ask-finish-op" data-git-op="${escapeHtml(inProgressOp || "rebase")}">Ask agent to finish ${escapeHtml(inProgressOp || "git op")}</button>`
+            : isConflict
+            ? `<button type="button" class="secondary-btn compact-btn" id="loc-btn-ask-rebase" data-rebase-target="${escapeHtml(ws?.target_branch || "main")}" data-rebase-conflicts="${escapeHtml(conflicts.join(", "))}" data-rebase-ws="${isWorktree ? "worktree" : "overlay"}">Ask agent to rebase</button>`
+            : isOverwrite
+            ? `<button type="button" class="secondary-btn compact-btn" id="loc-btn-ask-avoid-overwrite" data-overwrite-paths="${escapeHtml(overwritePaths.slice(0, 12).join(", "))}">Ask agent not to overwrite</button>`
+            : ""
+        }
+      </div>
+    `
+    : "";
+
+  const sbOffHtml =
+    !sbEnabled && !isSwitching
+      ? `<div class="loc-pop-callout warn">⚠ Sandboxes are turned off on this server — existing copies can be viewed, discarded, or switched to the real folder.</div>`
+      : "";
+  const noteHtml = ws?.note
+    ? `<div class="loc-pop-callout">ℹ ${escapeHtml(String(ws.note))}</div>`
+    : "";
+  const cleanupHtml = ws?.cleanup_error
+    ? `<div class="loc-pop-callout warn"><div class="loc-pop-callout-text"><span class="chip warn">⚠ cleanup</span> ${escapeHtml(String(ws.cleanup_error))}</div></div>`
+    : "";
+  const skippedFiles = Array.isArray(ws?.skipped_files) ? ws.skipped_files : [];
+  const skippedHtml = skippedFiles.length
+    ? `<div class="loc-pop-callout"><div class="loc-pop-callout-text">ℹ Skipped non-regular file(s): <code>${escapeHtml(skippedFiles.slice(0, 8).join(", "))}</code>${skippedFiles.length > 8 ? ` (+${skippedFiles.length - 8} more)` : ""}</div></div>`
+    : "";
+
+  const blockingLostParts = summarizeLostCategories(ws?.lost_on_discard, { maxNames: 6, includeReplaced: false });
+  const lostParts = summarizeLostCategories(ws?.lost_on_discard, { maxNames: 6, includeReplaced: true });
+  // A failed status check can't vouch that nothing would be lost, so it gets the explicit throw-away step too.
+  const hasUnmergedOrLost = hasPending || blockingLostParts.length > 0 || Boolean(ws?.error);
+  const replacedOnlyHtml =
+    !hasUnmergedOrLost && lostParts.length > 0
+      ? `<div class="loc-pop-callout">ℹ Discarding or switching off drops ${escapeHtml(lostParts.join("; "))}.</div>`
+      : "";
+  const throwAwayOpen = Boolean(state?.locationThrowAwayExpanded);
+  const reviewLabel = sbEnabled && hasPending ? "Review &amp; merge…" : "View diff…";
+
+  let actionsHtml = "";
+  if (isHuman) {
+    if (!isLive) {
+      actionsHtml = `
+        <div class="loc-pop-actions">
+          ${
+            hasPending
+              ? `<button type="button" class="primary-btn compact-btn" id="loc-btn-review-merge" ${isBusy ? "disabled" : ""}>${reviewLabel}</button>`
+              : ""
+          }
+          <button type="button" class="danger-btn compact-btn" id="loc-btn-discard-ended" ${isBusy ? "disabled" : ""}>Discard copy…</button>
+        </div>
+      `;
+    } else if (hasUnmergedOrLost) {
+      const lostListHtml = lostParts.length
+        ? `
+          <div class="loc-throw-away-lost">
+            <strong>⚠ Permanently deleted:</strong>
+            <ul>${lostParts.map((p) => `<li>${escapeHtml(p)}</li>`).join("")}</ul>
+          </div>
+        `
+        : "";
+      actionsHtml = `
+        <div class="loc-pop-actions">
+          <button type="button" class="primary-btn compact-btn" id="loc-btn-review-merge" ${isBusy ? "disabled" : ""}>${reviewLabel}</button>
+          <button type="button" class="secondary-btn compact-btn loc-throw-away-toggle" id="btn-toggle-throw-away" aria-expanded="${throwAwayOpen ? "true" : "false"}" ${isBusy ? "disabled" : ""}>Throw away these changes <span aria-hidden="true">${throwAwayOpen ? "▴" : "▾"}</span></button>
+        </div>
+        ${
+          throwAwayOpen
+            ? `
+              <div class="loc-throw-away-tray" id="loc-throw-away-tray">
+                <div class="loc-throw-away-caption">Session stays open (safety ref saved). Continue in:</div>
+                ${lostListHtml}
+                <div class="loc-throw-away-btns">
+                  ${
+                    sbEnabled
+                      ? `<button type="button" class="secondary-btn compact-btn" id="loc-btn-fresh-copy" ${isBusy ? "disabled" : ""}>Start a fresh copy</button>`
+                      : ""
+                  }
+                  <button type="button" class="danger-btn compact-btn" id="loc-btn-discard-real" ${isBusy ? "disabled" : ""}>Work in real folder</button>
+                </div>
+              </div>
+            `
+            : ""
+        }
+      `;
+    } else {
+      actionsHtml = `
+        <div class="loc-pop-actions">
+          <button type="button" class="secondary-btn compact-btn" id="loc-btn-work-real" ${isBusy ? "disabled" : ""}>Work in real folder</button>
+          ${
+            sbEnabled
+              ? `<button type="button" class="secondary-btn compact-btn" id="loc-btn-fresh-copy" ${isBusy ? "disabled" : ""}>Start a fresh copy</button>`
+              : ""
+          }
+          <button type="button" class="ghost-btn compact-btn" id="loc-btn-review-merge" ${isBusy ? "disabled" : ""}>View diff…</button>
+        </div>
+      `;
+    }
+  }
+
+  return `
+    <div class="loc-pop-body">
+      <div class="loc-pop-head">
+        <div class="loc-pop-title">${BRANCH_ICON_SVG} Working in an isolated copy</div>
+        <div class="loc-pop-subtitle">Your real folder <code>${escapeHtml(displayPath)}</code> is untouched until you merge.</div>
+      </div>
+      <div class="loc-pop-summary">
+        <div class="loc-pop-summary-row">
+          <strong>${escapeHtml(hasChangesText)}</strong>
+          ${diffCountParts.join("")}
+          ${extraStatusChips}
+        </div>
+        <div class="loc-pop-meta-line">${targetMetaHtml}${aheadBehindParts.length ? ` · ${escapeHtml(aheadBehindParts.join(" · "))}` : ""}</div>
+        ${branchMetaHtml}
+      </div>
+      ${sbOffHtml}
+      ${blockerHtml}
+      ${noteHtml}
+      ${cleanupHtml}
+      ${skippedHtml}
+      ${replacedOnlyHtml}
+      ${taintHtml}
+      ${errorHtml}
+      ${actionsHtml}
+      ${busyHtml}
+    </div>
+  `;
+}
+
+export function renderComposerReadOnlyBarHtml(active, state) {
+  if (!active) return "";
+  const isHuman = state?.me?.kind === "human";
+  const ws = active.workspace_status || null;
+  const sbEnabled = areSandboxesEnabled(state);
+
+  if (isSessionDiscarded(active)) {
+    const recoverCmd = buildRecoverCommand(active);
+    const keptTarget = ws?.kept_ref || ws?.trash || "";
+    return `
+      <div class="composer-wrap composer-readonly-bar" id="composer-readonly-bar" role="region" aria-label="Read-only session footer">
+        <div class="composer-readonly-inner">
+          <div class="composer-readonly-copy" ${keptTarget ? `title="${escapeHtml(keptTarget)}"` : ""}>
+            <span>This copy was discarded, so the session is read-only.${keptTarget ? " Its work was kept." : ""}</span>
+            ${keptTarget ? `<code class="readonly-kept-code">${escapeHtml(keptTarget)}</code>` : ""}
+          </div>
+          <div class="composer-readonly-actions">
+            ${
+              recoverCmd
+                ? `<button type="button" class="secondary-btn compact-btn" id="btn-copy-recover-cmd" data-recover-cmd="${escapeHtml(recoverCmd)}">${ws?.kept_ref ? "Copy recover command" : "Copy trash path"}</button>`
+                : ""
+            }
+            ${
+              isHuman && active.state !== "ended"
+                ? `<button type="button" class="primary-btn compact-btn" id="btn-revive-in-folder">Continue in real folder</button>`
+                : ""
+            }
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (active.state !== "ended" && isSessionSandboxOffLocked(active, state)) {
+    return `
+      <div class="composer-wrap composer-readonly-bar" id="composer-readonly-bar" role="region" aria-label="Read-only session footer">
+        <div class="composer-readonly-inner">
+          <div class="composer-readonly-copy">
+            <span>Sandboxes are turned off on this server — switch to the real folder to continue.</span>
+          </div>
+          <div class="composer-readonly-actions">
+            ${
+              isHuman && ws?.pending
+                ? `<button type="button" class="secondary-btn compact-btn" id="btn-readonly-review-diff">Review diff…</button>`
+                : ""
+            }
+            ${
+              isHuman
+                ? `<button type="button" class="primary-btn compact-btn" id="btn-switch-to-folder">Switch to real folder</button>`
+                : ""
+            }
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="composer-wrap composer-readonly-bar" id="composer-readonly-bar" role="region" aria-label="Read-only session footer">
+      <div class="composer-readonly-inner">
+        <div class="composer-readonly-copy">
+          <span>This session has ended and is read-only.</span>
+        </div>
+        <div class="composer-readonly-actions">
+          ${
+            isHuman && ws?.pending && sbEnabled
+              ? `<button type="button" class="primary-btn compact-btn" id="btn-readonly-review-merge">Review &amp; merge…</button>`
+              : isHuman && ws?.pending
+              ? `<button type="button" class="secondary-btn compact-btn" id="btn-readonly-review-diff">Review diff…</button>`
+              : ""
+          }
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 export function renderInspectorJobsHtml(active) {
   const jobs = Array.isArray(active?.jobs) ? active.jobs : [];
   if (!jobs.length) return "";
@@ -1781,7 +2385,14 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
         }
         <div class="inspector-kv-row">
           <dt>Grants</dt>
-          <dd class="inspector-grants-dd">${grantsHtml}</dd>
+          <dd class="inspector-grants-dd">
+            <span class="inspector-grants-list">${grantsHtml}</span>
+            ${
+              state?.me?.kind === "human"
+                ? `<button type="button" class="secondary-btn compact-btn" id="btn-manage-grants">+ Grant</button>`
+                : ""
+            }
+          </dd>
         </div>
         <div class="inspector-kv-row">
           <dt>Items</dt>
@@ -2068,20 +2679,30 @@ export function buildRebasePromptText({ targetBranch = "main", conflicts = "", w
   }.`;
 }
 
-function populateRebasePrompt(container, ctx, opts = {}) {
+// Put a ready-made request into the composer. Text the user already typed is kept below it, never replaced, and a
+// read-only session (no composer) is left alone so the request can't surface later in another session.
+export function prefillComposer(container, ctx, promptText) {
   const { state, closeModal } = ctx;
   closeModal?.();
-  const promptText = buildRebasePromptText(opts);
-  state.composerDraft = promptText;
-  state.pendingInputClientId = null;
+  const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || null;
+  if (active && isSessionReadOnly(active, state)) return;
   const ta = container?.querySelector("#composer-input");
+  const typed = String((ta ? ta.value : state.composerDraft) || "");
+  const next = !typed.trim() ? promptText : typed.includes(promptText) ? typed : `${promptText}\n\n${typed}`;
+  state.composerDraft = next;
+  state.pendingInputClientId = null;
   if (ta && !ta.disabled) {
-    ta.value = promptText;
+    ta.value = next;
     ta.focus();
+    const caret = next.startsWith(promptText) ? promptText.length : next.length;
     try {
-      ta.setSelectionRange(promptText.length, promptText.length);
+      ta.setSelectionRange(caret, caret);
     } catch (_) {}
   }
+}
+
+function populateRebasePrompt(container, ctx, opts = {}) {
+  prefillComposer(container, ctx, buildRebasePromptText(opts));
 }
 
 function wireHeaderDynamicChips(container, ctx, active) {
@@ -2123,19 +2744,7 @@ export function buildInProgressPromptText(op = "rebase") {
 }
 
 function populateInProgressPrompt(container, ctx, op = "rebase") {
-  const { state, closeModal } = ctx;
-  closeModal?.();
-  const promptText = buildInProgressPromptText(op);
-  state.composerDraft = promptText;
-  state.pendingInputClientId = null;
-  const ta = container?.querySelector("#composer-input");
-  if (ta && !ta.disabled) {
-    ta.value = promptText;
-    ta.focus();
-    try {
-      ta.setSelectionRange(promptText.length, promptText.length);
-    } catch (_) {}
-  }
+  prefillComposer(container, ctx, buildInProgressPromptText(op));
 }
 
 export function buildAvoidOverwritePromptText(pathsStr = "") {
@@ -2146,19 +2755,7 @@ export function buildAvoidOverwritePromptText(pathsStr = "") {
 }
 
 function populateAvoidOverwritePrompt(container, ctx, pathsStr = "") {
-  const { state, closeModal } = ctx;
-  closeModal?.();
-  const promptText = buildAvoidOverwritePromptText(pathsStr);
-  state.composerDraft = promptText;
-  state.pendingInputClientId = null;
-  const ta = container?.querySelector("#composer-input");
-  if (ta && !ta.disabled) {
-    ta.value = promptText;
-    ta.focus();
-    try {
-      ta.setSelectionRange(promptText.length, promptText.length);
-    } catch (_) {}
-  }
+  prefillComposer(container, ctx, buildAvoidOverwritePromptText(pathsStr));
 }
 
 export function formatArchiveToastMessage(session) {
@@ -2479,13 +3076,31 @@ export async function switchActiveSessionSandbox(
   container,
   ctx,
   session,
-  { on, allowDirty = false, allowProcesses = false, afterOff = false, discard = false, freshCopy = false } = {}
+  { on, allowDirty = false, allowProcesses = false, afterOff = false, discard = false, freshCopy = false, confirmUnmerged = false } = {}
 ) {
   const { state, api, refreshSession, syncPendingMerges, closeModal, openModal } = ctx;
   if (!session?.id) return null;
 
+  const askAboutUnmergedWork = (err) => {
+    const ws = err.workspace_status || err.details?.workspace_status;
+    if (ws) {
+      session.workspace_status = ws;
+      applySessionUpdateToState(state, { id: session.id, workspace_status: ws });
+    }
+    openLiveSandboxDiscardModal(container, ctx, session, { reasonText: err.message });
+    return { cancelled: true, reason: "unmerged" };
+  };
+
   if (freshCopy) {
-    const offRes = await api.switchSessionSandbox(session.id, { on: false, discard: true });
+    let offRes;
+    try {
+      // From a copy shown as clean (`confirmUnmerged`), let the server re-check first: its answer is computed right
+      // then, so work that appeared since is asked about instead of thrown away.
+      offRes = await api.switchSessionSandbox(session.id, confirmUnmerged ? { on: false } : { on: false, discard: true });
+    } catch (err) {
+      if (!confirmUnmerged || err?.status !== 409 || err?.reason !== "unmerged") throw err;
+      return askAboutUnmergedWork(err);
+    }
     if (offRes?.session) {
       applySessionUpdateToState(state, offRes.session);
       Object.assign(session, offRes.session);
@@ -2576,13 +3191,7 @@ export async function switchActiveSessionSandbox(
     return res;
   } catch (err) {
     if (err?.status === 409 && err?.reason === "unmerged") {
-      const ws = err.workspace_status || err.details?.workspace_status;
-      if (ws) {
-        session.workspace_status = ws;
-        applySessionUpdateToState(state, { id: session.id, workspace_status: ws });
-      }
-      openLiveSandboxDiscardModal(container, ctx, session, { reasonText: err.message });
-      return { cancelled: true, reason: "unmerged" };
+      return askAboutUnmergedWork(err);
     }
     throw err;
   }
@@ -2764,8 +3373,297 @@ function wireWorkspaceBar(container, ctx, active) {
   });
 }
 
+function isModalLayerOpen() {
+  if (typeof document === "undefined") return false;
+  const backdrop = document.getElementById?.("modal-backdrop");
+  return Boolean(backdrop && !backdrop.classList.contains("hidden"));
+}
+
+// Keep the popover inside .harness-main, which clips it: slide it left when the pill sits too far right, and let it
+// scroll when it would run past the bottom.
+function positionLocationPopover(container) {
+  const pop = container?.querySelector?.("#location-pill-popover");
+  const main = container?.querySelector?.(".harness-main");
+  if (!pop || !main || typeof pop.getBoundingClientRect !== "function" || pop.classList.contains("hidden")) return;
+  pop.style.marginLeft = "";
+  pop.style.maxHeight = "";
+  const box = main.getBoundingClientRect();
+  const rect = pop.getBoundingClientRect();
+  if (!box.width || !rect.width) return;
+  const gap = 10;
+  const shift = Math.min(rect.right - (box.right - gap), rect.left - (box.left + gap));
+  if (shift > 0) pop.style.marginLeft = `${-Math.ceil(shift)}px`;
+  pop.style.maxHeight = `${Math.max(140, Math.floor(box.bottom - rect.top - gap))}px`;
+}
+
+function closeLocationPopover(container, state) {
+  if (!state) return;
+  state.locationPopoverOpen = false;
+  state.locationThrowAwayExpanded = false;
+  state.locationPopoverError = null;
+  const pop = container?.querySelector?.("#location-pill-popover");
+  if (pop) pop.classList.add("hidden");
+  const pill = container?.querySelector?.("#btn-location-pill");
+  if (pill) {
+    pill.classList.remove("is-open");
+    pill.setAttribute("aria-expanded", "false");
+  }
+}
+
+function wireLocationPopoverContents(container, ctx, active) {
+  const pop = container?.querySelector?.("#location-pill-popover");
+  if (!pop || !active) return;
+  const { state, api, refreshSession, syncPendingMerges } = ctx;
+
+  // Live `session.updated` events replace the popover's DOM while a request is in flight, so the message lives in
+  // state and goes to whatever popover is on screen now, not to the (possibly detached) one that was clicked.
+  const showPopError = (msg) => {
+    const livePop = container.querySelector("#location-pill-popover");
+    if (!state.locationPopoverOpen || state.activeSessionId !== active.id || !livePop) {
+      if (typeof window !== "undefined") window.alert(msg);
+      return;
+    }
+    state.locationPopoverError = { sessionId: active.id, message: msg };
+    const current = (state.sessions || []).find((s) => s.id === active.id) || active;
+    updateLocationPillAndPopoverDom(container, ctx, current);
+  };
+
+  pop.querySelector("#btn-toggle-throw-away")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.locationThrowAwayExpanded = !state.locationThrowAwayExpanded;
+    pop.innerHTML = renderLocationPopoverHtml(active, state);
+    wireLocationPopoverContents(container, ctx, active);
+    positionLocationPopover(container);
+    pop.querySelector("#btn-toggle-throw-away")?.focus?.();
+  });
+
+  pop.querySelector("#loc-btn-review-merge")?.addEventListener("click", () => {
+    closeLocationPopover(container, state);
+    openDiffReviewModal(ctx, container, active);
+  });
+
+  pop.querySelector("#loc-btn-ask-rebase")?.addEventListener("click", (e) => {
+    const btn = e.currentTarget;
+    closeLocationPopover(container, state);
+    populateRebasePrompt(container, ctx, {
+      targetBranch: btn.getAttribute("data-rebase-target") || "main",
+      conflicts: btn.getAttribute("data-rebase-conflicts") || "",
+      workspace: btn.getAttribute("data-rebase-ws") || "worktree",
+    });
+  });
+
+  pop.querySelector("#loc-btn-ask-avoid-overwrite")?.addEventListener("click", (e) => {
+    const paths = e.currentTarget.getAttribute("data-overwrite-paths") || "";
+    closeLocationPopover(container, state);
+    populateAvoidOverwritePrompt(container, ctx, paths);
+  });
+
+  pop.querySelector("#loc-btn-ask-finish-op")?.addEventListener("click", (e) => {
+    const op = e.currentTarget.getAttribute("data-git-op") || "rebase";
+    closeLocationPopover(container, state);
+    populateInProgressPrompt(container, ctx, op);
+  });
+
+  pop.querySelector("#loc-btn-copy-recover")?.addEventListener("click", (e) => copyRecoverCommand(ctx, e.currentTarget, active));
+
+  const runSwitchAction = async (btn, opts, failPrefix) => {
+    if (btn) btn.disabled = true;
+    state.locationPopoverError = null;
+    pop.querySelector("#loc-pop-error")?.classList.add("hidden");
+    try {
+      const res = await switchActiveSessionSandbox(container, ctx, active, opts);
+      if (state.activeSessionId === active.id) closeLocationPopover(container, state);
+      return res;
+    } catch (err) {
+      showPopError(`${failPrefix}: ${err?.message || "request failed"}`);
+      if (btn) btn.disabled = false;
+      return null;
+    }
+  };
+
+  pop.querySelector("#loc-btn-fresh-copy")?.addEventListener("click", (e) => {
+    // Inside the throw-away tray the loss was already spelled out and accepted; elsewhere the copy only looked clean.
+    const confirmed = Boolean(e.currentTarget.closest?.("#loc-throw-away-tray"));
+    runSwitchAction(e.currentTarget, { freshCopy: true, confirmUnmerged: !confirmed }, "Could not start a fresh copy");
+  });
+
+  pop.querySelector("#loc-btn-discard-real")?.addEventListener("click", (e) => {
+    runSwitchAction(e.currentTarget, { on: false, discard: true }, "Could not switch to real folder");
+  });
+
+  pop.querySelector("#loc-btn-work-real")?.addEventListener("click", (e) => {
+    runSwitchAction(e.currentTarget, { on: false }, "Could not switch to real folder");
+  });
+
+  pop.querySelector("#loc-btn-switch-copy")?.addEventListener("click", (e) => {
+    runSwitchAction(e.currentTarget, { on: true }, "Could not start an isolated copy");
+  });
+
+  pop.querySelector("#loc-btn-revive-in-folder")?.addEventListener("click", (e) => {
+    runSwitchAction(e.currentTarget, { on: false }, "Could not continue in real folder");
+  });
+
+  pop.querySelector("#loc-btn-discard-ended")?.addEventListener("click", async (e) => {
+    if (typeof window !== "undefined" && !window.confirm(buildDiscardConfirmText(active.workspace_status))) {
+      return;
+    }
+    const btn = e.currentTarget;
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api.discardSession(active.id);
+      if (res?.workspace_status) active.workspace_status = res.workspace_status;
+      closeLocationPopover(container, state);
+      await syncPendingMerges?.();
+      await refreshSession(active.id);
+    } catch (err) {
+      showPopError(`Discard failed: ${err?.message || "request failed"}`);
+      if (btn) btn.disabled = false;
+    }
+  });
+}
+
+function wireLocationPillAndPopover(container, ctx, active) {
+  if (!container) return;
+  if (typeof container._ligandLocationPopoverCleanup === "function") {
+    container._ligandLocationPopoverCleanup();
+    container._ligandLocationPopoverCleanup = null;
+  }
+  const wrap = container.querySelector("#location-pill-wrap");
+  if (!wrap || !active) return;
+  const { state } = ctx;
+
+  const pillBtn = wrap.querySelector("#btn-location-pill");
+  const popEl = wrap.querySelector("#location-pill-popover");
+
+  if (pillBtn && !pillBtn._ligandWired) {
+    pillBtn._ligandWired = true;
+    pillBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.locationPopoverOpen = !state.locationPopoverOpen;
+      state.locationPopoverError = null;
+      if (!state.locationPopoverOpen) {
+        state.locationThrowAwayExpanded = false;
+      }
+      if (popEl) {
+        popEl.innerHTML = state.locationPopoverOpen ? renderLocationPopoverHtml(active, state) : "";
+        popEl.classList.toggle("hidden", !state.locationPopoverOpen);
+        if (state.locationPopoverOpen) {
+          wireLocationPopoverContents(container, ctx, active);
+          positionLocationPopover(container);
+        }
+      }
+      pillBtn.classList.toggle("is-open", state.locationPopoverOpen);
+      pillBtn.setAttribute("aria-expanded", state.locationPopoverOpen ? "true" : "false");
+    });
+  }
+
+  if (state.locationPopoverOpen && popEl) {
+    wireLocationPopoverContents(container, ctx, active);
+    positionLocationPopover(container);
+  }
+
+  if (typeof document !== "undefined") {
+    const onDocClick = (e) => {
+      if (!state.locationPopoverOpen) return;
+      // composedPath() is fixed at dispatch, so it still holds when a handler has already re-rendered the target.
+      const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+      const liveWrap = container.querySelector("#location-pill-wrap");
+      if (liveWrap && (path.includes(liveWrap) || liveWrap.contains(e.target))) return;
+      // A modal or the ⌘K palette sits above the popover: clicks in it (or on its backdrop) are for that layer only.
+      const backdrop = document.getElementById?.("modal-backdrop");
+      if (backdrop && path.includes(backdrop)) return;
+      closeLocationPopover(container, state);
+    };
+    const onDocKeydown = (e) => {
+      if (e.key !== "Escape" || !state.locationPopoverOpen || e.defaultPrevented || e.isComposing) return;
+      if (isModalLayerOpen()) return; // Escape closes the topmost layer only; app.js closes the modal.
+      if (!container.querySelector("#location-pill-popover")) return;
+      closeLocationPopover(container, state);
+      container.querySelector("#btn-location-pill")?.focus?.();
+    };
+    const onResize = () => positionLocationPopover(container);
+    document.addEventListener("click", onDocClick);
+    document.addEventListener("keydown", onDocKeydown);
+    if (typeof window !== "undefined") window.addEventListener?.("resize", onResize);
+    container._ligandLocationPopoverCleanup = () => {
+      document.removeEventListener("click", onDocClick);
+      document.removeEventListener("keydown", onDocKeydown);
+      if (typeof window !== "undefined") window.removeEventListener?.("resize", onResize);
+    };
+  }
+}
+
+function updateLocationPillAndPopoverDom(container, ctx, active) {
+  const wrap = container?.querySelector?.("#location-pill-wrap");
+  if (!wrap || !active) return;
+  const { state } = ctx;
+  const isOpen = Boolean(state?.locationPopoverOpen);
+  // Live updates land while someone is reading or tabbing through the popover: keep their focus and scroll.
+  const focusId =
+    typeof document !== "undefined" && document.activeElement && wrap.contains?.(document.activeElement)
+      ? document.activeElement.id
+      : "";
+  const prevScroll = wrap.querySelector("#location-pill-popover")?.scrollTop || 0;
+  wrap.innerHTML = `
+    ${renderLocationPillHtml(active, state)}
+    <div class="location-popover ${isOpen ? "" : "hidden"}" id="location-pill-popover" role="dialog" aria-label="Workspace location details">
+      ${isOpen ? renderLocationPopoverHtml(active, state) : ""}
+    </div>
+  `;
+  wireLocationPillAndPopover(container, ctx, active);
+  if (isOpen && prevScroll) {
+    const pop = wrap.querySelector("#location-pill-popover");
+    if (pop) pop.scrollTop = prevScroll;
+  }
+  if (focusId) (wrap.querySelector(`#${focusId}`) || wrap.querySelector("#btn-location-pill"))?.focus?.();
+}
+
+function wireComposerReadOnlyBar(container, ctx, active) {
+  const bar = container?.querySelector?.("#composer-readonly-bar");
+  if (!bar || !active) return;
+
+  bar.querySelector("#btn-copy-recover-cmd")?.addEventListener("click", (e) => copyRecoverCommand(ctx, e.currentTarget, active));
+
+  bar.querySelector("#btn-revive-in-folder")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      await switchActiveSessionSandbox(container, ctx, active, { on: false });
+    } catch (err) {
+      if (typeof window !== "undefined") window.alert(`Could not continue in real folder: ${err.message}`);
+      btn.disabled = false;
+    }
+  });
+
+  bar.querySelector("#btn-switch-to-folder")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      await switchActiveSessionSandbox(container, ctx, active, { on: false });
+    } catch (err) {
+      if (typeof window !== "undefined") window.alert(`Could not switch to real folder: ${err.message}`);
+      btn.disabled = false;
+    }
+  });
+
+  bar.querySelector("#btn-readonly-review-diff")?.addEventListener("click", () => {
+    openDiffReviewModal(ctx, container, active);
+  });
+
+  bar.querySelector("#btn-readonly-review-merge")?.addEventListener("click", () => {
+    openDiffReviewModal(ctx, container, active);
+  });
+}
+
 function wireInspectorSessionActions(root, container, ctx, active) {
   if (!root || !active) return;
+  const grantBtn = root.querySelector("#btn-manage-grants");
+  if (grantBtn && !grantBtn._ligandWired) {
+    grantBtn._ligandWired = true;
+    grantBtn.addEventListener("click", () => {
+      openGrantsModal(ctx, active);
+    });
+  }
   const switchToSbBtn = root.querySelector("#btn-switch-to-sandbox");
   if (switchToSbBtn && !switchToSbBtn._ligandWired) {
     switchToSbBtn._ligandWired = true;
@@ -2881,6 +3779,8 @@ function wireSidebarEvents(container, ctx) {
       const sid = btn.getAttribute("data-select-session");
       state.activeSessionId = sid;
       state.mobileSidebarOpen = false;
+      state.locationPopoverOpen = false;
+      state.locationThrowAwayExpanded = false;
       state.streamPinnedToBottom = true;
       await refreshSession(sid);
     });
@@ -3278,6 +4178,7 @@ export function patchHarnessStream(container, ctx, evt) {
         wireInspectorContext(ctxSlot, container, ctx, active);
       }
       syncStreamContextBadges(container, ctx, active);
+      syncHeaderContextRing(container, ctx, active);
     }
     return true;
   }
@@ -3303,6 +4204,7 @@ export function patchHarnessStream(container, ctx, evt) {
 
   if (evt.kind === "session.merge") {
     updatePendingMergesDom(container, ctx, active);
+    updateLocationPillAndPopoverDom(container, ctx, active);
     const wsSlot = container.querySelector("#workspace-bar-slot");
     if (wsSlot) {
       wsSlot.innerHTML = renderWorkspaceBarHtml(active, state);
@@ -3343,13 +4245,19 @@ export function patchHarnessStream(container, ctx, evt) {
 
     if (ses.id === active.id) {
       if (evt.patch && "placement" in evt.patch) {
-        // Placement switched (tin <-> sandbox): fall back to full harness render so banners, placement chip,
-        // workspace bar, composer, and inspector all refresh in sync while preserving scroll/caret.
+        // Placement switched (tin <-> sandbox): fall back to full harness render so header pill,
+        // popover, composer, and inspector all refresh in sync while preserving scroll/caret.
+        return false;
+      }
+      const nowReadOnly = isSessionReadOnly(active, state);
+      const hasReadOnlyBar = Boolean(container.querySelector("#composer-readonly-bar"));
+      if (nowReadOnly !== hasReadOnlyBar) {
         return false;
       }
       const titleEl = container.querySelector("#session-title-text");
       if (titleEl && !container.querySelector("#rename-inline-form")) {
         titleEl.textContent = active.title || active.id;
+        titleEl.title = active.title || active.id;
       }
       const switching = isSessionSwitchingSandbox(active);
       const discarded = isSessionDiscarded(active) || isSessionSandboxOffLocked(active, state);
@@ -3358,6 +4266,7 @@ export function patchHarnessStream(container, ctx, evt) {
       if (modeSel) {
         modeSel.value = active.mode || "default";
         modeSel.disabled = active.state === "running" || composerLocked;
+        modeSel.classList.toggle("mode-select-bypass", active.mode === "bypass");
       }
       const modelSel = container.querySelector("#composer-model-select");
       if (modelSel) {
@@ -3370,14 +4279,33 @@ export function patchHarnessStream(container, ctx, evt) {
         if (active.model) modelSel.value = active.model;
         modelSel.disabled = active.state === "running" || composerLocked;
       }
+      const bannerSlot = container.querySelector("#session-banner-slot");
+      if (bannerSlot) bannerSlot.innerHTML = renderRateLimitBannerHtml(active);
+      const jobsSlot = container.querySelector("#header-jobs-slot");
+      if (jobsSlot) {
+        jobsSlot.innerHTML = renderHeaderJobsPillHtml(active);
+        wireHeaderDynamicChips(container, ctx, active);
+      }
       const chipsSlot = container.querySelector("#session-dynamic-chips");
       if (chipsSlot) {
         chipsSlot.innerHTML = renderSessionDynamicChipsHtml(active);
         wireHeaderDynamicChips(container, ctx, active);
       }
+      syncHeaderContextRing(container, ctx, active);
       const promptsBadgeSlot = container.querySelector("#prompts-btn-badge-slot");
       if (promptsBadgeSlot) {
         promptsBadgeSlot.innerHTML = renderPromptButtonBadgeHtml(active);
+      }
+      if (
+        !evt.patch ||
+        "workspace_status" in evt.patch ||
+        "sandbox_switch" in evt.patch ||
+        "state" in evt.patch ||
+        "jobs" in evt.patch ||
+        "taint" in evt.patch ||
+        "taint_reasons" in evt.patch
+      ) {
+        updateLocationPillAndPopoverDom(container, ctx, active);
       }
       const wsSlot = container.querySelector("#workspace-bar-slot");
       if (
@@ -3587,6 +4515,13 @@ export function renderHarnessView(container, ctx) {
   if (active && state.activeSessionId !== active.id) {
     state.activeSessionId = active.id;
   }
+  // The popover belongs to one session: whichever path switched it (sidebar, search, Pending Merges…), close it.
+  const prevSessionId = container.querySelector(".harness-layout")?.getAttribute?.("data-session") || "";
+  if (prevSessionId && prevSessionId !== (active?.id || "")) {
+    state.locationPopoverOpen = false;
+    state.locationThrowAwayExpanded = false;
+    state.locationPopoverError = null;
+  }
   const items = active ? sortItemsBySeq(state.itemsBySession.get(active.id) || []) : [];
   const participantById = new Map((state.participants || []).map((p) => [p.id, p]));
   const knownSlugs = state.knownWikiSlugs;
@@ -3595,32 +4530,20 @@ export function renderHarnessView(container, ctx) {
   const pendingMergesHtml = renderPendingMergesHtml(state, active);
   const sidebarItemsHtml = renderSidebarGroupsHtml(state, active);
 
-  let mainHtml = `<div style="padding:32px;color:var(--muted);">No sessions yet. Create one to start.</div>`;
+  let mainHtml = `
+    <div style="padding:32px;color:var(--muted);">No sessions yet. Create one to start.</div>
+    <div style="padding:0 32px;"><button type="button" class="secondary-btn mobile-sessions-btn mobile-sessions-btn-empty" id="btn-mob-sessions">☰ Projects</button></div>
+  `;
 
   if (active) {
     const place = active.placement || { kind: "tin", path: "" };
-    const isTin = place.kind === "tin";
     const isBypass = active.mode === "bypass";
     const switching = isSessionSwitchingSandbox(active);
-    const discarded = isSessionDiscarded(active) || isSessionSandboxOffLocked(active, state);
-    const composerLocked = discarded || switching;
-    const sourcePath = place.source || place.path || "/home/iodide";
+    const readOnly = isSessionReadOnly(active, state);
+    const composerLocked = readOnly || switching;
 
-    // Safety / rate-limit banners
-    const banners = [];
-    if (isBypass || isTin) {
-      const parts = [];
-      if (isTin) parts.push(`Running directly <strong>on tin</strong> (<code>${escapeHtml(place.path || "/home/iodide")}</code>)`);
-      if (isBypass) parts.push(`<strong>bypass mode</strong> active (outward actions run without prompts; all turns logged)`);
-      banners.push(`<div class="sys-banner warn-banner"><span>⚠ ${parts.join(" · ")}</span></div>`);
-    }
-    if (active.state === "rate_limited" && active.backoff_until) {
-      const secs = Math.max(0, Math.ceil((new Date(active.backoff_until).getTime() - Date.now()) / 1000));
-      banners.push(`<div class="sys-banner info-banner"><span>⏳ Provider rate-limit backoff (${secs}s remaining — resumes at ${escapeHtml(formatClock(active.backoff_until))})</span></div>`);
-    }
-
-    // Sandbox workspace diff/merge/discard bar
-    const workspaceBarHtml = renderWorkspaceBarHtml(active, state);
+    // Only show transient provider rate-limit backoff banners (no permanent bypass/tin top warn banner)
+    const bannerHtml = renderRateLimitBannerHtml(active);
 
     const compactStepsHtml = renderCompactStepsHtml(latestSteps, state);
 
@@ -3653,40 +4576,67 @@ export function renderHarnessView(container, ctx) {
     // Composer tray (vision warning, attach error, context pill, pending image thumbnails)
     const composerTrayHtml = renderComposerTrayHtml(state, active);
 
-    const placeTooltip =
-      !isTin && place.source && place.path && place.source !== place.path
-        ? `${place.source} (sandbox: ${place.path})`
-        : sourcePath;
+    const composerAreaHtml = readOnly
+      ? renderComposerReadOnlyBarHtml(active, state)
+      : `
+        <form class="composer-wrap composer-form ${composerLocked ? "composer-discarded" : ""}" id="composer-form">
+          <div class="composer-inner">
+            <div class="composer-tray" id="composer-tray">${composerTrayHtml}</div>
+            <div class="composer-row">
+              <textarea id="composer-input" class="composer-textarea" rows="1" ${composerLocked ? "disabled" : ""} placeholder="${escapeHtml(
+                composerPlaceholder(active, participantById, state)
+              )}">${escapeHtml(state.composerDraft || "")}</textarea>
+            </div>
+            <div class="composer-toolbar">
+              <div class="composer-toolbar-left">
+                <select id="composer-model-select" class="inline-select composer-model-select" aria-label="Model" ${active.state === "running" || composerLocked ? "disabled" : ""}>
+                  ${modelOpts}
+                </select>
+                <select id="sel-session-mode" class="inline-select composer-mode-select ${isBypass ? "mode-select-bypass" : ""}" aria-label="Permissions mode" ${active.state === "running" || composerLocked ? "disabled" : ""}>
+                  <option value="default" ${!isBypass ? "selected" : ""}>Ask (default)</option>
+                  <option value="bypass" ${isBypass ? "selected" : ""}>⚠ Bypass</option>
+                </select>
+                <label class="ghost-btn compact-btn composer-attach-btn" title="Attach images (PNG, JPEG, GIF, WebP — max 8, 15 MB each)">
+                  <span aria-hidden="true">📎</span>
+                  <input type="file" id="file-attach-input" accept="image/png,image/jpeg,image/gif,image/webp" multiple class="hidden" ${composerLocked ? "disabled" : ""}>
+                </label>
+              </div>
+              <div class="composer-actions" id="composer-actions" data-mode="${switching ? "switching" : active.state === "running" ? "running" : "idle"}">
+                ${renderComposerActionsHtml(active, state)}
+              </div>
+            </div>
+          </div>
+        </form>
+      `;
 
     mainHtml = `
-      ${banners.join("")}
-      <div class="session-header">
-        <div class="session-header-top">
-          <div class="session-title-group">
-            <button type="button" class="secondary-btn compact-btn mobile-sessions-btn" id="btn-mob-sessions">☰ Projects</button>
-            <div class="session-title-wrap" id="session-title-wrap">
-              <h1 class="session-title" id="session-title-text">${escapeHtml(active.title || active.id)}</h1>
-              <button type="button" class="ghost-btn compact-btn rename-btn" id="btn-rename-session" title="Rename session" aria-label="Rename session">✎</button>
-            </div>
-            <span class="chip ${isTin ? "warn" : ""}" title="${escapeHtml(placeTooltip)}">
-              ${escapeHtml(formatPlacementLabel(active))}
-            </span>
-            <span class="session-dynamic-chips" id="session-dynamic-chips">
-              ${renderSessionDynamicChipsHtml(active)}
-            </span>
+      <div class="session-header" id="session-header">
+        <div class="session-header-left">
+          <button type="button" class="ghost-btn icon-btn mobile-sessions-btn" id="btn-mob-sessions" title="Projects &amp; Sessions" aria-label="Toggle Projects Sidebar">☰</button>
+          <div class="session-title-wrap" id="session-title-wrap">
+            <h1 class="session-title" id="session-title-text" title="${escapeHtml(active.title || active.id)}">${escapeHtml(active.title || active.id)}</h1>
+            <button type="button" class="ghost-btn compact-btn rename-btn" id="btn-rename-session" title="Rename session" aria-label="Rename session">✎</button>
           </div>
-          <div class="session-controls">
-            <select id="sel-session-mode" class="inline-select" aria-label="Permissions mode" ${active.state === "running" || composerLocked ? "disabled" : ""}>
-              <option value="default" ${active.mode === "default" ? "selected" : ""}>mode: default (ask)</option>
-              <option value="bypass" ${active.mode === "bypass" ? "selected" : ""}>mode: bypass</option>
-            </select>
-            <button type="button" class="secondary-btn compact-btn" id="btn-open-prompts" title="System prompt, house rules, AGENTS.md & exact model view">Prompts<span id="prompts-btn-badge-slot">${renderPromptButtonBadgeHtml(active)}</span></button>
-            <button type="button" class="secondary-btn compact-btn" id="btn-manage-grants">+ Grant</button>
-            <button type="button" class="secondary-btn compact-btn ${state.inspectorOpen ? "active-toggle" : ""}" id="btn-toggle-inspector" aria-pressed="${state.inspectorOpen ? "true" : "false"}" title="Toggle right inspector panel">Inspector</button>
+          <div class="location-pill-wrap" id="location-pill-wrap">
+            ${renderLocationPillHtml(active, state)}
+            <div class="location-popover ${state.locationPopoverOpen ? "" : "hidden"}" id="location-pill-popover" role="dialog" aria-label="Workspace location details">
+              ${state.locationPopoverOpen ? renderLocationPopoverHtml(active, state) : ""}
+            </div>
           </div>
         </div>
-        <div id="workspace-bar-slot">${workspaceBarHtml}</div>
+        <div class="session-header-right">
+          <span class="header-jobs-slot" id="header-jobs-slot">${renderHeaderJobsPillHtml(active)}</span>
+          <span class="header-context-slot" id="header-context-slot">${renderHeaderContextRingHtml(active, state)}</span>
+          <button type="button" class="ghost-btn icon-btn header-inspector-btn ${state.inspectorOpen ? "active-toggle" : ""}" id="btn-toggle-inspector" aria-label="Toggle Inspector" aria-pressed="${state.inspectorOpen ? "true" : "false"}" title="Toggle Inspector">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="1.5" y="2.25" width="13" height="11.5" rx="1.8" stroke="currentColor" stroke-width="1.35"/>
+              <line x1="10.25" y1="2.5" x2="10.25" y2="13.5" stroke="currentColor" stroke-width="1.35"/>
+            </svg>
+          </button>
+        </div>
       </div>
+
+      <div class="session-banner-slot" id="session-banner-slot">${bannerHtml}</div>
 
       <div class="steps-compact-slot" id="compact-steps-slot">${compactStepsHtml}</div>
 
@@ -3699,29 +4649,7 @@ export function renderHarnessView(container, ctx) {
         <button type="button" class="jump-bottom-btn ${state.streamPinnedToBottom ? "hidden" : ""}" id="jump-bottom-btn">↓ Jump to latest</button>
       </div>
 
-      <form class="composer-wrap composer-form ${composerLocked ? "composer-discarded" : ""}" id="composer-form">
-        <div class="composer-inner">
-          <div class="composer-tray" id="composer-tray">${composerTrayHtml}</div>
-          <div class="composer-row">
-            <label class="secondary-btn icon-btn" title="Attach images (PNG, JPEG, GIF, WebP — max 8, 15 MB each)" style="cursor:pointer;">
-              📎
-              <input type="file" id="file-attach-input" accept="image/png,image/jpeg,image/gif,image/webp" multiple class="hidden" ${composerLocked ? "disabled" : ""}>
-            </label>
-            <textarea id="composer-input" class="composer-textarea" rows="1" ${composerLocked ? "disabled" : ""} placeholder="${escapeHtml(
-              composerPlaceholder(active, participantById, state)
-            )}">${escapeHtml(state.composerDraft || "")}</textarea>
-            <div class="composer-actions" id="composer-actions" data-mode="${switching ? "switching" : discarded ? "discarded" : active.state === "running" ? "running" : "idle"}">
-              ${renderComposerActionsHtml(active, state)}
-            </div>
-          </div>
-          <div class="composer-toolbar">
-            <select id="composer-model-select" class="inline-select composer-model-select" aria-label="Model" ${active.state === "running" || composerLocked ? "disabled" : ""}>
-              ${modelOpts}
-            </select>
-            <span class="composer-path-hint" title="${escapeHtml(placeTooltip)}">${escapeHtml(projectDisplayName(sourcePath))}</span>
-          </div>
-        </div>
-      </form>
+      ${composerAreaHtml}
     `;
   }
 
@@ -3754,7 +4682,7 @@ export function renderHarnessView(container, ctx) {
           <div class="sidebar-actions">
             ${renderSidebarSandboxToggleHtml(state)}
             <button type="button" class="primary-btn compact-btn" id="btn-browse-folder">+ Folder…</button>
-            <button type="button" class="secondary-btn compact-btn icon-btn" id="btn-advanced-session" title="Advanced new session…" aria-label="Advanced new session">⚙</button>
+            <button type="button" class="secondary-btn compact-btn icon-btn" id="btn-advanced-session" title="New session…" aria-label="New session">⚙</button>
           </div>
         </div>
         <div class="session-list">
@@ -3892,6 +4820,14 @@ export function renderHarnessView(container, ctx) {
     openSearchModal(ctx);
   });
 
+  container.querySelectorAll("#sidebar-dest-toggle [data-prefer-sandbox]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nextSandbox = btn.getAttribute("data-prefer-sandbox") === "1";
+      ctx.setPreferSandbox?.(nextSandbox);
+      syncSidebarDestToggleDom(container, nextSandbox);
+    });
+  });
+
   container.querySelector("#chk-prefer-sandbox")?.addEventListener("change", (e) => {
     ctx.setPreferSandbox?.(Boolean(e.target.checked));
   });
@@ -3960,26 +4896,23 @@ export function renderHarnessView(container, ctx) {
 
   container.querySelector("#sel-session-mode")?.addEventListener("change", async (e) => {
     if (!active) return;
+    const nextMode = e.target.value;
+    e.target.classList.toggle("mode-select-bypass", nextMode === "bypass");
     try {
-      const updated = await api.updateSession(active.id, { mode: e.target.value });
-      Object.assign(active, updated);
-      renderHarnessView(container, ctx);
+      const updated = await api.updateSession(active.id, { mode: nextMode });
+      Object.assign(active, updated || { mode: nextMode });
+      patchHarnessStream(container, ctx, { kind: "session.updated", session: active, patch: { mode: active.mode } });
     } catch (err) {
       window.alert(`Mode update failed: ${err.message}`);
       renderHarnessView(container, ctx);
     }
   });
 
-  container.querySelector("#btn-open-prompts")?.addEventListener("click", () => {
-    openPromptsModal(ctx, { session: active, initialTab: "project", container });
-  });
-
-  container.querySelector("#btn-manage-grants")?.addEventListener("click", () => {
-    if (active) openGrantsModal(ctx, active);
-  });
-
-  // Header dynamic chips (running background jobs shortcut) & sandbox workspace bar
+  // Header right controls (running jobs pill + context mini-ring), location pill & popover, read-only footer
   wireHeaderDynamicChips(container, ctx, active);
+  wireHeaderContextRing(container, ctx, active);
+  wireLocationPillAndPopover(container, ctx, active);
+  wireComposerReadOnlyBar(container, ctx, active);
   wireWorkspaceBar(container, ctx, active);
 
   // Composer context, image attachments, paste & drag-and-drop
@@ -4138,8 +5071,33 @@ export function renderHarnessView(container, ctx) {
   });
 }
 
+// A modal that loads in steps re-opens itself when data arrives. Once the user has dismissed it (Escape, backdrop,
+// ⌘K, another modal), `open` does nothing, so a late response can't pop back up over what they are doing now.
+export function makeSteppedModal(ctx) {
+  let swapping = false;
+  const modal = {
+    dismissed: false,
+    open(title, html) {
+      if (modal.dismissed) return false;
+      swapping = true;
+      try {
+        ctx.openModal(title, html);
+      } finally {
+        swapping = false;
+      }
+      ctx.onModalClose?.(() => {
+        if (!swapping) modal.dismissed = true;
+      });
+      return true;
+    },
+  };
+  return modal;
+}
+
 function openJobLogModal(ctx, container, session, jobId) {
-  const { api, openModal } = ctx;
+  const { api } = ctx;
+  const modal = makeSteppedModal(ctx);
+  const openModal = modal.open;
   const renderLoading = () => {
     openModal(
       `Background Job — ${jobId}`,
@@ -4167,6 +5125,7 @@ function openJobLogModal(ctx, container, session, jobId) {
         job.state === "exited" ? `exit ${job.exit_code ?? "?"}` : job.state || "unknown";
       const dur = formatDuration(job.started, job.ended);
       const tailText = res?.tail || "";
+      if (modal.dismissed) return;
       openModal(
         `Background Job — ${job.id}`,
         `
@@ -4218,6 +5177,7 @@ function openJobLogModal(ctx, container, session, jobId) {
         }
       });
     } catch (err) {
+      if (modal.dismissed) return;
       openModal(
         `Background Job — ${jobId}`,
         `
@@ -4236,7 +5196,9 @@ function openJobLogModal(ctx, container, session, jobId) {
 }
 
 function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
-  const { api, openModal, closeModal, refreshSession, syncPendingMerges } = ctx;
+  const { api, closeModal, refreshSession, syncPendingMerges } = ctx;
+  const modal = makeSteppedModal(ctx);
+  const openModal = modal.open;
   openModal(
     `Review Sandbox Diff — ${session.handle || session.title || session.id}`,
     `<div style="color:var(--muted);font-size:13px;">Loading diff…</div>`
@@ -4254,6 +5216,7 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
           patch: { workspace_status: session.workspace_status },
         });
       }
+      if (modal.dismissed) return;
       const ws = diffRes?.workspace_status || session.workspace_status || {};
       const files = Array.isArray(diffRes?.files) ? diffRes.files : [];
       const diffText = typeof diffRes === "string" ? diffRes : diffRes?.diff || "";
@@ -4263,6 +5226,7 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
       const isBusy = session.state === "running" || runningJobs.length > 0;
       const sbOff = !areSandboxesEnabled(ctx.state);
       const inProgOp = ws.in_progress ? String(ws.in_progress) : "";
+      const canPrompt = !isSessionReadOnly(session, ctx.state);
       const canMerge = !sbOff && !inProgOp && Boolean(ws.pending) && ws.mergeable !== false && !isBusy && ws.state !== "discarded";
 
       const filesTableHtml = files.length
@@ -4326,12 +5290,14 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
         (inProgOp ? `git ${inProgOp} in progress in sandbox — ask the agent to finish or abort it` : "") ||
         ws.merge_blocker_code;
       const blockerHtml =
-        (ws.mergeable === false || Boolean(inProgOp)) && modalBlockerText
+        ((Boolean(ws.pending) && ws.mergeable === false) || Boolean(inProgOp)) && modalBlockerText
           ? `
             <div class="notice-row warn diff-modal-blocker">
               <span>⚠ ${escapeHtml(modalBlockerText)}</span>
               ${
-                isInProg
+                !canPrompt
+                  ? ""
+                  : isInProg
                   ? `<button type="button" class="secondary-btn compact-btn" id="diff-modal-finish-op">Ask agent to finish ${escapeHtml(inProgOp || "rebase")}</button>`
                   : isConflict
                   ? `<button type="button" class="secondary-btn compact-btn" id="diff-modal-rebase">Ask agent to rebase</button>`
@@ -4454,6 +5420,8 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
               ${
                 changedRefusal
                   ? `<button type="button" class="secondary-btn compact-btn" id="diff-modal-err-reload">Reload updated diff</button>`
+                  : !canPrompt
+                  ? ""
                   : conflictRefusal
                   ? `<button type="button" class="secondary-btn compact-btn" id="diff-modal-err-rebase">Ask agent to rebase</button>`
                   : overwriteRefusal
@@ -4514,6 +5482,7 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
           patch: { workspace_status: session.workspace_status },
         });
       }
+      if (modal.dismissed) return;
       const isBusyNow = session.state === "running" || getRunningJobs(session).length > 0;
       const canDiscard = !isBusyNow && session.workspace_status?.state !== "discarded";
       openModal(
@@ -4552,7 +5521,9 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
 }
 
 function openFolderBrowserModal(ctx, container) {
-  const { state, api, openModal, closeModal } = ctx;
+  const { state, api, closeModal } = ctx;
+  const modal = makeSteppedModal(ctx);
+  const openModal = modal.open;
   const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
   let currentPath = active?.placement?.source || active?.placement?.path || "~";
   let showHidden = false;
@@ -4602,9 +5573,12 @@ function openFolderBrowserModal(ctx, container) {
             <button type="button" class="secondary-btn" id="fb-cancel">Cancel</button>
             ${
               sbEnabled
-                ? `<label class="fb-hidden-toggle" title="Isolate edits inside a bwrap sandbox (git worktree or overlay)">
-                     <input type="checkbox" id="fb-sandbox" ${useSandbox ? "checked" : ""}> Sandbox (bwrap)
-                   </label>`
+                ? `
+                  <div class="dest-seg-toggle" id="fb-dest-toggle" role="radiogroup" aria-label="New session destination">
+                    <button type="button" role="radio" class="dest-seg-btn ${!useSandbox ? "is-active" : ""}" data-fb-sandbox="0" aria-checked="${!useSandbox ? "true" : "false"}" title="Edit this folder directly"><span class="loc-dot-direct" aria-hidden="true"></span><span>Direct</span></button>
+                    <button type="button" role="radio" class="dest-seg-btn ${useSandbox ? "is-active" : ""}" data-fb-sandbox="1" aria-checked="${useSandbox ? "true" : "false"}" title="Work in an isolated copy">${BRANCH_ICON_SVG}<span>Copy</span></button>
+                  </div>
+                `
                 : ""
             }
           </div>
@@ -4630,11 +5604,18 @@ function openFolderBrowserModal(ctx, container) {
       loadDir(currentDir?.path || currentPath, currentIsGit);
     });
 
-    document.querySelector("#fb-sandbox")?.addEventListener("change", (e) => {
-      useSandbox = Boolean(e.target.checked);
-      ctx.setPreferSandbox?.(useSandbox);
-      const sidebarChk = container?.querySelector("#chk-prefer-sandbox");
-      if (sidebarChk) sidebarChk.checked = useSandbox;
+    document.querySelectorAll("#fb-dest-toggle [data-fb-sandbox]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        useSandbox = btn.getAttribute("data-fb-sandbox") === "1";
+        ctx.setPreferSandbox?.(useSandbox);
+        document.querySelectorAll("#fb-dest-toggle [data-fb-sandbox]").forEach((b) => {
+          const isCopy = b.getAttribute("data-fb-sandbox") === "1";
+          const active = isCopy === useSandbox;
+          b.classList.toggle("is-active", active);
+          b.setAttribute("aria-checked", active ? "true" : "false");
+        });
+        syncSidebarDestToggleDom(container, useSandbox);
+      });
     });
 
     const filterInput = document.querySelector("#fb-filter");
@@ -4715,6 +5696,7 @@ function openFolderBrowserModal(ctx, container) {
     currentIsGit = knownGit;
     try {
       const res = await api.listDirs({ path, hidden: showHidden });
+      if (modal.dismissed) return;
       currentDir = res;
       if (!currentIsGit) {
         currentIsGit =
@@ -4722,6 +5704,7 @@ function openFolderBrowserModal(ctx, container) {
       }
       renderModal();
     } catch (err) {
+      if (modal.dismissed) return;
       if (!currentDir) renderModal();
       const errEl = document.querySelector("#fb-err");
       if (errEl) {
@@ -4735,7 +5718,7 @@ function openFolderBrowserModal(ctx, container) {
   loadDir(currentPath, isKnownGit(currentPath));
 }
 
-function openNewSessionModal(ctx, container) {
+export function openNewSessionModal(ctx, container) {
   const { state, api, openModal, closeModal, refreshSession } = ctx;
   const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
   const defaultModel = state.preferredModel || active?.model || state.models?.[0]?.id || "deepseek-v4.1-flash";
@@ -4743,12 +5726,27 @@ function openNewSessionModal(ctx, container) {
   const modelOpts = renderModelOptionsHtml(modelList, state.connections, defaultModel);
   const defaultPath = active?.placement?.source || active?.placement?.path || "/home/iodide/ligand";
   const sbEnabled = areSandboxesEnabled(state);
-  const preferSandbox = sbEnabled && Boolean(state.preferSandbox);
+  let selectedSandbox = sbEnabled && Boolean(state.preferSandbox);
 
   openModal(
-    "Advanced New Session",
+    "New Session",
     `
       <form id="new-ses-form" style="display:flex;flex-direction:column;gap:12px;">
+        <div class="form-field">
+          <label for="ns-path">Workspace folder</label>
+          <input id="ns-path" class="form-input" type="text" value="${escapeHtml(defaultPath)}">
+        </div>
+        <div class="form-field">
+          <label>Where should this session work?</label>
+          <div id="ns-dest-slot">
+            ${renderDestinationCardsHtml({
+              preferSandbox: selectedSandbox,
+              sandboxesEnabled: sbEnabled,
+              folderLabel: tildePath(defaultPath),
+              idPrefix: "ns-dest",
+            })}
+          </div>
+        </div>
         <div class="form-field">
           <label for="ns-title">Title (optional)</label>
           <input id="ns-title" class="form-input" type="text" placeholder="Leave blank to auto-title from first message">
@@ -4758,21 +5756,10 @@ function openNewSessionModal(ctx, container) {
           <select id="ns-model" class="form-select">${modelOpts}</select>
         </div>
         <div class="form-field">
-          <label for="ns-place">Placement</label>
-          <select id="ns-place" class="form-select">
-            <option value="tin:live" ${!preferSandbox ? "selected" : ""}>On tin — direct folder (default)</option>
-            ${sbEnabled ? `<option value="sandbox:auto" ${preferSandbox ? "selected" : ""}>Sandbox (bwrap) — auto git worktree / overlay</option>` : ""}
-          </select>
-        </div>
-        <div class="form-field">
-          <label for="ns-path">Workspace path</label>
-          <input id="ns-path" class="form-input" type="text" value="${escapeHtml(defaultPath)}">
-        </div>
-        <div class="form-field">
           <label for="ns-mode">Permissions mode</label>
           <select id="ns-mode" class="form-select">
-            <option value="bypass">bypass (Sylvia default; capabilities still gated by grants)</option>
-            <option value="default">default (ask on outward actions)</option>
+            <option value="bypass">Bypass (run tools without prompts; capabilities still gated by grants)</option>
+            <option value="default">Ask (confirm outward actions)</option>
           </select>
         </div>
         <div class="form-field">
@@ -4791,12 +5778,55 @@ function openNewSessionModal(ctx, container) {
     `
   );
 
+  const wireDestCards = () => {
+    const slot = document.querySelector("#ns-dest-slot");
+    if (!slot) return;
+    const cards = Array.from(slot.querySelectorAll("[data-dest-choice]"));
+    const applyChoice = (useCopy, { focusCard = false } = {}) => {
+      selectedSandbox = sbEnabled && Boolean(useCopy);
+      ctx.setPreferSandbox?.(selectedSandbox);
+      syncSidebarDestToggleDom(container, selectedSandbox);
+      cards.forEach((c) => {
+        const isCopy = c.getAttribute("data-dest-choice") === "copy";
+        const isSel = isCopy === selectedSandbox;
+        c.classList.toggle("is-selected", isSel);
+        c.setAttribute("aria-checked", isSel ? "true" : "false");
+        if (focusCard && isSel) c.focus?.();
+      });
+    };
+    cards.forEach((card) => {
+      card.addEventListener("click", () => {
+        applyChoice(card.getAttribute("data-dest-choice") === "copy");
+      });
+      card.addEventListener("keydown", (e) => {
+        if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
+          e.preventDefault();
+          applyChoice(!selectedSandbox, { focusCard: true });
+        }
+      });
+    });
+  };
+  wireDestCards();
+
+  document.querySelector("#ns-path")?.addEventListener("input", (e) => {
+    const raw = (e.target.value || "").trim();
+    const label = raw ? tildePath(raw) : "this folder";
+    const slot = document.querySelector("#ns-dest-slot");
+    if (!slot) return;
+    slot.querySelectorAll(".dest-folder-label, .dest-direct-only-note code").forEach((el) => {
+      el.textContent = label;
+    });
+  });
+
   document.querySelector("#ns-cancel")?.addEventListener("click", closeModal);
   document.querySelector("#new-ses-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const [pKind] = document.querySelector("#ns-place").value.split(":");
     const path = normalizeProjectPath(document.querySelector("#ns-path").value.trim() || "/home/iodide/ligand");
-    const sandbox = sbEnabled && pKind === "sandbox";
+    const sandbox = sbEnabled && Boolean(selectedSandbox);
+    if (sbEnabled) {
+      ctx.setPreferSandbox?.(sandbox);
+      syncSidebarDestToggleDom(container, sandbox);
+    }
     const placement = { kind: "tin", path };
     const grants = [];
     if (document.querySelector("#ns-grant-spend").checked) {
@@ -4817,6 +5847,8 @@ function openNewSessionModal(ctx, container) {
         state.sessions.unshift(created);
       }
       state.activeSessionId = created.id;
+      state.locationPopoverOpen = false;
+      state.locationThrowAwayExpanded = false;
       state.collapsedProjects?.delete(path);
       closeModal();
       await refreshSession(created.id);
