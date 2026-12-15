@@ -170,11 +170,11 @@ class Jobs:
         with self.lock:
             if self._thread and self._thread.is_alive():
                 return
-            self._thread = threading.Thread(target=self._watch, daemon=True, name="jobs")
-            self._thread.start()
+            self._thread = self.runner.store.spawn(self._watch, name="jobs")
 
     def _watch(self) -> None:
-        while True:
+        st = self.runner.store
+        while not st.closing.is_set():
             try:
                 if not self.poll_once():
                     with self.lock:
@@ -184,8 +184,10 @@ class Jobs:
                             self._thread = None
                             return
             except Exception as e:  # noqa: BLE001 - keep watching; the error is on the record
-                self.runner.store.emit("jobs.error", {"error": str(e)[:300]})
-            time.sleep(self.interval)
+                if st.closing.is_set():
+                    return
+                st.emit("jobs.error", {"error": str(e)[:300]})
+            st.closing.wait(self.interval)
 
     def poll_once(self) -> bool:
         """One look at every running job and deferred wake. True if anything is still pending."""

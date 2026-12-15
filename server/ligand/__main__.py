@@ -109,6 +109,9 @@ def main(argv=None):
     except KeyboardInterrupt:
         pass
     httpd.shutdown()
+    left = store.close()   # background threads stop first: a query during interpreter shutdown can crash
+    if left:
+        print(f"stopped while still busy: {', '.join(left)}", flush=True)
     return 0
 
 

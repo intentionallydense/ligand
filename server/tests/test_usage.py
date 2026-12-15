@@ -65,7 +65,7 @@ class Usage(unittest.TestCase):
     def tearDown(self):
         self.httpd.shutdown()
         self.httpd.server_close()
-        self.store.db.close()
+        self.store.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
         shutil.rmtree(self.work, ignore_errors=True)
 

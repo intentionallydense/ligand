@@ -1050,6 +1050,36 @@ def _overlay_plan(U: _Root, L: _Root) -> tuple[list[tuple], list[dict], list[str
     return ops, files, sorted(skipped)
 
 
+def _refuse_git(U: _Root, L: _Root, ops: list[tuple]) -> None:
+    """Refuse ops that make or change a git dir: its config and hooks are commands git runs the next time anyone
+    uses it in the real folder. That's a `.git` in any case (a dir, a gitdir: file or a link), and a folder laid
+    out like a bare repo, which git accepts without the name. A repo of the human's with no op in it is fine."""
+    seen = set()
+    for _, rel, _ in ops:
+        parts = rel.split("/")
+        for i, name in enumerate(parts):
+            if _bad_name(name):
+                at = "/".join(parts[:i + 1])
+                if name.lower() != ".git":
+                    raise Refused("bad_path", f"the sandbox changes a path git reserves ({at}); ask the agent to "
+                                              "undo that")
+                raise Refused("nested_repo", f"the sandbox made or changed a git repo at {at}; its config and hooks "
+                              "could run commands in the real folder, so ligand won't merge it. Ask the agent to "
+                              "remove it, or discard the sandbox.")
+            parent = "/".join(parts[:i])
+            if parent in seen:
+                continue
+            seen.add(parent)
+
+            def has(n):
+                p = f"{parent}/{n}" if parent else n
+                return U.lstat(p) is not None or L.lstat(p) is not None
+            if has("HEAD") and (has("commondir") or (has("objects") and has("refs"))):
+                raise Refused("nested_repo", f"the sandbox made or changed a bare git repo at {parent or 'the top'} "
+                              "(HEAD, objects, refs); its config and hooks could run commands in the real folder, so "
+                              "ligand won't merge it. Ask the agent to remove it, or discard the sandbox.")
+
+
 def _text(R: _Root, rel: str) -> list[str] | None:
     """Lines of a file (a symlink: its target); [] if missing; None if binary, too big or unreadable."""
     try:
@@ -1106,6 +1136,7 @@ def _overlay_look(pl: dict) -> tuple[dict, list[dict], str, list[tuple]]:
     with _Root(pl["upper"]) as U, _Root(pl["root"]) as L:
         try:
             ops, files, skipped = _overlay_plan(U, L)
+            _refuse_git(U, L, ops)
             diff = _overlay_diff(U, L, files)
             conflicts = _overlay_conflicts(pl, L, files)
         except (Refused, OSError) as e:

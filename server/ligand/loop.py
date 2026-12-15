@@ -306,6 +306,8 @@ class Runner:
         try:
             for ev in prov.stream(model, messages, tools, session_id=session_id):
                 answered = True
+                if kind != "turn" and self.store.closing.is_set():
+                    raise ProviderError("the server is shutting down")   # background work; it's redone later
                 if ev[0] == "done" and isinstance(ev[1], dict):
                     raw, finish = ev[1].get("usage"), ev[1].get("finish")
                 yield ev
@@ -340,7 +342,7 @@ class Runner:
             cancel = threading.Event()
             self.active[sid] = cancel
             self.active_turn[sid] = turn["id"]
-        threading.Thread(target=self._run, args=(sid, turn, cancel), daemon=True, name=f"turn-{sid}").start()
+        self.store.spawn(self._run, (sid, turn, cancel), name=f"turn-{sid}")   # not started while closing: recover() ends it
         return True
 
     def interrupt(self, sid: str) -> bool:
@@ -374,7 +376,7 @@ class Runner:
             except Exception:  # noqa: BLE001 - the fallback title is fine
                 pass
             self.store.update_session(sid, {"title": title})
-        threading.Thread(target=run, daemon=True, name=f"title-{sid}").start()
+        self.store.spawn(run, name=f"title-{sid}")
 
     # ---- history -> provider messages -------------------------------------------------------
     def system_message(self, session: dict) -> dict:

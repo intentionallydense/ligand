@@ -146,6 +146,8 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
         a += ["--tmpfs", p] if is_dir else ["--ro-bind", "/dev/null", p]
     for v in UNSET_ENV:
         a += ["--unsetenv", v]
+    if sp["workspace"] == "overlay":   # `git status` rewrites .git/index otherwise, and a changed .git can't merge
+        a += ["--setenv", "GIT_OPTIONAL_LOCKS", "0"]
     for k, v in SET_ENV + (("LIGAND_SANDBOX", sp["workspace"]), ("TMPDIR", "/tmp")):
         a += ["--setenv", k, v]
     return a + ["--chdir", chdir, "--"]

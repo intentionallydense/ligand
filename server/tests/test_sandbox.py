@@ -59,7 +59,7 @@ class Base(unittest.TestCase):
         self.addCleanup(setattr, SB, "RUNNER", old_runner)
         self.addCleanup(setattr, SB, "CACHE_ROOT", old_cache)
         self.store = Store(os.path.join(self.tmp, "db"))
-        self.addCleanup(self.store.db.close)
+        self.addCleanup(self.store.close)
         self.human, _ = self.store.add_participant("sylvia", "human", "Sylvia")
         self.mica, _ = self.store.add_participant("mica", "agent", "Mica")
         self.runner = Runner(self.store, {"s": Scripted()}, {"m": "s"})
@@ -704,6 +704,84 @@ class Overlay(Base):
         self.assertTrue(r["merged"], r)
         self.assertTrue({"key", "last", f"n{i}-0", f"n{i}-59"} <= set(os.listdir(d)))
         self.outside_untouched(outside)
+
+    def git_dir(self, *parts):
+        """A folder laid out like a git dir whose config would run a command."""
+        d = os.path.join(*parts)
+        for n in ("objects", "refs", "hooks"):
+            os.makedirs(os.path.join(d, n))
+        self.put(d, "HEAD", text="ref: refs/heads/main\n")
+        self.put(d, "config", text="[core]\n\tfsmonitor = touch /tmp/never\n")
+        return d
+
+    def refused(self, sid, at, reason="nested_repo"):
+        code, d = self.api.get_diff(self.human, {}, {}, sid)
+        self.assertEqual((code, d.get("reason")), (409, reason), d)
+        self.assertIn(at, d["error"])
+        code, m = self.merge(sid, "x")
+        self.assertEqual((code, m["reason"]), (409, reason), m)
+        self.assertFalse(m["workspace_status"]["mergeable"])
+
+    def test_planted_git_is_refused(self):
+        """A .git the agent made would run its hooks or fsmonitor when the human next uses git there."""
+        lower, outside, s = self.setup_dirs()
+        sid, up = s["id"], s["placement"]["upper"]
+        self.put(up, "fine.txt")
+        for at in (".git", "d/.git", ".GIT", "new/deep/.Git"):
+            self.git_dir(up, at)
+            self.refused(sid, at)
+            shutil.rmtree(os.path.join(up, at))
+        self.put(up, "d", ".git", text="gitdir: ../elsewhere\n")
+        self.refused(sid, "d/.git")
+        os.unlink(os.path.join(up, "d", ".git"))
+        os.symlink("elsewhere", os.path.join(up, ".git"))
+        self.refused(sid, ".git")
+        os.unlink(os.path.join(up, ".git"))
+        os.mkdir(os.path.join(up, "git~1"))
+        self.refused(sid, "git~1", "bad_path")
+        os.rmdir(os.path.join(up, "git~1"))
+        self.assertEqual(sorted(os.listdir(lower)), ["d"])
+        code, m = self.merge(sid)   # gone again: the rest merges
+        self.assertEqual(code, 200, m)
+        self.assertTrue(os.path.exists(os.path.join(lower, "fine.txt")))
+
+    def test_planted_bare_repo_is_refused(self):
+        """Git takes a folder with HEAD, objects and refs for a repo without any .git, config included."""
+        lower, outside, s = self.setup_dirs()
+        sid, up = s["id"], s["placement"]["upper"]
+        self.git_dir(up, "b")
+        self.refused(sid, "bare git repo at b")
+        shutil.rmtree(os.path.join(up, "b"))
+        for n in ("objects", "refs"):
+            os.mkdir(os.path.join(up, n))
+        self.put(up, "HEAD")
+        self.refused(sid, "the top")
+        os.rmdir(os.path.join(up, "refs"))   # no repo to git
+        self.assertEqual(self.merge(sid)[0], 200)
+        os.mkdir(os.path.join(up, "refs"))   # the missing part alone, on top of what was merged
+        self.put(up, "x")
+        self.refused(sid, "the top")
+
+    def test_the_humans_own_git_dir(self):
+        """An untouched .git doesn't get in the way; any change in it (or in a bare repo) is refused."""
+        lower = os.path.join(self.tmp, "real")
+        self.git_dir(lower, "p", ".git")
+        self.git_dir(lower, "bare")
+        self.put(lower, "p", "a.txt")
+        code, s = self.create(lower)
+        self.assertEqual((code, s["placement"]["workspace"]), (201, "overlay"), s)
+        sid, up = s["id"], s["placement"]["upper"]
+        os.makedirs(os.path.join(up, "p"))
+        self.put(up, "p", "a.txt", text="new\n")
+        code, d = self.api.get_diff(self.human, {}, {}, sid)
+        self.assertEqual((code, [f["path"] for f in d["files"]]), (200, ["p/a.txt"]), d)
+        for rel in ("p/.git/config", "p/.git/hooks/post-checkout", "bare/config", "bare/hooks/post-checkout"):
+            top = os.path.join(up, *rel.split("/")[:2 if rel[0] == "p" else 1])
+            os.makedirs(os.path.dirname(os.path.join(up, rel)))
+            self.put(up, rel, text="evil\n")
+            self.refused(sid, "p/.git" if rel[0] == "p" else "bare")
+            shutil.rmtree(top)
+        self.assertEqual(self.merge(sid)[0], 200)
 
     def test_race_in_the_upper_dir(self):
         """The same flip in the sandbox's own files while ligand reads them: nothing outside is read."""

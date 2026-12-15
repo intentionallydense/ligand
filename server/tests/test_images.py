@@ -96,7 +96,7 @@ class Images(unittest.TestCase):
     def tearDownClass(cls):
         cls.httpd.shutdown()
         cls.httpd.server_close()
-        cls.store.db.close()
+        cls.store.close()
         shutil.rmtree(cls.tmp, ignore_errors=True)
         shutil.rmtree(cls.work, ignore_errors=True)
 
