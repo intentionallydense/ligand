@@ -119,6 +119,31 @@ def _spill_name(call_id: str) -> str:
     return f"{_safe(call_id)[:60]}-{hashlib.sha1(call_id.encode()).hexdigest()[:8]}"
 
 
+_SEP = r"[\s_\-./]"                                             # what separates words, in prose and in names
+_HUMP = r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])"   # ... or only a change of case: featureFlag, HTTPServer
+
+
+def _recall_pattern(query: str) -> re.Pattern:
+    """Text to look for, whatever its case and however its words are joined: "feature flag", feature_flag,
+    feature-flag and featureFlag all find each other. A camelCase query also finds the words run together."""
+    words = [w for w in re.split(_SEP + "+", query) if w]
+    if not words:   # nothing but separators: look for just that
+        return re.compile(re.escape(query))
+    return re.compile(f"(?:{_SEP}+|{_HUMP})".join(
+        f"{_SEP}*".join(f"(?i:{re.escape(part)})" for part in re.split(_HUMP, w)) for w in words))
+
+
+def _answering(runner, session: dict, items: list[dict]) -> set[str]:
+    """Ids of the user messages that the running turn is answering: the model has them in front of it, so finding them
+    tells it nothing. Not if the rail had to leave out or shorten part of the turn (Runner.fit)."""
+    rail = ((runner.store.session(session["id"]) or {}).get("memory") or {}).get("rail") or {}
+    turn = runner.active_turn.get(session["id"])
+    start = min((it["seq"] for it in items if it["turn"] == turn), default=None)
+    if start is None or any(rail.get(k) for k in ("upto", "from_seq", "cap")):
+        return set()
+    return {it["id"] for it in items if it["seq"] >= start and M.is_user(it)}
+
+
 def _session_recall(runner, session: dict, query: str = "", call_id: str = "", offset: int = 0,
                     limit: int = 8000) -> T.ToolResult:
     """Search this session's full history (nothing is ever deleted), or fetch one tool output in full."""
@@ -144,13 +169,15 @@ def _session_recall(runner, session: dict, query: str = "", call_id: str = "", o
         return T.ToolResult(False, f"no tool output with call_id {call_id!r}", "not found")
     if not query:
         return T.ToolResult(False, "give a query (text to search for) or a call_id", "bad arguments")
-    q, hits = query.lower(), []
+    pattern, hits, answering = _recall_pattern(query), [], _answering(runner, session, items)
     n = 0
     for it in items:
         if it["type"] == "message" and it.get("role") == "user":
             n += 1
         if it.get("call_id") in recall_ids:
             continue   # don't find our own searches
+        if it["id"] in answering:
+            continue   # nor the message they are for
         if it["type"] == "tool_call":
             hay = f"{it.get('tool')} {json.dumps(it.get('args'), ensure_ascii=False)}"
         elif it["type"] == "tool_result":
@@ -159,12 +186,12 @@ def _session_recall(runner, session: dict, query: str = "", call_id: str = "", o
             hay = it.get("text") or ""
         else:
             continue
-        i = hay.lower().find(q)
-        if i < 0:
+        found = pattern.search(hay)
+        if not found:
             continue
         who = it.get("role") or it["type"]
         ref = f" call_id={it['call_id']}" if it.get("call_id") else ""
-        hits.append(f"[user turn {n}, {who}{ref}] ...{hay[max(0, i - 200):i + len(q) + 300]}...")
+        hits.append(f"[user turn {n}, {who}{ref}] ...{hay[max(0, found.start() - 200):found.end() + 300]}...")
     if not hits:
         return T.ToolResult(True, f"no matches for {query!r} in this session", "0 matches")
     shown = hits[-30:]
@@ -221,7 +248,8 @@ SESSION_TOOLS = {
     "session_recall": (T._schema(
         "session_recall", "Search this session's full earlier history (messages, tool calls, outputs), including "
         "parts no longer shown to you, or fetch one earlier tool output in full by call_id (page with offset).",
-        {"query": {"type": "string", "description": "case-insensitive text to find"},
+        {"query": {"type": "string", "description": "text to find. Case doesn't matter, nor how words are "
+                                                  "joined: 'feature flag' also finds feature_flag and featureFlag"},
          "call_id": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}}, []),
         _session_recall),
     "notes_update": (T._schema(
