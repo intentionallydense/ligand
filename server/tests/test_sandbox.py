@@ -59,6 +59,8 @@ class Base(unittest.TestCase):
         SB.CACHE_ROOT = os.path.join(self.tmp, "cache")
         self.addCleanup(setattr, SB, "RUNNER", old_runner)
         self.addCleanup(setattr, SB, "CACHE_ROOT", old_cache)
+        self.addCleanup(setattr, SB.TB, "ROOT", SB.TB.ROOT)
+        SB.TB.ROOT = os.path.join(self.tmp, "toolboxes")
         self.store = Store(os.path.join(self.tmp, "db"))
         self.addCleanup(self.store.close)
         self.human, _ = self.store.add_participant("sylvia", "human", "Sylvia")
@@ -1359,7 +1361,7 @@ class Escapes(Base):
         a = SB.bwrap_argv({**SB.spec(self.store.session(s["id"]), self.runner.jobs.root),
                            "spill": "/s", "tmp": "/t"}, [], home="/nonexistent-home")
         writable = [a[i + 1] for i, x in enumerate(a) if x == "--bind"]
-        self.assertEqual(sorted(writable), sorted(["/t", pl["root"]]))
+        self.assertEqual(sorted(writable), sorted(["/t", pl["root"], SB.TB.folder(s["id"])]))   # its own scripts (toolbox.py)
         self.assertIn(pl["git_dir"], [a[i + 1] for i, x in enumerate(a) if x == "--ro-bind"])
         self.assertNotIn(other["placement"]["root"], " ".join(a))
         # the clone's objects are its own; the canonical ones are only read, via alternates

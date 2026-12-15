@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 
+from . import toolbox as TB
 from . import tools as T
 
 PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # the dir holding the ligand package
@@ -75,6 +76,7 @@ def spec(session: dict, cache_root: str | None = None, ro_paths=()) -> dict | No
         cache_root = SPILL_DIR
     keys = ("workspace", "root", "upper", "work", "repo", "git_dir", "branch")
     return {**{k: pl[k] for k in keys if k in pl}, "cache": cache_dir(session["id"], cache_root),
+            "toolbox": TB.folder(session["id"]),
             **({"ro_paths": list(ro_paths)} if ro_paths else {})}
 
 
@@ -213,7 +215,7 @@ def hook_mounts(sp: dict, command: str, args: list | None, project: str, home: s
             if _not_shown(p, sp, home) and not any(_under(p, d) for d in (*shown, sp["root"])):
                 unseen.append(f"{p} isn't visible in the sandbox (it's a folder: only files that the hook's command "
                               "names are shown; config sandbox_ro_paths adds folders)")
-        elif _under(p, sp["root"]) or _under(p, "/tmp"):
+        elif _under(p, sp["root"]) or _under(p, "/tmp") or sp.get("toolbox") and _under(p, sp["toolbox"]):
             unsafe.append(f"the hook script {p} is where the sandboxed agent can change it, so it wasn't run")
         elif not os.path.exists(p):
             unseen.append(f"{p} isn't visible in the sandbox (there is no such file)")
@@ -265,6 +267,8 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
         for src, dst in sp.get("ro") or []:
             a += ["--ro-bind", src, dst]
     a += ["--bind", sp["tmp"], "/tmp", "--ro-bind", sp["spill"], sp["spill"]]
+    if sp.get("toolbox"):   # the session's own scripts (toolbox.py): writable, and only its own
+        a += ["--bind", sp["toolbox"], sp["toolbox"], "--setenv", "TOOLBOX", sp["toolbox"]]
     if pkg:   # ligand's own code (the in-sandbox runner), read-only, wherever it lives (/nix/store in production)
         a += ["--ro-bind", pkg, pkg]
     if sp["workspace"] == "worktree":
@@ -278,7 +282,7 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
     # Last, after every mount above, so these win over whatever was bound back. Only those that the $HOME tmpfs took
     # away and that no mount touches are left out: they don't exist in there (a cover would show up as an
     # unreadable ~/.npmrc, say, which some tools fail on).
-    back = [*keep, *[d for _, d in sp.get("ro") or []], *[sp[k] for k in ("root", "git_dir", "spill") if sp.get(k)], *([pkg] if pkg else [])]
+    back = [*keep, *[d for _, d in sp.get("ro") or []], *[sp[k] for k in ("root", "git_dir", "spill", "toolbox") if sp.get(k)], *([pkg] if pkg else [])]
     for p, is_dir in hide:
         if home and _under(p, home) and p != home and not any(_under(p, m) or _under(m, p) for m in back):
             continue
@@ -352,6 +356,8 @@ def prepare(sp: dict) -> dict:
     sp["cache"] = private_dir(sp["cache"])
     sp["spill"] = private_dir(os.path.join(sp["cache"], "spill"))
     sp["tmp"] = private_dir(os.path.join(sp["cache"], "tmp"))
+    if sp.get("toolbox"):
+        sp["toolbox"] = private_dir(sp["toolbox"])
     home, repo = os.path.realpath(os.path.expanduser("~")), sp.pop("repo", None)
     # the canonical checkout: an empty folder that can't be written, so that a write to an old path fails instead of
     # vanishing. Its .git is bound back on top. (One in /tmp is under the private /tmp.)

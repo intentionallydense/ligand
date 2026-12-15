@@ -24,6 +24,7 @@ import threading
 import time
 
 from . import memory as M
+from . import toolbox as TB
 from .store import new_id, now
 from .tools import Ctx
 
@@ -136,7 +137,7 @@ def sandbox_note(pl: dict) -> str | None:
                  "until merged.")
     return ("<sandbox>\nThis session is sandboxed. Your workspace is " + f"{pl.get('path')}, " + where
             + f"\nYour changes don't reach the canonical copy ({pl.get('source')}) until a human reviews and "
-              "merges them; everything outside your workspace, the session cache and /tmp is read-only. Secrets "
+              "merges them; everything outside your workspace, the session cache, your toolbox and /tmp is read-only. Secrets "
               "(SSH and GPG keys, sops, credential files, the ssh-agent) aren't available here; the network is."
               "\n</sandbox>")
 
@@ -262,6 +263,7 @@ class Project:
         note = sandbox_note(session.get("placement") or {})
         if note:
             parts.append(("base", note))
+        parts.append(("base", TB.prompt_note(session["id"])))
         for f in self.in_prompt(snap.get("files")):
             if f["kind"] == "house":
                 parts.append(("house", f'<house-rules path="{f["path"]}">\n(Shared by every agent on tin.)\n'

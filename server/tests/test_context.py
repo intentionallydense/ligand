@@ -210,7 +210,7 @@ class Context(unittest.TestCase):
                          + sum(CX.content_size(m["content"]) for m in M.pin_exchange(items[0], 1)))
         results = [m for m in traced if m["role"] == "tool"]
         self.assertEqual(tr.sections["tool_results"], sum(len(m["content"]) for m in results))
-        self.assertEqual(tr.sections["base"] + tr.sections["house"] + tr.sections["project"] + 4,
+        self.assertEqual(tr.sections["base"] + tr.sections["house"] + tr.sections["project"] + 6,   # joins
                          len(traced[0]["content"]))
         self.ctx()
 

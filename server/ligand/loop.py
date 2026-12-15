@@ -22,6 +22,8 @@ from . import hooks as H
 from . import memory as M
 from . import taint as TT
 from . import project as P
+from . import shape as SH
+from . import toolbox as TB
 from . import tools as T
 from . import usage as U
 from .provider import ProviderError, RateLimited
@@ -299,6 +301,7 @@ class Runner:
         self.model_meta = list(model_meta or [{"id": m, "provider": p, "label": m} for m, p in models.items()])
         self.auto_models = auto_models   # {"provider": "go", "exclude": [...]} -> list live from the provider
         self._models_at = 0.0
+        self.toolbox_seen: dict[str, str] = {}   # session -> how condensed its history was when its toolbox was read
         self.executor = executor or local_executor   # RemoteExecutor(socket) in production
         self.hooks: H.Hooks | None = None             # Claude-Code-compatible hooks (__main__ sets them up)
         self.hook_started: set[str] = set()           # sessions whose SessionStart hooks ran in this process
@@ -379,6 +382,25 @@ class Runner:
         from . import sandbox as SB
         return T.Ctx(cwd=session["placement"]["path"], sandbox=SB.spec(session, self.jobs.root, self.sandbox_ro_paths),
                      session=session["id"], **kw)
+
+    def see_toolbox(self, session: dict, items: list[dict]) -> None:
+        """Read the notes at the top of the session's own scripts (toolbox.py): at the start of a turn, and when history
+        was condensed during one. Not at every step: what is shown sits before the turn's steps, so a change there costs
+        the provider's cache, and the agent knows what it has just written."""
+        sid = session["id"]
+        mem = session.get("memory") or {}
+        key = repr((mem.get("rail"), mem.get("elide_to"), [it["seq"] for it in items if it["type"] == "recall"][-1:]))
+        if self.toolbox_seen.get(sid) == key:
+            return
+        self.toolbox_seen[sid] = key
+        try:
+            r = self.executor("toolbox_look", {"dir": TB.folder(sid)}, T.Ctx(cwd="/", timeout=15))
+            files = json.loads(r.text) if r.ok else None
+        except Exception:  # noqa: BLE001 - the list as it was will do
+            files = None
+        if files is not None and files != (session.get("toolbox") or []):
+            self.store.update_session(sid, {"toolbox": files})
+            session["toolbox"] = files
 
     def _window(self, model_id: str) -> tuple[int | None, int | None]:
         """(context window, longest reply) of a model, if known. Config `limit: {context, output}` of the model wins;
@@ -668,7 +690,7 @@ class Runner:
                     where = f"full output in {it['spill']} (read_file / grep it) or " \
                         if it.get("spill") and not it.get("spill_missing") else ""
                     content = (f"[ligand: older output elided to save context: {it.get('summary') or 'output'}, "
-                               f"{it.get('bytes') or len(content)} bytes. {where}session_recall(call_id={it['call_id']!r})]")
+                               f"{it.get('bytes') or len(content)} bytes{', ' + it['shape'] if it.get('shape') else ''}. {where}session_recall(call_id={it['call_id']!r})]")
                 elif result_cap and len(content) > result_cap:
                     content = content[:result_cap] + f"\n[... {len(content) - result_cap} more chars{more}]"
                 elif it.get("restored") and it.get("spill_missing") and it.get("body_ref"):
@@ -817,7 +839,8 @@ class Runner:
         pins = M.pin_messages(M.pinned(M.live(items)), M.turn_numbers(items))
         parts = {"ligand's own prompt": tr.sections["base"], "the house rules": tr.sections["house"],
                  "the project instructions (AGENTS.md)": tr.sections["project"], "the tools": CX.tools_size(tools),
-                 "the pinned messages": self.chars(pins), "the session notes": M.text_size(session.get("notes") or "")}
+                 "the pinned messages": self.chars(pins), "the session notes": M.text_size(session.get("notes") or ""),
+                 "the list of its toolbox": len(TB.shown(session))}
         rate = total / (self.chars(msgs) + CX.tools_size(tools))
         sizes = ", ".join(f"{k} ~{round(n * rate)}" for k, n in sorted(parts.items(), key=lambda p: -p[1]) if n)
         return (f"not sent: the parts that every request carries leave no room for the conversation. It would be ~{total} "
@@ -862,11 +885,13 @@ class Runner:
             out += self.render(raw, cut, rail.get("cap"), folded_users, rail.get("cap"), images, trace,
                                " left out for lack of room; session_recall has them", mem.get("images_to"), pics)
         notes = (session.get("notes") or "").strip()
-        if notes:   # carried on the latest user message, so earlier history (and the provider's cache) is untouched
+        box = TB.shown(session)
+        if notes or box:   # carried on the latest user message, so earlier history (and the provider's cache) is untouched
             for m in reversed(out):
                 if m["role"] == "user":
-                    said = (f"<session-notes>\n{notes}\n</session-notes>\n"
-                            "(Your notes for this session, kept by you with notes_update.)")
+                    said = "\n\n".join(x for x in (
+                        f"<session-notes>\n{notes}\n</session-notes>\n"
+                        "(Your notes for this session, kept by you with notes_update.)" if notes else "", box) if x)
                     trace.add("notes", said)
                     m["content"] = _join(said, m["content"])
                     break
@@ -883,6 +908,7 @@ class Runner:
             self.hook_floor[sid] = min([self.hook_floor[sid]] + [   # and at any that a restart had held up
                 it["seq"] for it in items if it.get("recovered") and not it.get("hooks_checked")])
             self.hook_floor[sid] = min(self.hook_floor[sid], self.unchecked.pop(sid, self.hook_floor[sid]))
+            self.toolbox_seen.pop(sid, None)
             self.project.turn_start(st.session(sid))   # re-read prompt files now; fixed for the rest of the turn
             for _ in range(MAX_STEPS):
                 if cancel.is_set():
@@ -1022,6 +1048,7 @@ class Runner:
 
         items = st.items(sid)
         self.saw[sid] = items[-1]["seq"] if items else 0
+        self.see_toolbox(session, items)
         try:
             msgs, rail, mem = self._fitted(session, items=items)
             heavy = self._too_heavy(session, items, msgs, schemas)
@@ -1292,14 +1319,13 @@ class Runner:
                 spill = w.text if w.ok else None
             except Exception:  # noqa: BLE001 - a failed spill only costs the file pointer
                 spill = None
-        if len(raw) > T.INLINE_LIMIT:
+        shape = SH.describe(res.text) if len(raw) > SPILL_MIN and name not in SESSION_TOOLS and name not in WIKI_TOOLS else None
+        limit = T.BASH_INLINE if name == "bash" else T.INLINE_LIMIT
+        if len(raw) > limit:
             body_ref = st.put_blob(raw)
             where = f"the file {spill}" if spill else f"session_recall(call_id={call_id!r}, offset=...)"
-            # both ends: test summaries and the last lines of a traceback are at the bottom
-            head, tail = T.INLINE_LIMIT * 3 // 8, T.INLINE_LIMIT // 8
-            if len(res.text) > head + tail:
-                text = (res.text[:head] + f"\n[... truncated: {len(res.text) - head - tail} characters left out here; "
-                        f"full output in {where}. The end of it:]\n" + res.text[-tail:])
+            # more of the start than of the end, but always both: test summaries and tracebacks end at the bottom
+            text = SH.preview(res.text, where, *((4000, 4000) if name == "bash" else (limit * 3 // 8, limit // 8)))
         extra, stop = [], bool(pre and pre.stop)
         if pre:
             extra += [H.reminder(f"PreToolUse:{H.cc_name(name)}", c) for c in pre.context]
@@ -1314,7 +1340,7 @@ class Runner:
         st.update_item(sid, item["id"], patch={"status": "done" if res.ok else "error"})
         st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": res.ok, "summary": res.summary,
                                                             "text": text, "body_ref": body_ref, "spill": spill,
-                                                            "bytes": len(raw),
+                                                            "bytes": len(raw), **({"shape": shape} if shape else {}),
                                                             **({"attachments": res.attachments} if res.attachments else {})})
         if res.taints:
             TT.mark(st, session, f"tool:{name}")

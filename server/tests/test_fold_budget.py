@@ -199,6 +199,8 @@ class Budget(TC.Context):
         self.assertLessEqual(v["used_tokens"], self.runner.fold_budget)
 
     def test_a_single_step_larger_than_the_window(self):
+        self.addCleanup(setattr, T, "BASH_INLINE", T.BASH_INLINE)
+        T.BASH_INLINE = T.INLINE_LIMIT   # as a tool whose outputs are shown whole up to there
         self.due_at(20_000)
         self.out = 60_000
         self.go(steps=2)

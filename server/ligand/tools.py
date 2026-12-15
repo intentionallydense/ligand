@@ -16,7 +16,8 @@ from dataclasses import dataclass, field
 
 from .htmlmd import html_to_markdown
 
-INLINE_LIMIT = 64 * 1024
+INLINE_LIMIT = 64 * 1024      # longer outputs are shown as their shape and both ends (shape.py); the rest is in a file
+BASH_INLINE = 16 * 1024       # the same for bash: logs and dumps, where the middle is seldom what was asked for
 
 
 @dataclass
@@ -42,7 +43,9 @@ MARK = "LIGAND_SESSION"
 
 
 def _env(ctx: Ctx, more: dict | None = None) -> dict:
-    return {**os.environ, **ctx.env, **(more or {}), **({MARK: ctx.session} if ctx.session and not ctx.sandbox else {})}
+    from .toolbox import folder
+    mine = {MARK: ctx.session, "TOOLBOX": os.path.expanduser(folder(ctx.session))} if ctx.session and not ctx.sandbox else {}
+    return {**os.environ, **ctx.env, **(more or {}), **mine}   # in a sandbox, bwrap sets TOOLBOX
 
 
 def _path(ctx: Ctx, p: str) -> str:
@@ -54,6 +57,8 @@ def bash(ctx: Ctx, command: str, timeout: float | None = None, background: bool 
         return ToolResult(False, "background jobs are started by the ligand server", "error")
     t = min(float(timeout or ctx.timeout), ctx.timeout)
     env = _env(ctx)
+    if "TOOLBOX" in command and ctx.session and not ctx.sandbox:   # so that the first `cat > $TOOLBOX/x` works
+        os.makedirs(env["TOOLBOX"], mode=0o700, exist_ok=True)
     p = subprocess.Popen(["bash", "-lc", command], cwd=ctx.cwd, env=env, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     deadline = time.monotonic() + t
@@ -668,6 +673,9 @@ def risk_flags(name: str, args: dict) -> list[str]:
 from . import ctxfiles as _ctxfiles  # noqa: E402 - instruction-file internals (it imports ToolResult/Ctx from here)
 
 INTERNAL.update(_ctxfiles.INTERNAL)
+
+from . import toolbox as _toolbox  # noqa: E402
+INTERNAL["toolbox_look"] = _toolbox.toolbox_look
 
 from . import workspace as _ws  # noqa: E402 - sandbox workspaces (git worktree / overlay); imports this module
 INTERNAL.update(_ws.INTERNAL)

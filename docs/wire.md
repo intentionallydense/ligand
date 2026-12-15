@@ -413,6 +413,25 @@ before; `LIGAND_JOB_SYSTEMD=0` forces that. A background `bash` call goes throug
 PreToolUse hooks like any `Bash` call (`tool_input` = `{command, run_in_background: true}`); a hook can deny or
 rewrite it before the job starts.
 
+## Long outputs and the toolbox (12-15) — server only so far
+
+Sylvia's principle: give the model the material and what it needs to know about it, and let it build the tool it needs.
+
+**Long outputs.** A tool output over 64 KB (bash: 16 KB) goes to the model as a description, plus its first and last lines
+(bash: up to 4 + 4 KB; others 24 + 8 KB); the whole text is in `spill`, as before. The description (`shape.py`, plain
+rules, no model) says what it is: JSON with its keys, JSON Lines, CSV/TSV with its columns, the headings of a page, or text
+with the lines that mention an error. `tool_result` items over 2 KB carry it as `shape` (string, optional). It is also in the pointer
+that stands in for an old output.
+
+**Toolbox.** Every session has a folder for scripts it writes for itself: `~/.local/share/ligand/toolboxes/<sid>`, `$TOOLBOX` in
+bash. Not in the cache (which is cleaned after 30 days), not in the project. A sandboxed session can write to its own one and
+doesn't see the others; what it put there is still there if a person later takes it out of the sandbox.
+- The comment at the top of each script is shown to the model on the latest user message, after the notes: read at
+  the start of each turn, and again if history is condensed during one. At most 40 files, 500 characters each, 5000 in all.
+- `session.toolbox`: `[{ "name": "rows.sh", "about": "Counts rows..." }]`, absent or `[]` when there is nothing; `session.updated` as usual
+  when it changes. It is text written by the agent: escape it. In the context view it counts under `notes`.
+- Nothing runs by itself, and nothing is shared between sessions. Sharing a script would need a person's approval (not built).
+
 ## System prompt & project state (12-15; draft — pending Mica's confirmation)
 What the model sees as `messages[0]`: ligand's **base prompt** (editable, stored in the DB; `{display}` and `{cwd}`
 are substituted, other braces are literal) + **house rules** (`<house-rules path=...>`: iodide's `~/.claude/CLAUDE.md`,
