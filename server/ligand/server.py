@@ -27,6 +27,8 @@ SSE_PAGE = 500
 WEB_DIR = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "..", "web"))
 COOKIE = "ligand_key"
 UNTITLED = "New session"
+SANDBOXES_OFF = {"error": "sandboxed sessions are turned off on this server (config \"sandboxes\": true turns them on); "
+                          "existing ones can be viewed and discarded, not run or merged", "reason": "sandboxes_disabled"}
 HEARTBEAT = 15.0
 
 
@@ -37,7 +39,7 @@ class Api:
             ("GET", r"/api/models", self.get_models),
             ("GET", r"/api/connections", self.get_connections),
             ("GET", r"/api/participants", self.get_participants),
-            ("GET", r"/api/me", lambda me, body, q: (200, {"participant": me})),
+            ("GET", r"/api/me", self.get_me),
             ("GET", r"/api/sessions", self.list_sessions),
             ("POST", r"/api/sessions", self.create_session),
             ("GET", r"/api/sessions/(ses_\w+)", self.get_session),
@@ -79,6 +81,9 @@ class Api:
             ("GET", r"/api/project-proposals/(prp_\w+)", self.get_proposal),
             ("POST", r"/api/project-proposals/(prp_\w+)/(accept|dismiss|revert)", self.decide_proposal),
         ]
+
+    def get_me(self, me, body, q):
+        return 200, {"participant": me, "features": {"sandboxes": self.runner.sandboxes}}
 
     # ---- prompt files & project state (docs/wire.md "System prompt") -----------------------------------------
     @property
@@ -397,6 +402,8 @@ class Api:
         if pl.get("kind") not in ("tin", "sandbox"):
             return 400, {"error": "placement.kind must be \"tin\" (with sandbox: true for a sandboxed session)"}
         sandboxed = body.get("sandbox") is True or pl.get("kind") == "sandbox"
+        if sandboxed and not self.runner.sandboxes:
+            return 503, dict(SANDBOXES_OFF)
         # the folder is checked by the worker, as the session user (the server can't see /home)
         from .tools import Ctx
         chk = self.runner.executor("check_dir", {"path": pl.get("path") or "~"}, Ctx(cwd="/"))
@@ -489,6 +496,8 @@ class Api:
             return 404, {"error": "no such session"}
         if (s.get("workspace_status") or {}).get("state") == "discarded":
             return 409, {"error": "this session's sandbox was discarded; start a new session"}
+        if self.runner.sandbox_off(s):
+            return 503, dict(SANDBOXES_OFF)
         text = (body.get("text") or "").strip()
         cid = body.get("client_id")
         atts = self.attachments(me, body.get("attachments"))
@@ -611,6 +620,8 @@ class Api:
         s, err = self._sandbox(me, sid, human=True)
         if err:
             return err
+        if not self.runner.sandboxes:
+            return 503, dict(SANDBOXES_OFF)
         fp = body.get("fingerprint")
         if not isinstance(fp, str) or not fp:
             return 400, {"error": "pass the fingerprint from GET /diff: merge only what was reviewed"}

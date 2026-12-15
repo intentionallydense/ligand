@@ -23,6 +23,7 @@ from .store import Store
 DEFAULT_CONFIG = {
     "host": "127.0.0.1",
     "port": 8790,
+    "sandboxes": False,
     "providers": {
         "go": {"type": "openai", "base_url": "https://opencode.ai/zen/go/v1", "key": "secret:opencode_go_key"},
         "stub": {"type": "stub"},
@@ -89,7 +90,7 @@ def main(argv=None):
     runner = Runner(store, provs, {m["id"]: m["provider"] for m in cfg["models"]}, executor, wiki,
                     model_meta=cfg["models"], auto_models=cfg.get("auto_models"),
                     house_rules=cfg.get("house_rules"), state_model=cfg.get("project_state_model"),
-                    owner=cfg.get("owner"))
+                    owner=cfg.get("owner"), sandboxes=cfg.get("sandboxes", False))
     runner.connection_meta = cfg["providers"]
     from .hooks import Hooks   # Claude-Code-compatible hooks: ligand's "hooks" + the session user's ~/.claude/settings.json
     runner.hooks = Hooks(runner.executor, cfg.get("hooks"), cfg.get("claude_settings_hooks", True),
