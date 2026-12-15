@@ -69,7 +69,7 @@ Items are an ordered, append-only list; the UI renders by `type`:
   lower recalls; the model sees the coarsest recalls that tile the folded prefix. Folding runs after turns end.
 - `approval`: see below
 - `steps`: `{ "steps": [ { "text": "...", "state": "todo" | "doing" | "done" } ] }` (pinned checklist; latest item wins)
-- `notice`: `{ "kind": "grant_used" | "budget_warn" | "rate_limit" | "placement_snapshot" | "info" | "job", "text": "..." }`
+- `notice`: `{ "kind": "grant_used" | "budget_warn" | "rate_limit" | "placement_snapshot" | "info" | "job" | "job_wake_paused", "text": "..." }`
   (`job`: a background job ended; carries `"job": Job` too. See Background jobs.)
 
 ## Approval
@@ -369,9 +369,25 @@ The model sees this notice as a user-side message, so it can react. Delivery reu
   null) holding the notice, and the agent runs;
 - `rate_limited` with `backoff_until` in the future: the notice is recorded now, the wake turn starts after it;
 - `ended`: the notice is recorded, nothing wakes.
+
+Wake limits (the notice is always recorded; only the new turn is withheld, and the model sees the notices with the
+next human message):
+- after the user **interrupts** the session, no job notice wakes it until a human sends a message;
+- at most **5 job-woken turns in a row** without a human message (an agent looping on short jobs stops there).
+When a wake is withheld, ligand adds once per human message
+`{ "kind": "job_wake_paused", "reason": "interrupted" | "cap", "text": "Background job notices won't wake the agent: ..." }`
+(a `notice`; show it as a system note). The interrupt's own `notice` (`kind: "info"`, text "interrupted") now
+carries `interrupted: true`.
+
 Jobs survive a ligand server restart (it resumes watching from `session.jobs`) and a ligand-worker restart (the
-worker keeps pid/exit files and re-adopts) (the worker unit
-has `KillMode=process`, so restarting it doesn't kill its jobs). A background `bash` call goes through
+worker keeps pid/exit files and re-adopts). Where the session user has a systemd user manager (tin: iodide lingers),
+each job runs in its own transient scope `ligand-job-<job>.scope` (`systemd-run --user --scope`), outside the
+worker's cgroup; the worker unit keeps `KillMode=control-group`, so `systemctl stop ligand-worker` still kills every
+foreground tool and hook but not the jobs. `job_kill` signals the whole scope (catching processes that left the
+group) as well as the process group. **Emergency stop for all jobs**, as the session user:
+`systemctl --user stop 'ligand-job-*'` (from root: `sudo -u iodide XDG_RUNTIME_DIR=/run/user/$(id -u iodide)
+systemctl --user stop 'ligand-job-*'`). Without systemd (tests, local mode) jobs are plain process groups, as
+before; `LIGAND_JOB_SYSTEMD=0` forces that. A background `bash` call goes through
 PreToolUse hooks like any `Bash` call (`tool_input` = `{command, run_in_background: true}`); a hook can deny or
 rewrite it before the job starts.
 

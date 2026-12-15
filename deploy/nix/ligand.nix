@@ -105,9 +105,13 @@ in
       RuntimeDirectoryMode = "0711";
       Restart = "on-failure";
       RestartSec = 5;
-      # Background jobs (bash background:true) run in their own process groups and must outlive a worker
-      # restart; the restarted worker re-adopts them from their pid files. So stop only the main process.
-      KillMode = "process";
+      # KillMode stays control-group: `systemctl stop ligand-worker` kills every foreground tool and hook (an
+      # emergency brake). Background jobs (bash background:true) don't die with it: the worker starts each in
+      # its own transient user scope (systemd-run --user --scope, unit ligand-job-<id>.scope, in ${username}'s
+      # lingering user manager) and re-adopts them from their pid files after a restart.
+      # Emergency stop for all background jobs:
+      #   sudo -u ${username} XDG_RUNTIME_DIR=/run/user/$(id -u ${username}) systemctl --user stop 'ligand-job-*'
+      KillMode = "control-group";
       # Deliberately not sandboxed: this IS Sylvia's shell on tin (DESIGN v2: sessions act as ${username}).
       # It can't reach /var/lib/ligand (0700, owned by ligand).
     };
