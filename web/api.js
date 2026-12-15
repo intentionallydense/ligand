@@ -7,6 +7,144 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+export const BLOB_UPLOAD_MAX = 15 * 1024 * 1024;
+export const MAX_ATTACHMENTS = 8;
+export const IMAGE_MIMES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+export function sniffImageBytes(bytes) {
+  if (!bytes || bytes.length < 3) return null;
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
+export function readImageDimensions(bytes, mime) {
+  if (!bytes || !mime) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  try {
+    if (
+      mime === "image/png" &&
+      bytes.length >= 24 &&
+      bytes[12] === 0x49 &&
+      bytes[13] === 0x48 &&
+      bytes[14] === 0x44 &&
+      bytes[15] === 0x52
+    ) {
+      return { width: view.getUint32(16, false), height: view.getUint32(20, false) };
+    }
+    if (mime === "image/gif" && bytes.length >= 10) {
+      return { width: view.getUint16(6, true), height: view.getUint16(8, true) };
+    }
+    if (mime === "image/webp" && bytes.length >= 30) {
+      const k = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+      if (k === "VP8 " && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+        return { width: view.getUint16(26, true) & 0x3fff, height: view.getUint16(28, true) & 0x3fff };
+      }
+      if (k === "VP8L" && bytes[20] === 0x2f) {
+        const b = view.getUint32(21, true);
+        return { width: (b & 0x3fff) + 1, height: ((b >> 14) & 0x3fff) + 1 };
+      }
+      if (k === "VP8X") {
+        const w = (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16)) + 1;
+        const h = (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16)) + 1;
+        return { width: w, height: h };
+      }
+      return null;
+    }
+    if (mime === "image/jpeg") {
+      let i = 2;
+      while (i + 9 < bytes.length) {
+        if (bytes[i] !== 0xff) return null;
+        const marker = bytes[i + 1];
+        if (marker === 0xff) {
+          i += 1;
+          continue;
+        }
+        if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+          i += 2;
+          continue;
+        }
+        const seg = view.getUint16(i + 2, false);
+        if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+          const h = view.getUint16(i + 5, false);
+          const w = view.getUint16(i + 7, false);
+          return { width: w, height: h };
+        }
+        i += 2 + seg;
+      }
+    }
+  } catch (_) {
+    return null;
+  }
+  return null;
+}
+
+function bytesToBase64(bytes) {
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  }
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+async function demoHashHex(bytes) {
+  try {
+    if (typeof crypto !== "undefined" && crypto.subtle && typeof crypto.subtle.digest === "function") {
+      const buf = await crypto.subtle.digest("SHA-256", bytes);
+      return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+    }
+  } catch (_) {}
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < bytes.length; i++) {
+    h1 = Math.imul(h1 ^ bytes[i], 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ bytes[i], 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}${bytes.length.toString(16).padStart(8, "0")}`.padEnd(64, "0");
+}
+
 export function makeClientId(prefix = "cli") {
   const ts = Date.now().toString(36);
   const rand = Array.from({ length: 10 }, () =>
@@ -254,9 +392,9 @@ export function createDemoState() {
   ];
 
   const models = [
-    { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash (Go)", provider: "opencode-go", connection: "go", status: "ok" },
-    { id: "claude-opus-5-5", label: "Claude Opus 5.5 (external)", provider: "external", connection: "go", status: "ok" },
-    { id: "gemini-4-carbon", label: "Gemini 4 Carbon (external)", provider: "external", connection: "go", status: "ok" },
+    { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash (Go)", provider: "opencode-go", connection: "go", status: "ok", vision: false },
+    { id: "claude-opus-5-5", label: "Claude Opus 5.5 (external)", provider: "external", connection: "go", status: "ok", vision: true },
+    { id: "gemini-4-carbon", label: "Gemini 4 Carbon (external)", provider: "external", connection: "go", status: "ok", vision: true },
   ];
 
   const sessions = [
@@ -1023,6 +1161,7 @@ export function createDemoState() {
     sandboxDiff,
     dirs,
     usageCalls,
+    blobs: new Map(),
     eventSeq: 12,
     seenClientIds: new Map(),
   };
@@ -1097,6 +1236,16 @@ export class LigandApi {
     if (body !== undefined) {
       if (typeof FormData !== "undefined" && body instanceof FormData) {
         payload = body;
+      } else if (
+        (typeof Blob !== "undefined" && body instanceof Blob) ||
+        body instanceof ArrayBuffer ||
+        ArrayBuffer.isView(body)
+      ) {
+        payload = body;
+        headers["Content-Type"] =
+          typeof Blob !== "undefined" && body instanceof Blob && body.type
+            ? body.type
+            : "application/octet-stream";
       } else {
         headers["Content-Type"] = "application/json";
         payload = JSON.stringify(body);
@@ -1256,19 +1405,80 @@ export class LigandApi {
     return this.request("POST", `/api/approvals/${encodeURIComponent(approvalId)}`, { choice, note });
   }
 
-  async uploadBlob(file) {
+  async uploadBlob(file, nameOverride = "") {
+    const rawName = String(nameOverride || file?.name || "").trim() || "image.png";
     if (this.demoMode) {
-      return {
-        blob_id: makeClientId("blob"),
-        name: file.name,
-        mime: file.type || "application/octet-stream",
-        size: file.size || 0,
+      let bytes = null;
+      if (ArrayBuffer.isView(file)) {
+        bytes = new Uint8Array(file.buffer, file.byteOffset, file.byteLength);
+      } else if (file instanceof ArrayBuffer) {
+        bytes = new Uint8Array(file);
+      } else if (file && typeof file.arrayBuffer === "function") {
+        bytes = new Uint8Array(await file.arrayBuffer());
+      }
+      const size = bytes ? bytes.byteLength : Number(file?.size || 0);
+      if (size > BLOB_UPLOAD_MAX) {
+        throw Object.assign(
+          new Error(`image is ${(size / 1e6).toFixed(1)} MB; the limit is ${Math.round(BLOB_UPLOAD_MAX / 1e6)} MB`),
+          { status: 413 }
+        );
+      }
+      const mime = bytes
+        ? sniffImageBytes(bytes)
+        : IMAGE_MIMES.includes(file?.type)
+        ? file.type
+        : null;
+      if (!mime) {
+        throw Object.assign(
+          new Error("not a PNG, JPEG, GIF or WebP image (checked by content, not by name)"),
+          { status: 415 }
+        );
+      }
+      const dims = bytes ? readImageDimensions(bytes, mime) : null;
+      const cleanName =
+        rawName.replace(/[\x00-\x1f/\\]/g, "_").slice(0, 200) || `image.${mime.split("/")[1]}`;
+      const sha256 = bytes ? await demoHashHex(bytes) : makeClientId("sha").replace(/[^0-9a-f]/g, "").padEnd(64, "0");
+      const blob_id = `blob_${sha256.slice(0, 24)}`;
+      let preview_url = null;
+      if (bytes) {
+        if (
+          bytes.byteLength > 2 * 1024 * 1024 &&
+          typeof URL !== "undefined" &&
+          typeof URL.createObjectURL === "function" &&
+          typeof Blob !== "undefined" &&
+          file instanceof Blob
+        ) {
+          preview_url = URL.createObjectURL(file);
+        } else {
+          preview_url = `data:${mime};base64,${bytesToBase64(bytes)}`;
+        }
+      }
+      const rec = {
+        blob_id,
+        sha256,
+        size,
+        mime,
+        name: cleanName,
+        ...(dims ? { width: dims.width, height: dims.height } : {}),
+        ...(preview_url ? { preview_url } : {}),
       };
+      if (!this.demo.blobs) this.demo.blobs = new Map();
+      this.demo.blobs.set(blob_id, rec);
+      return { ...rec };
     }
-    const fd = new FormData();
-    fd.append("file", file);
-    const res = await this.request("POST", "/api/blobs", fd);
-    return { ...res, name: res.name || file.name };
+    const qs = `?name=${encodeURIComponent(rawName)}`;
+    const isBinary =
+      (typeof Blob !== "undefined" && file instanceof Blob) ||
+      file instanceof ArrayBuffer ||
+      ArrayBuffer.isView(file);
+    let bodyToSend = file;
+    if (!isBinary) {
+      const fd = new FormData();
+      fd.append("file", file, rawName);
+      bodyToSend = fd;
+    }
+    const res = await this.request("POST", `/api/blobs${qs}`, bodyToSend);
+    return { ...res, name: res.name || rawName };
   }
 
   // --- Wiki ---
@@ -1628,6 +1838,35 @@ export class LigandApi {
       if (body.client_id && this.demo.seenClientIds.has(body.client_id)) {
         return this.demo.seenClientIds.get(body.client_id);
       }
+      const text = String(body.text || "").trim();
+      const rawAtts = body.attachments === undefined || body.attachments === null ? [] : body.attachments;
+      if (!Array.isArray(rawAtts) || rawAtts.length > MAX_ATTACHMENTS) {
+        throw Object.assign(new Error(`attachments must be a list of at most ${MAX_ATTACHMENTS}`), { status: 400 });
+      }
+      if (!text && rawAtts.length === 0) {
+        throw Object.assign(new Error("need text (or attachments) and client_id"), { status: 400 });
+      }
+      const attachments = rawAtts.map((a) => {
+        const stored = a?.blob_id ? this.demo.blobs?.get(a.blob_id) : null;
+        if (stored) {
+          return {
+            blob_id: stored.blob_id,
+            name: String(a.name || stored.name || "image").slice(0, 200),
+            mime: stored.mime,
+            size: stored.size,
+            ...(stored.width && stored.height ? { width: stored.width, height: stored.height } : {}),
+            ...(stored.preview_url ? { preview_url: stored.preview_url } : {}),
+          };
+        }
+        return {
+          blob_id: a?.blob_id,
+          name: String(a?.name || "image").slice(0, 200),
+          ...(a?.mime ? { mime: a.mime } : {}),
+          ...(typeof a?.size === "number" ? { size: a.size } : {}),
+          ...(a?.width && a?.height ? { width: a.width, height: a.height } : {}),
+          ...(a?.preview_url ? { preview_url: a.preview_url } : {}),
+        };
+      });
       const delivery = body.delivery === "steer" ? "steer" : "queue";
       const items = this.demo.itemsBySession[id] || (this.demo.itemsBySession[id] = []);
       const ses = this.demo.sessions.find((s) => s.id === id);
@@ -1641,8 +1880,8 @@ export class LigandApi {
         at: new Date().toISOString(),
         type: "message",
         role: "user",
-        text: body.text || "",
-        attachments: body.attachments || [],
+        text,
+        attachments,
         context_view: body.context_view || null,
         delivery,
         queued: isQueued,
@@ -1650,8 +1889,9 @@ export class LigandApi {
       };
       items.push(userItem);
       if (ses) {
-        if (ses.title === "New session" && body.text && String(body.text).trim()) {
-          const clean = String(body.text).trim().replace(/\s+/g, " ");
+        const titleSeed = text || attachments.map((a) => a.name).join(", ");
+        if (ses.title === "New session" && titleSeed) {
+          const clean = String(titleSeed).trim().replace(/\s+/g, " ");
           ses.title = clean.length > 48 ? `${clean.slice(0, 48).trimEnd()}…` : clean;
         }
         if (!isRunning) {
