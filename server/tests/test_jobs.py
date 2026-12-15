@@ -134,7 +134,7 @@ class RunnerJobs(unittest.TestCase):
         self.runner = self.make_runner()
 
     def make_runner(self):
-        r = Runner(self.store, {"s": self.prov}, {"m": "s"})
+        r = Runner(self.store, {"s": self.prov}, {"m": "s"}, house_rules=os.path.join(self.tmp, "no-house-rules.md"))
         r.jobs.root = os.path.join(self.tmp, "cache")
         r.jobs.interval = 0.05
         return r

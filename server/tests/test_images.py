@@ -67,7 +67,7 @@ class Media(unittest.TestCase):
                 {"id": "says-yes", "provider": "s"}, {"id": "gpt-5-but-text", "provider": "s"},
                 {"id": "kimi-k2.5", "provider": "s"}, {"id": "deepseek-v4.1-flash", "provider": "s"},
                 {"id": "deepseek-v4.1-flash-override", "provider": "s", "vision": True},
-                {"id": "claude-x", "provider": "s", "vision": False}])
+                {"id": "claude-x", "provider": "s", "vision": False}], house_rules=os.path.join(tmp, "no-house-rules.md"))
             got = {m["id"]: r.supports_images(m["id"]) for m in r.model_list()}
             self.assertEqual(got, {"says-yes": True, "gpt-5-but-text": False, "kimi-k2.5": True,
                                    "deepseek-v4.1-flash": False, "deepseek-v4.1-flash-override": True,
@@ -88,7 +88,7 @@ class Images(unittest.TestCase):
         cls.stub = Stub()
         meta = [{"id": "stub-eyes", "provider": "stub", "label": "Eyes", "vision": True},
                 {"id": "stub", "provider": "stub", "label": "Stub"}]
-        cls.runner = Runner(cls.store, {"stub": cls.stub}, {"stub-eyes": "stub", "stub": "stub"}, model_meta=meta)
+        cls.runner = Runner(cls.store, {"stub": cls.stub}, {"stub-eyes": "stub", "stub": "stub"}, model_meta=meta, house_rules=os.path.join(cls.store.dir, "no-house-rules.md"))
         cls.port = free_port()
         cls.httpd = serve(cls.store, cls.runner, meta, "127.0.0.1", cls.port)
 

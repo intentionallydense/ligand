@@ -32,6 +32,7 @@ def free_port():
 class Recording(Stub):
     """Stub that remembers the system prompt of every call."""
     def __init__(self):
+        super().__init__()
         self.systems = []
 
     def stream(self, model, messages, tools, session_id=None):

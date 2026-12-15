@@ -236,7 +236,8 @@ Every model call ligand makes is recorded with the token counts the provider rep
 asked for them with `stream_options: {include_usage: true}`). Counts the provider didn't report are `null`, never
 `0`; totals add only reported counts (a total is `null` if no call reported it) and `unreported` counts calls
 that reported nothing (e.g. interrupted mid-stream). A call that fails before the provider answers (429, HTTP
-error) isn't recorded. `kind`: `turn` (agent loop step), `fold` (memory folding, after turns), `title` (auto-title).
+error) isn't recorded. `kind`: `turn` (agent loop step), `fold` (memory folding, after turns), `title` (auto-title),
+`project` (the project-state pass that revises AGENTS.md; see System prompt & project state).
 
 `UsageTotals`:
 ```json

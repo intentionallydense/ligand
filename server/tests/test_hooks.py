@@ -72,7 +72,7 @@ class HookTests(unittest.TestCase):
 
     def setup_runner(self, steps, config=None, settings=False):
         self.model = Script(steps)
-        self.runner = Runner(self.store, {"p": self.model}, {"m": "p"})
+        self.runner = Runner(self.store, {"p": self.model}, {"m": "p"}, house_rules=os.path.join(self.store.dir, "no-house-rules.md"))
         self.runner.hooks = H.Hooks(self.runner.executor, config, settings)
         self.sid = new_id("ses")
         self.store.create_session({"id": self.sid, "title": "t", "agent": self.agent["id"], "model": "m",

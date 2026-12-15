@@ -57,7 +57,7 @@ class Usage(unittest.TestCase):
         self.human, self.hkey = self.store.add_participant("sylvia", "human", "Sylvia")
         self.outsider, self.okey = self.store.add_participant("mica", "agent", "Mica")
         self.runner = Runner(self.store, {"stub": Stub(), "quiet": Stub(usage=False)},
-                             {"stub": "stub", "quiet": "quiet"})
+                             {"stub": "stub", "quiet": "quiet"}, house_rules=os.path.join(self.tmp, "no-house-rules.md"))
         self.runner.folder.kick = lambda sid: None   # no background folding in these tests
         self.port = free_port()
         self.httpd = serve(self.store, self.runner, [], "127.0.0.1", self.port)
