@@ -111,6 +111,13 @@ def too_long(error: str) -> tuple[str | None, int | None, int | None]:
     return "context", first(_LIMIT), first(_SENT)
 
 
+def may_be_an_image(error: str) -> bool:
+    """Whether a request may have been refused for an image in it, going by the kind of error: the words vary too much."""
+    text = error.lower()
+    return not _RATE.search(text) and bool(re.match(r"http (?:400|413)\b", text) or (
+        text.startswith("error in the stream:") and not re.search(r"overload|unavailable|timed? ?.?out|internal", text)))
+
+
 def text_size(s: str) -> int:
     """How long a text is for every estimate here ("chars"): its UTF-8 bytes, so plain English counts as its length. Other
     scripts take more tokens a char (Chinese about one), and more bytes too (Chinese three)."""
@@ -143,7 +150,8 @@ class Limits:
             self.rate = self.more = max(rate, 1 / CHARS_PER_TOKEN)
         else:
             self.rate = self.counted / self.counted_chars
-            self.more = max(self.rate, 1 / CHARS_PER_TOKEN)
+            # (after a request that was shortened, the rest isn't new text: it is like what was counted)
+            self.more = self.rate if last.get("shortened") else max(self.rate, 1 / CHARS_PER_TOKEN)
 
     def tokens(self, chars: int) -> int:
         """What a whole request of so many chars takes."""

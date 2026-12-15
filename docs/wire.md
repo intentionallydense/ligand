@@ -970,6 +970,12 @@ all of them. Errors are `{error, reason}`. Nothing needs migrating: every stored
   the history, under the limit the error states or 80% of its estimated size. After that third try the turn ends with the provider's error.
   This shortens that one request only: nothing is folded for it, the next request is whole again, and an `info` notice says it
   happened. The exception is "body too large" (413): the images it left out stay out. Rate limits that mention tokens aren't taken for it.
+  What the shortened request took corrects the estimate where the text was denser than assumed, but doesn't make the rest count for more.
+- **An image the model refuses**: if a request with images gets a 400 or 413 (or an error inside the stream) that isn't about the
+  context length, it is sent again unchanged, then, if it was too large, with fewer images, then with none: at most 4 sends. If it works
+  without, the images so far are no longer sent (they can be restored one by one) and an `info` notice says so; else the turn ends with the
+  first error and nothing changes.
+- An error event inside a 200 stream ends the turn like an HTTP error (it used to be ignored), or like a rate limit if it is one.
   Only if the model's window is **unknown** (`limit: null`) does the session keep what it learned (`session.memory.learned`, internal):
   the stated limit if the shorter request worked, else a guess, which goes down with each refusal, to 8000 at least. `budget` is then
   that at most. It is dropped when the model changes or its window becomes known, so `budget` is never below a known `limit`

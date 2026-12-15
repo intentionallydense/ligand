@@ -42,6 +42,11 @@ class Fake(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if MODE["m"].startswith("{"):      # an error inside the stream, after some output if "late"
+            if "late" in MODE["m"]:
+                self.wfile.write(chunk({"content": "Hi "}))
+            self.wfile.write(f"data: {MODE['m']}\n\ndata: [DONE]\n\n".encode())
+            return
         for c in [chunk({"reasoning_content": "think "}), chunk({"reasoning_content": "more"}),
                   chunk({"content": "Hi "}), chunk({"content": "there"}),
                   chunk({"tool_calls": [{"index": 0, "id": "call_a", "function": {"name": "bash", "arguments": '{"comm'}}]}),
@@ -88,6 +93,25 @@ class T(unittest.TestCase):
         with self.assertRaises(RateLimited) as cm:
             list(self.p.stream("m1", [], []))
         self.assertEqual(cm.exception.retry_after, 7.0)
+
+    def test_error_in_the_stream(self):
+        self.addCleanup(MODE.update, m="ok")
+        gpt = {"message": "Upstream request failed: [invalid_request_error] input_image image_url could not parse image: "
+                          "unexpected end of file", "type": "server_error", "param": None, "code": "upstream_error"}
+        for error, want, text in (
+                (gpt, ProviderError, "error in the stream: Upstream request failed: [invalid_request_error] input_image"),
+                ({"message": "late"}, ProviderError, "error in the stream: late"), ("plain", ProviderError, "plain"),
+                ({"message": "prompt is too long", "code": 400}, ProviderError, "HTTP 400: prompt is too long"),
+                ({"message": "slow down", "code": 429}, RateLimited, ""),
+                ({"message": "x", "type": "rate_limit_exceeded"}, RateLimited, ""),
+                ({"message": "Too many requests"}, RateLimited, "")):
+            MODE["m"] = json.dumps({"error": error})
+            got = []
+            with self.assertRaises(want) as e:
+                got.extend(self.p.stream("m1", [{"role": "user", "content": "x"}], [])) if "late" not in str(error) else \
+                    [got.append(x) for x in self.p.stream("m1", [{"role": "user", "content": "x"}], [])]
+            self.assertIn(text, str(e.exception))
+            self.assertEqual(got, [("text", "Hi ")] if "late" in str(error) else [])
 
     def test_500(self):
         MODE["m"] = "500"

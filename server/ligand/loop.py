@@ -345,7 +345,7 @@ class Runner:
 
     # ---- model calls -----------------------------------------------------------------------
     def stream(self, kind: str, sid: str, turn: str | None, model: str, messages: list, tools: list,
-               session_id: str | None = None):
+               session_id: str | None = None, shortened: bool = False):
         """prov.stream, plus one usage record per call (kind: turn | fold | title). Counts the provider didn't
         report are None. A call that fails before the provider answers (429, HTTP error) isn't recorded."""
         conn = self.models[model]
@@ -353,6 +353,8 @@ class Runner:
         started, answered, raw, finish = now(), False, None, None
         # what the reported prompt_tokens measure; and the window, for when the provider's model list can't be read (known)
         size = {**CX.measure(messages, tools, model), "context_limit": self.context_limit(model)} if kind == "turn" else {}
+        if shortened:
+            size["shortened"] = True
         try:
             for ev in prov.stream(model, messages, tools, session_id=session_id):
                 answered = True
@@ -576,9 +578,11 @@ class Runner:
             elif images and [it["seq"], i] <= gone:
                 what = "".join([f", {a['width']}x{a['height']} px" if a.get("width") else "",
                                 f", {max(1, round(a['size'] / 1000))} KB" if a.get("size") else ""])
-                again = f"view_image(path={json.dumps(a['path'], ensure_ascii=False)}) shows it again" if a.get("path") \
+                again = f"view_image(path={json.dumps(a['path'], ensure_ascii=False)}) sends it again; if it was refused, " \
+                        "make a smaller or converted copy first" if a.get("path") \
                     else "If you need it, ask for it again"
-                notes.append(f"[image: {name}{what}: no longer sent, to keep requests small. {again}]")
+                notes.append(f"[image: {name}{what}: no longer sent (too much for one request, or the "
+                             f"model refused an image). {again}]")
             elif not images:
                 notes.append(f"[image: {name} — this model can't see images]")
             elif media.too_big((a.get("width"), a.get("height")) if a.get("width") else None):
@@ -712,13 +716,15 @@ class Runner:
         return self._fitted(session, trace, items)[0]
 
     def _fitted(self, session: dict, trace=CX.OFF, items: list | None = None,
-                lim: M.Limits | None = None) -> tuple[list, dict, dict]:
-        """(messages, what the rail does to them, session.memory: with `images_to` as this request needs it). `lim`:
-        instead of the session's own limits."""
+                lim: M.Limits | None = None, images_to: list | None = None) -> tuple[list, dict, dict]:
+        """(messages, what the rail does to them, session.memory: with `images_to` as this request needs it). `lim`,
+        `images_to`: instead of the session's own."""
         images = self.supports_images(session["model"], refresh=trace is CX.OFF)   # may read the model list: limits next
         items = M.live(self.store.items(session["id"]) if items is None else items)
         # read after the items: a memory among them was staged (memory.pass) before it was stored
         mem = self.store.session(session["id"]).get("memory") or {}
+        if images_to:
+            mem = {**mem, "images_to": images_to}
         rail, msgs, mem = self.fit(session, items, mem, images, lim)
         return (msgs if trace is CX.OFF else self.compose(session, items, mem, rail, images, trace)), rail, mem
 
@@ -1028,14 +1034,14 @@ class Runner:
                 new["learned"] = None
             if new:
                 st.update_memory(sid, new)
-            answered, less = False, None      # less: what shorter() did
-            for attempt in range(3):      # refused as too long: the same again (it may be a hiccup), then less
+            answered, less, tried, first = False, None, "", None      # less: (shorter messages, what to keep if they work)
+            while True:
                 try:
-                    with contextlib.closing(self.stream("turn", sid, turn["id"], model, msgs, schemas,
-                                                        session_id=sid)) as events:
+                    with contextlib.closing(self.stream("turn", sid, turn["id"], model, msgs, schemas, session_id=sid,
+                                                        shortened=bool(less))) as events:
                         for kind, val in events:
                             if less and not answered:
-                                self._sent_less(sid, turn, model, less[1])
+                                self._sent_less(sid, turn, model, less[1], tried == "no images")
                             answered = True
                             if cancel.is_set():
                                 break
@@ -1049,14 +1055,25 @@ class Runner:
                             flush()
                     break
                 except ProviderError as e:
-                    why = M.too_long(str(e))[0]
-                    if not why or answered or cancel.is_set() or (why == "body" and len(self.image_sizes(msgs)) < 2):
-                        raise
-                    if attempt:
-                        less = self.shorter(session, items, e, msgs, schemas)
-                        if attempt == 2 or not less:
-                            raise
-                        msgs = less[0]
+                    # refused for its size, or for an image? The same again (it may be a hiccup), then with less of the
+                    # history or fewer images, then with no images at all: each at most once
+                    first = first or e
+                    why, pics = M.too_long(str(e))[0], len(self.image_sizes(msgs))
+                    if answered or cancel.is_set() or why != "context" and not (pics and M.may_be_an_image(str(e))):
+                        raise first
+                    if not tried:
+                        tried = "same"
+                        continue
+                    short = self.shorter(session, items, e, msgs, schemas) if why == "context" or (
+                        why == "body" and pics > 1 and tried == "same") else None
+                    if short and tried == "same":
+                        tried, less = "less", short
+                    elif why != "context" and tried != "no images":
+                        cut = [items[-1]["seq"], 99]      # past every image there is
+                        tried, less = "no images", (self._fitted(session, items=items, images_to=cut)[0], {"images_to": cut})
+                    else:
+                        raise first
+                    msgs = less[0]
         except TooHeavy as e:
             self.failed[sid] = "error"
             st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text": str(e)})
@@ -1089,8 +1106,14 @@ class Runner:
                 return False   # a hook returned continue: false
         return True
 
-    def _sent_less(self, sid: str, turn: dict, model: str, keep: dict) -> None:
+    def _sent_less(self, sid: str, turn: dict, model: str, keep: dict, no_images: bool) -> None:
         """A request that was shortened after two refusals went through: say so, and keep what goes for the next ones."""
+        if no_images:
+            self.store.update_memory(sid, keep)
+            self.store.add_item(sid, turn["id"], self.store.session(sid)["agent"], "notice", {
+                "kind": "info", "text": f"{model} refused an image in this conversation, so the images so far are no longer "
+                                        "sent. A smaller or converted copy may work."})
+            return
         if keep:
             self.store.update_memory(sid, keep)
         new = (self.store.session(sid).get("memory") or {}).get("learned")
