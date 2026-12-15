@@ -96,7 +96,7 @@ in
     description = "ligand worker (runs tool calls as ${username})";
     wantedBy = [ "multi-user.target" ];
     environment.PYTHONUNBUFFERED = "1";
-    path = [ "/run/wrappers" "/run/current-system/sw" ];
+    path = [ pkgs.bubblewrap "/run/wrappers" "/run/current-system/sw" ];  # bwrap for sandboxed sessions (tested unprivileged on tin, 0.13.1)
     serviceConfig = {
       Type = "simple";
       User = username;
