@@ -60,9 +60,7 @@ import re
 import shutil
 import sys
 import tempfile
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -79,7 +77,8 @@ from ligand.store import Store, new_id, now  # noqa: E402
 
 MODEL, TURNS, ARMS = "deepseek-v4.1-flash", 80, "ABCDE"
 MAX_CALLS = 15            # model calls per question
-OUT, LABELS = os.path.join(HERE, "pointer_results.jsonl"), os.path.join(HERE, "pointer_labels.json")
+OUT, LEDGER = os.path.join(HERE, "pointer_results.jsonl"), os.path.join(HERE, "pointer_ledger.jsonl")
+LABELS = os.path.join(HERE, "pointer_labels.json")
 STUB = "[ligand: older output elided"
 BASE = P.BASE_DEFAULT.replace('Sylvia\'s server "tin"', "a server")   # no names in what we send
 assert "Sylvia" not in BASE
@@ -93,53 +92,76 @@ BATCH = 4                            # turns whose outputs get their lines in on
 
 
 # ---- provider: usage, retries, a hard budget --------------------------------------------------------------------
-class BudgetStop(Exception):
-    pass
+class Stop(Exception):
+    """End the whole run: the budget is used up, or the provider won't serve us (no retry loops on a usage limit)."""
 
 
 class Budget:
-    def __init__(self, cap: int):
-        self.cap, self.used, self.lock, self.slots = cap, 0, threading.Lock(), threading.Semaphore(3)
+    """Input tokens of a phase, cached ones included, as reported. Every call is in the ledger file, so a run that was
+    stopped, however, goes on from the true sum. Calls that prepare an arm keep their reply there too: a resumed run
+    replays them and so asks the rest of its questions about the very same memories and index lines."""
+
+    def __init__(self, cap: int, phase: str, path: str):
+        self.cap, self.phase, self.path, self.replies = cap, phase, path, {}
+        past = [json.loads(x) for x in open(path)] if os.path.exists(path) else []
+        past = [r for r in past if r["phase"] == phase]
+        self.used = sum(r["prompt_tokens"] for r in past)
+        self.replies = {r["key"]: r for r in past if r.get("key")}
+
+    def check(self, messages):
+        if self.used + sum(len(json.dumps(m)) for m in messages) // 3 > self.cap:
+            raise Stop(f"budget: {self.used} input tokens used, the next call would pass {self.cap}")
+
+    def book(self, row: dict):
+        self.used += row["prompt_tokens"]
+        with open(self.path, "a") as f:
+            f.write(json.dumps({"phase": self.phase, "at": now(), **row}, ensure_ascii=False) + "\n")
 
 
 class Meter:
-    """The provider for one unit of work: logs usage and seconds per call, retries hiccups, stops at the budget."""
+    """The provider for one unit of work (preparing an arm, or one question). One request at a time: all is serial."""
 
-    def __init__(self, prov, budget):
-        self.prov, self.budget, self.calls, self.model_info = prov, budget, [], {}
+    def __init__(self, prov, budget, what: str, prep: bool):
+        self.prov, self.budget, self.what, self.prep, self.calls, self.model_info = prov, budget, what, prep, [], {}
 
     def stream(self, model, messages, tools, session_id=None):
-        for attempt in range(4):
-            if self.budget.used >= self.budget.cap:
-                raise BudgetStop(f"{self.budget.used} input tokens used")
-            evs, t0 = [], time.monotonic()
+        key = None
+        if self.prep:
+            nth = len(self.calls)
+            key = hashlib.sha1(json.dumps([self.what, nth, messages]).encode()).hexdigest()
+            if key in self.budget.replies:
+                old = self.budget.replies[key]
+                self.calls.append(old)
+                yield ("text", old["reply"])
+                yield ("done", {"finish": "stop", "usage": None})
+                return
+        for attempt in range(3):
+            self.budget.check(messages)
+            t0 = time.monotonic()
             try:
-                with self.budget.slots:
-                    t0 = time.monotonic()
-                    evs = list(self.prov.stream(model, messages, tools, session_id=session_id))
+                evs = list(self.prov.stream(model, messages, tools, session_id=session_id))
+                break
             except RateLimited as e:
-                if attempt == 3 or e.retry_after > 300:
-                    raise
-                time.sleep(e.retry_after)
-                continue
+                raise Stop(f"usage limit: {e}") from e
             except (ProviderError, OSError, ValueError) as e:
-                print("  provider:", type(e).__name__, str(e)[:200], flush=True)
-                if attempt == 3:
-                    raise
-                time.sleep(5 * (attempt + 1))
-                continue
-            u = U.normalize(next((v.get("usage") for k, v in evs if k == "done"), None))
-            with self.budget.lock:
-                self.budget.used += u["prompt_tokens"] or sum(len(json.dumps(m)) for m in messages) // 3
-            self.calls.append({**u, "seconds": time.monotonic() - t0})
-            yield from evs
-            return
+                print("  provider:", type(e).__name__, str(e)[:300], flush=True)
+                if str(e).startswith("HTTP 4") or attempt == 2:
+                    raise Stop(f"provider: {str(e)[:300]}") from e
+                time.sleep(10)
+        u = U.normalize(next((v.get("usage") for k, v in evs if k == "done"), None))
+        row = {"what": self.what, **u, "seconds": round(time.monotonic() - t0, 2), "reported": u["prompt_tokens"] is not None}
+        row["prompt_tokens"] = u["prompt_tokens"] or sum(len(json.dumps(m)) for m in messages) // 3
+        if key:
+            row.update(key=key, reply="".join(v for k, v in evs if k == "text"))
+        self.budget.book(row)
+        self.calls.append(row)
+        yield from evs
 
     def total(self) -> dict:
         s = lambda k: sum(c[k] or 0 for c in self.calls)
         return {"model_calls": len(self.calls), "input": s("prompt_tokens"), "cached": s("cached_tokens"),
                 "output": s("completion_tokens"), "reasoning": s("reasoning_tokens"),
-                "seconds": round(s("seconds"), 1), "unreported": sum(c["prompt_tokens"] is None for c in self.calls)}
+                "seconds": round(s("seconds"), 1), "unreported": sum(not c["reported"] for c in self.calls)}
 
 
 # ---- the session ------------------------------------------------------------------------------------------------
@@ -375,7 +397,7 @@ def call_tool(name: str, raw_args: str, view, session, spill_dir) -> tuple[dict,
 
 def ask(runner, sid, base: list, q: dict, arm: str, index: dict, spill_dir: str, prov, budget, cache_id: str) -> dict:
     """The question as user turn 81 of a copy of the session: the real loop's request building, a two-tool loop."""
-    meter, session, extra = Meter(prov, budget), runner.store.session(sid), []
+    meter, session, extra = Meter(prov, budget, f"{arm} {q['qid']}", False), runner.store.session(sid), []
 
     def add(type_, **body):
         extra.append({"id": f"x{len(extra)}", "session": sid, "turn": "ask", "seq": base[-1]["seq"] + 1 + len(extra),
@@ -435,11 +457,8 @@ def ask(runner, sid, base: list, q: dict, arm: str, index: dict, spill_dir: str,
 
 
 # ---- runs -------------------------------------------------------------------------------------------------------
-write_lock = threading.Lock()
-
-
 def save(row: dict) -> None:
-    with write_lock, open(OUT, "a") as f:
+    with open(OUT, "a") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
@@ -449,13 +468,13 @@ def rows() -> list:
 
 def unit(phase, seed, arm, limit, prov, budget):
     tmp = tempfile.mkdtemp(prefix="ligand-pe-")
-    runner, meter, head = None, None, {"at": now(), "phase": phase, "seed": seed, "arm": arm, "model": MODEL}
+    runner, head = None, {"at": now(), "phase": phase, "seed": seed, "arm": arm, "model": MODEL}
     try:
         done = {(r["phase"], r["arm"], r.get("qid")) for r in rows()}
         left = [q for q in plan()[seed][1][:limit] if (phase, arm, q["qid"]) not in done]
         if not left:
             return
-        meter = Meter(prov, budget)
+        meter = Meter(prov, budget, f"{arm} prep {seed}", True)
         runner, sid, qs = build(seed, arm, meter, tmp)
         qs = [q for q in qs if q["qid"] in {x["qid"] for x in left}]
         base = M.live(runner.store.items(sid))
@@ -474,11 +493,11 @@ def unit(phase, seed, arm, limit, prov, budget):
         assert aside == want and not memory.get("rail") and not memory.get("pass"), (arm, len(aside), len(want), memory)
         assert bool([i for i in base if i["type"] == "recall"]) == (arm == "E"), arm
         index = write_index(meter, base, aside, sid + "-index") if arm == "C" else {}
-        save({**head, "at": now(), "kind": "prep", "set_aside": len(aside), "outputs": len(out), "context_chars": size, **meter.total(), "index": index,
+        new = not any((r["phase"], r["arm"], r["seed"], r["kind"]) == (phase, arm, seed, "prep") for r in rows())
+        (save if new else lambda row: None)({**head, "at": now(), "kind": "prep", "set_aside": len(aside), "outputs": len(out), "context_chars": size, **meter.total(), "index": index,
               "index_has_value": index_copies(index, plan()[seed][0], aside) if index else None,
               "recalls": [r["text"] for r in M.select([i for i in base if i["type"] == "recall"])],
               "system": msgs[0]["content"]})
-        meter = None   # its usage is in the file now
         print(f"prep {phase} seed={seed} {arm} aside={len(aside)} chars={size}", flush=True)
         for q in qs:
             runner.store.update_memory(sid, {"rail": None})
@@ -487,8 +506,6 @@ def unit(phase, seed, arm, limit, prov, budget):
             print(f"{seed} {arm} {q['type']:10s} {r['auto']:5s} tools={r['tool_calls']} in={r['input']} "
                   f"cached={r['cached']} {r['seconds']}s [{q['value']}] {r['answer'][:100]!r} total={budget.used}", flush=True)
     finally:
-        if meter and meter.calls:   # stopped half way: it was paid for all the same
-            save({**head, "kind": "lost", **meter.total()})
         if runner:
             runner.store.close()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -583,18 +600,18 @@ def main():
         return
     if a.dry:
         a.phase, OUT, prov = "dry", os.path.join(tempfile.mkdtemp(prefix="ligand-pe-dry-"), "dry.jsonl"), Dry()
-        budget = Budget(10 ** 12)
+        budget = Budget(10 ** 12, "dry", OUT + ".ledger")
     else:
         if not a.cap:
             ap.error("--cap is required: this run costs tokens")
         prov = OpenAICompat("https://opencode.ai/zen/go/v1", "file:" + os.path.expanduser("~/.config/ligand/go_key"))
-        budget = Budget(a.cap)
-        budget.used = sum(r.get("input") or 0 for r in rows() if r["phase"] == a.phase)
-    with ThreadPoolExecutor(3) as ex:
-        jobs = [(s, arm, ex.submit(unit, a.phase, s, arm, a.limit, prov, budget)) for s in seeds for arm in a.arms]
-    for s, arm, j in jobs:
-        if j.exception():
-            print(f"FAILED seed={s} arm={arm}: {type(j.exception()).__name__}: {str(j.exception())[:300]}", flush=True)
+        budget = Budget(a.cap, a.phase, LEDGER)
+    try:
+        for seed in seeds:   # all arms of a seed before the next seed, so that a stop leaves balanced data
+            for arm in a.arms:
+                unit(a.phase, seed, arm, a.limit, prov, budget)
+    except Stop as e:
+        print(f"STOPPED at seed={seed} arm={arm}: {e}", flush=True)
     print("input tokens of this phase:", budget.used)
     if a.dry:
         for r in rows():
