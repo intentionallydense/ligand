@@ -58,6 +58,8 @@ def _size(it: dict) -> int:
         return len(json.dumps(it.get("args"), ensure_ascii=False)) + 40
     if it["type"] == "tool_result":
         return min(len(it.get("text") or ""), RESULT_CAP) + 40 + _images(it)
+    if it["type"] == "notice" and it.get("kind") == "job":   # rendered to the model (background job ended)
+        return len(it.get("text") or "")
     return 0
 
 
