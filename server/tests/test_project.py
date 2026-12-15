@@ -63,6 +63,7 @@ class Project(unittest.TestCase):
     def tearDownClass(cls):
         cls.httpd.shutdown()
         cls.httpd.server_close()
+        cls.store.close()
         shutil.rmtree(cls.root, ignore_errors=True)
 
     # ---- helpers ---------------------------------------------------------------------------------------------
@@ -465,7 +466,7 @@ class Project(unittest.TestCase):
             del s["project_state_seq"]
             st.db.execute("UPDATE sessions SET data=? WHERE id=?", (canon(s), sid))
             olds.append(sid)
-        st.db.close()
+        st.close()
         st2 = Store(data)
         try:
             tin, sbx = (st2.session(x) for x in olds)
@@ -476,7 +477,7 @@ class Project(unittest.TestCase):
             ok, _, _ = st2.verify_chain()
             self.assertTrue(ok)
         finally:
-            st2.db.close()
+            st2.close()
         new = self.session(tempfile.mkdtemp(dir=self.root))
         self.assertEqual(new["project_state_seq"], 0)
 

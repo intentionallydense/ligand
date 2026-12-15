@@ -380,15 +380,18 @@ class StatePass:
 
         def run():
             try:
-                time.sleep(self.delay)
+                if self.p.store.closing.wait(self.delay):
+                    return
                 if not self.p.runner.busy(sid):
                     self.run_once(sid)
             except Exception as e:  # noqa: BLE001 - best effort; the next idle period tries again
+                if self.p.store.closing.is_set():
+                    return
                 self.p.store.emit("project.error", {"session": sid, "error": str(e)[:300]}, session=sid)
             finally:
                 with self.lock:
                     self.busy.discard(sid)
-        threading.Thread(target=run, daemon=True, name=f"state-{sid}").start()
+        self.p.store.spawn(run, name=f"state-{sid}")
 
     def run_once(self, sid: str, force: bool = False) -> dict | None:
         """One pass. Returns the proposal made (already applied unless the session is tainted), or None."""

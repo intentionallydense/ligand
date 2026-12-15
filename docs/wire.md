@@ -618,6 +618,12 @@ tests). Exactly:
     sticky bits and extended attributes of the sandbox's files aren't copied.
   - Deletions are kernel whiteouts (0/0 device, or the xattr form) and opaque folders only. Files named `.wh.*` are
     ordinary files.
+  - **`nested_repo`**: a `.git` (any case; a folder, a `gitdir:` file or a link, at any depth, the top included) that
+    the agent made, changed or deleted is refused in `/diff` and `/merge`: its hooks or config would run commands the
+    next time someone uses git there. So is a change in a folder laid out like a bare repo (`HEAD`, `objects`,
+    `refs`), which git accepts without the name. A repo already in the real folder that the agent left alone is fine
+    (`GIT_OPTIONAL_LOCKS=0` in overlay sandboxes keeps `git status` from rewriting its index). Deleting a whole
+    folder that contains a repo is an ordinary deletion and shows in the diff.
   - FIFOs, sockets and devices: `skipped_files`. Same refusals as for clones: `too_big` (same limits, over what the
     sandbox changed), `unstable`, `bad_path` (folders nested over 256 deep).
   - If a merge stops part-way, the steps before it stay applied (the error says how many), the sandbox keeps

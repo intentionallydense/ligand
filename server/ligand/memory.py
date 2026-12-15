@@ -218,18 +218,20 @@ class Folder:
         def run():
             try:
                 for i in range(CATCHUP_UNITS):
-                    if self.runner.busy(sid):
+                    if self.runner.busy(sid) or self.runner.store.closing.is_set():
                         break
                     if i >= MAX_UNITS and not self.over_hard(sid):
                         break
                     if not self.fold_once(sid):
                         break
             except Exception as e:  # noqa: BLE001 - folding is best-effort; the raw history is still there
+                if self.runner.store.closing.is_set():
+                    return   # shutting down, not a failed fold
                 self.runner.store.emit("memory.error", {"session": sid, "error": str(e)[:300]}, session=sid)
             finally:
                 with self.lock:
                     self.busy.discard(sid)
-        threading.Thread(target=run, daemon=True, name=f"fold-{sid}").start()
+        self.runner.store.spawn(run, name=f"fold-{sid}")
 
     def over_hard(self, sid: str) -> bool:
         items = live(self.runner.store.items(sid))

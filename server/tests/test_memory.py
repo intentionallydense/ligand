@@ -41,6 +41,7 @@ class Memory(unittest.TestCase):
         self.saved = {k: getattr(M, k) for k in ("RAW_KEEP_CHARS", "CHUNK_CHARS", "FANOUT", "KEEP_FINE")}
         M.RAW_KEEP_CHARS, M.CHUNK_CHARS, M.FANOUT, M.KEEP_FINE = 2000, 1000, 3, 1
         self.store = Store(tempfile.mkdtemp())
+        self.addCleanup(self.store.close)
         self.human, _ = self.store.add_participant("s", "human", "S")
         self.agent, _ = self.store.add_participant("f", "agent", "F", "m", "ligand")
         self.scribe = Scribe()

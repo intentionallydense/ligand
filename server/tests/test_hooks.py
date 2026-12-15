@@ -55,6 +55,7 @@ class HookTests(unittest.TestCase):
         self.addCleanup(os.environ.pop, "HOOK_LOG", None)
         self.guard = self.script("guard.py", GUARD)
         self.store = Store(os.path.join(self.tmp, "db"))
+        self.addCleanup(self.store.close)
         self.human, _ = self.store.add_participant("s", "human", "S")
         self.agent, _ = self.store.add_participant("f", "agent", "F", "m", "ligand")
 

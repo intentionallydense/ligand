@@ -100,10 +100,52 @@ class Store:
         self.db.executescript(SCHEMA)
         self.lock = threading.RLock()
         self.cv = threading.Condition(self.lock)
+        self.closing = threading.Event()   # set by close(): background threads stop at their next step
+        self._threads: set[threading.Thread] = set()   # started by spawn(), still running
         self._reserved: set[str] = set()   # session handles handed out by reserve_session_handle, not yet used
         row = self.db.execute("SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
         self.last_seq, self.last_hash = (row if row else (0, GENESIS))
         self.migrate_project_state()
+
+    # ---- background threads and shutdown ---------------------------------------------------
+    def spawn(self, target, args: tuple = (), name: str | None = None) -> threading.Thread | None:
+        """Start a daemon thread that uses this store. close() waits for it; None (not started) once closing."""
+        def run():
+            try:
+                target(*args)
+            except Exception:  # noqa: BLE001
+                if not self.closing.is_set():   # while closing, the database going away is expected
+                    raise
+            finally:
+                with self.lock:
+                    self._threads.discard(t)
+        t = threading.Thread(target=run, daemon=True, name=name)
+        with self.lock:
+            if self.closing.is_set():
+                return None
+            self._threads.add(t)
+            try:
+                t.start()
+            except BaseException:
+                self._threads.discard(t)
+                raise
+        return t
+
+    def close(self, timeout: float = 5) -> list[str]:
+        """Stop the background threads, then close the database. Every thread shares one SQLite connection, and
+        closing it while another thread is inside a query crashes the process, so it is closed holding the lock
+        all queries hold. A thread still busy after `timeout` s (a model call, a tool) is left: its next query
+        raises sqlite3.ProgrammingError. Returns those threads' names. Don't call it holding self.lock."""
+        with self.lock:
+            self.closing.set()
+            self.cv.notify_all()
+            waiting = [t for t in self._threads if t is not threading.current_thread()]
+        end = time.monotonic() + timeout
+        for t in waiting:
+            t.join(max(0, end - time.monotonic()))
+        with self.lock:
+            self.db.close()
+        return [t.name for t in waiting if t.is_alive()]
 
     def migrate_project_state(self) -> int:
         """Sessions from before the project-state pass get project_state_seq = their last item seq, so the pass
@@ -186,7 +228,7 @@ class Store:
 
     def wait_for(self, seq: int, timeout: float) -> bool:
         with self.cv:
-            return self.cv.wait_for(lambda: self.last_seq > seq, timeout)
+            return self.cv.wait_for(lambda: self.last_seq > seq or self.closing.is_set(), timeout)
 
     def verify_chain(self) -> tuple[bool, int, str]:
         prev = GENESIS
@@ -555,7 +597,8 @@ class Store:
         return {"blob_id": bid, "sha256": sha, "size": len(data), "mime": mime}
 
     def blob_info(self, bid: str) -> dict | None:
-        row = self.db.execute("SELECT id, sha256, size, mime FROM blobs WHERE id=?", (bid,)).fetchone()
+        with self.lock:
+            row = self.db.execute("SELECT id, sha256, size, mime FROM blobs WHERE id=?", (bid,)).fetchone()
         return dict(zip(("blob_id", "sha256", "size", "mime"), row)) if row and self.blob_path(bid) else None
 
     def note_upload(self, bid: str, actor: str, name: str) -> None:
@@ -563,8 +606,9 @@ class Store:
             self.db.execute("INSERT OR IGNORE INTO blob_uploads VALUES(?,?,?,?)", (bid, actor, name, now()))
 
     def uploaded_by(self, bid: str, actor: str) -> bool:
-        return bool(self.db.execute("SELECT 1 FROM blob_uploads WHERE blob_id=? AND actor=?",
-                                    (bid, actor)).fetchone())
+        with self.lock:
+            return bool(self.db.execute("SELECT 1 FROM blob_uploads WHERE blob_id=? AND actor=?",
+                                        (bid, actor)).fetchone())
 
     def read_blob(self, bid: str) -> bytes | None:
         p = self.blob_path(bid)

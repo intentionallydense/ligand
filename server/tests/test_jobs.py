@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -174,6 +175,86 @@ class WorkerJobs(unittest.TestCase):
         self.assertIn("done", st["job_R1"]["tail"])
 
 
+class Shutdown(unittest.TestCase):
+    """Store.close(): every thread shares one SQLite connection; closing it under a running query is a segfault."""
+
+    def test_close_while_threads_are_querying(self):
+        code = """if True:
+            import sys, tempfile, threading, time
+            from ligand.store import Store
+            def hammer(st):
+                try:
+                    while True:
+                        st.events_after(0); st.blob_info("blob_0"); st.uploaded_by("blob_0", "x")
+                except Exception:
+                    pass
+            for i in range(40):
+                with tempfile.TemporaryDirectory() as d:
+                    st = Store(d)
+                    for k in range(50):
+                        st.emit("x", {"k": k})
+                    ts = [threading.Thread(target=hammer, args=(st,), daemon=True) for _ in range(6)]
+                    [t.start() for t in ts]
+                    time.sleep(0.01)
+                    getattr(st, "close", st.db.close)()
+                    [t.join(5) for t in ts]
+                    assert not any(t.is_alive() for t in ts)
+            print("fine")"""
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=100,
+                           cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+        self.assertEqual((r.returncode, r.stdout), (0, "fine\n"), r.stderr[-2000:])
+
+    def store(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        return Store(d)
+
+    def test_close_waits_for_background_threads(self):
+        st, done = self.store(), []
+
+        def work():
+            st.closing.wait(10)
+            time.sleep(0.3)
+            st.emit("x", {})   # still open: close() is waiting for this thread
+            done.append(1)
+        st.spawn(work, name="w")
+        self.assertEqual(st.close(), [])
+        self.assertEqual(done, [1])
+        self.assertIsNone(st.spawn(work), "a thread started after close")
+        self.assertEqual(st.close(), [])   # twice is fine
+
+    def test_close_gives_up_on_a_stuck_thread(self):
+        st, gate, err = self.store(), threading.Event(), []
+
+        def work():
+            gate.wait(10)
+            try:
+                st.emit("x", {})
+            except Exception as e:
+                err.append(type(e).__name__)
+        t = st.spawn(work, name="stuck")
+        t0 = time.time()
+        self.assertEqual(st.close(timeout=0.2), ["stuck"])
+        self.assertLess(time.time() - t0, 3)
+        gate.set()
+        t.join(5)
+        self.assertEqual(err, ["ProgrammingError"])   # an exception, not a crash
+
+    def test_runner_threads_stop(self):
+        st = self.store()
+        r = Runner(st, {"s": Scripted()}, {"m": "s"}, house_rules=os.path.join(st.dir, "none.md"))
+        r.project.state.delay = 60
+        r.jobs.interval = 60
+        r.jobs.deferred.add("ses_x")
+        r.jobs.poll_once = lambda: True
+        r.jobs.ensure_watcher()
+        r.project.state.kick("ses_x")
+        self.assertEqual({t.name for t in st._threads}, {"jobs", "state-ses_x"})
+        t0 = time.time()
+        self.assertEqual(st.close(), [])
+        self.assertLess(time.time() - t0, 3)
+
+
 class RunnerJobs(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -181,7 +262,7 @@ class RunnerJobs(unittest.TestCase):
         self.work = os.path.join(self.tmp, "work")
         os.makedirs(self.work)
         self.store = Store(os.path.join(self.tmp, "db"))
-        self.addCleanup(self.store.db.close)
+        self.addCleanup(self.store.close)
         self.human, _ = self.store.add_participant("sylvia", "human", "Sylvia")
         self.prov = Scripted()
         self.runner = self.make_runner()
@@ -278,7 +359,8 @@ class RunnerJobs(unittest.TestCase):
 
     def test_failing_wake_does_not_loop(self):
         s = self.session()
-        self.say(s["id"], "bg: true")
+        go = os.path.join(self.tmp, "go")   # the job ends only once the failing provider is in place
+        self.say(s["id"], f"bg: while [ ! -e {go} ]; do sleep 0.05; done")
         self.until(lambda: not self.runner.busy(s["id"]) and self.jobs(s["id"]))
         from ligand.provider import ProviderError
 
@@ -290,8 +372,9 @@ class RunnerJobs(unittest.TestCase):
                 raise ProviderError("down")
                 yield
         self.runner.providers["s"] = Down()
+        open(go, "w").close()
         self.until(lambda: self.notices(s["id"]), msg="job notice")
-        self.until(lambda: Down.calls >= 1)
+        self.until(lambda: Down.calls >= 1, msg="wake")
         time.sleep(0.5)
         self.until(lambda: not self.runner.busy(s["id"]))
         self.assertEqual(Down.calls, 1, "a failing wake turn restarted itself")

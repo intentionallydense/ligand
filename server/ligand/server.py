@@ -883,7 +883,7 @@ def make_handler(api: Api):
             self.close_connection = True
             visible: dict[str, bool] = {}
             try:
-                while True:
+                while not store.closing.is_set():
                     top = store.last_seq  # everything <= top is committed, so the query below sees it
                     evs = store.events_after(cursor, session=sid, limit=SSE_PAGE)
                     for seq, typ, ses, data in evs:

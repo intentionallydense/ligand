@@ -44,6 +44,7 @@ class E2E(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.httpd.shutdown()
+        cls.store.close()
 
     def req(self, method, path, body=None, key=None, csrf=True):
         h = {"Authorization": f"Bearer {key or self.hkey}", "Content-Type": "application/json"}
