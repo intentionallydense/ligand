@@ -1684,13 +1684,18 @@ test("Sandboxes & Pending Merges UI: demo sandbox lifecycle, diff, merge, confli
   assert.match(udiffHtml, /udiff-add/);
   assert.match(udiffHtml, /udiff-del/);
 
-  // 4. Running job blocks merge with 409 busy on ses_01JFMOVE001; killing job allows merge (and landSession alias works)
-  const moveDiff = await api.getSessionDiff("ses_01JFMOVE001");
+  // 4. Running job blocks both /diff (stale: true) and merge with 409 busy on ses_01JFMOVE001; killing job allows both
+  const moveSesPre = api.demo.sessions.find((s) => s.id === "ses_01JFMOVE001");
   await assert.rejects(
-    () => api.mergeSession("ses_01JFMOVE001", { fingerprint: moveDiff.fingerprint }),
+    () => api.getSessionDiff("ses_01JFMOVE001"),
+    (err) => err.status === 409 && err.reason === "busy" && err.workspace_status?.stale === true
+  );
+  await assert.rejects(
+    () => api.mergeSession("ses_01JFMOVE001", { fingerprint: moveSesPre.workspace_status.fingerprint }),
     (err) => err.status === 409 && err.reason === "busy"
   );
   await api.killSessionJob("ses_01JFMOVE001", "job_01JFDEMO01");
+  const moveDiff = await api.getSessionDiff("ses_01JFMOVE001");
   const mergedDefault = await api.landSession("ses_01JFMOVE001", { fingerprint: moveDiff.fingerprint });
   assert.equal(mergedDefault.merged, true);
   assert.equal(mergedDefault.workspace_status.pending, false);
@@ -2339,4 +2344,79 @@ test("#266 review-fix wire contract: fingerprint merge, non-destructive discard,
   assert.match(symHtml, /Edit target file \(AGENTS\.md\) →/);
   assert.match(symHtml, /readonly/);
   assert.doesNotMatch(symHtml, /pm-save-btn/);
+});
+
+test("#270 squash-merge wire contract: human-only /diff, 409 diff_truncated + force_truncated, busy stale, nested_repo discard trash fallback", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+  const sb = await api.createSession({
+    model: "deepseek-v4.1-flash",
+    placement: { kind: "tin", path: "/home/iodide/ligand" },
+    sandbox: true,
+  });
+  const sbObj = api.demo.sessions.find((s) => s.id === sb.id);
+  await api.sendInput(sb.id, { text: "edit sandbox files" });
+
+  // 1. /diff is human-only (403 for agents)
+  api.setDemoActor("ptc_mica");
+  await assert.rejects(
+    () => api.getSessionDiff(sb.id),
+    (err) => err.status === 403 && /humans only/i.test(err.message)
+  );
+  api.setDemoActor("ptc_sylvia");
+
+  // 2. /diff while busy returns 409 { reason: "busy", workspace_status: { ..., stale: true } }
+  sbObj.state = "running";
+  await assert.rejects(
+    () => api.getSessionDiff(sb.id),
+    (err) => err.status === 409 && err.reason === "busy" && err.workspace_status?.stale === true
+  );
+  sbObj.state = "idle";
+
+  // 3. skipped_files & stale chips render cleanly in workspace bar
+  const barWithSkipped = renderWorkspaceBarHtml({
+    ...sbObj,
+    workspace_status: { ...sbObj.workspace_status, stale: true, skipped_files: ["tmp/fifo.pipe", "run/sock"] },
+  });
+  assert.match(barWithSkipped, />stale</);
+  assert.match(barWithSkipped, /Skipped non-regular file\(s\): tmp\/fifo\.pipe, run\/sock/);
+
+  // 4. Truncated diff (> 2 MB): merge refuses with 409 diff_truncated unless force_truncated: true
+  sbObj.workspace_status.diff_truncated = true;
+  const truncDiff = await api.getSessionDiff(sb.id);
+  assert.equal(truncDiff.truncated, true);
+  await assert.rejects(
+    () => api.mergeSession(sb.id, { fingerprint: truncDiff.fingerprint }),
+    (err) => err.status === 409 && err.reason === "diff_truncated"
+  );
+  const forcedMerge = await api.mergeSession(sb.id, {
+    fingerprint: truncDiff.fingerprint,
+    force_truncated: true,
+  });
+  assert.equal(forcedMerge.merged, true);
+  assert.equal(forcedMerge.commit_rev, null);
+  sbObj.workspace_status.diff_truncated = false;
+
+  // 5. Refused snapshot (nested_repo): /diff returns 409 nested_repo, and discard falls back to moving clone to trash with kept_error
+  const sb2 = await api.createSession({
+    model: "deepseek-v4.1-flash",
+    placement: { kind: "tin", path: "/home/iodide/ligand" },
+    sandbox: true,
+  });
+  const sb2Obj = api.demo.sessions.find((s) => s.id === sb2.id);
+  sb2Obj.workspace_status.pending = true;
+  sb2Obj.workspace_status.mergeable = false;
+  sb2Obj.workspace_status.merge_blocker_code = "nested_repo";
+  sb2Obj.workspace_status.merge_blocker = "nested .git found at vendor/foo/.git";
+  await assert.rejects(
+    () => api.getSessionDiff(sb2.id),
+    (err) => err.status === 409 && err.reason === "nested_repo"
+  );
+  const discFallback = await api.discardSession(sb2.id);
+  assert.equal(discFallback.kept_ref, null);
+  assert.ok(discFallback.trash?.includes("/trash/"));
+  assert.match(discFallback.kept_error, /nested \.git/);
+  const fallbackHtml = renderDiscardKeptHtml(discFallback.workspace_status);
+  assert.match(fallbackHtml, /sandbox clone moved to <code class="ws-trash-path">/);
+  assert.match(fallbackHtml, /snapshot skipped: nested \.git found at vendor\/foo\/\.git/);
 });

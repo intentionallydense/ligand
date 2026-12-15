@@ -1711,6 +1711,7 @@ export class LigandApi {
     if (opts && typeof opts === "object") {
       if (opts.head_rev !== undefined && opts.head_rev !== null) payload.head_rev = opts.head_rev;
       if (opts.fingerprint !== undefined && opts.fingerprint !== null) payload.fingerprint = opts.fingerprint;
+      if (opts.force_truncated === true) payload.force_truncated = true;
     }
     return this.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/merge`, payload);
   }
@@ -2564,6 +2565,9 @@ export class LigandApi {
 
     const diffMatch = p.match(/^\/api\/sessions\/([^/]+)\/diff$/);
     if (method === "GET" && diffMatch) {
+      if (!this._demoIsHuman()) {
+        throw Object.assign(new Error("humans only"), { status: 403 });
+      }
       const id = decodeURIComponent(diffMatch[1]);
       const ses = this.demo.sessions.find((s) => s.id === id);
       if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
@@ -2574,22 +2578,43 @@ export class LigandApi {
       if (ws?.state === "discarded") {
         throw Object.assign(new Error("the sandbox was discarded"), { status: 409, reason: "discarded" });
       }
+      if (ses.state === "running" || (ses.jobs || []).some((j) => j.state === "running")) {
+        const staleWs = ws ? { ...ws, stale: true } : { stale: true };
+        throw Object.assign(new Error("the session is busy; inspect diff between turns"), {
+          status: 409,
+          reason: "busy",
+          workspace_status: staleWs,
+        });
+      }
+      const refusedReasons = new Set(["nested_repo", "bad_path", "too_big", "unstable", "unrelated"]);
+      if (ws?.merge_blocker_code && refusedReasons.has(ws.merge_blocker_code)) {
+        throw Object.assign(new Error(ws.merge_blocker || `snapshot refused: ${ws.merge_blocker_code}`), {
+          status: 409,
+          reason: ws.merge_blocker_code,
+          workspace_status: { ...ws },
+        });
+      }
       const hasChanges = Boolean(ws?.pending);
+      const isTruncated = Boolean(hasChanges && (this.demo.sandboxDiffTruncated || ws?.diff_truncated));
       return {
         workspace: ses.placement.workspace || ws?.workspace || "worktree",
         base_rev: ws?.base_rev || null,
+        target_rev: ws?.target_rev || null,
         head_rev: ws?.head_rev || null,
         fingerprint: ws?.fingerprint || null,
         target_branch: ws?.target_branch || null,
         files: hasChanges ? this.demo.sandboxDiffFiles || [] : [],
         diff: hasChanges ? this.demo.sandboxDiff : "",
-        truncated: false,
+        truncated: isTruncated,
         workspace_status: ws ? { ...ws } : null,
       };
     }
 
     const mergeMatch = p.match(/^\/api\/sessions\/([^/]+)\/(merge|land)$/);
     if (method === "POST" && mergeMatch) {
+      if (!this._demoIsHuman()) {
+        throw Object.assign(new Error("humans only"), { status: 403 });
+      }
       const id = decodeURIComponent(mergeMatch[1]);
       const ses = this.demo.sessions.find((s) => s.id === id);
       if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
@@ -2657,11 +2682,19 @@ export class LigandApi {
           data: { merged: false, reason, error: ws.merge_blocker || "merge conflict", conflicts, workspace_status: { ...ws } },
         });
       }
+      if ((this.demo.sandboxDiffTruncated || ws.diff_truncated) && body?.force_truncated !== true) {
+        const errText = "diff exceeded 2 MB and was truncated; review the sandbox directly and pass force_truncated: true";
+        throw Object.assign(new Error(errText), {
+          status: 409,
+          reason: "diff_truncated",
+          workspace_status: { ...ws },
+          data: { merged: false, reason: "diff_truncated", error: errText, workspace_status: { ...ws } },
+        });
+      }
       const nowIso = new Date().toISOString();
-      const hadDirty = (ws.dirty_files || 0) > 0;
       const mergedFiles = ws.files || ws.dirty_files || 0;
       const mergeRev = "a1b2c3d4";
-      const commitRev = hadDirty ? "e5f60718" : null;
+      const commitRev = null;
       const targetBranch = ws.target_branch || (ws.workspace === "worktree" ? "main" : null);
       Object.assign(ws, {
         ahead: 0,
@@ -2706,6 +2739,9 @@ export class LigandApi {
 
     const discardMatch = p.match(/^\/api\/sessions\/([^/]+)\/discard$/);
     if (method === "POST" && discardMatch) {
+      if (!this._demoIsHuman()) {
+        throw Object.assign(new Error("humans only"), { status: 403 });
+      }
       const id = decodeURIComponent(discardMatch[1]);
       const ses = this.demo.sessions.find((s) => s.id === id);
       if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
@@ -2726,10 +2762,12 @@ export class LigandApi {
       const branchRev = ws.workspace === "worktree" ? ws.head_rev || ws.base_rev || "9b41c20" : null;
       const keptHandle = ses.handle || String(ws.branch || "").replace(/^ligand\//, "") || id;
       const isWorktree = ws.workspace === "worktree";
-      const keptRef = isWorktree ? `refs/ligand-discarded/${keptHandle}` : null;
-      const keptRev = isWorktree ? "c0ffee42" : null;
+      const snapshotFailed = isWorktree && new Set(["nested_repo", "bad_path", "too_big", "unstable"]).has(ws.merge_blocker_code);
+      const keptRef = isWorktree && !snapshotFailed ? `refs/ligand-discarded/${keptHandle}` : null;
+      const keptRev = isWorktree && !snapshotFailed ? "c0ffee42" : null;
+      const keptError = snapshotFailed ? ws.merge_blocker || `snapshot refused: ${ws.merge_blocker_code}` : null;
       const stamp = nowIso.replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
-      const trash = isWorktree ? null : `/home/iodide/.cache/ligand/trash/${stamp}-${keptHandle}`;
+      const trash = !isWorktree || snapshotFailed ? `/home/iodide/.cache/ligand/trash/${stamp}-${keptHandle}` : null;
       ses.workspace_status = {
         ...ws,
         state: "discarded",
@@ -2743,6 +2781,7 @@ export class LigandApi {
         branch_rev: branchRev,
         kept_ref: keptRef,
         kept_rev: keptRev,
+        kept_error: keptError,
         trash,
         updated_at: nowIso,
       };
@@ -2758,7 +2797,7 @@ export class LigandApi {
         text: keptRef
           ? `Sandbox discarded; the work is kept at ${keptRef}.`
           : trash
-            ? `Sandbox discarded; the overlay changes were moved to ${trash}.`
+            ? `Sandbox discarded; the sandbox files were moved to ${trash}.`
             : "Sandbox discarded.",
       });
       return {
@@ -2766,6 +2805,7 @@ export class LigandApi {
         branch_rev: branchRev,
         kept_ref: keptRef,
         kept_rev: keptRev,
+        kept_error: keptError,
         trash,
         workspace_status: { ...ses.workspace_status },
       };

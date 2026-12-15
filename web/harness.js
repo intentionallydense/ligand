@@ -1087,22 +1087,32 @@ export function renderSessionDynamicChipsHtml(active) {
   return `${jobsChip}${stateChip}${taintChip}${ctxChip}${grantsHtml}`;
 }
 
-// Discard is non-destructive (wire.md "POST /api/sessions/:id/discard"): a worktree's work is kept at `kept_ref`
-// (snapshot commit `kept_rev`), an overlay's upper dir is moved to `trash`. Say where, so it can be recovered.
+// Discard is non-destructive (wire.md "POST /api/sessions/:id/discard"): a worktree's files are squashed to `kept_ref`
+// (snapshot commit `kept_rev`) — or if the snapshot was refused/failed, the clone itself moves to `trash` with `kept_error` —
+// and an overlay's upper dir moves to `trash`. Say where, so it can be recovered.
 export function renderDiscardKeptHtml(ws) {
   const keptRef = ws?.kept_ref ? String(ws.kept_ref) : "";
   const keptRev = ws?.kept_rev ? String(ws.kept_rev).slice(0, 8) : "";
+  const keptError = ws?.kept_error ? String(ws.kept_error) : "";
   const trash = ws?.trash ? String(ws.trash) : "";
   const branchRev = ws?.branch_rev ? String(ws.branch_rev).slice(0, 8) : "";
+  const isOverlay = ws?.workspace === "overlay";
   if (keptRef) {
     return `Sandbox discarded — work kept at <code class="ws-kept-ref">${escapeHtml(keptRef)}</code>${
       keptRev ? ` (<code>${escapeHtml(keptRev)}</code>)` : ""
     }; recover with <code>git branch &lt;name&gt; ${escapeHtml(keptRef)}</code>.`;
   }
   if (trash) {
-    return `Sandbox discarded — overlay changes moved to <code class="ws-trash-path">${escapeHtml(trash)}</code> (<code>upper/</code> holds the changes).`;
+    if (isOverlay) {
+      return `Sandbox discarded — overlay changes moved to <code class="ws-trash-path">${escapeHtml(trash)}</code> (<code>upper/</code> holds the changes).`;
+    }
+    return `Sandbox discarded — sandbox clone moved to <code class="ws-trash-path">${escapeHtml(trash)}</code>${
+      keptError ? ` (snapshot skipped: ${escapeHtml(keptError)})` : ""
+    }.`;
   }
-  return `Sandbox discarded${branchRev ? ` — last branch tip <code>${escapeHtml(branchRev)}</code>` : ""}.`;
+  return `Sandbox discarded${branchRev ? ` — last branch tip <code>${escapeHtml(branchRev)}</code>` : ""}${
+    keptError ? ` (${escapeHtml(keptError)})` : ""
+  }.`;
 }
 
 export const DISCARD_CONFIRM_TEXT =
@@ -1138,14 +1148,23 @@ export function renderWorkspaceBarHtml(active) {
   const branchLabel = ws.branch
     ? `<span>Branch <code>${escapeHtml(ws.branch)}</code>${ws.target_branch ? ` → <code>${escapeHtml(ws.target_branch)}</code>` : ""}</span>`
     : `<span>Overlay <code>${escapeHtml(projectDisplayName(active.placement?.source || active.placement?.path || ""))}</code></span>`;
-  const aheadHtml = Number(ws.ahead || 0) > 0 ? `<span>·</span><span>${Number(ws.ahead)} ahead</span>` : "";
+  const aheadHtml =
+    Number(ws.ahead || 0) > 0
+      ? `<span>·</span><span title="Commits in sandbox clone (merges squash into target branch)">${Number(ws.ahead)} ahead</span>`
+      : "";
   const behindHtml = Number(ws.behind || 0) > 0 ? `<span>·</span><span>${Number(ws.behind)} behind</span>` : "";
   const fileCount = Number(ws.files ?? ws.dirty_files ?? 0);
   const ageStr = ws.pending && ws.pending_since ? formatAge(ws.pending_since) : "";
   const pendingChip = ws.pending
     ? `<span class="chip warn" title="Unmerged since ${escapeHtml(ws.pending_since || "")}">unmerged${ageStr ? ` · ${escapeHtml(ageStr)}` : ""}</span>`
     : `<span class="chip good">clean</span>`;
+  const staleChip = ws.stale
+    ? `<span class="chip" title="Last known status while turn or background job runs">stale</span>`
+    : "";
 
+  const reviewTitle = isBusy
+    ? "Wait for running turns and background jobs to finish before reviewing diff"
+    : "Review exact files and unified diff before merging";
   const mergeDisabled = !ws.pending || isBusy || ws.mergeable === false;
   const mergeTitle = isBusy
     ? "Wait for running turns and background jobs to finish before merging"
@@ -1153,18 +1172,26 @@ export function renderWorkspaceBarHtml(active) {
     ? "No unmerged changes"
     : ws.mergeable === false
     ? ws.merge_blocker || "Merge blocked"
-    : `Merge into ${ws.target_branch || "canonical folder"}`;
+    : isWorktree
+    ? `Squash-merge reviewed files into ${ws.target_branch || "target branch"}`
+    : "Apply reviewed overlay changes into canonical folder";
   const discardTitle = isBusy
     ? "Wait for running turns and background jobs to finish before discarding"
     : "Discard this sandbox (its work is kept as a ref / moved to trash, not destroyed)";
 
-  const showBlocker = (ws.mergeable === false && ws.merge_blocker) || ws.error;
+  const skippedFiles = Array.isArray(ws.skipped_files) ? ws.skipped_files : [];
+  const skippedHtml = skippedFiles.length
+    ? `<div class="workspace-blocker-row"><span class="workspace-blocker-text">ℹ Skipped non-regular file(s): ${escapeHtml(skippedFiles.slice(0, 8).join(", "))}${skippedFiles.length > 8 ? ` (+${skippedFiles.length - 8} more)` : ""}</span></div>`
+    : "";
+
+  const blockerText = ws.merge_blocker || ws.error || (ws.mergeable === false ? ws.merge_blocker_code : "");
+  const showBlocker = (ws.mergeable === false && Boolean(blockerText)) || Boolean(ws.error);
   const conflicts = Array.isArray(ws.conflicts) ? ws.conflicts : [];
   const isConflict = ws.merge_blocker_code === "conflict" || conflicts.length > 0;
   const blockerHtml = showBlocker
     ? `
       <div class="workspace-blocker-row">
-        <span class="workspace-blocker-text">⚠ ${escapeHtml(ws.merge_blocker || ws.error)}</span>
+        <span class="workspace-blocker-text">⚠ ${escapeHtml(blockerText)}</span>
         ${
           isConflict
             ? `<button type="button" class="secondary-btn compact-btn" id="btn-ask-rebase" data-rebase-target="${escapeHtml(ws.target_branch || "main")}" data-rebase-conflicts="${escapeHtml(conflicts.join(", "))}" data-rebase-ws="${isWorktree ? "worktree" : "overlay"}">Ask agent to rebase</button>`
@@ -1186,14 +1213,16 @@ export function renderWorkspaceBarHtml(active) {
           <span class="diff-ins">+${Number(ws.insertions || 0)}</span>
           <span class="diff-del">-${Number(ws.deletions || 0)}</span>
           ${pendingChip}
+          ${staleChip}
         </div>
         <div class="session-controls">
-          <button type="button" class="secondary-btn compact-btn" id="btn-review-diff">Review Diff</button>
+          <button type="button" class="secondary-btn compact-btn" id="btn-review-diff" ${isBusy ? "disabled" : ""} title="${escapeHtml(reviewTitle)}">Review Diff</button>
           <button type="button" class="good-btn compact-btn" id="btn-merge-ws" ${mergeDisabled ? "disabled" : ""} title="${escapeHtml(mergeTitle)}">Merge</button>
           <button type="button" class="danger-btn compact-btn" id="btn-discard-ws" ${isBusy ? "disabled" : ""} title="${escapeHtml(discardTitle)}">Discard</button>
         </div>
       </div>
       ${blockerHtml}
+      ${skippedHtml}
       <div id="ws-action-error" class="workspace-blocker-row hidden"></div>
     </div>
   `;
@@ -1909,7 +1938,11 @@ function wireWorkspaceBar(container, ctx, active) {
       }
       if (err?.reason === "changed_since_review") {
         openDiffReviewModal(ctx, container, active, {
-          notice: "Sandbox changed since last check — review the updated diff before merging.",
+          notice: "Sandbox or target branch changed since last check — review the updated diff before merging.",
+        });
+      } else if (err?.reason === "diff_truncated") {
+        openDiffReviewModal(ctx, container, active, {
+          notice: "Diff exceeded 2 MB and was truncated — confirm below only after reviewing the sandbox another way.",
         });
       }
       const errTarget = slot.querySelector("#ws-action-error");
@@ -1917,13 +1950,14 @@ function wireWorkspaceBar(container, ctx, active) {
         const conflicts = Array.isArray(err?.conflicts) ? err.conflicts : [];
         const isConflict = err?.reason === "conflict" || conflicts.length > 0;
         const isChanged = err?.reason === "changed_since_review";
+        const isTruncated = err?.reason === "diff_truncated";
         const targetBr = active.workspace_status?.target_branch || "main";
         const wsKind = active.workspace_status?.workspace || active.placement?.workspace || "worktree";
         errTarget.innerHTML = `
           <span class="workspace-blocker-text">⚠ Merge refused${err?.reason ? ` (${escapeHtml(err.reason)})` : ""}: ${escapeHtml(err?.message || "Merge failed")}</span>
           ${
-            isChanged
-              ? `<button type="button" class="secondary-btn compact-btn" id="btn-review-updated-diff">Review updated diff</button>`
+            isChanged || isTruncated
+              ? `<button type="button" class="secondary-btn compact-btn" id="btn-review-updated-diff">${isTruncated ? "Review truncated diff…" : "Review updated diff"}</button>`
               : isConflict
               ? `<button type="button" class="secondary-btn compact-btn" id="btn-ask-rebase-err">Ask agent to rebase</button>`
               : ""
@@ -3370,17 +3404,33 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
         `
         : `<div class="notice-row">No uncommitted or unmerged file changes in this sandbox.</div>`;
 
-      const truncatedHtml = diffRes?.truncated
-        ? `<div class="notice-row warn">Diff output exceeded 2 MB and was truncated. Inspect full changes in the worktree if needed.</div>`
+      const isTruncated = Boolean(diffRes?.truncated);
+      const truncatedHtml = isTruncated
+        ? `
+          <div class="notice-row warn">
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <span><strong>Diff output exceeded 2 MB and was truncated.</strong> Merge is refused unless you confirm you reviewed the full sandbox changes another way.</span>
+              <label style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-weight:500;">
+                <input type="checkbox" id="diff-modal-force-truncated" />
+                <span>I reviewed the sandbox another way — allow merge of truncated diff</span>
+              </label>
+            </div>
+          </div>
+        `
+        : "";
+
+      const skippedFiles = Array.isArray(ws.skipped_files) ? ws.skipped_files : [];
+      const skippedModalHtml = skippedFiles.length
+        ? `<div class="notice-row">ℹ Skipped non-regular file(s) omitted from snapshot: <code>${escapeHtml(skippedFiles.slice(0, 12).join(", "))}</code>${skippedFiles.length > 12 ? ` (+${skippedFiles.length - 12} more)` : ""}</div>`
         : "";
 
       const conflicts = Array.isArray(ws.conflicts) ? ws.conflicts : [];
       const isConflict = ws.merge_blocker_code === "conflict" || conflicts.length > 0;
       const blockerHtml =
-        ws.mergeable === false && ws.merge_blocker
+        ws.mergeable === false && (ws.merge_blocker || ws.merge_blocker_code)
           ? `
             <div class="notice-row warn diff-modal-blocker">
-              <span>⚠ ${escapeHtml(ws.merge_blocker)}</span>
+              <span>⚠ ${escapeHtml(ws.merge_blocker || ws.merge_blocker_code)}</span>
               ${
                 isConflict
                   ? `<button type="button" class="secondary-btn compact-btn" id="diff-modal-rebase">Ask agent to rebase</button>`
@@ -3390,6 +3440,8 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
           `
           : "";
 
+      const mergeLabel = wsKind === "overlay" ? `Merge into ${escapeHtml(targetName)}` : `Squash & Merge into ${escapeHtml(targetName)}`;
+
       openModal(
         `Review Diff — ${ws.branch || (wsKind === "overlay" ? "overlay" : session.handle || "sandbox")}`,
         `
@@ -3397,12 +3449,14 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
             <span class="chip">${escapeHtml(wsKind)}</span>
             ${ws.branch ? `<span><code>${escapeHtml(ws.branch)}</code>${ws.target_branch ? ` → <code>${escapeHtml(ws.target_branch)}</code>` : ""}</span>` : ""}
             ${diffRes?.base_rev ? `<span class="chip">base ${escapeHtml(String(diffRes.base_rev).slice(0, 8))}</span>` : ""}
+            ${diffRes?.target_rev ? `<span class="chip">target ${escapeHtml(String(diffRes.target_rev).slice(0, 8))}</span>` : ""}
             <span>${files.length} file${files.length === 1 ? "" : "s"}</span>
             <span class="diff-ins">+${Number(ws.insertions || 0)}</span>
             <span class="diff-del">-${Number(ws.deletions || 0)}</span>
           </div>
           ${notice ? `<div class="notice-row warn">⚠ ${escapeHtml(notice)}</div>` : ""}
           ${blockerHtml}
+          ${skippedModalHtml}
           ${truncatedHtml}
           ${filesTableHtml}
           ${renderUnifiedDiffHtml(diffText)}
@@ -3411,11 +3465,19 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
             <button type="button" class="danger-btn" id="diff-modal-discard" ${isBusy || ws.state === "discarded" ? "disabled" : ""}>Discard Sandbox</button>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button type="button" class="secondary-btn" id="diff-modal-close">Close</button>
-              <button type="button" class="good-btn" id="diff-modal-merge" ${canMerge ? "" : "disabled"}>Merge into ${escapeHtml(targetName)}</button>
+              <button type="button" class="good-btn" id="diff-modal-merge" ${canMerge && !isTruncated ? "" : "disabled"}>${mergeLabel}</button>
             </div>
           </div>
         `
       );
+
+      const forceTruncCheckbox = document.querySelector("#diff-modal-force-truncated");
+      forceTruncCheckbox?.addEventListener("change", () => {
+        const mergeBtn = document.querySelector("#diff-modal-merge");
+        if (mergeBtn && canMerge) {
+          mergeBtn.disabled = !forceTruncCheckbox.checked;
+        }
+      });
 
       document.querySelector("#diff-modal-close")?.addEventListener("click", closeModal);
       document.querySelector("#diff-modal-rebase")?.addEventListener("click", () => {
@@ -3428,12 +3490,21 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
       document.querySelector("#diff-modal-merge")?.addEventListener("click", async () => {
         const mergeBtn = document.querySelector("#diff-modal-merge");
         const errEl = document.querySelector("#diff-modal-err");
+        const forceTruncated = Boolean(document.querySelector("#diff-modal-force-truncated")?.checked);
+        if (isTruncated && !forceTruncated) {
+          if (errEl) {
+            errEl.textContent = "Confirm above that you reviewed the truncated sandbox changes another way before merging.";
+            errEl.classList.remove("hidden");
+          }
+          return;
+        }
         if (mergeBtn) mergeBtn.disabled = true;
         errEl?.classList.add("hidden");
         try {
           // Pin the merge to exactly the diff shown in this modal (409 changed_since_review if it moved).
           const merged = await api.mergeSession(session.id, {
             fingerprint: diffRes?.fingerprint ?? diffRes?.workspace_status?.fingerprint,
+            ...(forceTruncated ? { force_truncated: true } : {}),
           });
           if (merged?.workspace_status) session.workspace_status = merged.workspace_status;
           closeModal();
@@ -3500,16 +3571,48 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
         }
       });
     } catch (err) {
+      if (err?.workspace_status) {
+        session.workspace_status = err.workspace_status;
+        ctx.updateMergeBadges?.();
+        patchHarnessStream(container, ctx, {
+          kind: "session.updated",
+          session,
+          patch: { workspace_status: session.workspace_status },
+        });
+      }
+      const isBusyNow = session.state === "running" || getRunningJobs(session).length > 0;
+      const canDiscard = !isBusyNow && session.workspace_status?.state !== "discarded";
       openModal(
         "Review Sandbox Diff",
         `
-          <div class="notice-row warn">Could not load sandbox diff: ${escapeHtml(err.message)}</div>
-          <div style="display:flex;justify-content:flex-end;">
+          <div class="notice-row warn">⚠ Could not snapshot sandbox diff${err?.reason ? ` (${escapeHtml(err.reason)})` : ""}: ${escapeHtml(err.message)}</div>
+          <div id="diff-err-discard-msg" class="notice-row warn hidden"></div>
+          <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            ${canDiscard ? `<button type="button" class="danger-btn" id="diff-err-discard">Discard Sandbox</button>` : `<span></span>`}
             <button type="button" class="secondary-btn" id="diff-err-close">Close</button>
           </div>
         `
       );
       document.querySelector("#diff-err-close")?.addEventListener("click", closeModal);
+      document.querySelector("#diff-err-discard")?.addEventListener("click", async () => {
+        if (!window.confirm(DISCARD_CONFIRM_TEXT)) return;
+        const btn = document.querySelector("#diff-err-discard");
+        if (btn) btn.disabled = true;
+        try {
+          const disc = await api.discardSession(session.id);
+          if (disc?.workspace_status) session.workspace_status = disc.workspace_status;
+          closeModal();
+          await syncPendingMerges?.();
+          await refreshSession(session.id);
+        } catch (dErr) {
+          const msgEl = document.querySelector("#diff-err-discard-msg");
+          if (msgEl) {
+            msgEl.textContent = `Discard failed: ${dErr.message}`;
+            msgEl.classList.remove("hidden");
+          }
+          if (btn) btn.disabled = false;
+        }
+      });
     }
   })();
 }
