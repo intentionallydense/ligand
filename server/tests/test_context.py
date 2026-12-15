@@ -668,6 +668,19 @@ class Context(unittest.TestCase):
         self.assertIn("merged from memories that mo, sylvia had edited", json.dumps(self.msgs()))
         self.assertIn("edited by mo, sylvia", json.dumps([c[0][-1] for c in self.model.calls]))
 
+    def test_the_model_is_told_what_an_editor_changed(self):
+        """A real model called a line that a person had added its own, when told only that the memory was edited."""
+        def said(old, new):
+            return M.changes({"text": new, "edited": {"original_text": old}})
+        self.assertEqual(said("I ran it.", "I ran it. The box is numbat."), 'They added "The box is numbat.".')
+        self.assertEqual(said("port 80 is used", "port 81 is used"), 'They changed "80" to "81".')
+        self.assertEqual(said("a bad idea", "a idea"), 'They removed "bad".')
+        self.assertEqual(said("a b", "a\n\nb"), "They changed only its spacing.")
+        self.assertEqual(said("x " * 900, "y " * 900), "They rewrote much of it.")
+        r = {"id": "itm_1", "from_turn": 1, "to_turn": 2, "text": "I ran it. The box is numbat.",
+             "edited": {"original_text": "I ran it.", "by": "ptc_1", "handle": "sylvia", "at": "2026-12-15T10:00:00Z"}}
+        self.assertIn('sylvia edited this memory, last on 2026-12-15. They added "The box is numbat."', M.exchange(r)[0]["content"])
+
     def test_restoring_the_original_clears_its_editors(self):
         for i in range(6):
             self.turn()

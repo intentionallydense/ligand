@@ -966,7 +966,7 @@ idle again, or, if that turn hit a rate limit, when the backoff is over (a serve
 **`PATCH /api/sessions/:id/recalls/:rid`** `{text, base_sha}` -> `200 {recall}` (as above, without `active` and `tokens`). `text: null`
 restores the original. At most 8 000 chars, or the length it already has if that is more (400 `too_long`, + `limit_chars`).
 409 `reason`: `conflict` (+ `current: {text, sha}`, `current_sha`), `folding`,
-`merged` (it isn't in use any more). The model is told that the memory was edited, by whom and when; so is the model that
+`merged` (it isn't in use any more). The model is told that the memory was edited, by whom, when, and which words changed; so is the model that
 merges it, and the merged memory stays marked (`edits`). Everyone who edited it is named, not just the last.
 
 **`POST` / `DELETE /api/sessions/:id/pins/:item_id`** -> `200 {item_id, pinned}`, fine to repeat. User and assistant messages

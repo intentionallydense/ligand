@@ -18,6 +18,7 @@ message stays verbatim next to the recall that covers it; an edited recall is ma
 """
 from __future__ import annotations
 
+import difflib
 import itertools
 import json
 import re
@@ -37,6 +38,7 @@ RECALL_WORDS = {1: 350, 2: 500, 3: 600}
 IMAGE_CHARS = 4_000        # an image shown to the model counts as this many chars (~1k tokens), never its base64
 IMAGE_STUB_CHARS = 40      # ... and as "[image: name]" once elided
 PIN_MAX_CHARS = 40_000     # all pinned messages of a session together (they count toward HARD_CHARS too)
+CHANGES_MAX = 1_200        # what people changed in a recall is spelled out to the model up to this many chars
 PIN_OVERHEAD = 250         # framing sent with one pinned message
 NOW_MIN_CHARS = CHUNK_CHARS // 4   # "Fold now" leaves less raw history than this alone (a recall would be no smaller)
 
@@ -146,8 +148,8 @@ def exchange(r: dict, items: list[dict] | None = None) -> list[dict]:
     q = f"[ligand memory] What do you remember from earlier in this session (user turns {r['from_turn']}-{r['to_turn']})?"
     own = [e for e in edits(r) if e["recall_id"] == r.get("id")]
     if own:
-        q += (f"\n(Note: {names(own)} edited this memory, last on {own[-1]['at'][:10]}; it is as they left it, not exactly "
-              "as you wrote it.)")
+        q += (f"\n(Note: {names(own)} edited this memory, last on {own[-1]['at'][:10]}. {changes(r)} Those words are theirs, "
+              "not yours: take them as something they told you, and say so if asked where you know it from.)")
     merged = [e for e in edits(r) if e not in own]
     if merged:
         q += f"\n(Note: merged from memories that {names(merged)} had edited.)"
@@ -155,6 +157,26 @@ def exchange(r: dict, items: list[dict] | None = None) -> list[dict]:
     if said:
         q += "\n(What the user wrote in those turns, verbatim, for reference:)\n" + said
     return [{"role": "user", "content": q}, {"role": "assistant", "content": r["text"]}]
+
+
+def changes(r: dict) -> str:
+    """What people changed in an edited recall, in words. Without it the model takes their lines for its own."""
+    old, new = (((r.get("edited") or {}).get("original_text") or "").split(), r["text"].split())
+    if old == new:
+        return "They changed only its spacing."
+    said = []
+    for op, a, b, c, d in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+        was, now_ = " ".join(old[a:b]), " ".join(new[c:d])
+        if op == "insert":
+            said.append(f'they added "{now_}"')
+        elif op == "delete":
+            said.append(f'they removed "{was}"')
+        elif op == "replace":
+            said.append(f'they changed "{was}" to "{now_}"')
+    out = "; ".join(said)
+    if len(out) > CHANGES_MAX:
+        return "They rewrote much of it."
+    return out[0].upper() + out[1:] + "."
 
 
 def edits(r: dict) -> list[dict]:
