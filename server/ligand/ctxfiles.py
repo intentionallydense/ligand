@@ -27,23 +27,38 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _read(path: str) -> dict:
-    """{path, exists, text, sha} for one file; `path` is shown as given, the real file is read."""
+def _inside(p: str, root: str) -> bool:
+    return p == root or p.startswith(root.rstrip("/") + "/")
+
+
+def _read(path: str, within: str | None = None) -> dict:
+    """{path, exists, text, sha} for one file; `path` is shown as given, the real file is read.
+    within: the file must really be inside this folder: checked on the opened file itself (/proc/self/fd), so a
+    symlink (or a symlink swapped in meanwhile) pointing at e.g. ~/.ssh/id_ed25519 is refused, never read."""
     fp = os.path.expanduser(path)
     try:
-        with open(fp, "rb") as f:
-            data = f.read(READ_MAX + 1)
+        fd = os.open(fp, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        f = os.fdopen(fd, "rb")
     except FileNotFoundError:
         return {"path": path, "exists": False, "text": "", "sha": None}
     except IsADirectoryError:
         return {"path": path, "exists": False, "text": "", "sha": None, "error": "is a directory"}
     except OSError as e:
         return {"path": path, "exists": False, "text": "", "sha": None, "error": e.strerror or str(e)}
+    with f:
+        import stat as _st
+        real = os.readlink(f"/proc/self/fd/{f.fileno()}") if os.path.exists("/proc/self/fd") else os.path.realpath(fp)
+        if within is not None and not _inside(real, os.path.realpath(within)):
+            return {"path": path, "exists": False, "text": "", "sha": None,
+                    "error": f"refused: it resolves to {real}, outside {within}"}
+        if _st.S_ISDIR(os.fstat(f.fileno()).st_mode):
+            return {"path": path, "exists": False, "text": "", "sha": None, "error": "is a directory"}
+        data = f.read(READ_MAX + 1)
+        if len(data) > READ_MAX:
+            data += f.read()   # the sha must cover the whole file, or CAS would accept a stale base
     out = {"path": path, "exists": True, "text": data[:READ_MAX].decode("utf-8", errors="replace"), "sha": sha(data)}
     if len(data) > READ_MAX:
         out["truncated"] = True
-        with open(fp, "rb") as f:   # the sha must cover the whole file, or CAS would accept a stale base
-            out["sha"] = sha(f.read())
     return out
 
 
@@ -73,14 +88,24 @@ def chain(cwd: str) -> list[str]:
     return out[::-1]
 
 
+SAFE_GIT = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+
+
+def sandboxed_path(p: str) -> bool:
+    """Inside a sandbox workspace (worktree or overlay store): agent-controlled, so no git run out here."""
+    from .sandbox import CACHE_ROOT
+    return _inside(os.path.realpath(p), os.path.realpath(os.path.expanduser(CACHE_ROOT)))
+
+
 def fingerprint(cwd: str) -> str | None:
-    """A cheap 'did any file change' mark for a git work tree: HEAD + porcelain status. None outside git."""
-    if not git_root(cwd):
+    """A cheap 'did any file change' mark for a git work tree: HEAD + porcelain status. None outside git, and
+    None for sandbox workspaces: `git status` there would read repo config the sandbox wrote (filters, ...)."""
+    if not git_root(cwd) or sandboxed_path(cwd):
         return None
     try:
-        out = subprocess.run(["git", "-C", cwd, "status", "--porcelain=v1", "-z", "--untracked-files=normal"],
-                             capture_output=True, timeout=20)
-        head = subprocess.run(["git", "-C", cwd, "rev-parse", "HEAD"], capture_output=True, timeout=20)
+        out = subprocess.run(["git", *SAFE_GIT, "-C", cwd, "status", "--porcelain=v1", "-z",
+                              "--untracked-files=normal"], capture_output=True, timeout=20)
+        head = subprocess.run(["git", *SAFE_GIT, "-C", cwd, "rev-parse", "HEAD"], capture_output=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if out.returncode:
@@ -108,7 +133,7 @@ def context_files(ctx: Ctx, path: str, house: str, with_fingerprint: bool = Fals
     for d in dirs:
         for n in PROJECT_NAMES:
             fp = os.path.join(d, n)
-            f = {**_read(fp), "name": n, "dir": d}
+            f = {**_read(fp, within=dirs[0]), "name": n, "dir": d}   # never a file outside the project root
             if f["exists"]:
                 real = os.path.realpath(fp)
                 if real in seen:   # CLAUDE.md -> AGENTS.md symlinks: one file, shown once in the prompt
@@ -122,15 +147,22 @@ def context_files(ctx: Ctx, path: str, house: str, with_fingerprint: bool = Fals
     return ToolResult(True, json.dumps(out, ensure_ascii=False), "ok")
 
 
-def read_text(ctx: Ctx, path: str) -> ToolResult:
-    return ToolResult(True, json.dumps(_read(path), ensure_ascii=False), "ok")
+def read_text(ctx: Ctx, path: str, within: str | None = None) -> ToolResult:
+    return ToolResult(True, json.dumps(_read(path, within), ensure_ascii=False), "ok")
 
 
-def write_text(ctx: Ctx, path: str, content: str | None, base_sha: str | None) -> ToolResult:
+def write_text(ctx: Ctx, path: str, content: str | None, base_sha: str | None,
+               allow_symlink: bool = False) -> ToolResult:
     """Internal: write `content` only if the file's current sha is `base_sha` (None = must not exist yet);
     content None deletes the file (same check).
     Answers {"ok": true, "sha"} or {"ok": false, "conflict": true, "current": {path, exists, text, sha}}.
-    Atomic (temp file + rename in the same folder); a symlink is followed, so the link itself survives."""
+    Atomic (temp file + rename in the same folder). A target that is a symlink, or whose real path differs from
+    the path given (a symlinked folder on the way), is refused unless allow_symlink (house rules only): otherwise
+    a project AGENTS.md linked to ~/.claude/CLAUDE.md would get past the owner-only rule."""
+    given = os.path.abspath(os.path.expanduser(path))
+    if not allow_symlink and (os.path.islink(given) or os.path.realpath(given) != given):
+        return ToolResult(False, f"{path} is a symlink or lies behind one ({os.path.realpath(given)}); ligand only "
+                                 "writes instruction files at their real path", "symlink")
     cur = _read(path)
     if cur.get("error"):
         return ToolResult(False, f"{path}: {cur['error']}", "error")
