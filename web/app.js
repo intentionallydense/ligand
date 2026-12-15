@@ -60,6 +60,7 @@ function loadPreferSandbox() {
 
 const state = {
   me: null,
+  features: { sandboxes: false },
   participants: [],
   connections: [],
   models: [],
@@ -903,6 +904,7 @@ function openAuthPrompt() {
     api.demoMode = true;
     const bootInfo = await api.bootstrap();
     state.me = bootInfo.me;
+    state.features = bootInfo.features || { sandboxes: false };
     state.participants = bootInfo.participants;
     state.connections = bootInfo.connections || [];
     state.models = bootInfo.models;
@@ -943,6 +945,7 @@ async function boot() {
     return;
   }
   state.me = bootInfo.me;
+  state.features = bootInfo.features || { sandboxes: false };
   state.participants = bootInfo.participants;
   state.connections = bootInfo.connections || [];
   state.models = bootInfo.models;

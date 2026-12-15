@@ -1589,10 +1589,12 @@ export class LigandApi {
   async bootstrap() {
     if (this.demoMode) {
       const me = this.demo.participants.find((p) => p.id === this.demoActor) || this.demo.participants[0];
+      const features = { sandboxes: this.demo.features?.sandboxes !== false };
       return {
         demo: true,
         needsAuth: false,
         me,
+        features,
         participants: this.demo.participants,
         connections: this.demo.connections || [],
         models: this.demo.models,
@@ -1605,24 +1607,36 @@ export class LigandApi {
         this.request("GET", "/api/models").catch(() => []),
         this.request("GET", "/api/connections").catch(() => ({ connections: [] })),
       ]);
+      const features = { sandboxes: meRes?.features?.sandboxes === true };
       return {
         demo: false,
         needsAuth: false,
         me: meRes?.participant || meRes || null,
+        features,
         participants: Array.isArray(participants) ? participants : participants?.participants || [],
         connections: Array.isArray(connRes) ? connRes : connRes?.connections || [],
         models: Array.isArray(models) ? models : models?.models || [],
       };
     } catch (err) {
       if (err && err.status === 401) {
-        return { demo: false, needsAuth: true, me: null, participants: [], connections: [], models: [] };
+        return {
+          demo: false,
+          needsAuth: true,
+          me: null,
+          features: { sandboxes: false },
+          participants: [],
+          connections: [],
+          models: [],
+        };
       }
       this.demoMode = true;
       const me = this.demo.participants.find((p) => p.id === this.demoActor) || this.demo.participants[0];
+      const features = { sandboxes: this.demo.features?.sandboxes !== false };
       return {
         demo: true,
         needsAuth: false,
         me,
+        features,
         participants: this.demo.participants,
         connections: this.demo.connections || [],
         models: this.demo.models,
@@ -2089,6 +2103,10 @@ export class LigandApi {
     const u = new URL(path, "https://ligand.local");
     const p = u.pathname;
 
+    if (method === "GET" && p === "/api/me") {
+      const me = this.demo.participants.find((pt) => pt.id === this.demoActor) || this.demo.participants[0];
+      return { participant: me, features: { sandboxes: this.demo.features?.sandboxes !== false } };
+    }
     if (method === "GET" && p === "/api/participants") return this.demo.participants;
     if (method === "GET" && p === "/api/connections") return { connections: this.demo.connections || [] };
     if (method === "GET" && p === "/api/models") return this.demo.models;
@@ -2222,6 +2240,14 @@ export class LigandApi {
       const nowIso = new Date().toISOString();
       const rawPl = body?.placement || { kind: "tin", path: "/home/iodide/ligand" };
       const sandboxed = body?.sandbox === true || rawPl.kind === "sandbox";
+      if (sandboxed && this.demo.features?.sandboxes === false) {
+        throw Object.assign(
+          new Error(
+            'sandboxed sessions are turned off on this server (config "sandboxes": true turns them on); existing ones can be viewed and discarded, not run or merged'
+          ),
+          { status: 503, reason: "sandboxes_disabled" }
+        );
+      }
       const srcPath = String(rawPl.source || rawPl.path || "/home/iodide/ligand").replace(/\/+$/, "") || "/";
 
       const gitPaths = new Set();
@@ -2377,6 +2403,14 @@ export class LigandApi {
         throw Object.assign(
           new Error("this session's sandbox was discarded; start a new session"),
           { status: 409, reason: "discarded" }
+        );
+      }
+      if (sesCheck?.placement?.kind === "sandbox" && this.demo.features?.sandboxes === false) {
+        throw Object.assign(
+          new Error(
+            'sandboxed sessions are turned off on this server (config "sandboxes": true turns them on); existing ones can be viewed and discarded, not run or merged'
+          ),
+          { status: 503, reason: "sandboxes_disabled" }
         );
       }
       if (body.client_id && this.demo.seenClientIds.has(body.client_id)) {
@@ -2620,6 +2654,14 @@ export class LigandApi {
       if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
       if (ses.placement?.kind !== "sandbox") {
         throw Object.assign(new Error("this session isn't sandboxed"), { status: 400 });
+      }
+      if (this.demo.features?.sandboxes === false) {
+        throw Object.assign(
+          new Error(
+            'sandboxed sessions are turned off on this server (config "sandboxes": true turns them on); existing ones can be viewed and discarded, not run or merged'
+          ),
+          { status: 503, reason: "sandboxes_disabled" }
+        );
       }
       if (typeof body?.fingerprint !== "string" || !body.fingerprint) {
         throw Object.assign(new Error("pass the fingerprint from GET /diff: merge only what was reviewed"), {

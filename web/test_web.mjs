@@ -41,6 +41,8 @@ import {
   renderDiscardKeptHtml,
   resolveMergeFingerprint,
   buildRebasePromptText,
+  areSandboxesEnabled,
+  renderSidebarSandboxToggleHtml,
 } from "./harness.js";
 import {
   formatTokenCount,
@@ -2419,4 +2421,63 @@ test("#270 squash-merge wire contract: human-only /diff, 409 diff_truncated + fo
   const fallbackHtml = renderDiscardKeptHtml(discFallback.workspace_status);
   assert.match(fallbackHtml, /sandbox clone moved to <code class="ws-trash-path">/);
   assert.match(fallbackHtml, /snapshot skipped: nested \.git found at vendor\/foo\/\.git/);
+});
+
+test("#272 features.sandboxes=false: hides sandbox UI toggles, ignores remembered toggle, 503 on create/input/merge, keeps diff & discard", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  // Create one existing sandboxed session while enabled, then flip server feature flag off
+  const existing = await api.createSession({
+    model: "deepseek-v4.1-flash",
+    placement: { kind: "tin", path: "/home/iodide/ligand" },
+    sandbox: true,
+  });
+  await api.sendInput(existing.id, { text: "make a pending edit" });
+
+  api.demo.features = { sandboxes: false };
+  const boot = await api.bootstrap();
+  assert.deepEqual(boot.features, { sandboxes: false });
+  const meRes = await api.request("GET", "/api/me");
+  assert.deepEqual(meRes.features, { sandboxes: false });
+
+  // UI helpers hide sandbox toggle and disable merge while keeping Review Diff & Discard enabled
+  const offState = { features: { sandboxes: false }, preferSandbox: true };
+  assert.equal(areSandboxesEnabled(offState), false);
+  assert.equal(renderSidebarSandboxToggleHtml(offState), "");
+  assert.match(renderSidebarSandboxToggleHtml({ features: { sandboxes: true }, preferSandbox: true }), /chk-prefer-sandbox/);
+
+  const existingObj = api.demo.sessions.find((s) => s.id === existing.id);
+  const barOffHtml = renderWorkspaceBarHtml(existingObj, offState);
+  assert.match(barOffHtml, /id="btn-merge-ws" disabled/);
+  assert.doesNotMatch(barOffHtml, /id="btn-review-diff" disabled/);
+  assert.doesNotMatch(barOffHtml, /id="btn-discard-ws" disabled/);
+
+  // job_wake_paused with reason: "sandboxes_disabled" renders badge cleanly
+  const pausedOffHtml = renderSingleItemHtml(
+    { id: "itm_sboff", seq: 1, type: "notice", kind: "job_wake_paused", reason: "sandboxes_disabled", text: "sandboxes turned off" },
+    { participantById: new Map(), knownSlugs: new Set(), toolResultsByCallId: new Map(), openDetails: new Set() }
+  );
+  assert.match(pausedOffHtml, /sandboxes disabled/);
+
+  // 503 sandboxes_disabled on create, input, and merge; diff and discard still succeed!
+  await assert.rejects(
+    () => api.createSession({ model: "deepseek-v4.1-flash", placement: { kind: "tin", path: "/home/iodide/ligand" }, sandbox: true }),
+    (err) => err.status === 503 && err.reason === "sandboxes_disabled"
+  );
+  const unsandboxed = await api.createSession({ model: "deepseek-v4.1-flash", placement: { kind: "tin", path: "/home/iodide/ligand" }, sandbox: false });
+  assert.equal(unsandboxed.placement.kind, "tin");
+
+  await assert.rejects(
+    () => api.sendInput(existing.id, { text: "another turn" }),
+    (err) => err.status === 503 && err.reason === "sandboxes_disabled"
+  );
+  const diffStillWorks = await api.getSessionDiff(existing.id);
+  assert.ok(diffStillWorks.fingerprint);
+  await assert.rejects(
+    () => api.mergeSession(existing.id, { fingerprint: diffStillWorks.fingerprint }),
+    (err) => err.status === 503 && err.reason === "sandboxes_disabled"
+  );
+  const discardStillWorks = await api.discardSession(existing.id);
+  assert.equal(discardStillWorks.discarded, true);
 });

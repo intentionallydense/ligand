@@ -185,13 +185,33 @@ function buildProjectGroups(state) {
   return Array.from(groups.values());
 }
 
+export function areSandboxesEnabled(state) {
+  if (!state || !state.features || typeof state.features !== "object") return true;
+  return state.features.sandboxes === true;
+}
+
+export function renderSidebarSandboxToggleHtml(state) {
+  if (!areSandboxesEnabled(state)) return "";
+  return `
+    <label class="sidebar-sandbox-toggle" title="Create new sessions in an isolated bwrap sandbox (git worktree or overlay)">
+      <input type="checkbox" id="chk-prefer-sandbox" ${state?.preferSandbox ? "checked" : ""}>
+      <span>Sandbox</span>
+    </label>
+  `;
+}
+
+function isSessionSandboxOffLocked(active, state) {
+  return active?.placement?.kind === "sandbox" && !areSandboxesEnabled(state) && !isSessionDiscarded(active);
+}
+
 async function quickCreateSessionInPath(rawPath, container, ctx, { sandbox } = {}) {
   const { state, api, refreshSession } = ctx;
   const path = normalizeProjectPath(rawPath);
   const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
   const defaultModelId = state.models?.[0]?.id || "deepseek-v4.1-flash";
   const model = state.preferredModel || active?.model || defaultModelId;
-  const useSandbox = sandbox !== undefined ? Boolean(sandbox) : Boolean(state.preferSandbox);
+  const sbEnabled = areSandboxesEnabled(state);
+  const useSandbox = sbEnabled ? (sandbox !== undefined ? Boolean(sandbox) : Boolean(state.preferSandbox)) : false;
 
   let created;
   try {
@@ -203,6 +223,9 @@ async function quickCreateSessionInPath(rawPath, container, ctx, { sandbox } = {
     });
   } catch (err) {
     if (err?.status === 503) {
+      if (err?.reason === "sandboxes_disabled") {
+        throw new Error(`Sandboxes are disabled on this server: ${err.message}`);
+      }
       throw new Error(`Sandbox unavailable (bubblewrap missing on worker): ${err.message}`);
     }
     throw err;
@@ -889,8 +912,15 @@ export function renderSingleItemHtml(it, { participantById, knownSlugs, toolResu
       `;
     }
     if (it.kind === "job_wake_paused") {
-      // Background job notices stopped waking the agent (reason: "cap" | "interrupted"); a human message resumes it.
-      const badge = it.reason === "cap" ? "wake cap reached" : it.reason === "interrupted" ? "paused after interrupt" : "wake paused";
+      // Background job notices stopped waking the agent (reason: "cap" | "interrupted" | "sandboxes_disabled"); a human message resumes it.
+      const badge =
+        it.reason === "cap"
+          ? "wake cap reached"
+          : it.reason === "interrupted"
+          ? "paused after interrupt"
+          : it.reason === "sandboxes_disabled"
+          ? "sandboxes disabled"
+          : "wake paused";
       return `<div class="notice-row warn job-wake-paused-notice" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span class="chip warn">⏸ ${escapeHtml(badge)}</span><span>${escapeHtml(it.text || "Background job notices won't wake the agent until you send a message.")}</span></div>`;
     }
     if (it.interrupted === true) {
@@ -1128,7 +1158,7 @@ export async function resolveMergeFingerprint(api, session) {
   return latestDiff?.fingerprint ?? latestDiff?.workspace_status?.fingerprint ?? null;
 }
 
-export function renderWorkspaceBarHtml(active) {
+export function renderWorkspaceBarHtml(active, state) {
   const ws = active?.workspace_status;
   if (!ws || typeof ws !== "object") return "";
   if (ws.state === "discarded") {
@@ -1144,6 +1174,7 @@ export function renderWorkspaceBarHtml(active) {
 
   const runningJobs = getRunningJobs(active);
   const isBusy = active.state === "running" || runningJobs.length > 0;
+  const sbOff = !areSandboxesEnabled(state);
   const isWorktree = (ws.workspace || active.placement?.workspace) !== "overlay";
   const branchLabel = ws.branch
     ? `<span>Branch <code>${escapeHtml(ws.branch)}</code>${ws.target_branch ? ` → <code>${escapeHtml(ws.target_branch)}</code>` : ""}</span>`
@@ -1165,8 +1196,10 @@ export function renderWorkspaceBarHtml(active) {
   const reviewTitle = isBusy
     ? "Wait for running turns and background jobs to finish before reviewing diff"
     : "Review exact files and unified diff before merging";
-  const mergeDisabled = !ws.pending || isBusy || ws.mergeable === false;
-  const mergeTitle = isBusy
+  const mergeDisabled = sbOff || !ws.pending || isBusy || ws.mergeable === false;
+  const mergeTitle = sbOff
+    ? "Sandboxes are turned off on this server; existing sandboxes can be viewed and discarded, not merged"
+    : isBusy
     ? "Wait for running turns and background jobs to finish before merging"
     : !ws.pending
     ? "No unmerged changes"
@@ -1613,8 +1646,8 @@ function renderInspectorHtml(active, items, latestSteps, toolResultsByCallId, st
   `;
 }
 
-function renderComposerActionsHtml(active) {
-  if (isSessionDiscarded(active)) {
+function renderComposerActionsHtml(active, state) {
+  if (isSessionDiscarded(active) || isSessionSandboxOffLocked(active, state)) {
     return `<button type="submit" class="primary-btn" id="btn-send" data-delivery="queue" disabled>Send ↵</button>`;
   }
   if (active?.state === "running") {
@@ -1627,9 +1660,12 @@ function renderComposerActionsHtml(active) {
   return `<button type="submit" class="primary-btn" id="btn-send" data-delivery="queue">Send ↵</button>`;
 }
 
-function composerPlaceholder(active, participantById) {
+function composerPlaceholder(active, participantById, state) {
   if (isSessionDiscarded(active)) {
     return "Sandbox discarded — create a new session to continue";
+  }
+  if (isSessionSandboxOffLocked(active, state)) {
+    return "Sandboxes are turned off on this server — view diff/history or discard this sandbox";
   }
   if (active?.state === "running") {
     return "Queue (Enter) or steer (Cmd+Enter)…";
@@ -1932,7 +1968,7 @@ function wireWorkspaceBar(container, ctx, active) {
       if (err?.workspace_status) {
         active.workspace_status = err.workspace_status;
         ctx.updateMergeBadges?.();
-        slot.innerHTML = renderWorkspaceBarHtml(active);
+        slot.innerHTML = renderWorkspaceBarHtml(active, ctx.state);
         wireWorkspaceBar(container, ctx, active);
         updatePendingMergesDom(container, ctx, active);
       }
@@ -2461,7 +2497,7 @@ export function patchHarnessStream(container, ctx, evt) {
       if (titleEl && !container.querySelector("#rename-inline-form")) {
         titleEl.textContent = active.title || active.id;
       }
-      const discarded = isSessionDiscarded(active);
+      const discarded = isSessionDiscarded(active) || isSessionSandboxOffLocked(active, state);
       const modeSel = container.querySelector("#sel-session-mode");
       if (modeSel) {
         modeSel.value = active.mode || "default";
@@ -2489,7 +2525,7 @@ export function patchHarnessStream(container, ctx, evt) {
       }
       const wsSlot = container.querySelector("#workspace-bar-slot");
       if (wsSlot && (!evt.patch || "workspace_status" in evt.patch || "state" in evt.patch || "jobs" in evt.patch)) {
-        wsSlot.innerHTML = renderWorkspaceBarHtml(active);
+        wsSlot.innerHTML = renderWorkspaceBarHtml(active, state);
         wireWorkspaceBar(container, ctx, active);
       }
 
@@ -2498,13 +2534,13 @@ export function patchHarnessStream(container, ctx, evt) {
       const actionsMode = discarded ? "discarded" : active.state === "running" ? "running" : "idle";
       if (actionsEl && actionsEl.dataset.mode !== actionsMode) {
         actionsEl.dataset.mode = actionsMode;
-        actionsEl.innerHTML = renderComposerActionsHtml(active);
+        actionsEl.innerHTML = renderComposerActionsHtml(active, state);
         const submitComposer = createSubmitComposer(container, ctx);
         wireComposerActions(container, ctx, active, submitComposer);
       }
       const ta = container.querySelector("#composer-input");
       if (ta) {
-        ta.placeholder = composerPlaceholder(active, participantById);
+        ta.placeholder = composerPlaceholder(active, participantById, state);
         ta.disabled = discarded;
       }
       const fileInp = container.querySelector("#file-attach-input");
@@ -2731,7 +2767,7 @@ export function renderHarnessView(container, ctx) {
     const place = active.placement || { kind: "tin", path: "" };
     const isTin = place.kind === "tin";
     const isBypass = active.mode === "bypass";
-    const discarded = isSessionDiscarded(active);
+    const discarded = isSessionDiscarded(active) || isSessionSandboxOffLocked(active, state);
     const sourcePath = place.source || place.path || "/home/iodide";
 
     // Safety / rate-limit banners
@@ -2748,7 +2784,7 @@ export function renderHarnessView(container, ctx) {
     }
 
     // Sandbox workspace diff/merge/discard bar
-    const workspaceBarHtml = renderWorkspaceBarHtml(active);
+    const workspaceBarHtml = renderWorkspaceBarHtml(active, state);
 
     const compactStepsHtml = renderCompactStepsHtml(latestSteps, state);
 
@@ -2830,10 +2866,10 @@ export function renderHarnessView(container, ctx) {
               <input type="file" id="file-attach-input" accept="image/png,image/jpeg,image/gif,image/webp" multiple class="hidden" ${discarded ? "disabled" : ""}>
             </label>
             <textarea id="composer-input" class="composer-textarea" rows="1" ${discarded ? "disabled" : ""} placeholder="${escapeHtml(
-              composerPlaceholder(active, participantById)
+              composerPlaceholder(active, participantById, state)
             )}">${escapeHtml(state.composerDraft || "")}</textarea>
             <div class="composer-actions" id="composer-actions" data-mode="${discarded ? "discarded" : active.state === "running" ? "running" : "idle"}">
-              ${renderComposerActionsHtml(active)}
+              ${renderComposerActionsHtml(active, state)}
             </div>
           </div>
           <div class="composer-toolbar">
@@ -2868,10 +2904,7 @@ export function renderHarnessView(container, ctx) {
         <div class="sidebar-head">
           <span class="sidebar-title">Projects</span>
           <div class="sidebar-actions">
-            <label class="sidebar-sandbox-toggle" title="Create new sessions in an isolated bwrap sandbox (git worktree or overlay)">
-              <input type="checkbox" id="chk-prefer-sandbox" ${state.preferSandbox ? "checked" : ""}>
-              <span>Sandbox</span>
-            </label>
+            ${renderSidebarSandboxToggleHtml(state)}
             <button type="button" class="primary-btn compact-btn" id="btn-browse-folder">+ Folder…</button>
             <button type="button" class="secondary-btn compact-btn icon-btn" id="btn-advanced-session" title="Advanced new session…" aria-label="Advanced new session">⚙</button>
           </div>
@@ -3369,7 +3402,8 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
       const wsKind = diffRes?.workspace || ws.workspace || session.placement?.workspace || "worktree";
       const runningJobs = getRunningJobs(session);
       const isBusy = session.state === "running" || runningJobs.length > 0;
-      const canMerge = Boolean(ws.pending) && ws.mergeable !== false && !isBusy && ws.state !== "discarded";
+      const sbOff = !areSandboxesEnabled(ctx.state);
+      const canMerge = !sbOff && Boolean(ws.pending) && ws.mergeable !== false && !isBusy && ws.state !== "discarded";
 
       const filesTableHtml = files.length
         ? `
@@ -3622,7 +3656,8 @@ function openFolderBrowserModal(ctx, container) {
   const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
   let currentPath = active?.placement?.source || active?.placement?.path || "~";
   let showHidden = false;
-  let useSandbox = Boolean(state.preferSandbox);
+  const sbEnabled = areSandboxesEnabled(state);
+  let useSandbox = sbEnabled && Boolean(state.preferSandbox);
   let currentDir = null;
   let currentIsGit = false;
   let filterText = "";
@@ -3665,9 +3700,13 @@ function openFolderBrowserModal(ctx, container) {
         <div class="fb-footer">
           <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
             <button type="button" class="secondary-btn" id="fb-cancel">Cancel</button>
-            <label class="fb-hidden-toggle" title="Isolate edits inside a bwrap sandbox (git worktree or overlay)">
-              <input type="checkbox" id="fb-sandbox" ${useSandbox ? "checked" : ""}> Sandbox (bwrap)
-            </label>
+            ${
+              sbEnabled
+                ? `<label class="fb-hidden-toggle" title="Isolate edits inside a bwrap sandbox (git worktree or overlay)">
+                     <input type="checkbox" id="fb-sandbox" ${useSandbox ? "checked" : ""}> Sandbox (bwrap)
+                   </label>`
+                : ""
+            }
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button type="button" class="secondary-btn" id="fb-pin" ${!currentDir ? "disabled" : ""}>Pin Project</button>
@@ -3803,7 +3842,8 @@ function openNewSessionModal(ctx, container) {
   const modelList = state.models?.length ? state.models : [{ id: defaultModel, label: defaultModel }];
   const modelOpts = renderModelOptionsHtml(modelList, state.connections, defaultModel);
   const defaultPath = active?.placement?.source || active?.placement?.path || "/home/iodide/ligand";
-  const preferSandbox = Boolean(state.preferSandbox);
+  const sbEnabled = areSandboxesEnabled(state);
+  const preferSandbox = sbEnabled && Boolean(state.preferSandbox);
 
   openModal(
     "Advanced New Session",
@@ -3821,7 +3861,7 @@ function openNewSessionModal(ctx, container) {
           <label for="ns-place">Placement</label>
           <select id="ns-place" class="form-select">
             <option value="tin:live" ${!preferSandbox ? "selected" : ""}>On tin — direct folder (default)</option>
-            <option value="sandbox:auto" ${preferSandbox ? "selected" : ""}>Sandbox (bwrap) — auto git worktree / overlay</option>
+            ${sbEnabled ? `<option value="sandbox:auto" ${preferSandbox ? "selected" : ""}>Sandbox (bwrap) — auto git worktree / overlay</option>` : ""}
           </select>
         </div>
         <div class="form-field">
@@ -3856,7 +3896,7 @@ function openNewSessionModal(ctx, container) {
     e.preventDefault();
     const [pKind] = document.querySelector("#ns-place").value.split(":");
     const path = normalizeProjectPath(document.querySelector("#ns-path").value.trim() || "/home/iodide/ligand");
-    const sandbox = pKind === "sandbox";
+    const sandbox = sbEnabled && pKind === "sandbox";
     const placement = { kind: "tin", path };
     const grants = [];
     if (document.querySelector("#ns-grant-spend").checked) {
