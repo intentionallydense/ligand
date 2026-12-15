@@ -158,6 +158,18 @@ class Stub:
     def stream(self, model: str, messages: list, tools: list, session_id: str | None = None):
         self.last_messages = messages
         last = messages[-1]
+        if messages[0]["role"] == "system" and messages[0]["content"].startswith("[ligand project-state]"):
+            # the current file, minus lines naming a missing path, plus the last user request from the transcript
+            body = text_of(last.get("content"))
+            cur = body.split("\n", 1)[1].split("\n</current-file>", 1)[0]
+            if cur == "(the file does not exist yet)":
+                cur = "# Project state"
+            missing = re.findall(r"^- `([^`]+)`", body.split("<missing-paths>", 1)[1].split("</missing-paths>")[0], re.M)
+            keep = [ln for ln in cur.splitlines() if not any(m in ln for m in missing)]
+            asks = re.findall(r"^USER: (.*)$", body, re.M)
+            yield ("text", "\n".join(keep + ([f"- Recent: {asks[-1][:80]}"] if asks else [])))
+            yield ("done", {"finish": "stop", "usage": None})
+            return
         text = text_of(last.get("content"))
         if last["role"] == "user" and "view:" in text and "[ligand: image" not in text:
             yield ("tool_call", {"id": "call_v", "name": "view_image",

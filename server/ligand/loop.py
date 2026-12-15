@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from . import media
 from . import hooks as H
 from . import memory as M
+from . import project as P
 from . import tools as T
 from . import usage as U
 from .provider import ProviderError, RateLimited
@@ -240,20 +241,17 @@ from . import jobs as J  # noqa: E402 - needs SPILL_DIR/_safe above
 SESSION_TOOLS.update(J.tools())
 
 
-SYSTEM = """You are {display}, working in ligand, a shared workspace on Sylvia's server "tin".
-Session folder: {cwd}. You act as the user `iodide` with real files, git and tools.
-Work carefully; prefer small verifiable steps; say plainly what you did and what you didn't check.
-Older parts of this conversation may be condensed into your own memories ("[ligand memory]" turns are
-written by ligand, not the user). Keep your session notes current with
-notes_update; they always stay with you. session_recall searches everything earlier."""
+SYSTEM = P.BASE_DEFAULT   # the default base prompt; the live one is editable (project.Project.base)
 
 
 class Runner:
     def __init__(self, store: Store, providers: dict, models: dict, executor=None, wiki=None,
-                 model_meta: list | None = None, auto_models: dict | None = None):
+                 model_meta: list | None = None, auto_models: dict | None = None, house_rules: str | None = None,
+                 state_model: str | None = None, owner: str | None = None):
         from .worker import local_executor
         self.wiki = wiki
         self.folder = M.Folder(self)
+        self.project = P.Project(self, house_rules, state_model, owner)   # system prompt files + AGENTS.md pass
         self.connection_meta: dict = {}
         self.model_meta = list(model_meta or [{"id": m, "provider": p, "label": m} for m, p in models.items()])
         self.auto_models = auto_models   # {"provider": "go", "exclude": [...]} -> list live from the provider
@@ -375,9 +373,12 @@ class Runner:
 
     # ---- history -> provider messages -------------------------------------------------------
     def system_message(self, session: dict) -> dict:
-        agent = self.store.participant(session["agent"]) or {"display": "Agent"}
-        name = session.get("handle") if agent.get("internal") or not agent.get("display") else agent["display"]
-        return {"role": "system", "content": SYSTEM.format(display=name or "an agent", cwd=session["placement"]["path"])}
+        """Base prompt + house rules + project instructions, as read at the start of the current/last turn."""
+        return {"role": "system", "content": self.project.assemble(session)}
+
+    def tool_schemas(self) -> list:
+        return [s for s, _ in T.TOOLS.values()] + [s for s, _ in SESSION_TOOLS.values()] \
+            + ([s for s, _ in WIKI_TOOLS.values()] if self.wiki else [])
 
     ELIDE_MIN = ELIDE_MIN
 
@@ -534,6 +535,7 @@ class Runner:
             items = st.items(sid)   # prompt hooks look at user messages from here on (queued and steered too)
             self.hook_floor[sid] = min((it["seq"] for it in items if it.get("turn") == turn["id"]), default=None) \
                 or max((it["seq"] for it in items if it["type"] == "message" and it.get("role") == "user"), default=0)
+            self.project.turn_start(st.session(sid))   # re-read prompt files now; fixed for the rest of the turn
             for _ in range(MAX_STEPS):
                 if cancel.is_set():
                     break
@@ -591,12 +593,12 @@ class Runner:
                             self.start_turn(sid, t)
                     elif st.session(sid).get("state") != "rate_limited":
                         self.folder.kick(sid)   # idle: fold older history into memories, a few units at a time
+                        self.project.state.kick(sid)   # and, if files changed, revise the project's AGENTS.md
 
     def _step(self, session: dict, turn: dict, cancel: threading.Event) -> bool:
         st, sid, agent = self.store, session["id"], session["agent"]
         model = session["model"]
-        schemas = [s for s, _ in T.TOOLS.values()] + [s for s, _ in SESSION_TOOLS.values()] \
-            + ([s for s, _ in WIKI_TOOLS.values()] if self.wiki else [])
+        schemas = self.tool_schemas()
         if self.hooks and not self._prompt_hooks(session, turn, cancel):
             return False
         msg_item = think_item = None

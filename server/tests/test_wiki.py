@@ -153,7 +153,8 @@ class WikiHttp(unittest.TestCase):
         _, hk = store.add_participant("sylvia", "human", "Sylvia")
         wiki = Wiki(os.path.join(d, "wiki"), store)
         s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
-        httpd = serve(store, Runner(store, {"s": Stub()}, {"stub": "s"}, wiki=wiki),
+        httpd = serve(store, Runner(store, {"s": Stub()}, {"stub": "s"}, wiki=wiki,
+                                          house_rules=os.path.join(store.dir, "no-house-rules.md")),
                       [{"id": "stub", "provider": "s", "label": "s"}], "127.0.0.1", port)
         self.addCleanup(httpd.shutdown)
 
@@ -352,7 +353,8 @@ class SessionHandles(unittest.TestCase):
         d = tempfile.mkdtemp()
         self.store = Store(d)
         self.w = Wiki(os.path.join(d, "wiki"), self.store)
-        self.runner = Runner(self.store, {"s": Stub()}, {"stub": "s"}, wiki=self.w)
+        self.runner = Runner(self.store, {"s": Stub()}, {"stub": "s"}, wiki=self.w,
+                             house_rules=os.path.join(self.store.dir, "no-house-rules.md"))
         self.syl, _ = self.store.add_participant("sylvia", "human", "Sylvia")
         self.flash, _ = self.store.add_participant("flash", "agent", "Flash")
 

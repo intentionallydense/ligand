@@ -1,0 +1,404 @@
+"""What goes into a session's system prompt, and keeping the project's AGENTS.md current.
+
+System prompt = ligand's base prompt (editable, stored in the DB; default BASE_DEFAULT)
+              + house rules (iodide's ~/.claude/CLAUDE.md: every agent on tin reads it)
+              + project instructions (AGENTS.md / CLAUDE.md from the git root down to the session folder).
+The files are real files, read through the worker as the session user. They are re-read at the start of each turn
+and held for the whole turn (and for memory folding after it), so the prompt prefix is stable and stays cached.
+
+Project-state pass: when a session that changed files goes idle, the session's model rewrites the project's
+AGENTS.md from the recent transcript: information about the project only (what exists, how to run it, what changed,
+what's broken or half-done, decisions and why), never advice on how to work. The result is a proposal in the DB;
+it is applied at once if it revises an existing file in an untainted session; creating a new file, or any change
+from a tainted session (one that read web content), waits for a human.
+"""
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import re
+import sys
+import threading
+import time
+
+from . import memory as M
+from .store import new_id, now
+from .tools import Ctx
+
+BASE_DEFAULT = """You are {display}, working in ligand, a shared workspace on Sylvia's server "tin".
+Session folder: {cwd}. You act as the user `iodide` with real files, git and tools.
+Work carefully; prefer small verifiable steps; say plainly what you did and what you didn't check.
+Older parts of this conversation may be condensed into your own memories ("[ligand memory]" turns are
+written by ligand, not the user). Keep your session notes current with
+notes_update; they always stay with you. session_recall searches everything earlier."""
+
+BASE_KEY = "base_prompt"
+HOUSE_DEFAULT = "~/.claude/CLAUDE.md"
+FILE_PROMPT_MAX = 32_000    # chars of one instruction file put in the prompt
+STATE_MAX = 8192            # bytes the project-state file may grow to
+STATE_HARD = 12_288         # a revision longer than this is refused (after one request to shorten)
+TRANSCRIPT_MAX = 30_000     # chars of recent transcript the pass reads (the newest part)
+IDLE_DELAY = 20.0           # seconds a session must stay idle before its pass runs
+WRITE_TOOLS = ("write_file", "edit_file")
+
+STATE_PROMPT = """[ligand project-state] You keep {name} up to date: the file at the root of this project that tells \
+the next agent or person what they need to know about the project as it is now.
+
+It holds only information about the project:
+- what exists and where (layout, key files, services, data, config)
+- how to build, run, test and deploy it (exact commands)
+- what changed recently and why (decisions and their reasons)
+- what is half-done, known broken, or planned next
+It never holds advice on how to work: no rules, no "lessons learned", no reminders to be careful, nothing about \
+how an agent should behave. Do not add such lines. If the file already has lines like that, someone may have put \
+them there on purpose: leave them as they are.
+
+Revise the whole file rather than appending: correct or delete lines the transcript shows are wrong or outdated \
+(including the missing paths listed), merge duplicates, move facts to where they belong, keep the existing \
+structure and headings where they still fit. Use only facts from the transcript and the current file; don't guess. \
+Keep it under {max} bytes: when it is full, drop what matters least for the next person.
+
+Reply with the complete revised file and nothing else: no code fences, no commentary. If the transcript changes \
+nothing the file should say, reply with exactly NO_CHANGE."""
+
+
+class ProjectError(Exception):
+    pass
+
+
+def _render_base(text: str, display: str, cwd: str) -> str:
+    return text.replace("{display}", display).replace("{cwd}", cwd)   # not str.format: user text may hold braces
+
+
+def _cap(text: str) -> str:
+    return text if len(text) <= FILE_PROMPT_MAX else \
+        text[:FILE_PROMPT_MAX] + f"\n[ligand: file truncated here; {len(text) - FILE_PROMPT_MAX} more chars]"
+
+
+def unified(path: str, old: str, new: str) -> str:
+    return "".join(difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
+                                        fromfile=f"a/{path}", tofile=f"b/{path}"))
+
+
+def transcript(items: list[dict]) -> str:
+    """Compact text of recent items for the pass: messages, tool calls with short args, result summaries."""
+    out = []
+    for it in items:
+        t = it["type"]
+        if t == "message":
+            text = it.get("text") or ""
+            out.append(f"{it.get('role', '?').upper()}: {text[:3000]}" + (" [...]" if len(text) > 3000 else ""))
+        elif t == "tool_call":
+            args = json.dumps(it.get("args"), ensure_ascii=False)
+            out.append(f"TOOL {it.get('tool')}: {args[:600]}" + (" [...]" if len(args) > 600 else ""))
+        elif t == "tool_result":
+            text = (it.get("text") or "").strip()
+            out.append(f"  -> {'ok' if it.get('ok') else 'error'} ({it.get('summary', '')}): {text[:400]}"
+                       + (" [...]" if len(text) > 400 else ""))
+        elif t == "recall":
+            out.append(f"(memory of earlier turns) {it.get('text', '')[:2000]}")
+    s = "\n".join(out)
+    return s if len(s) <= TRANSCRIPT_MAX else "[... earlier transcript omitted]\n" + s[-TRANSCRIPT_MAX:]
+
+
+class Project:
+    def __init__(self, runner, house_path: str | None = None, state_model: str | None = None,
+                 owner_handle: str | None = None):
+        self.runner = runner
+        self.house_path = house_path or HOUSE_DEFAULT
+        self.state_model = state_model        # model for the project-state pass; default: the session's own
+        self.owner_handle = owner_handle      # who may edit house rules / base prompt; default: first human
+        self.snap: dict[str, dict] = {}       # session id -> context snapshot used for that session's prompt
+        self.lock = threading.Lock()
+        self.state = StatePass(self)
+        self._warned_owner = False
+
+    @property
+    def store(self):
+        return self.runner.store
+
+    def call(self, name: str, args: dict) -> dict:
+        """An internal worker call (runs as the session user); its JSON answer."""
+        r = self.runner.executor(name, args, Ctx(cwd="/"))
+        if not r.ok:
+            raise ProjectError(r.text)
+        return json.loads(r.text)
+
+    def owner(self) -> dict | None:
+        if not self.owner_handle and not self._warned_owner:
+            self._warned_owner = True
+            o = self.store.instance_owner(None)
+            print(f"ligand: warning: config `owner` is unset; treating the first human "
+                  f"({o['handle'] if o else 'none yet'}) as the owner", file=sys.stderr, flush=True)
+        return self.store.instance_owner(self.owner_handle)
+
+    # ---- base prompt ------------------------------------------------------------------------------------------
+    def base(self) -> dict:
+        v = self.store.setting(BASE_KEY)
+        text = v["text"] if v else BASE_DEFAULT
+        return {"text": text, "default": BASE_DEFAULT, "is_default": v is None,
+                "sha": hashlib.sha256(text.encode()).hexdigest()}
+
+    # ---- snapshots ------------------------------------------------------------------------------------------
+    def load(self, session: dict, fingerprint: bool = False) -> dict:
+        """Read base prompt + instruction files now and make them this session's prompt context."""
+        sid = session["id"]
+        snap = {"base": self.base(), "loaded": now(), "files": None, "error": None}
+        try:
+            snap["files"] = self.call("context_files", {"path": session["placement"]["path"], "house": self.house_path,
+                                                        "with_fingerprint": fingerprint})
+        except (ProjectError, ValueError) as e:
+            snap["error"] = str(e)[:300]
+            prev = self.snap.get(sid)
+            if prev and prev.get("files"):   # keep the last good files: an outage shouldn't change the prompt
+                snap["files"] = prev["files"]
+        with self.lock:
+            self.snap[sid] = snap
+        return snap
+
+    def snapshot(self, session: dict) -> dict:
+        with self.lock:
+            s = self.snap.get(session["id"])
+        return s or self.load(session)
+
+    def turn_start(self, session: dict) -> None:
+        snap = self.load(session, fingerprint=True)
+        files = snap.get("files") or {}
+        self.state.note_start(session["id"], files.get("fingerprint"))
+        if files and not snap.get("error"):
+            try:
+                self.stale(session, files=files)   # refreshes session.project_status.stale_refs
+            except (ProjectError, ValueError):
+                pass
+
+    def refresh_status(self, sid: str, stale: int | None | str = "keep") -> None:
+        """session.project_status = {pending_proposals, stale_refs}; written (and sent as session.updated) only
+        when it changes, so sidebars can badge sessions without polling. stale_refs is null until checked."""
+        s = self.store.session(sid)
+        if not s:
+            return
+        old = s.get("project_status") or {"pending_proposals": 0, "stale_refs": None}
+        new = {"pending_proposals": len(self.store.proposals(sid, "pending")),
+               "stale_refs": old.get("stale_refs") if stale == "keep" else stale}
+        if new != s.get("project_status"):
+            self.store.update_session(sid, {"project_status": new})
+
+    def in_prompt(self, files: dict | None) -> list[dict]:
+        """The instruction files that go into the prompt, in order: house rules, then project root -> folder."""
+        if not files:
+            return []
+        out = []
+        h = files.get("house") or {}
+        if h.get("exists") and h.get("text", "").strip():
+            out.append({**h, "kind": "house"})
+        for f in files.get("project") or []:
+            if f.get("exists") and not f.get("same_as") and f.get("text", "").strip():
+                out.append({**f, "kind": "project"})
+        return out
+
+    def assemble(self, session: dict, snap: dict | None = None) -> str:
+        snap = snap or self.snapshot(session)
+        agent = self.store.participant(session["agent"]) or {"display": "Agent"}
+        name = session.get("handle") if agent.get("internal") or not agent.get("display") else agent["display"]
+        parts = [_render_base(snap["base"]["text"], name or "an agent", session["placement"]["path"]).rstrip()]
+        for f in self.in_prompt(snap.get("files")):
+            if f["kind"] == "house":
+                parts.append(f'<house-rules path="{f["path"]}">\n(Shared by every agent on tin.)\n'
+                             f'{_cap(f["text"]).strip()}\n</house-rules>')
+            else:
+                parts.append(f'<project-instructions path="{f["path"]}">\n{_cap(f["text"]).strip()}\n'
+                             '</project-instructions>')
+        return "\n\n".join(p for p in parts if p)
+
+    def describe(self, snap: dict) -> dict:
+        """Metadata about a snapshot (no file texts) for the assembled-prompt endpoint."""
+        files = snap.get("files") or {}
+        return {"loaded": snap["loaded"], "error": snap.get("error"),
+                "base": {k: snap["base"][k] for k in ("is_default", "sha")},
+                "files": [{"kind": f["kind"], "path": f["path"], "sha": f["sha"], "truncated":
+                           len(f["text"]) > FILE_PROMPT_MAX or bool(f.get("truncated"))}
+                          for f in self.in_prompt(files)],
+                "root": files.get("root"), "cwd": files.get("cwd")}
+
+    # ---- the project-state file -------------------------------------------------------------------------------
+    @staticmethod
+    def target(files: dict) -> dict | None:
+        """The AGENTS.md the pass maintains: at the git root (created if missing), or in a non-git session folder
+        only if one already exists there."""
+        root = files.get("root") or files.get("cwd")
+        for f in files.get("project") or []:
+            if f["dir"] == root and f["name"] == "AGENTS.md":
+                return f if (f["exists"] or files.get("root")) else None
+        return None
+
+    def stale(self, session: dict, path: str | None = None, files: dict | None = None) -> dict:
+        """Missing path refs in the project-state file (or another of the session's instruction files)."""
+        files = files or self.call("context_files", {"path": session["placement"]["path"], "house": self.house_path})
+        t = self.target(files)
+        if not path:
+            if not t:
+                self.refresh_status(session["id"], 0)
+                return {"path": None, "exists": False, "checked": 0, "missing": []}
+            path = t["path"]
+        elif path not in {f["path"] for f in files["project"]}:
+            raise ValueError("path is not one of this session's instruction files")
+        out = self.call("stale_refs", {"path": path, "cwd": files["cwd"]})
+        if t and path == t["path"]:
+            self.refresh_status(session["id"], len(out["missing"]))
+        return out
+
+    def restale(self, sid: str) -> None:
+        """After the file changed: recount its stale refs (and pending proposals) for project_status."""
+        s = self.store.session(sid)
+        try:
+            self.stale(s)
+        except (ProjectError, ValueError):
+            self.refresh_status(sid)
+
+    def apply(self, pid: str, actor: str | None, auto: bool = False) -> tuple[int, dict]:
+        p = self.store.proposal(pid)
+        if not p:
+            return 404, {"error": "no such proposal"}
+        if p["state"] != "pending":
+            return 409, {"error": f"proposal is {p['state']}"}
+        r = self.call("write_text", {"path": p["path"], "content": p["proposed_text"], "base_sha": p["base_sha"]})
+        if not r["ok"]:
+            if auto:
+                self.store.update_proposal(pid, {"note": "not applied: the file changed after the proposal was made"},
+                                           expect_state="pending")
+            return 409, {"error": "the file changed since this proposal was made", "current_sha": r["current"]["sha"]}
+        upd = self.store.update_proposal(pid, {"state": "accepted", "auto": auto, "decided_by": actor,
+                                               "decided_at": now(), "applied_sha": r["sha"]}, actor=actor,
+                                         expect_state="pending")
+        if upd:
+            self.restale(p["session"])
+        return (200, upd) if upd else (409, {"error": "proposal was decided meanwhile"})
+
+    def dismiss(self, pid: str, actor: str) -> tuple[int, dict]:
+        upd = self.store.update_proposal(pid, {"state": "dismissed", "decided_by": actor, "decided_at": now()},
+                                         actor=actor, expect_state="pending")
+        if upd:
+            self.refresh_status(upd["session"])
+            return 200, upd
+        p = self.store.proposal(pid)
+        return (404, {"error": "no such proposal"}) if not p else (409, {"error": f"proposal is {p['state']}"})
+
+    def revert(self, pid: str, actor: str) -> tuple[int, dict]:
+        """Undo an accepted proposal: put the file back as it was, if nobody changed it since."""
+        p = self.store.proposal(pid)
+        if not p:
+            return 404, {"error": "no such proposal"}
+        if p["state"] != "accepted":
+            return 409, {"error": f"proposal is {p['state']}"}
+        r = self.call("write_text", {"path": p["path"], "content": p["base_text"] if p["base_sha"] else None,
+                                     "base_sha": p["applied_sha"]})
+        if not r["ok"]:
+            return 409, {"error": "the file changed since this proposal was applied", "current_sha": r["current"]["sha"]}
+        upd = self.store.update_proposal(pid, {"state": "reverted", "reverted_by": actor, "reverted_at": now()},
+                                         actor=actor, expect_state="accepted")
+        self.restale(p["session"])
+        return (200, upd) if upd else (409, {"error": "proposal changed meanwhile"})
+
+
+class StatePass:
+    """Folder-style background job (see memory.Folder.kick): one pass per session at a time."""
+
+    def __init__(self, project: Project):
+        self.p = project
+        self.busy: set[str] = set()
+        self.lock = threading.Lock()
+        self.start_fp: dict[str, str | None] = {}   # session -> work-tree fingerprint when its first unexamined turn began
+        self.delay = IDLE_DELAY
+
+    def note_start(self, sid: str, fp: str | None) -> None:
+        with self.lock:
+            self.start_fp.setdefault(sid, fp)
+
+    def kick(self, sid: str) -> None:
+        with self.lock:
+            if sid in self.busy:
+                return
+            self.busy.add(sid)
+
+        def run():
+            try:
+                time.sleep(self.delay)
+                if not self.p.runner.busy(sid):
+                    self.run_once(sid)
+            except Exception as e:  # noqa: BLE001 - best effort; the next idle period tries again
+                self.p.store.emit("project.error", {"session": sid, "error": str(e)[:300]}, session=sid)
+            finally:
+                with self.lock:
+                    self.busy.discard(sid)
+        threading.Thread(target=run, daemon=True, name=f"state-{sid}").start()
+
+    def run_once(self, sid: str, force: bool = False) -> dict | None:
+        """One pass. Returns the proposal made (already applied unless the session is tainted), or None."""
+        p, st = self.p, self.p.store
+        session = st.session(sid)
+        items = M.live(st.items(sid))
+        since = session.get("project_state_seq") or 0
+        new = [it for it in items if it["seq"] > since]
+        if not new:
+            return None
+        files = p.call("context_files", {"path": session["placement"]["path"], "house": p.house_path,
+                                         "with_fingerprint": True})
+        fp = files.get("fingerprint")
+        with self.lock:
+            start = self.start_fp.get(sid, "?")
+        wrote = any(it["type"] == "tool_call" and it.get("tool") in WRITE_TOOLS and it.get("status") == "done"
+                    for it in new)
+        moved = start != "?" and fp is not None and start != fp
+        if not (wrote or moved or force):
+            return None
+        with self.lock:
+            self.start_fp.pop(sid, None)
+        mark = {"project_state_seq": new[-1]["seq"]}
+        tgt = p.target(files)
+        if not tgt:
+            st.update_session(sid, mark)
+            return None
+        stale = p.call("stale_refs", {"path": tgt["path"], "cwd": files["cwd"]})["missing"] if tgt["exists"] else []
+        text = self._revise(session, tgt, stale, transcript(new))
+        st.update_session(sid, mark)
+        if text is None or text.strip() == tgt["text"].strip():
+            return None
+        prop = {"id": new_id("prp"), "session": sid, "path": tgt["path"], "base_sha": tgt["sha"],
+                "base_text": tgt["text"], "proposed_text": text,
+                "proposed_sha": hashlib.sha256(text.encode()).hexdigest(),
+                "diff": unified(tgt["name"], tgt["text"], text), "stale": stale,
+                "created": now(), "state": "pending", "tainted": bool(session.get("taint")), "auto": False,
+                "model": p.state_model or session["model"], "decided_by": None, "decided_at": None,
+                "applied_sha": None, "note": None}
+        st.add_proposal(prop, actor=session["agent"])
+        # auto-apply only revisions of an existing file in an untainted session: creating a new AGENTS.md
+        # would quietly drop an untracked file into every repo a session touches, so that always waits for a human
+        if not session.get("taint") and tgt["exists"]:
+            p.apply(prop["id"], None, auto=True)
+        p.refresh_status(sid)
+        return st.proposal(prop["id"])
+
+    def _revise(self, session: dict, tgt: dict, stale: list, trans: str) -> str | None:
+        r = self.p.runner
+        model = self.p.state_model or session["model"]
+        cur = tgt["text"] if tgt["exists"] else "(the file does not exist yet)"
+        miss = "\n".join(f"- `{m['ref']}` (line {m['line']})" for m in stale) or "(none)"
+        user = (f'<current-file path="{tgt["path"]}">\n{cur}\n</current-file>\n\n'
+                f"<missing-paths>\nPaths the current file mentions that no longer exist:\n{miss}\n</missing-paths>\n\n"
+                f"<transcript>\n{trans}\n</transcript>")
+        msgs = [{"role": "system", "content": STATE_PROMPT.format(name=tgt["name"], max=STATE_MAX)},
+                {"role": "user", "content": user}]
+        for attempt in range(2):
+            out = M.complete(r, "project", session, model, msgs, session["id"] + "-project")
+            out = re.sub(r"\A```[\w-]*\n(.*)\n```\Z", r"\1", out.strip(), flags=re.S).strip()
+            if not out:
+                return None
+            if out == "NO_CHANGE":
+                return None
+            if len(out.encode()) <= STATE_MAX or (attempt == 1 and len(out.encode()) <= STATE_HARD):
+                return out + "\n"
+            msgs += [{"role": "assistant", "content": out},
+                     {"role": "user", "content": f"That is {len(out.encode())} bytes. Cut it to under {STATE_MAX} "
+                                                 "bytes and reply with the whole file again."}]
+        raise ProjectError("the revision stayed over the size cap")

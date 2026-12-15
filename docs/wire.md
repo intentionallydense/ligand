@@ -236,7 +236,8 @@ Every model call ligand makes is recorded with the token counts the provider rep
 asked for them with `stream_options: {include_usage: true}`). Counts the provider didn't report are `null`, never
 `0`; totals add only reported counts (a total is `null` if no call reported it) and `unreported` counts calls
 that reported nothing (e.g. interrupted mid-stream). A call that fails before the provider answers (429, HTTP
-error) isn't recorded. `kind`: `turn` (agent loop step), `fold` (memory folding, after turns), `title` (auto-title).
+error) isn't recorded. `kind`: `turn` (agent loop step), `fold` (memory folding, after turns), `title` (auto-title),
+`project` (the project-state pass that revises AGENTS.md; see System prompt & project state).
 
 `UsageTotals`:
 ```json
@@ -371,3 +372,75 @@ worker keeps pid/exit files and re-adopts) (the worker unit
 has `KillMode=process`, so restarting it doesn't kill its jobs). A background `bash` call goes through
 PreToolUse hooks like any `Bash` call (`tool_input` = `{command, run_in_background: true}`); a hook can deny or
 rewrite it before the job starts.
+
+## System prompt & project state (12-15; draft — pending Mica's confirmation)
+What the model sees as `messages[0]`: ligand's **base prompt** (editable, stored in the DB; `{display}` and `{cwd}`
+are substituted, other braces are literal) + **house rules** (`<house-rules path=...>`: iodide's `~/.claude/CLAUDE.md`,
+read by every agent on tin; config `house_rules` overrides the path) + **project instructions**
+(`<project-instructions path=...>`: `AGENTS.md` then `CLAUDE.md` in each folder from the git root down to the session
+folder; a CLAUDE.md symlinked to AGENTS.md appears once; each file capped at 32 000 chars). Files are real files, read
+and written by the worker as iodide. They are re-read at the **start of each turn** and held for the whole turn, so an
+edit takes effect at the next turn.
+
+**Owner** = config `owner` (a human handle; deploy sets it), else the first human participant added (logged as a
+warning at startup). Only the owner may PUT the base
+prompt or house rules (`editable_by_viewer` says whether the caller can).
+
+All writes are compare-and-swap: send the `sha` you loaded as `base_sha` (sha256 hex of the file bytes; `null` =
+the file must not exist yet). Mismatch -> `409 {error, current: {path, exists, text, sha}}`. Worker unreachable -> 502.
+```
+GET  /api/prompt/base            -> {text, default, is_default, sha, editable_by_viewer}
+PUT  /api/prompt/base            {text | null (= reset to default), base_sha} -> same shape; 403 non-owner, 409 stale
+GET  /api/prompt/house           -> {path, exists, text, sha, truncated?, editable_by_viewer}
+PUT  /api/prompt/house           {text, base_sha} -> same shape; 403 non-owner, 409 stale
+GET  /api/sessions/:id/project-files
+     -> {cwd, root (git root | null), state_file (path the project-state pass maintains | null), editable_by_viewer,
+         files: [{path, name: "AGENTS.md"|"CLAUDE.md", dir, exists, text, sha, same_as?, in_prompt}]}
+         (every candidate is listed, existing or not, so the UI can offer "create")
+PUT  /api/sessions/:id/project-files   {path (one of files[].path), text, base_sha} -> {path, exists, text, sha}; humans only
+GET  /api/sessions/:id/prompt    exactly what the model sees: during a turn, that turn's snapshot; between turns, a
+     fresh read (= what the next turn will see)
+     -> {session, live_turn, system: "...", messages: [...provider messages...], tools: [...schemas...],
+         context: {loaded, error, base: {is_default, sha}, files: [{kind: "house"|"project", path, sha, truncated}],
+                   root, cwd}}
+GET  /api/sessions/:id/project-stale[?path=]   path refs in the state file (or another of the session's
+     instruction files) that don't exist: inline `code` with a slash or a file extension, relative [links](x).
+     -> {path, exists, checked, missing: [{ref, line}]}
+```
+**Project-state pass.** When a session goes idle (20 s) after its files changed (a write_file/edit_file call, or the
+git work tree's HEAD/status changed since the turn began), the session's model (config `project_state_model`
+overrides) rewrites the state file (`AGENTS.md` at the git root; created there if missing; outside git only an
+existing one) from the recent transcript + the current file + the stale refs: information about the project only,
+revised in place, under 8 KB. The result is a proposal. **Revising an existing file in an untainted session:
+applied at once** (recorded as `accepted`, `auto: true`; revertable). **Creating a new file (`base_sha: null`), or
+any proposal from a tainted session (`session.taint`): stays `pending`** until a human accepts.
+```json
+{ "id": "prp_...", "session": "ses_...", "path": "/home/iodide/repo/AGENTS.md",
+  "base_sha": "..." | null, "base_text": "...", "proposed_text": "...", "proposed_sha": "...",
+  "diff": "--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ ...",          // unified diff text
+  "stale": [ { "ref": "src/gone.py", "line": 12 } ],        // what the pass was told is missing
+  "created": "...", "state": "pending" | "accepted" | "dismissed" | "reverted",
+  "tainted": false, "auto": false, "model": "...",
+  "decided_by": "ptc_..." | null, "decided_at": "..." | null, "applied_sha": "..." | null,
+  "note": null | "not applied: the file changed after the proposal was made",
+  "reverted_by"?: "ptc_...", "reverted_at"?: "..." }
+```
+```
+GET  /api/project-proposals?state=pending          across sessions the caller can see (newest first)
+GET  /api/sessions/:id/project-proposals?state=
+GET  /api/project-proposals/:id
+POST /api/project-proposals/:id/accept             writes the file if it still has base_sha; else 409 {error, current_sha}
+POST /api/project-proposals/:id/dismiss
+POST /api/project-proposals/:id/revert             accepted -> restores base_text (deletes the file if it was created)
+                                                   if the file still has applied_sha; else 409
+POST /api/sessions/:id/project-state               run the pass now, even without file changes -> {proposal | null}
+     (all four POSTs: humans only; 409 if the proposal is in the wrong state or the session is running)
+```
+**Session badge.** `session.project_status = {pending_proposals: n, stale_refs: n | null}` (null = not checked yet)
+is on `GET /api/sessions` items and `GET /api/sessions/:id`; it changes via `session.updated {patch: {project_status}}`,
+so no polling is needed. stale_refs is recounted at each turn start, after the pass, after accept/revert, and on
+`project-stale` / project-file PUTs. (`session.project_state_seq` is internal bookkeeping; ignore it.)
+
+SSE additions: `project.proposal` (full proposal, session-scoped), `project.proposal.updated` `{id, patch}`,
+`project.error` `{session, error}`, `prompt.updated` `{kind: "base"|"house"|"project", path?, sha?}` (house/base
+are global events, delivered to everyone; project ones are session-scoped).
