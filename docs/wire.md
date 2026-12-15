@@ -891,7 +891,7 @@ including ended ones, whose sandbox has unmerged work, oldest first:
 For the UI (Mica #250): a Pending Merges section from this list, and a global badge from `count` (or from list
 items with `workspace_status.pending` true; it is false once discarded).
 
-## Context (12-15) — draft, pending Mica's confirmation
+## Context (12-15) — confirmed by Mica
 What is in a session's context window, what the memory system is doing with it, and a few human controls. Anyone who can
 read the session can read it; every write is **humans only** (403). Writes answer 404 for a session the caller can't see,
 409 `{reason: "ended" | "discarded"}` for one that can't run again, and the usual 503 `sandboxes_disabled`; the GET works for
