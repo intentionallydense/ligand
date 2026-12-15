@@ -103,6 +103,33 @@ class Store:
         self._reserved: set[str] = set()   # session handles handed out by reserve_session_handle, not yet used
         row = self.db.execute("SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
         self.last_seq, self.last_hash = (row if row else (0, GENESIS))
+        self.migrate_project_state()
+
+    def migrate_project_state(self) -> int:
+        """Sessions from before the project-state pass get project_state_seq = their last item seq, so the pass
+        looks only at activity from now on (not their whole history); sandboxed ones are marked tainted.
+        Sessions created since carry the field (0). Idempotent; returns how many sessions changed."""
+        n = 0
+        with self.lock:
+            rows = [json.loads(r[0]) for r in self.db.execute("SELECT data FROM sessions")]
+            todo = [s for s in rows if "project_state_seq" not in s
+                    or ((s.get("placement") or {}).get("kind") == "sandbox" and not s.get("taint"))]
+            if not todo:
+                return 0
+            with self._tx():
+                for s in todo:
+                    patch = {}
+                    if "project_state_seq" not in s:
+                        r = self.db.execute("SELECT COALESCE(MAX(seq),0) FROM items WHERE session=?", (s["id"],)).fetchone()
+                        patch["project_state_seq"] = r[0]
+                    if (s.get("placement") or {}).get("kind") == "sandbox" and not s.get("taint"):
+                        patch.update({"taint": True, "taint_reasons": (s.get("taint_reasons") or []) + ["sandbox"]})
+                    s.update(patch)
+                    self.db.execute("UPDATE sessions SET data=? WHERE id=?", (canon(s), s["id"]))
+                    self._append("session.updated", {"id": s["id"], "patch": patch}, session=s["id"])
+                    n += 1
+            self.cv.notify_all()
+        return n
 
     # ---- event log -------------------------------------------------------------------------
     def _append(self, type_: str, data: dict, session: str | None = None, actor: str | None = None) -> int:
@@ -252,6 +279,7 @@ class Store:
             return h
 
     def create_session(self, s: dict, actor: str) -> dict:
+        s = {"project_state_seq": 0, **s}   # the project-state pass looks at items after this seq
         with self.lock:
             taken = self._session_handles()
             want = s.get("handle")
