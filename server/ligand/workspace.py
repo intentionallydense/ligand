@@ -1774,6 +1774,12 @@ def _leftovers(pl: dict) -> list[str]:
     return sorted(found)
 
 
+def ws_interrupted(ctx: T.Ctx, placement: dict) -> T.ToolResult:
+    """"true" if a merge of this overlay never came to its end (its record of folders is still there)."""
+    there = os.path.exists(os.path.join(os.path.dirname(placement["upper"]), MERGING))
+    return T.ToolResult(True, json.dumps(there), "ok")
+
+
 def _cleanup_error(pl: dict) -> str | None:
     left = _leftovers(pl)
     return None if not left else (
@@ -2154,4 +2160,4 @@ ws_diff, ws_merge, ws_discard = _locked(_ws_diff), _locked(_ws_merge), _locked(_
 
 
 INTERNAL = {"ws_create": ws_create, "ws_status": ws_status, "ws_diff": ws_diff, "ws_merge": ws_merge,
-            "ws_discard": ws_discard}
+            "ws_discard": ws_discard, "ws_interrupted": ws_interrupted}

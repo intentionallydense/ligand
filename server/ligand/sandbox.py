@@ -20,6 +20,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -63,8 +64,9 @@ def cache_dir(sid: str, root: str = CACHE_ROOT + "/sessions") -> str:
     return f"{root}/{re.sub(r'[^A-Za-z0-9_.-]', '_', sid or '')[:80] or 'x'}"
 
 
-def spec(session: dict, cache_root: str | None = None) -> dict | None:
-    """Server side: the sandbox spec for a session's tool calls, or None for unsandboxed placements."""
+def spec(session: dict, cache_root: str | None = None, ro_paths=()) -> dict | None:
+    """Server side: the sandbox spec for a session's tool calls, or None for unsandboxed placements. ro_paths: config
+    `sandbox_ro_paths`, shown read-only in every sandbox."""
     pl = session.get("placement") or {}
     if pl.get("kind") != "sandbox":
         return None
@@ -72,7 +74,8 @@ def spec(session: dict, cache_root: str | None = None) -> dict | None:
         from .loop import SPILL_DIR
         cache_root = SPILL_DIR
     keys = ("workspace", "root", "upper", "work", "git_dir", "branch")
-    return {**{k: pl[k] for k in keys if k in pl}, "cache": cache_dir(session["id"], cache_root)}
+    return {**{k: pl[k] for k in keys if k in pl}, "cache": cache_dir(session["id"], cache_root),
+            **({"ro_paths": list(ro_paths)} if ro_paths else {})}
 
 
 def private_dir(path: str) -> str:
@@ -129,6 +132,95 @@ def _under(p: str, d: str) -> bool:
     return p == d or p.startswith(d.rstrip("/") + "/")
 
 
+# ---- read-only extras: config `sandbox_ro_paths` (every call) and the scripts a hook names (that hook's call only) ------
+def _at_home(p: str, home: str) -> str:
+    """p as an absolute path whose $HOME part is `home` (the real path: what the sandbox mounts)."""
+    h = os.path.abspath(os.path.expanduser("~"))
+    p = os.path.normpath(os.path.expanduser(p))
+    return home + p[len(h):] if _under(p, h) else p
+
+
+def _hidden(p: str, home: str) -> str | None:
+    """hidden_overlap of p or of what it links to."""
+    cache = os.path.realpath(os.path.expanduser(CACHE_ROOT))
+    return hidden_overlap(p, cache, home) or hidden_overlap(os.path.realpath(p), cache, home)
+
+
+def ro_mounts(paths, sp: dict, home: str) -> list[tuple[str, str]]:
+    """[(real path, path in the sandbox)] for `sandbox_ro_paths`. Missing ones, and those that show anyway (outside
+    $HOME, or in the sandboxed folder), are left out. RuntimeError for one that must not be shown: then no
+    sandboxed call runs until the config is fixed."""
+    out = []
+    for raw in paths:
+        p = _at_home(str(raw), home)
+        if not os.path.isabs(p):
+            raise RuntimeError(f"config sandbox_ro_paths: {raw!r} isn't an absolute or ~/ path")
+        why = _hidden(p, home) or ("is inside /tmp, which is the sandbox's own" if _under(p, "/tmp") else None)
+        if why:
+            raise RuntimeError(f"config sandbox_ro_paths: {p} can't be shown in sandboxes: it {why}")
+        if os.path.exists(p) and _under(p, home) and not _under(p, sp["root"]):
+            out.append((os.path.realpath(p), p))
+    return sorted(out, key=lambda m: m[1])   # a folder before what is in it
+
+
+def named_paths(command: str, args: list | None, project: str, home: str) -> list[str]:
+    """The absolute and ~/ paths a hook's command line names ($HOME and $CLAUDE_PROJECT_DIR filled in), also inside a
+    quoted `bash -c` script; not what it redirects output to."""
+    out: list[str] = []
+
+    def word(w: str, depth: int):
+        for c in (w, w.partition("=")[2]):   # also --config=/path and VAR=/path
+            for var, val in (("CLAUDE_PROJECT_DIR", project), ("HOME", home)):
+                c = re.sub(r"\$(?:%s\b|\{%s\})" % (var, var), lambda m: val, c)
+            if c.startswith(("/", "~/")):
+                out.append(_at_home(c, home))
+        if re.search(r"\s", w) and depth < 3:
+            shell(w, depth + 1)
+
+    def shell(text: str, depth: int):
+        lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lex.whitespace_split, lex.commenters = True, ""
+        try:
+            words = list(lex)
+        except ValueError:   # unbalanced quotes
+            words = text.split()
+        for prev, w in zip(["", *words], words):
+            if not (">" in prev and set(prev) <= set("<>&|")):
+                word(w, depth)
+    if args is None:
+        shell(command, 0)
+    else:
+        for w in (command, *args):
+            word(str(w), 0)
+    return list(dict.fromkeys(out))
+
+
+def hook_mounts(sp: dict, command: str, args: list | None, project: str, home: str):
+    """(mounts, unseen, unsafe) for one hook run. The command line is the trusted config's (ligand's, or the user's
+    settings.json read outside the sandbox). mounts: [(real path, path)] of the regular files it names that the
+    sandbox doesn't show, and nothing else next to them. unseen / unsafe: a sentence for each thing it names that
+    isn't in the sandbox, and for each file that the agent can write (a guard there guards nothing)."""
+    mounts, unseen, unsafe = [], [], []
+    shown = [*home_keep(home), *[d for _, d in sp.get("ro") or []], sp["spill"], PKG_ROOT,
+             *([sp["git_dir"]] if sp.get("git_dir") else [])]
+    for p in named_paths(command, args, project, home):
+        if os.path.isdir(p):
+            if _under(p, home) and not any(_under(p, d) for d in (*shown, sp["root"])):
+                unseen.append(f"{p} isn't visible in the sandbox (it's a folder: only files that the hook's command "
+                              "names are shown; config sandbox_ro_paths adds folders)")
+        elif _under(p, sp["root"]) or _under(p, "/tmp"):
+            unsafe.append(f"the hook script {p} is where the sandboxed agent can change it, so it wasn't run")
+        elif not os.path.exists(p):
+            unseen.append(f"{p} isn't visible in the sandbox (there is no such file)")
+        elif os.path.isfile(p):
+            why = _hidden(p, home)
+            if why:
+                unseen.append(f"{p} isn't visible in the sandbox (it {why}, which sandboxes hide)")
+            elif _under(p, home) and not any(_under(p, d) for d in shown):
+                mounts.append((os.path.realpath(p), p))
+    return mounts, unseen, unsafe
+
+
 def _via_links(hide: list[tuple[str, bool]], keep: list[str]) -> list[tuple[str, bool]]:
     """hide, plus the same places as seen through a kept path that is a symlink: with ~/.config/git ->
     ~/dotfiles/git, the secret is ~/dotfiles/git/credentials but is bound back as ~/.config/git/credentials."""
@@ -153,6 +245,7 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
     read-only with nothing writable in it, so a sandbox can neither corrupt the canonical repo nor touch another
     sandbox. ligand never runs git on the clone's .git (workspace.py: shadow repos), so its config is harmless.
     Overlay: the real folder is mounted at its own path as a kernel overlay whose upper dir records every change.
+    sp["ro"]: [(real path, path)] of read-only extras (ro_mounts, hook_mounts).
     Not mounted at all: the session's job files, other sessions' anything, ligand's cache."""
     a = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--new-session",
          "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
@@ -160,6 +253,8 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
         a += ["--tmpfs", home]
         for p in keep:
             a += ["--ro-bind", os.path.realpath(p), p]
+        for src, dst in sp.get("ro") or []:
+            a += ["--ro-bind", src, dst]
     a += ["--bind", sp["tmp"], "/tmp", "--ro-bind", sp["spill"], sp["spill"]]
     if pkg:   # ligand's own code (the in-sandbox runner), read-only, wherever it lives (/nix/store in production)
         a += ["--ro-bind", pkg, pkg]
@@ -174,7 +269,7 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
     # Last, after every mount above, so these win over whatever was bound back. Only those that the $HOME tmpfs took
     # away and that no mount touches are left out: they don't exist in there (a cover would show up as an
     # unreadable ~/.npmrc, say, which some tools fail on).
-    back = [*keep, *[sp[k] for k in ("root", "git_dir", "spill") if sp.get(k)], *([pkg] if pkg else [])]
+    back = [*keep, *[d for _, d in sp.get("ro") or []], *[sp[k] for k in ("root", "git_dir", "spill") if sp.get(k)], *([pkg] if pkg else [])]
     for p, is_dir in hide:
         if home and _under(p, home) and p != home and not any(_under(p, m) or _under(m, p) for m in back):
             continue
@@ -246,6 +341,7 @@ def prepare(sp: dict) -> dict:
     sp["cache"] = private_dir(sp["cache"])
     sp["spill"] = private_dir(os.path.join(sp["cache"], "spill"))
     sp["tmp"] = private_dir(os.path.join(sp["cache"], "tmp"))
+    sp["ro"] = ro_mounts(sp.pop("ro_paths", ()), sp, os.path.realpath(os.path.expanduser("~")))
     return sp
 
 
@@ -271,8 +367,21 @@ def run_sandboxed(name: str, args: dict, ctx: T.Ctx) -> T.ToolResult:
     err = RUNNER.unavailable()
     if err:
         return T.ToolResult(False, err, "no sandbox")
+    unseen: list[str] = []
+    try:
+        sp = prepare(ctx.sandbox)
+    except RuntimeError as e:
+        return T.ToolResult(False, str(e), "no sandbox")
+    if name == "run_hook":
+        args = dict(args)
+        guard = args.pop("guard", False)
+        mounts, unseen, unsafe = hook_mounts(sp, args["command"], args.get("args"), ctx.cwd,
+                                             os.path.realpath(os.path.expanduser("~")))
+        if guard and unsafe:
+            return T.ToolResult(False, json.dumps({"code": None, "error": None, "unseen": unsafe}), "hook not run")
+        sp["ro"] = sp["ro"] + mounts
     inner = [sys.executable, *(["-P"] if sys.version_info >= (3, 11) else []), "-m", "ligand.sandbox"]
-    argv = RUNNER.argv(prepare(ctx.sandbox), inner, chdir="/")
+    argv = RUNNER.argv(sp, inner, chdir="/")
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in (PKG_ROOT, os.environ.get("PYTHONPATH")) if p)}
     try:
         p = subprocess.Popen(argv, cwd="/", env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -313,6 +422,8 @@ def run_sandboxed(name: str, args: dict, ctx: T.Ctx) -> T.ToolResult:
     out = bufs.get("o", b"").decode("utf-8", errors="replace").strip().splitlines()
     try:
         d = json.loads(out[-1])
+        if unseen and d["text"].startswith("{"):   # for the message, should the hook fail
+            d["text"] = json.dumps({**json.loads(d["text"]), "unseen": unseen})
         return T.ToolResult(d["ok"], d["text"], d["summary"], d["taints"])
     except (IndexError, ValueError, KeyError, TypeError):
         if ctx.cancelled():
@@ -434,13 +545,14 @@ def refresh(runner, sid: str, raw: dict | None = None, ending_turn: bool = False
 def check_interrupted(runner) -> list[str]:
     """At startup: recompute the status of every overlay whose last merge was cut short by a crash, so that what it left
     in the real folder shows (`cleanup_error`) without anyone opening the diff. Returns their session ids."""
-    from .workspace import MERGING
     out = []
     for s in runner.store.sessions():
         pl = s.get("placement") or {}
         if pl.get("kind") == "sandbox" and pl.get("workspace") == "overlay" and \
-                (s.get("workspace_status") or {}).get("state") != "discarded" and \
-                os.path.exists(os.path.join(os.path.dirname(pl["upper"]), MERGING)):
+                (s.get("workspace_status") or {}).get("state") != "discarded":
+            r = runner.executor("ws_interrupted", {"placement": pl}, T.Ctx(cwd="/", timeout=15))
+            if not r.ok or r.text != "true":   # asked of the worker: the server's user can't look in there
+                continue
             with runner.hold(s["id"], "checked") as busy:
                 if not busy:
                     refresh(runner, s["id"])

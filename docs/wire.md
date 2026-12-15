@@ -327,6 +327,10 @@ timeouts, failures to start and unparseable JSON are non-blocking and logged as 
 `permissionDecision` `deny` (or deprecated `decision: "block"`) denies; `ask` / `defer` also deny (ligand has no
 approval prompt for hooks yet); `allow` + `updatedInput` rewrites the call. `continue: false` ends the turn;
 `systemMessage` becomes a notice. `additionalContext` / plain stdout reach the model in a `<system-reminder>`.
+**In sandboxed sessions** a PreToolUse hook that fails in any way (doesn't start, times out, another exit code without
+JSON) denies the call instead: the sandbox may be why it failed, and a guard that can't run must not wave calls
+through. `denied_reason` then names every path in the hook's command line that the sandbox doesn't show, e.g.
+`PreToolUse:Bash hook error: [cmd]: /home/iodide/x.py isn't visible in the sandbox (there is no such file); ...`.
 Not supported: http/prompt/agent/mcp_tool hooks, `onFailure`, `async`, `updatedToolOutput`, other events.
 
 **Wire additions (additive, optional fields):**
@@ -547,6 +551,15 @@ tests). Exactly:
 - `--tmpfs $HOME`: the home dir is empty. Bound back read-only: `~/.gitconfig`, `~/.config/git`, `~/.profile`,
   `~/.bash_profile`, `~/.bashrc`, `~/.nix-profile`, `~/.local/state/nix`, `~/.config/nix`, `~/.nix-defexpr` (those
   that exist, symlinks resolved), and the session's spill dir `~/.cache/ligand/sessions/<sid>/spill`.
+- Hook scripts: while a hook runs (not for the agent's own calls), the regular files in `$HOME` that its command line
+  names by an absolute, `~/`, `$HOME` or `$CLAUDE_PROJECT_DIR` path (also in a quoted `bash -c`) are mounted read-only at
+  that path, each file alone, resolved outside the sandbox from ligand's config or the user's settings.json. Nothing
+  else of `~/.claude` is there. A file in or under a hidden place (below) is never mounted, and a PreToolUse script
+  that is in the sandboxed folder or in /tmp isn't run (the agent could change it): the call is denied, saying so.
+  A script that loads other files from $HOME needs them in `sandbox_ro_paths`.
+- Config `"sandbox_ro_paths": []` (read at server start): more files or folders of `$HOME` to show read-only in every
+  sandbox, the agent's calls included. One that is, is in, or contains a hidden place (so also `~/.claude` as a
+  whole), or is in /tmp, makes every sandboxed call fail with an error naming it.
 - `/tmp` = the session's own dir (`~/.cache/ligand/sessions/<sid>/tmp`, bound rw): private to the session, not the
   host's /tmp, and kept between calls (a fresh tmpfs per call would lose files between two bash calls). ligand never
   reads or writes anything in it.

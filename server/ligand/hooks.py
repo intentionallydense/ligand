@@ -9,6 +9,11 @@ hook runs through the executor (the worker, as iodide) with JSON on stdin and a 
 Exit 0: JSON stdout (one object) is applied; plain stdout is context on UserPromptSubmit / SessionStart.
 Exit 2: blocking; stderr is the reason (PreToolUse: the call is denied and the model sees it as the tool error).
 Anything else (other exit codes, timeouts, unparseable JSON): a non-blocking error, logged as a notice.
+
+Sandboxed sessions: hooks run in the sandbox too, with the script files their command line names mounted read-only
+(sandbox.hook_mounts). There a PreToolUse hook that fails in any way (doesn't start, times out, an exit code other
+than 0 and 2 without JSON) denies the call: the sandbox may be why it failed, and a guard that can't run must not wave
+calls through.
 """
 from __future__ import annotations
 
@@ -167,7 +172,7 @@ def parse_stdout(stdout: str):
 
 class Hooks:
     def __init__(self, executor, config: dict | None = None, claude_settings: bool | str = True,
-                 claude_settings_events=SETTINGS_EVENTS):
+                 claude_settings_events=SETTINGS_EVENTS, ro_paths=()):
         """executor: the Runner's executor (worker). config: ligand's own {"PreToolUse": [...], ...} (all events).
         claude_settings: True = the session user's ~/.claude/settings.json, a path = that file, False = off.
         claude_settings_events: which events are imported from that file (default the tool events only, so e.g. a
@@ -179,6 +184,7 @@ class Hooks:
         self._cache: tuple[float, dict] | None = None
         self._lock = threading.Lock()
         self.stop_blocks: dict[str, int] = {}   # session -> consecutive Stop continuations
+        self.ro_paths = ro_paths                 # config sandbox_ro_paths, for sandbox specs
         self.cache_root: str | None = None       # sessions' cache root for sandbox specs (None = loop.SPILL_DIR)
 
     # ---- config ----
@@ -239,7 +245,8 @@ class Hooks:
         cmd = h["command"] if args is None else h["command"].replace("${CLAUDE_PROJECT_DIR}", cwd)
         try:
             r = self.executor("run_hook", {"command": cmd, "stdin": json.dumps(payload, ensure_ascii=False),
-                                           "args": args, "env": {"CLAUDE_PROJECT_DIR": cwd}},
+                                           "args": args, "env": {"CLAUDE_PROJECT_DIR": cwd},
+                                           **({"guard": event == "PreToolUse"} if sandbox else {})},
                               T.Ctx(cwd=cwd, timeout=timeout, cancelled=cancelled, sandbox=sandbox))
             if not r.ok and not r.text.startswith("{"):
                 return {"code": None, "stdout": "", "stderr": "", "error": r.text}
@@ -256,7 +263,7 @@ class Hooks:
         payload = {**self._common(session, event), **payload}
         cwd = session["placement"]["path"]
         from . import sandbox as SB
-        sandbox = SB.spec(session, self.cache_root)   # a sandboxed session's hooks run in its sandbox too
+        sandbox = SB.spec(session, self.cache_root, self.ro_paths)   # a sandboxed session's hooks run in its sandbox too
         results: list = [None] * len(hs)
 
         def go(i):
@@ -270,7 +277,8 @@ class Hooks:
         decisions = []
         for h, r in zip(hs, results):
             out.ran += 1
-            self._apply(out, event, label, h["command"], r or {}, decisions)
+            self._apply(out, event, label, h["command"], r or {}, decisions,
+                        strict=bool(sandbox) and event == "PreToolUse" and not cancelled())
         if event == "PreToolUse" and not out.blocked:
             # precedence deny > defer > ask > allow; ligand has no approval prompt for hooks, so ask/defer deny
             for want in ("deny", "defer", "ask"):
@@ -284,19 +292,29 @@ class Hooks:
                     break
         return out
 
-    def _apply(self, out: Outcome, event: str, label: str, cmd: str, r: dict, decisions: list):
+    def _apply(self, out: Outcome, event: str, label: str, cmd: str, r: dict, decisions: list,
+               strict: bool = False):
         code, stdout, stderr = r.get("code"), r.get("stdout") or "", (r.get("stderr") or "").strip()
+        unseen = "; ".join(r.get("unseen") or [])
+        obj, plain, perr = parse_stdout(stdout)
+        if strict and (code is None or (code not in (0, 2) and obj is None)):
+            why = "; ".join(x for x in (unseen, stderr, r.get("error") or (f"exit {code}" if code is not None else "")) if x)
+            if not out.blocked:
+                out.blocked = True
+                out.reason = (f"{label} hook error: [{_short(cmd)}]: {why} (in a sandboxed session a hook that fails "
+                              "denies the call)")
+            return
         if code is None:
             why = r.get("error") or "failed"
             out.notices.append(f"{label} hook failed: [{_short(cmd)}]: {why}" + (f"\n{stderr}" if stderr else ""))
             return
-        obj, plain, perr = parse_stdout(stdout)
         if code == 2:
             reason = stderr
             if obj:
                 hso = obj.get("hookSpecificOutput") if isinstance(obj.get("hookSpecificOutput"), dict) else {}
                 reason = hso.get("permissionDecisionReason") or obj.get("reason") or stderr
                 self._common_fields(out, label, obj)
+            reason = "; ".join(x for x in (unseen, reason) if x)
             msg = f"{label} hook error: [{_short(cmd)}]" + (f": {reason}" if reason else "")
             if event == "PreToolUse":
                 if not out.blocked:
