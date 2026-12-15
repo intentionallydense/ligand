@@ -2720,6 +2720,15 @@ export class LigandApi {
           }
         );
       }
+      if (ws.in_progress) {
+        const msg = ws.merge_blocker || `git ${ws.in_progress} is in progress in the sandbox; ask the agent to finish or abort it`;
+        throw Object.assign(new Error(msg), {
+          status: 409,
+          reason: "in_progress",
+          workspace_status: { ...ws },
+          data: { merged: false, reason: "in_progress", error: msg, workspace_status: { ...ws } },
+        });
+      }
       if (ws.mergeable === false) {
         const reason = ws.merge_blocker_code || "conflict";
         const conflicts = Array.isArray(ws.conflicts) ? [...ws.conflicts] : [];
@@ -2825,6 +2834,14 @@ export class LigandApi {
       const keptRev = isWorktree && !snapshotFailed ? "c0ffee42" : null;
       const keptError = snapshotFailed ? ws.merge_blocker || `snapshot refused: ${ws.merge_blocker_code}` : null;
       const cleanupError = ws.sim_cleanup_error || null;
+      const lost =
+        isWorktree && !snapshotFailed
+          ? ws.lost_on_discard || {
+              ignored: { count: 0, names: [] },
+              submodules: { count: 0, names: [] },
+              stashes: { count: 0, names: [] },
+            }
+          : null;
       const stamp = nowIso.replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
       const trash =
         !isWorktree || snapshotFailed || cleanupError
@@ -2845,6 +2862,7 @@ export class LigandApi {
         kept_rev: keptRev,
         kept_error: keptError,
         cleanup_error: cleanupError,
+        lost,
         trash,
         updated_at: nowIso,
       };
@@ -2870,6 +2888,7 @@ export class LigandApi {
         kept_rev: keptRev,
         kept_error: keptError,
         cleanup_error: cleanupError,
+        lost,
         trash,
         workspace_status: { ...ses.workspace_status },
       };

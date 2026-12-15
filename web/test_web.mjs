@@ -40,9 +40,11 @@ import {
   formatTaintReasons,
   renderDiscardKeptHtml,
   DISCARD_CONFIRM_TEXT,
+  buildDiscardConfirmText,
   resolveMergeFingerprint,
   buildRebasePromptText,
   buildAvoidOverwritePromptText,
+  buildInProgressPromptText,
   areSandboxesEnabled,
   renderSidebarSandboxToggleHtml,
 } from "./harness.js";
@@ -2534,4 +2536,50 @@ test("#275 round-5 wire contract: 409 would_overwrite, cleanup_error on discard,
   const discHtml = renderDiscardKeptHtml(discRes.workspace_status);
   assert.match(discHtml, /EACCES removing build\/ro/);
   assert.match(discHtml, /leftover files at <code class="ws-trash-path">/);
+});
+
+test("#276 round-6 wire contract: lost_on_discard confirm warning, lost on discard response/banner, in_progress blocks Merge", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+  const sb = await api.createSession({
+    model: "deepseek-v4.1-flash",
+    placement: { kind: "tin", path: "/home/iodide/ligand" },
+    sandbox: true,
+  });
+  await api.sendInput(sb.id, { text: "start rebase & stash" });
+  const sbObj = api.demo.sessions.find((s) => s.id === sb.id);
+
+  // 1. in_progress blocks Merge and renders 1-click Ask agent to finish <op>
+  sbObj.workspace_status.in_progress = "rebase";
+  sbObj.workspace_status.mergeable = false;
+  sbObj.workspace_status.merge_blocker_code = "in_progress";
+  sbObj.workspace_status.merge_blocker = "git rebase in progress in the sandbox";
+  const inProgBar = renderWorkspaceBarHtml(sbObj);
+  assert.match(inProgBar, /id="btn-merge-ws" disabled/);
+  assert.match(inProgBar, /Ask agent to finish rebase/);
+  assert.match(buildInProgressPromptText("rebase"), /unfinished `rebase`/);
+  await assert.rejects(
+    () => api.mergeSession(sb.id, { fingerprint: sbObj.workspace_status.fingerprint }),
+    (err) => err.status === 409 && err.reason === "in_progress"
+  );
+
+  // 2. lost_on_discard warns before discard (ignored files, edited submodules, stashes), and lost appears in discard response & banner
+  sbObj.workspace_status.in_progress = null;
+  sbObj.workspace_status.merge_blocker_code = null;
+  sbObj.workspace_status.lost_on_discard = {
+    ignored: { count: 2, names: [".env", "node_modules/"] },
+    submodules: { count: 1, names: ["vendor/x"] },
+    stashes: { count: 1, names: ["On ligand/slate-lark: WIP"] },
+  };
+  const confirmText = buildDiscardConfirmText(sbObj.workspace_status);
+  assert.match(confirmText, /2 ignored items: \.env, node_modules\//);
+  assert.match(confirmText, /1 edited submodule: vendor\/x/);
+  assert.match(confirmText, /1 stash: On ligand\/slate-lark: WIP/);
+
+  const disc = await api.discardSession(sb.id);
+  assert.equal(disc.lost.ignored.count, 2);
+  assert.equal(disc.lost.submodules.count, 1);
+  assert.equal(disc.lost.stashes.count, 1);
+  const keptBanner = renderDiscardKeptHtml(disc.workspace_status);
+  assert.match(keptBanner, /Deleted permanently: 2 ignored items: \.env, node_modules\/; 1 edited submodule: vendor\/x; 1 stash/);
 });
