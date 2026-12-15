@@ -1124,30 +1124,37 @@ export function renderDiscardKeptHtml(ws) {
   const keptRef = ws?.kept_ref ? String(ws.kept_ref) : "";
   const keptRev = ws?.kept_rev ? String(ws.kept_rev).slice(0, 8) : "";
   const keptError = ws?.kept_error ? String(ws.kept_error) : "";
+  const cleanupError = ws?.cleanup_error ? String(ws.cleanup_error) : "";
   const trash = ws?.trash ? String(ws.trash) : "";
   const branchRev = ws?.branch_rev ? String(ws.branch_rev).slice(0, 8) : "";
   const isOverlay = ws?.workspace === "overlay";
+  const cleanupSuffix = cleanupError
+    ? ` <span class="chip warn">⚠ cleanup</span> ${escapeHtml(cleanupError)}${
+        keptRef && trash ? ` (leftover files at <code class="ws-trash-path">${escapeHtml(trash)}</code>)` : ""
+      }`
+    : "";
   if (keptRef) {
     return `Sandbox discarded — work kept at <code class="ws-kept-ref">${escapeHtml(keptRef)}</code>${
       keptRev ? ` (<code>${escapeHtml(keptRev)}</code>)` : ""
-    }; recover with <code>git branch &lt;name&gt; ${escapeHtml(keptRef)}</code>.`;
+    }; recover with <code>git branch &lt;name&gt; ${escapeHtml(keptRef)}</code>.${cleanupSuffix}`;
   }
   if (trash) {
     if (isOverlay) {
-      return `Sandbox discarded — overlay changes moved to <code class="ws-trash-path">${escapeHtml(trash)}</code> (<code>upper/</code> holds the changes).`;
+      return `Sandbox discarded — overlay changes moved to <code class="ws-trash-path">${escapeHtml(trash)}</code> (<code>upper/</code> holds the changes).${cleanupSuffix}`;
     }
-    return `Sandbox discarded — sandbox clone moved to <code class="ws-trash-path">${escapeHtml(trash)}</code>${
+    return `Sandbox discarded — sandbox clone moved to <code class="ws-trash-path">${escapeHtml(trash)}</code> (<code>.git</code> disabled in trash — copy files out)${
       keptError ? ` (snapshot skipped: ${escapeHtml(keptError)})` : ""
-    }.`;
+    }.${cleanupSuffix}`;
   }
   return `Sandbox discarded${branchRev ? ` — last branch tip <code>${escapeHtml(branchRev)}</code>` : ""}${
     keptError ? ` (${escapeHtml(keptError)})` : ""
-  }.`;
+  }.${cleanupSuffix}`;
 }
 
 export const DISCARD_CONFIRM_TEXT =
-  "Discard this sandbox? Its worktree/overlay is removed and the session can't take new input, but nothing is lost: " +
-  "a worktree's work (uncommitted files included) is kept as refs/ligand-discarded/<handle>, an overlay's changes are moved to ~/.cache/ligand/trash/.";
+  "Discard this sandbox? Its workspace is removed and the session can't take new input.\n\n" +
+  "• Kept: tracked, uncommitted, and untracked files are squashed to refs/ligand-discarded/<handle> (or moved to ~/.cache/ligand/trash/ for overlays / failed snapshots).\n" +
+  "• Deleted for good (git sandboxes): files ignored by .gitignore (build output, node_modules, .env), special files (FIFOs/sockets), and the agent's own commit history.";
 
 // Merge only what was reviewed: the server requires the fingerprint `/diff` (or workspace_status) reported.
 export async function resolveMergeFingerprint(api, session) {
@@ -1220,14 +1227,22 @@ export function renderWorkspaceBarHtml(active, state) {
   const blockerText = ws.merge_blocker || ws.error || (ws.mergeable === false ? ws.merge_blocker_code : "");
   const showBlocker = (ws.mergeable === false && Boolean(blockerText)) || Boolean(ws.error);
   const conflicts = Array.isArray(ws.conflicts) ? ws.conflicts : [];
+  const overwritePaths = Array.isArray(ws.would_overwrite) ? ws.would_overwrite : [];
   const isConflict = ws.merge_blocker_code === "conflict" || conflicts.length > 0;
+  const isOverwrite = ws.merge_blocker_code === "would_overwrite" || overwritePaths.length > 0;
   const blockerHtml = showBlocker
     ? `
       <div class="workspace-blocker-row">
-        <span class="workspace-blocker-text">⚠ ${escapeHtml(blockerText)}</span>
+        <span class="workspace-blocker-text">⚠ ${escapeHtml(blockerText)}${
+          isOverwrite && overwritePaths.length && !String(blockerText).includes(overwritePaths[0])
+            ? ` (${escapeHtml(overwritePaths.slice(0, 8).join(", "))})`
+            : ""
+        }</span>
         ${
           isConflict
             ? `<button type="button" class="secondary-btn compact-btn" id="btn-ask-rebase" data-rebase-target="${escapeHtml(ws.target_branch || "main")}" data-rebase-conflicts="${escapeHtml(conflicts.join(", "))}" data-rebase-ws="${isWorktree ? "worktree" : "overlay"}">Ask agent to rebase</button>`
+            : isOverwrite
+            ? `<button type="button" class="secondary-btn compact-btn" id="btn-ask-avoid-overwrite" data-overwrite-paths="${escapeHtml(overwritePaths.slice(0, 12).join(", "))}">Ask agent to avoid paths</button>`
             : ""
         }
       </div>
@@ -1930,6 +1945,29 @@ function updatePendingMergesDom(container, ctx, active) {
   wireSidebarEvents(container, ctx);
 }
 
+export function buildAvoidOverwritePromptText(pathsStr = "") {
+  const list = String(pathsStr || "").trim();
+  return `Merging this sandbox would overwrite untracked or git-ignored file(s) in the canonical checkout${
+    list ? ` (${list})` : ""
+  }. Please leave those path(s) untouched in the sandbox so we can merge safely.`;
+}
+
+function populateAvoidOverwritePrompt(container, ctx, pathsStr = "") {
+  const { state, closeModal } = ctx;
+  closeModal?.();
+  const promptText = buildAvoidOverwritePromptText(pathsStr);
+  state.composerDraft = promptText;
+  state.pendingInputClientId = null;
+  const ta = container?.querySelector("#composer-input");
+  if (ta && !ta.disabled) {
+    ta.value = promptText;
+    ta.focus();
+    try {
+      ta.setSelectionRange(promptText.length, promptText.length);
+    } catch (_) {}
+  }
+}
+
 function wireWorkspaceBar(container, ctx, active) {
   const slot = container?.querySelector("#workspace-bar-slot");
   if (!slot || !active) return;
@@ -1946,6 +1984,11 @@ function wireWorkspaceBar(container, ctx, active) {
       conflicts: btn.getAttribute("data-rebase-conflicts") || "",
       workspace: btn.getAttribute("data-rebase-ws") || "worktree",
     });
+  });
+
+  slot.querySelector("#btn-ask-avoid-overwrite")?.addEventListener("click", (e) => {
+    const paths = e.currentTarget.getAttribute("data-overwrite-paths") || "";
+    populateAvoidOverwritePrompt(container, ctx, paths);
   });
 
   slot.querySelector("#btn-merge-ws")?.addEventListener("click", async () => {
@@ -1984,18 +2027,26 @@ function wireWorkspaceBar(container, ctx, active) {
       const errTarget = slot.querySelector("#ws-action-error");
       if (errTarget) {
         const conflicts = Array.isArray(err?.conflicts) ? err.conflicts : [];
+        const overwritePaths = Array.isArray(err?.would_overwrite) ? err.would_overwrite : [];
         const isConflict = err?.reason === "conflict" || conflicts.length > 0;
+        const isOverwrite = err?.reason === "would_overwrite" || overwritePaths.length > 0;
         const isChanged = err?.reason === "changed_since_review";
         const isTruncated = err?.reason === "diff_truncated";
         const targetBr = active.workspace_status?.target_branch || "main";
         const wsKind = active.workspace_status?.workspace || active.placement?.workspace || "worktree";
+        const owExtra =
+          isOverwrite && overwritePaths.length && !String(err?.message || "").includes(overwritePaths[0])
+            ? ` (${overwritePaths.slice(0, 8).join(", ")})`
+            : "";
         errTarget.innerHTML = `
-          <span class="workspace-blocker-text">⚠ Merge refused${err?.reason ? ` (${escapeHtml(err.reason)})` : ""}: ${escapeHtml(err?.message || "Merge failed")}</span>
+          <span class="workspace-blocker-text">⚠ Merge refused${err?.reason ? ` (${escapeHtml(err.reason)})` : ""}: ${escapeHtml((err?.message || "Merge failed") + owExtra)}</span>
           ${
             isChanged || isTruncated
               ? `<button type="button" class="secondary-btn compact-btn" id="btn-review-updated-diff">${isTruncated ? "Review truncated diff…" : "Review updated diff"}</button>`
               : isConflict
               ? `<button type="button" class="secondary-btn compact-btn" id="btn-ask-rebase-err">Ask agent to rebase</button>`
+              : isOverwrite
+              ? `<button type="button" class="secondary-btn compact-btn" id="btn-ask-overwrite-err">Ask agent to avoid paths</button>`
               : ""
           }
         `;
@@ -2009,6 +2060,9 @@ function wireWorkspaceBar(container, ctx, active) {
             conflicts: conflicts.join(", "),
             workspace: wsKind,
           });
+        });
+        errTarget.querySelector("#btn-ask-overwrite-err")?.addEventListener("click", () => {
+          populateAvoidOverwritePrompt(container, ctx, overwritePaths.slice(0, 12).join(", "));
         });
       } else {
         window.alert(`Merge failed: ${err.message}`);
@@ -2239,7 +2293,17 @@ function createSubmitComposer(container, ctx) {
       }
       ta?.focus();
     } catch (err) {
-      window.alert(`Send failed (safe to retry — idempotent client_id kept): ${err.message}`);
+      // Keep composerDraft, pendingAttachments, composerContext, and textarea value intact (e.g. 409 busy during merge/discard)
+      const isBusy = err?.status === 409 && err?.reason === "busy";
+      state.composerAttachError = isBusy
+        ? `⏳ ${err.message || "Merge or discard in progress"} — your draft is kept; press Send again in a moment.`
+        : `⚠ Send failed (your draft is kept — safe to retry): ${err.message}`;
+      if (container?.querySelector("#composer-tray")) {
+        updateComposerTray(container, ctx, active);
+        ta?.focus();
+      } else {
+        window.alert(state.composerAttachError);
+      }
     } finally {
       const currentBtns = container.querySelectorAll("#composer-actions button");
       currentBtns.forEach((b) => {
@@ -3556,15 +3620,23 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
           }
           if (errEl) {
             const errConflicts = Array.isArray(err?.conflicts) ? err.conflicts : [];
+            const errOverwrites = Array.isArray(err?.would_overwrite) ? err.would_overwrite : [];
             const conflictRefusal = err?.reason === "conflict" || errConflicts.length > 0;
+            const overwriteRefusal = err?.reason === "would_overwrite" || errOverwrites.length > 0;
             const changedRefusal = err?.reason === "changed_since_review";
+            const owExtra =
+              overwriteRefusal && errOverwrites.length && !String(err?.message || "").includes(errOverwrites[0])
+                ? ` (${errOverwrites.slice(0, 8).join(", ")})`
+                : "";
             errEl.innerHTML = `
-              <span>⚠ Merge refused${err?.reason ? ` (${escapeHtml(err.reason)})` : ""}: ${escapeHtml(err?.message || "Merge failed")}</span>
+              <span>⚠ Merge refused${err?.reason ? ` (${escapeHtml(err.reason)})` : ""}: ${escapeHtml((err?.message || "Merge failed") + owExtra)}</span>
               ${
                 changedRefusal
                   ? `<button type="button" class="secondary-btn compact-btn" id="diff-modal-err-reload">Reload updated diff</button>`
                   : conflictRefusal
                   ? `<button type="button" class="secondary-btn compact-btn" id="diff-modal-err-rebase">Ask agent to rebase</button>`
+                  : overwriteRefusal
+                  ? `<button type="button" class="secondary-btn compact-btn" id="diff-modal-err-overwrite">Ask agent to avoid paths</button>`
                   : ""
               }
             `;
@@ -3578,6 +3650,9 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
                 conflicts: errConflicts.join(", "),
                 workspace: wsKind,
               });
+            });
+            errEl.querySelector("#diff-modal-err-overwrite")?.addEventListener("click", () => {
+              populateAvoidOverwritePrompt(container, ctx, errOverwrites.slice(0, 12).join(", "));
             });
           }
           if (mergeBtn) mergeBtn.disabled = false;

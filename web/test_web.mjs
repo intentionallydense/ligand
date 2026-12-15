@@ -39,8 +39,10 @@ import {
   isImageAttachment,
   formatTaintReasons,
   renderDiscardKeptHtml,
+  DISCARD_CONFIRM_TEXT,
   resolveMergeFingerprint,
   buildRebasePromptText,
+  buildAvoidOverwritePromptText,
   areSandboxesEnabled,
   renderSidebarSandboxToggleHtml,
 } from "./harness.js";
@@ -2480,4 +2482,56 @@ test("#272 features.sandboxes=false: hides sandbox UI toggles, ignores remembere
   );
   const discardStillWorks = await api.discardSession(existing.id);
   assert.equal(discardStillWorks.discarded, true);
+});
+
+test("#275 round-5 wire contract: 409 would_overwrite, cleanup_error on discard, 409 busy unrecorded input, DISCARD_CONFIRM_TEXT gitignore warning", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  // 1. DISCARD_CONFIRM_TEXT explicitly warns git-ignored files (.gitignore) are deleted for good
+  assert.match(DISCARD_CONFIRM_TEXT, /\.gitignore/);
+  assert.match(DISCARD_CONFIRM_TEXT, /Deleted for good/i);
+
+  const sb = await api.createSession({
+    model: "deepseek-v4.1-flash",
+    placement: { kind: "tin", path: "/home/iodide/ligand" },
+    sandbox: true,
+  });
+  await api.sendInput(sb.id, { text: "touch .env" });
+  const sbObj = api.demo.sessions.find((s) => s.id === sb.id);
+
+  // 2. 409 would_overwrite surfaces paths + 1-click Ask agent to avoid paths prompt
+  sbObj.workspace_status.mergeable = false;
+  sbObj.workspace_status.merge_blocker_code = "would_overwrite";
+  sbObj.workspace_status.merge_blocker = "the merge would replace untracked/ignored files: .env, data/local.db";
+  sbObj.workspace_status.would_overwrite = [".env", "data/local.db"];
+  const owBarHtml = renderWorkspaceBarHtml(sbObj);
+  assert.match(owBarHtml, /Ask agent to avoid paths/);
+  assert.match(owBarHtml, /\.env/);
+  assert.match(buildAvoidOverwritePromptText(".env, data/local.db"), /\.env, data\/local\.db/);
+  await assert.rejects(
+    () => api.mergeSession(sb.id, { fingerprint: sbObj.workspace_status.fingerprint }),
+    (err) => err.status === 409 && err.reason === "would_overwrite" && err.would_overwrite?.includes(".env")
+  );
+
+  // 3. Input during merge/discard returns 409 busy and is NOT recorded
+  const countBefore = (api.demo.itemsBySession[sb.id] || []).length;
+  sbObj.merge_in_progress = true;
+  await assert.rejects(
+    () => api.sendInput(sb.id, { client_id: "cli_busy_retry", text: "draft kept intact" }),
+    (err) => err.status === 409 && err.reason === "busy"
+  );
+  assert.equal((api.demo.itemsBySession[sb.id] || []).length, countBefore);
+  assert.equal(api.demo.seenClientIds.has("cli_busy_retry"), false);
+  sbObj.merge_in_progress = false;
+
+  // 4. cleanup_error on discard renders warning + leftover trash path alongside kept_ref
+  sbObj.workspace_status.merge_blocker_code = null;
+  sbObj.workspace_status.sim_cleanup_error = "EACCES removing build/ro";
+  const discRes = await api.discardSession(sb.id);
+  assert.ok(discRes.kept_ref);
+  assert.equal(discRes.cleanup_error, "EACCES removing build/ro");
+  const discHtml = renderDiscardKeptHtml(discRes.workspace_status);
+  assert.match(discHtml, /EACCES removing build\/ro/);
+  assert.match(discHtml, /leftover files at <code class="ws-trash-path">/);
 });

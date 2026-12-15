@@ -1572,6 +1572,7 @@ export class LigandApi {
         err.data = errJson;
         if (errJson.reason !== undefined) err.reason = errJson.reason;
         if (errJson.conflicts !== undefined) err.conflicts = errJson.conflicts;
+        if (errJson.would_overwrite !== undefined) err.would_overwrite = errJson.would_overwrite;
         if (errJson.workspace_status !== undefined) err.workspace_status = errJson.workspace_status;
         if (errJson.current !== undefined) err.current = errJson.current;
         if (errJson.current_sha !== undefined) err.current_sha = errJson.current_sha;
@@ -2413,6 +2414,12 @@ export class LigandApi {
           { status: 503, reason: "sandboxes_disabled" }
         );
       }
+      if (sesCheck?.merge_in_progress) {
+        throw Object.assign(
+          new Error("a merge or discard is running in this session; send it again in a moment"),
+          { status: 409, reason: "busy" }
+        );
+      }
       if (body.client_id && this.demo.seenClientIds.has(body.client_id)) {
         return this.demo.seenClientIds.get(body.client_id);
       }
@@ -2716,12 +2723,21 @@ export class LigandApi {
       if (ws.mergeable === false) {
         const reason = ws.merge_blocker_code || "conflict";
         const conflicts = Array.isArray(ws.conflicts) ? [...ws.conflicts] : [];
+        const would_overwrite = Array.isArray(ws.would_overwrite) ? [...ws.would_overwrite] : [];
         throw Object.assign(new Error(ws.merge_blocker || "merge conflict"), {
           status: 409,
           reason,
           conflicts,
+          would_overwrite,
           workspace_status: { ...ws },
-          data: { merged: false, reason, error: ws.merge_blocker || "merge conflict", conflicts, workspace_status: { ...ws } },
+          data: {
+            merged: false,
+            reason,
+            error: ws.merge_blocker || "merge conflict",
+            conflicts,
+            would_overwrite,
+            workspace_status: { ...ws },
+          },
         });
       }
       if ((this.demo.sandboxDiffTruncated || ws.diff_truncated) && body?.force_truncated !== true) {
@@ -2808,8 +2824,12 @@ export class LigandApi {
       const keptRef = isWorktree && !snapshotFailed ? `refs/ligand-discarded/${keptHandle}` : null;
       const keptRev = isWorktree && !snapshotFailed ? "c0ffee42" : null;
       const keptError = snapshotFailed ? ws.merge_blocker || `snapshot refused: ${ws.merge_blocker_code}` : null;
+      const cleanupError = ws.sim_cleanup_error || null;
       const stamp = nowIso.replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
-      const trash = !isWorktree || snapshotFailed ? `/home/iodide/.cache/ligand/trash/${stamp}-${keptHandle}` : null;
+      const trash =
+        !isWorktree || snapshotFailed || cleanupError
+          ? ws.sim_cleanup_trash || `/home/iodide/.cache/ligand/trash/${stamp}-${keptHandle}`
+          : null;
       ses.workspace_status = {
         ...ws,
         state: "discarded",
@@ -2824,6 +2844,7 @@ export class LigandApi {
         kept_ref: keptRef,
         kept_rev: keptRev,
         kept_error: keptError,
+        cleanup_error: cleanupError,
         trash,
         updated_at: nowIso,
       };
@@ -2848,6 +2869,7 @@ export class LigandApi {
         kept_ref: keptRef,
         kept_rev: keptRev,
         kept_error: keptError,
+        cleanup_error: cleanupError,
         trash,
         workspace_status: { ...ses.workspace_status },
       };
