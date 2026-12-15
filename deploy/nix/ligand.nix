@@ -104,6 +104,9 @@ in
       RuntimeDirectoryMode = "0711";
       Restart = "on-failure";
       RestartSec = 5;
+      # Background jobs (bash background:true) run in their own process groups and must outlive a worker
+      # restart; the restarted worker re-adopts them from their pid files. So stop only the main process.
+      KillMode = "process";
       # Deliberately not sandboxed: this IS Sylvia's shell on tin (DESIGN v2: sessions act as ${username}).
       # It can't reach /var/lib/ligand (0700, owned by ligand).
     };
