@@ -1589,6 +1589,15 @@ export class LigandApi {
     this.es = null;
     this.sseAbort = null;
     this.lastEventId = "";
+    this._demoOnEvent = null;
+  }
+
+  _emitDemo(type, data) {
+    if (!this.demoMode) return;
+    this.demo.eventSeq = (this.demo.eventSeq || 12) + 1;
+    try {
+      this._demoOnEvent?.(type, data, String(this.demo.eventSeq));
+    } catch (_) {}
   }
 
   noteEventSeq(seq) {
@@ -1900,6 +1909,10 @@ export class LigandApi {
     return this.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/discard`, {});
   }
 
+  switchSessionSandbox(sessionId, body = {}) {
+    return this.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/sandbox`, body);
+  }
+
   getPendingMerges({ refresh = false } = {}) {
     return this.request("GET", `/api/pending-merges${refresh ? "?refresh=1" : ""}`);
   }
@@ -2153,6 +2166,7 @@ export class LigandApi {
       this.noteEventSeq(handlers.after);
     }
     if (this.demoMode) {
+      this._demoOnEvent = typeof handlers.onEvent === "function" ? handlers.onEvent : null;
       handlers.onStatus?.("demo");
       return;
     }
@@ -2249,6 +2263,7 @@ export class LigandApi {
   }
 
   disconnectEvents() {
+    this._demoOnEvent = null;
     if (this.es) {
       this.es.close();
       this.es = null;
@@ -2545,7 +2560,16 @@ export class LigandApi {
             throw Object.assign(new Error("notes must be a string of at most 6000 chars"), { status: 400 });
           }
         }
-        if (ses.state === "running" && keys.some((k) => k !== "notes")) {
+        const hasArchived = Object.prototype.hasOwnProperty.call(body || {}, "archived");
+        if (hasArchived) {
+          if (!this._demoIsHuman()) {
+            throw Object.assign(new Error("only humans archive sessions"), { status: 403 });
+          }
+          if (typeof body.archived !== "boolean") {
+            throw Object.assign(new Error("archived must be true or false"), { status: 400 });
+          }
+        }
+        if (ses.state === "running" && keys.some((k) => k !== "notes" && k !== "archived")) {
           throw Object.assign(new Error("session is running; change it between turns"), { status: 409 });
         }
         const patch = {};
@@ -2553,7 +2577,12 @@ export class LigandApi {
         if (body && typeof body.model === "string" && body.model.trim()) patch.model = body.model.trim();
         if (body && typeof body.mode === "string") patch.mode = body.mode;
         if (body && Object.prototype.hasOwnProperty.call(body, "notes")) patch.notes = body.notes;
-        Object.assign(ses, patch, { updated: new Date().toISOString() });
+        const nowIso = new Date().toISOString();
+        if (hasArchived) {
+          patch.archived = body.archived ? { by: this.demoActor, at: nowIso } : null;
+        }
+        Object.assign(ses, patch, { updated: nowIso });
+        this._emitDemo("session.updated", { id: ses.id, patch: { ...patch, updated: nowIso } });
         return ses;
       }
     }
@@ -2636,6 +2665,10 @@ export class LigandApi {
       };
       items.push(userItem);
       if (ses) {
+        if (this._demoIsHuman() && ses.archived) {
+          ses.archived = null;
+          this._emitDemo("session.updated", { id: ses.id, patch: { archived: null } });
+        }
         const titleSeed = text || attachments.map((a) => a.name).join(", ");
         if (ses.title === "New session" && titleSeed) {
           const clean = String(titleSeed).trim().replace(/\s+/g, " ");
@@ -3054,6 +3087,237 @@ export class LigandApi {
         trash,
         workspace_status: { ...ses.workspace_status },
       };
+    }
+
+    const sandboxMatch = p.match(/^\/api\/sessions\/([^/]+)\/sandbox$/);
+    if (method === "POST" && sandboxMatch) {
+      const id = decodeURIComponent(sandboxMatch[1]);
+      const ses = this.demo.sessions.find((s) => s.id === id);
+      if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
+      if (!this._demoIsHuman()) {
+        throw Object.assign(new Error("humans only"), { status: 403 });
+      }
+      if (typeof body?.on !== "boolean") {
+        throw Object.assign(new Error("`on` must be true or false"), { status: 400 });
+      }
+      if (ses.state === "ended") {
+        throw Object.assign(new Error("the session has ended"), { status: 409, reason: "ended" });
+      }
+      if (ses.state === "running") {
+        throw Object.assign(new Error("the session is running; switch its sandbox between turns"), {
+          status: 409,
+          reason: "running",
+        });
+      }
+      if ((ses.jobs || []).some((j) => j.state === "running")) {
+        throw Object.assign(new Error("the session has a running background job; switch its sandbox after it finishes"), {
+          status: 409,
+          reason: "busy",
+        });
+      }
+
+      const sandboxesDisabled =
+        this._demoFeatures?.sandboxes === false || this.demo.features?.sandboxes === false;
+      const nowIso = new Date().toISOString();
+      const srcPath = ses.placement?.source || ses.placement?.path || "/home/iodide";
+      const handle = ses.handle || ses.id;
+      const items = (this.demo.itemsBySession[id] = this.demo.itemsBySession[id] || []);
+
+      if (body.on === true) {
+        if (sandboxesDisabled) {
+          throw Object.assign(
+            new Error(
+              'sandboxed sessions are turned off on this server (config "sandboxes": true turns them on); existing ones can be viewed, discarded and switched off, not run or merged'
+            ),
+            { status: 503, reason: "sandboxes_disabled" }
+          );
+        }
+        if (ses.placement?.kind === "sandbox") {
+          const gone = ses.workspace_status?.state === "discarded";
+          throw Object.assign(
+            new Error(
+              gone
+                ? "its sandbox was discarded; switch it off first, then on again for a new one"
+                : "the session is already sandboxed"
+            ),
+            { status: 409, reason: "already" }
+          );
+        }
+        const runningProcs = Array.isArray(ses._demoRunningProcesses) ? ses._demoRunningProcesses : null;
+        if (runningProcs && runningProcs.length > 0 && !body.allow_processes) {
+          const payload = {
+            error: "processes from earlier turns are still running outside the sandbox",
+            reason: "processes",
+            processes: runningProcs.map((p) => ({ ...p })),
+          };
+          throw Object.assign(new Error(payload.error), {
+            status: 409,
+            reason: "processes",
+            processes: payload.processes,
+            details: payload,
+            data: payload,
+          });
+        }
+        const dirtyFiles = Array.isArray(ses._demoCanonicalDirty) ? ses._demoCanonicalDirty : null;
+        if (dirtyFiles && dirtyFiles.length > 0 && !body.allow_dirty) {
+          const payload = {
+            error: "canonical repo has uncommitted changes",
+            reason: "canonical_dirty",
+            files: [...dirtyFiles],
+            count: dirtyFiles.length,
+          };
+          throw Object.assign(new Error(payload.error), {
+            status: 409,
+            reason: "canonical_dirty",
+            files: payload.files,
+            count: payload.count,
+            details: payload,
+            data: payload,
+          });
+        }
+        const branch = `ligand/${handle}`;
+        const placement = {
+          kind: "sandbox",
+          workspace: "worktree",
+          path: srcPath,
+          source: srcPath,
+          branch,
+          target_branch: "main",
+        };
+        const workspace_status = {
+          state: "clean",
+          workspace: "worktree",
+          pending: false,
+          mergeable: false,
+          files: 0,
+          ahead: 0,
+          behind: 0,
+          branch,
+          target_branch: "main",
+          updated_at: nowIso,
+        };
+        const taintReasons = Array.isArray(ses.taint_reasons) ? [...ses.taint_reasons] : [];
+        if (!taintReasons.includes("sandbox")) taintReasons.push("sandbox");
+        ses.placement = placement;
+        ses.workspace_status = workspace_status;
+        ses.taint = true;
+        ses.taint_reasons = taintReasons;
+        ses.updated = nowIso;
+        const notice = {
+          id: makeClientId("itm"),
+          turn: makeClientId("trn"),
+          seq: items.length + 1,
+          actor: this.demoActor,
+          at: nowIso,
+          type: "notice",
+          kind: "sandbox",
+          on: true,
+          text: "Switched into an isolated sandbox copy.",
+          model_text: "[ligand sandbox notice] Now running in an isolated copy.",
+          workspace: "worktree",
+          branch: placement.branch,
+          path: srcPath,
+          source: srcPath,
+          uncommitted:
+            dirtyFiles && dirtyFiles.length > 0 ? { count: dirtyFiles.length, files: [...dirtyFiles] } : null,
+        };
+        items.push(notice);
+        this._emitDemo("item.created", { ...notice, session: ses.id });
+        this._emitDemo("session.updated", {
+          id: ses.id,
+          patch: {
+            placement: ses.placement,
+            workspace_status: ses.workspace_status,
+            taint: ses.taint,
+            taint_reasons: ses.taint_reasons,
+            updated: nowIso,
+          },
+        });
+        return { session: ses };
+      }
+
+      // body.on === false: allowed even when features.sandboxes === false and when workspace_status.state === "discarded"
+      if (ses.placement?.kind !== "sandbox") {
+        throw Object.assign(new Error("the session is not sandboxed"), { status: 409, reason: "already" });
+      }
+      const ws = ses.workspace_status;
+      const wasDiscarded = ws?.state === "discarded";
+      const lostObj = ws?.lost_on_discard;
+      const hasLostOnDiscard = Boolean(
+        lostObj &&
+          typeof lostObj === "object" &&
+          Object.values(lostObj).some(
+            (v) => Number(v?.count || 0) > 0 || (Array.isArray(v?.unknown) && v.unknown.length > 0)
+          )
+      );
+      if (!wasDiscarded && (ws?.pending || ws?.error || hasLostOnDiscard) && !body.discard) {
+        const payload = {
+          error: "sandbox has unmerged work",
+          reason: "unmerged",
+          workspace_status: ws,
+        };
+        throw Object.assign(new Error(payload.error), {
+          status: 409,
+          reason: "unmerged",
+          workspace_status: ws,
+          details: payload,
+          data: payload,
+        });
+      }
+      const prevWorkspace = ses.placement?.workspace || ws?.workspace || "worktree";
+      const prevBranch = ses.placement?.branch || ws?.branch || null;
+      const receipt = wasDiscarded
+        ? {
+            branch_rev: ws?.branch_rev || "deadbeef",
+            kept_ref: ws?.kept_ref !== undefined ? ws.kept_ref : `refs/ligand-discarded/${handle}`,
+            kept_rev: ws?.kept_rev !== undefined ? ws.kept_rev : "843f0b88",
+            trash: ws?.trash ?? null,
+            kept_error: ws?.kept_error ?? null,
+            cleanup_error: ws?.cleanup_error ?? null,
+            lost: ws?.lost ?? null,
+          }
+        : {
+            branch_rev: ws?.branch_rev || ws?.head_rev || "deadbeef",
+            kept_ref: `refs/ligand-discarded/${handle}`,
+            kept_rev: "843f0b88",
+            trash: null,
+            kept_error: null,
+            cleanup_error: null,
+            lost: ws?.lost_on_discard || null,
+          };
+      ses.placement = { kind: "tin", path: srcPath };
+      ses.workspace_status = null;
+      ses.sandbox_switch = null;
+      ses.updated = nowIso;
+      const notice = {
+        id: makeClientId("itm"),
+        turn: makeClientId("trn"),
+        seq: items.length + 1,
+        actor: this.demoActor,
+        at: nowIso,
+        type: "notice",
+        kind: "sandbox",
+        on: false,
+        text: `Switched back to editing ${srcPath} directly.`,
+        model_text: `[ligand sandbox notice] Now running directly in ${srcPath}.`,
+        workspace: prevWorkspace,
+        branch: prevBranch,
+        path: srcPath,
+        source: srcPath,
+        receipt,
+      };
+      items.push(notice);
+      this._emitDemo("item.created", { ...notice, session: ses.id });
+      this._emitDemo("session.updated", {
+        id: ses.id,
+        patch: {
+          placement: ses.placement,
+          workspace_status: null,
+          sandbox_switch: null,
+          updated: nowIso,
+        },
+      });
+      return { session: ses, receipt };
     }
 
     const interruptMatch = p.match(/^\/api\/sessions\/([^/]+)\/interrupt$/);

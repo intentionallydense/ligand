@@ -67,6 +67,7 @@ function cssEsc(s) {
 }
 
 function isSessionDiscardedLocal(session) {
+  if (session?.sandbox_switch) return false;
   return Boolean(session?.workspace_status?.state === "discarded");
 }
 
@@ -84,9 +85,135 @@ export function isHumanViewer(state) {
 export function canWriteSessionContext(active, state) {
   if (!active || !isHumanViewer(state)) return false;
   if (active.state === "ended") return false;
+  if (active.sandbox_switch) return false;
   if (isSessionDiscardedLocal(active)) return false;
   if (isSessionSandboxOffLockedLocal(active, state)) return false;
   return true;
+}
+
+export function summarizeLostCategories(lostObj, { maxNames = 5 } = {}) {
+  if (!lostObj || typeof lostObj !== "object") return [];
+  const defs = [
+    ["ignored", "ignored"],
+    ["submodules", "edited submodule"],
+    ["stashes", "stash"],
+    ["commits", "unmerged branch commit"],
+  ];
+  const parts = [];
+  for (const [key, label] of defs) {
+    const entry = lostObj[key];
+    const count = Number(entry?.count || 0);
+    if (count > 0) {
+      const names = Array.isArray(entry?.names) ? entry.names.map((n) => String(n)).filter(Boolean) : [];
+      const plural =
+        label === "stash"
+          ? count === 1
+            ? "stash"
+            : "stashes"
+          : label === "ignored"
+          ? count === 1
+            ? "ignored item"
+            : "ignored items"
+          : count === 1
+          ? label
+          : `${label}s`;
+      const sample = names.slice(0, maxNames).join(", ");
+      const more = names.length > maxNames || count > maxNames ? ` (+${Math.max(count, names.length) - maxNames} more)` : "";
+      parts.push(`${count} ${plural}${sample ? `: ${sample}${more}` : ""}`);
+    }
+    const unknown = Array.isArray(entry?.unknown) ? entry.unknown.map((n) => String(n)).filter(Boolean) : [];
+    if (unknown.length > 0) {
+      const uSample = unknown.slice(0, maxNames).join(", ");
+      const uMore = unknown.length > maxNames ? ` (+${unknown.length - maxNames} more)` : "";
+      parts.push(`${unknown.length} unchecked submodule${unknown.length === 1 ? "" : "s"}: ${uSample}${uMore}`);
+    }
+  }
+  return parts;
+}
+
+export function renderSandboxNoticeHtml(it, { openDetails = null, seqAttr = "", timeLabel = "", inReader = false } = {}) {
+  const isOn = Boolean(it?.on);
+  const badgeHtml = isOn
+    ? `<span class="chip sandbox-notice-badge is-on">⑂ Sandbox copy</span>`
+    : `<span class="chip sandbox-notice-badge is-off">● Real folder</span>`;
+  const textHtml = `<span class="sandbox-notice-text">${escapeHtml(it?.text || (isOn ? "Switched into an isolated sandbox copy." : "Switched back to the real folder."))}</span>`;
+
+  let extraHtml = "";
+  if (isOn && Number(it?.uncommitted?.count || 0) > 0) {
+    const count = Number(it.uncommitted.count);
+    const files = Array.isArray(it.uncommitted.files) ? it.uncommitted.files.map(String).filter(Boolean) : [];
+    const preview = files.slice(0, 6).join(", ");
+    const more = files.length > 6 || count > 6 ? ` (+${Math.max(count, files.length) - 6} more)` : "";
+    extraHtml += `
+      <div class="sandbox-notice-meta warn">
+        ⚠ ${count} uncommitted change${count === 1 ? "" : "s"} in the real folder not in copy${preview ? `: <code>${escapeHtml(preview)}</code>${escapeHtml(more)}` : ""}
+      </div>
+    `;
+  }
+
+  if (!isOn && it?.receipt && typeof it.receipt === "object") {
+    const r = it.receipt;
+    const hints = [];
+    if (r.kept_ref) {
+      const rev = r.kept_rev ? ` (<code>${escapeHtml(String(r.kept_rev).slice(0, 8))}</code>)` : "";
+      hints.push(`Kept at <code class="ws-kept-ref">${escapeHtml(r.kept_ref)}</code>${rev}`);
+    }
+    if (r.trash) {
+      hints.push(`Trash: <code class="ws-trash-path">${escapeHtml(r.trash)}</code>`);
+    }
+    if (r.kept_error) {
+      hints.push(`Snapshot note: ${escapeHtml(r.kept_error)}`);
+    }
+    const lostParts = r.kept_ref ? summarizeLostCategories(r.lost, { maxNames: 4 }) : [];
+    if (lostParts.length) {
+      hints.push(`Not kept: ${escapeHtml(lostParts.join("; "))}`);
+    }
+    if (r.cleanup_error) {
+      hints.push(`<span class="chip warn">⚠ cleanup</span> ${escapeHtml(r.cleanup_error)}`);
+    }
+    if (hints.length) {
+      extraHtml += `<div class="sandbox-notice-receipt">${hints.join(" · ")}</div>`;
+    }
+  }
+
+  const detailKey = `sbx-model:${it?.id || ""}`;
+  const isOpen = Boolean(openDetails?.has?.(detailKey));
+  const modelDetailsHtml = it?.model_text
+    ? `
+      <details class="sandbox-notice-model-details" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
+        <summary>What the model was told</summary>
+        <div class="sandbox-notice-model-text">${escapeHtml(it.model_text)}</div>
+      </details>
+    `
+    : "";
+
+  if (inReader) {
+    return `
+      <div class="rr-item rr-item-notice sandbox-notice ${isOn ? "is-on" : "is-off"}">
+        <div class="rr-item-head">
+          <span class="sandbox-notice-head">${badgeHtml}${seqAttr ? ` ${seqAttr}` : ""}</span>
+          <span>${escapeHtml(timeLabel)}</span>
+        </div>
+        <div class="sandbox-notice-body">${textHtml}</div>
+        ${extraHtml}
+        ${modelDetailsHtml}
+      </div>
+    `;
+  }
+
+  return `
+    <div class="notice-row sandbox-notice ${isOn ? "is-on" : "is-off"}" data-item-id="${escapeHtml(it?.id || "")}"${seqAttr}>
+      <div class="sandbox-notice-head">
+        <span class="sandbox-notice-head-left">
+          ${badgeHtml}
+          ${textHtml}
+        </span>
+        ${timeLabel ? `<span class="hook-feedback-time">${escapeHtml(timeLabel)}</span>` : ""}
+      </div>
+      ${extraHtml}
+      ${modelDetailsHtml}
+    </div>
+  `;
 }
 
 /** Turn id of the turn running now, or null. Its assistant replies may still grow, so they can't be pinned yet. */
@@ -1212,6 +1339,16 @@ function renderVerbatimItemsHtml(items, { active, state, ctxData, participantByI
     }
 
     if (it.type === "notice") {
+      if (it.kind === "sandbox") {
+        out.push(
+          renderSandboxNoticeHtml(it, {
+            seqAttr: seqBadge,
+            timeLabel,
+            inReader: true,
+          })
+        );
+        continue;
+      }
       out.push(`
         <div class="rr-item rr-item-notice">
           <div class="rr-item-head">
