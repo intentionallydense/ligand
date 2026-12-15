@@ -145,8 +145,13 @@ def _identity(cwd: str, name: str) -> tuple[dict, list]:
 
 
 # ---- creating -------------------------------------------------------------------------------------------
-def ws_create(ctx: T.Ctx, path: str, handle: str, session: str = "") -> T.ToolResult:
-    """Make the session's workspace for folder `path`: {"placement": {...}, "status": {...}}."""
+def ws_create(ctx: T.Ctx, path: str, handle: str, session: str = "", nth: int = 0,
+              allow_dirty: bool = True) -> T.ToolResult:
+    """Make the session's workspace for folder `path`: {"placement": {...}, "status": {...}, "dirty": [...], "dirty_count"}.
+    nth (switching a sandbox on in a live session): this is the session's nth sandbox, named <handle> or <handle>-s<n>;
+    a name that anything of an earlier one still has is skipped, so kept work is never overwritten.
+    dirty: what is uncommitted in the git repo, so not in the clone (only looked at with nth). Without allow_dirty
+    nothing is made then, and the answer has no placement."""
     if not HANDLE.fullmatch(handle or ""):
         return T.ToolResult(False, f"bad handle {handle!r}", "bad arguments")
     err = SB.RUNNER.unavailable()
@@ -160,15 +165,53 @@ def ws_create(ctx: T.Ctx, path: str, handle: str, session: str = "") -> T.ToolRe
         _not_hidden(src, cache)
         top = _git(["rev-parse", "--show-toplevel"], cwd=src, check=False).stdout.strip()
         if top and _out(["rev-parse", "--is-inside-work-tree"], cwd=src) == "true":
-            pl = _create_worktree(src, top, handle, cache, session)
+            dirty = _uncommitted(top) if nth else []
+            note = {"dirty": dirty[:DIRTY_MAX], "dirty_count": len(dirty)}
+            if dirty and not allow_dirty:
+                return _ok(note)
+            pl = _create_worktree(src, top, _free_name(handle, nth, cache, src) if nth else handle, cache, session)
         else:
             err = SB.RUNNER.overlay_unavailable()
             if err:
                 return T.ToolResult(False, err, "no sandbox")
-            pl = _create_overlay(src, handle, cache)
-        return _ok({"placement": pl, "status": status(pl)})
+            note = {"dirty": [], "dirty_count": 0}
+            pl = _create_overlay(src, _free_name(handle, nth, cache) if nth else handle, cache)
+        try:
+            return _ok({"placement": pl, "status": status(pl), **note})
+        except Exception:   # nobody has worked in it: no session will ever name it
+            for p in [pl["root"], pl["shadow"]] if pl["workspace"] == "worktree" else [os.path.dirname(pl["upper"])]:
+                _rmtree(p)
+            raise
     except (WsError, OSError) as e:
         return T.ToolResult(False, f"couldn't create the sandbox: {e}", "error")
+
+
+def _free_name(handle: str, nth: int, cache: str, repo: str | None = None) -> str:
+    """The name of a session's nth sandbox: its handle, then <handle>-s2, -s3, ... (no session handle looks like that),
+    moving on while any folder of a sandbox or a kept ref in the repo has it."""
+    for n in range(max(1, nth), max(1, nth) + 1000):
+        name = handle if n == 1 else f"{handle}-s{n}"
+        if any(os.path.lexists(os.path.join(cache, d, name)) for d in ("sandboxes", "shadows", "overlays", "probes")):
+            continue
+        if _in_trash(name) or (repo and _git(["rev-parse", "-q", "--verify", f"refs/ligand-discarded/{name}"], cwd=repo,
+                                             check=False).returncode == 0):
+            continue
+        return name
+    raise WsError(f"too many sandboxes named after {handle}")
+
+
+DIRTY_MAX = 200           # uncommitted paths named
+
+
+def _uncommitted(top: str) -> list[str]:
+    """What the repo's checkout has that its last commit doesn't: changed and untracked (not ignored) paths, an
+    untracked folder once."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    ign = subprocess.run(["git", "config", "--global", "--type=path", "--get", "core.excludesFile"], cwd="/", env=env,
+                         capture_output=True, text=True, timeout=10).stdout.strip()   # what the user's own git ignores
+    r = _git(["status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal"], cwd=top, raw=True,
+             conf=["-c", f"core.excludesFile={ign}"] if ign else None)
+    return [os.fsdecode(e[3:]) for e in r.stdout.split(b"\0") if len(e) > 3]
 
 
 def _not_hidden(path: str, cache: str) -> None:
@@ -919,7 +962,8 @@ def _unfinished(clone: str) -> str | None:
 
 
 def _lost(pl: dict, left_out: dict) -> dict:
-    """What neither a merge nor a discard keeps: {"ignored" | "submodules" | "stashes": {"count", "names"}}. A folder
+    """What neither a merge nor a discard keeps: {"ignored" | "submodules" | "stashes": {"count", "names"}}, and
+    "commits" (on branches that aren't checked out) if there are any. A folder
     counts once. Submodules: those with commits or edits of their own, and those that couldn't be checked (over
     SUBMODULES_MAX or LOST_SECONDS, or their git fails), which are also listed in "unknown"."""
     end = time.monotonic() + LOST_SECONDS
@@ -944,6 +988,12 @@ def _lost(pl: dict, left_out: dict) -> dict:
     lost = {k: {"count": len(v), "names": v[:NAMES_MAX]} for k, v in (
         ("ignored", sorted(left_out["ignored"])), ("submodules", subs), ("stashes", stashes))}
     lost["submodules"]["unknown"] = unknown[:NAMES_MAX]
+    # commits on branches that aren't checked out: the snapshot is of the files, so it has nothing of them
+    out = ask(["log", "--no-decorate", "--format=%h %s", "-n", "100", "--branches", "--not", "HEAD", "--remotes",
+               pl["base_rev"]])
+    commits = [ln[:200] for ln in out.split("\n") if ln] if out is not None else ["(couldn't be listed)"]
+    if commits:
+        lost["commits"] = {"count": len(commits), "names": commits[:NAMES_MAX]}
     return lost
 
 
@@ -2065,6 +2115,17 @@ def _to_trash(path: str, name: str) -> str:
     return dest
 
 
+def _in_trash(name: str) -> list[str]:
+    """What is in the trash of the sandbox called `name`, oldest first (_to_trash's names)."""
+    trash = os.path.realpath(os.path.expanduser(os.path.join(SB.CACHE_ROOT, "trash")))
+    try:
+        names = os.listdir(trash)
+    except OSError:
+        return []
+    mine = re.compile(r"\d{8}-\d{6}-" + re.escape(name) + r"(-[0-9a-f]{6})?")
+    return [os.path.join(trash, n) for n in sorted(names) if mine.fullmatch(n)]
+
+
 def _ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
     """Remove the session's workspace, keeping what can be kept:
     worktree: the clone's files (uncommitted ones included, ignored ones not) are kept as one squashed commit on
@@ -2074,6 +2135,7 @@ def _ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
     snapshot: nothing an agent leaves there can block a discard), the whole clone is moved to
     ~/.cache/ligand/trash/<time>-<handle> instead and `kept_error` says why.
     overlay: the overlay dir (upper = the changes, base.json) moves to ~/.cache/ligand/trash/<time>-<handle>.
+    If the workspace is gone already (a discard that was cut short), the answer says what that one kept.
     In the trash, git dirs are made inert (_disarm). `cleanup_error`: what couldn't be deleted or checked."""
     pl, problems = placement, []
 
@@ -2096,6 +2158,9 @@ def _ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
                     problems.append(f"{pl['root']} couldn't be checked for files of an interrupted merge ({e.strerror})")
                 trash = _to_trash(ov, handle or os.path.basename(ov))
                 disarm(trash)
+            else:
+                for trash in _in_trash(handle or os.path.basename(ov)):
+                    disarm(trash)
             return _ok({"discarded": True, "branch_rev": None, "kept_ref": None, "kept_rev": None, "trash": trash,
                         "kept_error": None if trash else f"the overlay {ov} was already gone; there was nothing to keep",
                         "cleanup_error": "; ".join(problems) or None})
@@ -2131,7 +2196,14 @@ def _ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
                                     f"completely ({getattr(e, 'strerror', None) or e}); what is left of it is in {trash}")
                     disarm(trash)
         else:
-            why = f"the sandbox's folder {pl['root']} was already gone; there was nothing to keep"
+            why = f"the sandbox's folder {pl['root']} was already gone"
+            with contextlib.suppress(WsError, OSError):
+                keep = _sha(_out(["rev-parse", "-q", "--verify", kept_ref], **_canon(pl), check=False))
+            for trash in _in_trash(handle):
+                disarm(trash)
+            where = [kept_ref] * bool(keep) + [trash] * bool(trash)
+            why += f"; an earlier discard that was cut short kept its files in {' and '.join(where)}" if where else \
+                "; there was nothing to keep"
         for p in (pl["shadow"], os.path.join(os.path.expanduser(SB.CACHE_ROOT), "probes", handle)):
             try:
                 _rmtree(p)

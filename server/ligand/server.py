@@ -19,6 +19,7 @@ from urllib.parse import unquote
 from . import context as CX
 from . import media
 from . import memory as M
+from . import switch as SW
 from .loop import Runner
 from .wiki import WikiError
 from .project import ProjectError
@@ -29,8 +30,7 @@ SSE_PAGE = 500
 WEB_DIR = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "..", "web"))
 COOKIE = "ligand_key"
 UNTITLED = "New session"
-SANDBOXES_OFF = {"error": "sandboxed sessions are turned off on this server (config \"sandboxes\": true turns them on); "
-                          "existing ones can be viewed and discarded, not run or merged", "reason": "sandboxes_disabled"}
+SANDBOXES_OFF = SW.SANDBOXES_OFF
 HEARTBEAT = 15.0
 
 
@@ -62,6 +62,7 @@ class Api:
             ("GET", r"/api/sessions/(ses_\w+)/diff", self.get_diff),
             ("POST", r"/api/sessions/(ses_\w+)/merge", self.post_merge),
             ("POST", r"/api/sessions/(ses_\w+)/discard", self.post_discard),
+            ("POST", r"/api/sessions/(ses_\w+)/sandbox", self.post_sandbox),
             ("GET", r"/api/pending-merges", self.pending_merges),
             ("POST", r"/api/sessions/(ses_\w+)/jobs/(job_\w+)/kill", self.kill_job),
             ("GET", r"/api/fs/dirs", self.fs_dirs),
@@ -484,7 +485,7 @@ class Api:
         if s["state"] == "ended":
             return 409, {"error": "the session has ended", "reason": "ended"}
         if (s.get("workspace_status") or {}).get("state") == "discarded":
-            return 409, {"error": "this session's sandbox was discarded", "reason": "discarded"}
+            return 409, self._discarded(sid)
         if self.runner.sandbox_off(s):
             return 503, dict(SANDBOXES_OFF)
         return None
@@ -545,12 +546,19 @@ class Api:
             items = [it for it in items if it["seq"] <= upto]
         return 200, {"items": items}
 
+    def _discarded(self, sid) -> dict:
+        """409 body for a session whose sandbox is gone; on its way back to the real folder (switch.py) it is only busy."""
+        with self.runner.lock:
+            return self.runner.in_use(sid) if sid in self.runner.held else {
+                "error": "this session's sandbox was discarded; switch the sandbox off to go on in the real folder, or "
+                         "start a new session", "reason": "discarded"}
+
     def post_input(self, me, body, q, sid):
         s = self.store.session(sid)
         if not s or not self._visible(me, s):
             return 404, {"error": "no such session"}
         if (s.get("workspace_status") or {}).get("state") == "discarded":
-            return 409, {"error": "this session's sandbox was discarded; start a new session"}
+            return 409, self._discarded(sid)
         if self.runner.sandbox_off(s):
             return 503, dict(SANDBOXES_OFF)
         text = (body.get("text") or "").strip()
@@ -572,7 +580,7 @@ class Api:
             if sid in self.runner.held:
                 return 409, self.runner.in_use(sid)
             if ((self.store.session(sid) or {}).get("workspace_status") or {}).get("state") == "discarded":
-                return 409, {"error": "this session's sandbox was discarded; start a new session"}
+                return 409, self._discarded(sid)
             running = self.runner.active_turn.get(sid)
             if running and delivery == "steer":
                 # recorded as its own (already ended) turn for client_id dedupe; the item joins the running turn,
@@ -706,26 +714,23 @@ class Api:
             if busy:
                 return 409, busy
             s, err = self._sandbox(me, sid, human=True)
-            return err or self._discard(me, sid, s)
+            return err or SW.discard(self.runner, me["id"], s)
 
-    def _discard(self, me, sid, s):
-        from .tools import Ctx
-        r = self.runner.executor("ws_discard", {"placement": s["placement"], "handle": s.get("handle") or ""},
-                                 Ctx(cwd="/", timeout=300))
-        if not r.ok:
-            return 502, {"error": r.text}
-        d = json.loads(r.text)
-        prev = s.get("workspace_status") or {}
-        st = {**prev, "state": "discarded", "pending": False, "mergeable": False, "merge_blocker": "discarded",
-              "discarded_at": now(), "discarded_by": me["id"], "branch_rev": d.get("branch_rev"),
-              "kept_ref": d.get("kept_ref"), "kept_rev": d.get("kept_rev"), "trash": d.get("trash"),
-              "kept_error": d.get("kept_error"), "cleanup_error": d.get("cleanup_error"),
-              "lost": d.get("lost"),
-              "pending_since": None, "updated_at": now()}
-        self.store.set_workspace_status(sid, st)
-        return 200, {"discarded": True, **{k: d.get(k) for k in ("branch_rev", "kept_ref", "kept_rev", "trash", "kept_error",
-                                                        "cleanup_error", "lost")},
-                     "workspace_status": st}
+    def post_sandbox(self, me, body, q, sid):
+        """{on: true, allow_dirty?} / {on: false, discard?}: start or stop sandboxing a live session (switch.py)."""
+        s = self._session_for(me, sid)
+        if not s:
+            return 404, {"error": "no such session"}
+        if me["kind"] != "human":
+            return 403, {"error": "humans only"}
+        on = body.get("on")
+        if not isinstance(on, bool):
+            return 400, {"error": "`on` must be true or false"}
+        code, out = SW.on(self.runner, me, sid, body.get("allow_dirty") is True) if on else \
+            SW.off(self.runner, me, sid, body.get("discard") is True)
+        if "session" in out:
+            self._with_status(out["session"])
+        return code, out
 
     def pending_merges(self, me, body, q):
         """Every sandboxed session with work not yet in its canonical copy, oldest first (nothing is ever
