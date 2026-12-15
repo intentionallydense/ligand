@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS usage (
   started TEXT NOT NULL, ended TEXT, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS usage_started ON usage(started);
 CREATE INDEX IF NOT EXISTS usage_session ON usage(session, started);
+CREATE TABLE IF NOT EXISTS blob_uploads (
+  blob_id TEXT NOT NULL, actor TEXT NOT NULL, name TEXT, at TEXT NOT NULL, PRIMARY KEY(blob_id, actor));
 """
 
 
@@ -417,20 +419,43 @@ class Store:
         with self.lock:
             return [json.loads(r[0]) for r in self.db.execute(q + " ORDER BY started", args)]
 
-    # ---- blobs (tool outputs > 64 KB) ------------------------------------------------------
+    # ---- blobs (tool outputs > 64 KB, uploaded images, view_image) -------------------------
     def put_blob(self, data: bytes, mime: str = "text/plain") -> dict:
+        """Content-addressed; the same bytes stored as a different mime get their own id, so a sniffed image
+        type can never be shadowed by an earlier text/plain row (or the reverse)."""
         sha = hashlib.sha256(data).hexdigest()
-        bid = "blob_" + sha[:32]
+        bid = "blob_" + (sha[:32] if mime == "text/plain" else hashlib.sha256(f"{mime}\0{sha}".encode()).hexdigest()[:32])
         path = os.path.join(self.dir, "blobs", bid)
         if not os.path.exists(path):
-            with open(path, "wb") as f:
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as f:
                 f.write(data)
+            os.replace(tmp, path)
         with self.lock:
             self.db.execute("INSERT OR IGNORE INTO blobs VALUES(?,?,?,?)", (bid, sha, len(data), mime))
         return {"blob_id": bid, "sha256": sha, "size": len(data), "mime": mime}
 
+    def blob_info(self, bid: str) -> dict | None:
+        row = self.db.execute("SELECT id, sha256, size, mime FROM blobs WHERE id=?", (bid,)).fetchone()
+        return dict(zip(("blob_id", "sha256", "size", "mime"), row)) if row and self.blob_path(bid) else None
+
+    def note_upload(self, bid: str, actor: str, name: str) -> None:
+        with self.lock:
+            self.db.execute("INSERT OR IGNORE INTO blob_uploads VALUES(?,?,?,?)", (bid, actor, name, now()))
+
+    def uploaded_by(self, bid: str, actor: str) -> bool:
+        return bool(self.db.execute("SELECT 1 FROM blob_uploads WHERE blob_id=? AND actor=?",
+                                    (bid, actor)).fetchone())
+
+    def read_blob(self, bid: str) -> bytes | None:
+        p = self.blob_path(bid)
+        if not p:
+            return None
+        with open(p, "rb") as f:
+            return f.read()
+
     def blob_path(self, bid: str) -> str | None:
-        if not bid.startswith("blob_") or "/" in bid:
+        if not re.fullmatch(r"blob_[0-9a-f]{1,64}", bid or ""):
             return None
         p = os.path.join(self.dir, "blobs", bid)
         return p if os.path.exists(p) else None

@@ -179,7 +179,7 @@ POST   /api/sessions/:id/discard          discard sandbox overlay/worktree (huma
 
 # Approvals & blobs
 POST   /api/approvals/:id                 {choice, note?} -> 200 idempotent if same choice; 409 if already decided differently
-POST   /api/blobs                         upload attachment -> {blob_id, sha256, size, mime}
+POST   /api/blobs?name=cat.png            upload an image (raw body, or multipart field `file`) -> 201 {blob_id, sha256, size, mime, name, width?, height?}; see "Images"
 GET    /api/blobs/:id                     raw bytes (served with Content-Security-Policy: sandbox; Content-Disposition)
 
 # Wiki
@@ -263,3 +263,28 @@ error) isn't recorded. `kind`: `turn` (agent loop step), `fold` (memory folding,
                 } ] }
   ```
   `day` groups are in date order (UTC days); `session` / `model` groups by total tokens, largest first.
+
+## Images (12-15, draft — pending Mica's confirmation)
+- **Upload:** `POST /api/blobs?name=cat.png` with the image as the raw body (any Content-Type; ignored) or as
+  multipart/form-data field `file`. Limit 15 MB (413 over it). The type is sniffed from the bytes: PNG, JPEG, GIF
+  or WebP, else 415. Reply `201 {"blob_id": "blob_...", "sha256": "...", "size": 184220, "mime": "image/png",
+  "name": "cat.png", "width": 800, "height": 600}` (width/height when the header gives them). Same bytes -> same id.
+- **Serve:** `GET /api/blobs/:id` (cookie or Bearer). Humans can read any blob; agents only images they uploaded
+  (404 otherwise). Images are served with their sniffed type, `Content-Disposition: inline`, CSP `sandbox`,
+  `nosniff`, `Cache-Control: private, max-age=31536000, immutable`; any other blob (tool output) as
+  `application/octet-stream`, `attachment`.
+- **Send:** `POST /api/sessions/:id/input {client_id, text, attachments: [{blob_id, name}]}`; at most 8; `text` may be
+  `""` when there are attachments. The server fills in the item's attachments as
+  `{blob_id, name, mime, size, width?, height?}` (400 for unknown blobs, non-images, or another agent's upload).
+- **Models:** each `GET /api/models` entry has `vision: true|false`. Warn before sending images to a `false` model:
+  it gets the text `[image: cat.png — this model can't see images]` instead (nothing is silently dropped).
+  Precedence: `vision` in the model's config entry, then the provider's `/models` metadata if it lists input
+  modalities, then a small name table (server/ligand/media.py), else false.
+- **To the provider:** for vision models a user message becomes OpenAI-style parts
+  `[{"type": "text", "text": "..."}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}]`.
+  Images in turns older than the tool-output elision cut, and in memory-folding prompts, become `[image: name]`.
+- **`view_image` tool** (agents): `{path}` on tin, read as the session user; PNG/JPEG/GIF/WebP, ≤ 5 MB, ≤ 8000 px a
+  side (no resizing: oversize is an error telling the agent to make a smaller copy). Errors on non-vision models.
+  Its `tool_result` item gains `attachments: [{blob_id, name, mime, size, width?, height?, path}]` (additive);
+  the UI can show the image via `GET /api/blobs/:id`. The model sees it as a user message of image parts right
+  after the step's tool results.

@@ -51,6 +51,7 @@ class OpenAICompat:
         self.key_spec = key_spec
         self.timeout = timeout
         self._key: str | None = None
+        self.model_info: dict[str, dict] = {}   # id -> the provider's /models entry (modalities, if it says)
 
     def _headers(self, session_id: str | None) -> dict:
         if self._key is None:
@@ -64,7 +65,9 @@ class OpenAICompat:
     def list_models(self) -> list[str]:
         req = urllib.request.Request(self.base_url + "/models", headers=self._headers(None))
         with urllib.request.urlopen(req, timeout=20) as r:
-            return [m["id"] for m in json.load(r).get("data", [])]
+            data = json.load(r).get("data", [])
+        self.model_info = {m["id"]: m for m in data}
+        return [m["id"] for m in data]
 
     def stream(self, model: str, messages: list, tools: list, session_id: str | None = None):
         body = {"model": model, "messages": messages, "stream": True,
@@ -124,10 +127,21 @@ def pretty(model_id: str) -> str:
     return re.sub(r"(?<=\d) (?=\d)", ".", s)   # claude-haiku-5-5 -> Claude Haiku 5.5
 
 
+def text_of(content) -> str:
+    """The text of a message's content: a string, or OpenAI-style parts (images are skipped)."""
+    if isinstance(content, list):
+        return "\n".join(p.get("text", "") for p in content if p.get("type") == "text")
+    return content or ""
+
+
 class Stub:
     """Deterministic fake model for tests: on a user message, runs one bash command taken from the text after
-    'run:' (if any), then answers with the tool output. Otherwise echoes. Reports OpenAI-style usage (prompt =
-    characters sent // 4, completion = characters produced // 4, plus details) unless usage=False."""
+    'run:' (if any), then answers with the tool output; 'view:' calls view_image with the path after it.
+    Otherwise echoes (and says how many images it was shown). The last request is kept in `last_messages`.
+    Reports OpenAI-style usage (prompt = characters sent // 4, completion = characters produced // 4, plus
+    details) unless usage=False."""
+
+    last_messages: list = []
 
     def __init__(self, usage: bool = True):
         self.usage = usage
@@ -142,9 +156,15 @@ class Stub:
                 "completion_tokens_details": {"reasoning_tokens": 0}}
 
     def stream(self, model: str, messages: list, tools: list, session_id: str | None = None):
+        self.last_messages = messages
         last = messages[-1]
-        if last["role"] == "user" and "run:" in last["content"]:
-            cmd = last["content"].split("run:", 1)[1].strip()
+        text = text_of(last.get("content"))
+        if last["role"] == "user" and "view:" in text and "[ligand: image" not in text:
+            yield ("tool_call", {"id": "call_v", "name": "view_image",
+                                 "arguments": json.dumps({"path": text.split("view:", 1)[1].strip()})})
+            yield ("done", {"finish": "tool_calls", "usage": self._usage(messages, "view_image")})
+        elif last["role"] == "user" and "run:" in text:
+            cmd = text.split("run:", 1)[1].strip()
             yield ("reasoning", "The user wants a command run.")
             yield ("text", "Running it.")
             yield ("tool_call", {"id": "call_1", "name": "bash", "arguments": json.dumps({"command": cmd})})
@@ -155,6 +175,7 @@ class Stub:
                 yield ("text", part)
             yield ("done", {"finish": "stop", "usage": self._usage(messages, out)})
         else:
-            for w in ("You ", "said: ", str(last.get("content"))):
+            n = sum(1 for p in last.get("content") or [] if isinstance(p, dict) and p.get("type") == "image_url")
+            for w in ("You ", "said: ", text) + ((f" [saw {n} image(s)]",) if n else ()):
                 yield ("text", w)
-            yield ("done", {"finish": "stop", "usage": self._usage(messages, "You said: " + str(last.get("content")))})
+            yield ("done", {"finish": "stop", "usage": self._usage(messages, "You said: " + text)})

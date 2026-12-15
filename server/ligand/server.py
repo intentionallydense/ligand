@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 from urllib.parse import unquote
 
+from . import media
 from .loop import Runner
 from .wiki import WikiError
 from .loop import NOTES_MAX
@@ -143,7 +144,51 @@ class Api:
 
     # each handler: (me, body, query, *groups) -> (status, json)
     def get_models(self, me, body, q):
-        return 200, {"models": [{**m, "connection": m["provider"], "status": "ok"} for m in self.runner.model_list()]}
+        return 200, {"models": [{**m, "connection": m["provider"], "status": "ok",
+                                 "vision": self.runner.supports_images(m["id"])} for m in self.runner.model_list()]}
+
+    # ---- blobs ---------------------------------------------------------------------------------
+    MAX_ATTACHMENTS = 8
+
+    def can_read_blob(self, me, bid: str) -> bool:
+        """Humans read any blob; agents only images they uploaded (tool-output blobs belong to sessions)."""
+        return me["kind"] == "human" or self.store.uploaded_by(bid, me["id"])
+
+    def upload_blob(self, me, data: bytes, name: str):
+        try:
+            mime, dims = media.check(data)
+        except ValueError as e:
+            return (413 if len(data) > media.UPLOAD_MAX else 415), {"error": str(e)}
+        name = re.sub(r"[\x00-\x1f/\\]", "_", (name or "").strip())[:200] or "image." + mime.split("/")[1]
+        ref = self.store.put_blob(data, mime)
+        self.store.note_upload(ref["blob_id"], me["id"], name)
+        out = {**ref, "name": name}
+        if dims:
+            out["width"], out["height"] = dims
+        return 201, out
+
+    def attachments(self, me, raw) -> list[dict]:
+        """Validate `attachments` from POST input: uploaded images the caller may read -> the item's shape."""
+        if not raw:
+            return []
+        if not isinstance(raw, list) or len(raw) > self.MAX_ATTACHMENTS:
+            raise ValueError(f"attachments must be a list of at most {self.MAX_ATTACHMENTS}")
+        out = []
+        for a in raw:
+            bid = a.get("blob_id") if isinstance(a, dict) else None
+            info = self.store.blob_info(bid) if isinstance(bid, str) else None
+            if not info or not self.can_read_blob(me, bid):
+                raise ValueError(f"unknown blob {bid!r} (upload it with POST /api/blobs first)")
+            if info["mime"] not in media.IMAGE_MIMES:
+                raise ValueError(f"blob {bid} is not an image")
+            data = self.store.read_blob(bid)
+            att = {"blob_id": bid, "name": str(a.get("name") or "")[:200] or "image", "mime": info["mime"],
+                   "size": info["size"]}
+            dims = media.dimensions(data, info["mime"])
+            if dims:
+                att["width"], att["height"] = dims
+            out.append(att)
+        return out
 
     def get_connections(self, me, body, q):
         """Credentials sessions run on (one per configured provider). Models name theirs as `connection`."""
@@ -256,15 +301,16 @@ class Api:
             return 404, {"error": "no such session"}
         text = (body.get("text") or "").strip()
         cid = body.get("client_id")
-        if not text or not cid:
-            return 400, {"error": "need text and client_id"}
+        atts = self.attachments(me, body.get("attachments"))
+        if not (text or atts) or not cid:
+            return 400, {"error": "need text (or attachments) and client_id"}
         prior = self.store.turn_by_client_id(sid, cid)
         if prior:
             return 200, {"turn": prior, "duplicate": True}
         delivery = body.get("delivery") or "queue"
         if delivery not in ("queue", "steer"):
             return 400, {"error": "delivery must be queue or steer"}
-        msg = {"role": "user", "text": text, "attachments": [], "context_view": body.get("context_view")}
+        msg = {"role": "user", "text": text, "attachments": atts, "context_view": body.get("context_view")}
         with self.runner.lock:   # decide atomically against the loop finishing a turn
             running = self.runner.active_turn.get(sid)
             if running and delivery == "steer":
@@ -284,7 +330,7 @@ class Api:
         if me["id"] != s["agent"]:
             self.runner.start_turn(sid, turn)
         if s["title"] in (UNTITLED, "untitled", ""):
-            self.runner.auto_title(sid, text)
+            self.runner.auto_title(sid, text or ", ".join(a["name"] for a in atts))
         return 202, {"turn": turn, "queued": False}
 
     def delete_queued(self, me, body, q, sid, iid):
@@ -391,6 +437,11 @@ def make_handler(api: Api):
             q = parse_qs(u.query)
             if method == "GET" and u.path == "/api/events":
                 return self._sse(me, q)
+            if method == "POST" and u.path == "/api/blobs":
+                return self._upload(me, q)
+            mt = re.fullmatch(r"/api/blobs/(blob_[0-9a-f]+)", u.path)
+            if method == "GET" and mt:
+                return self._blob(me, mt.group(1))
             body = {}
             n = int(self.headers.get("Content-Length") or 0)
             if n:
@@ -413,6 +464,47 @@ def make_handler(api: Api):
                         code, obj = 500, {"error": f"{type(e).__name__}: {e}"}
                     return self._send(code, obj)
             return self._send(404, {"error": "not found"})
+
+        def _upload(self, me, q):
+            """POST /api/blobs: multipart/form-data (field `file`) or the raw bytes (name in ?name=)."""
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0:
+                return self._send(411, {"error": "need a Content-Length"})
+            if n > media.UPLOAD_MAX + 64 * 1024:
+                self.close_connection = True   # don't read 100s of MB just to refuse them
+                return self._send(413, {"error": f"too large: the limit is {media.UPLOAD_MAX // 2**20} MB"})
+            raw = self.rfile.read(n)
+            ctype = self.headers.get("Content-Type", "")
+            name = (q.get("name") or [""])[0]
+            if ctype.lower().startswith("multipart/form-data"):
+                from email.parser import BytesParser
+                from email.policy import HTTP
+                msg = BytesParser(policy=HTTP).parsebytes(
+                    f"Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode() + raw)
+                parts = [p for p in (msg.iter_parts() if msg.is_multipart() else [])
+                         if p.get_param("name", header="content-disposition") == "file"] or \
+                        [p for p in (msg.iter_parts() if msg.is_multipart() else []) if p.get_filename()]
+                if not parts:
+                    return self._send(400, {"error": "multipart upload needs a `file` field"})
+                raw, name = parts[0].get_payload(decode=True) or b"", parts[0].get_filename() or name
+            code, obj = api.upload_blob(me, raw, name)
+            return self._send(code, obj)
+
+        def _blob(self, me, bid):
+            info = store.blob_info(bid)
+            if not info or not api.can_read_blob(me, bid):
+                return self._send(404, {"error": "no such blob"})
+            data = store.read_blob(bid)
+            image = info["mime"] in media.IMAGE_MIMES and media.sniff(data) == info["mime"]
+            self.send_response(200)
+            self.send_header("Content-Type", info["mime"] if image else "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Disposition", f'{"inline" if image else "attachment"}; filename="{bid}"')
+            self.send_header("Cache-Control", "private, max-age=31536000, immutable")   # content-addressed
+            self.end_headers()
+            self.wfile.write(data)
 
         def do_GET(self):
             self._dispatch("GET")
