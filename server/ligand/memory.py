@@ -274,12 +274,12 @@ class Folder:
         convo = [r.system_message(session)] + [m for x in before for m in exchange(x, items)] + msgs
         if convo[-1]["role"] == "user":   # keep roles alternating for strict chat templates
             convo.append({"role": "assistant", "content": "(continuing)"})
-        prov = r.providers[r.models[session["model"]]]
         for attempt in range(2):
             ask = prompt if attempt == 0 else prompt + " Reply with the memory as plain text only."
             out = ""
-            for kind, val in prov.stream(session["model"], convo + [{"role": "user", "content": ask}], [],
-                                         session_id=session["id"] + "-memory"):
+            for kind, val in r.stream("fold", session["id"], None, session["model"],
+                                      convo + [{"role": "user", "content": ask}], [],
+                                      session_id=session["id"] + "-memory"):
                 if kind == "text":
                     out += val
             out = re.sub(r"<think>.*?</think>", "", out, flags=re.S)

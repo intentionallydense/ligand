@@ -44,6 +44,7 @@ class Api:
             ("POST", r"/api/sessions/(ses_\w+)/input", self.post_input),
             ("POST", r"/api/sessions/(ses_\w+)/interrupt", self.post_interrupt),
             ("DELETE", r"/api/sessions/(ses_\w+)/queued/(itm_\w+)", self.delete_queued),
+            ("GET", r"/api/usage", self.get_usage),
             ("GET", r"/api/fs/dirs", self.fs_dirs),
             ("GET", r"/api/projects", self.projects),
             ("GET", r"/api/wiki/index", self.wiki_index),
@@ -214,6 +215,34 @@ class Api:
         if "model" in patch and patch["model"] not in {m["id"] for m in self.runner.model_list()}:
             return 400, {"error": "unknown model"}
         return 200, self.store.update_session(sid, patch, actor=me["id"])
+
+    USAGE_TS = re.compile(r"\d{4}-\d{2}-\d{2}([T ][0-9:.]+Z?)?")
+
+    def get_usage(self, me, body, q):
+        """Token usage aggregates over model calls started in [since, until) (UTC; ISO date or timestamp)."""
+        from . import usage as U
+        group = self._q(q, "group", "day") or "day"
+        if group not in ("day", "session", "model"):
+            return 400, {"error": "group must be day, session or model"}
+        since, until, sid = self._q(q, "since") or None, self._q(q, "until") or None, self._q(q, "session") or None
+        for v in (since, until):
+            if v and not self.USAGE_TS.fullmatch(v):
+                return 400, {"error": f"bad timestamp {v!r} (use 2026-12-15 or 2026-12-15T10:00:00Z)"}
+        # stored times are 2026-12-15T10:00:00.123Z: drop the Z so a bare second sorts before its own milliseconds
+        since, until = [v.replace(" ", "T").rstrip("Z") if v else None for v in (since, until)]
+        sessions = {s["id"]: s for s in self.store.sessions()}
+        rows = [r for r in self.store.usage_rows(since, until, sid)
+                if (me["kind"] == "human" and not r.get("session"))
+                or (r.get("session") in sessions and self._visible(me, sessions[r["session"]]))]
+        groups = U.aggregate(rows, group)
+        if group == "session":
+            for g in groups:
+                s = sessions.get(g["key"]) or {}
+                g["title"], g["handle"] = s.get("title"), s.get("handle")
+        tot = U.empty()
+        for r in rows:
+            U.add(tot, r)
+        return 200, {"since": since, "until": until, "group": group, "session": sid, "totals": tot, "groups": groups}
 
     def get_items(self, me, body, q, sid):
         s = self.store.session(sid)

@@ -126,7 +126,20 @@ def pretty(model_id: str) -> str:
 
 class Stub:
     """Deterministic fake model for tests: on a user message, runs one bash command taken from the text after
-    'run:' (if any), then answers with the tool output. Otherwise echoes."""
+    'run:' (if any), then answers with the tool output. Otherwise echoes. Reports OpenAI-style usage (prompt =
+    characters sent // 4, completion = characters produced // 4, plus details) unless usage=False."""
+
+    def __init__(self, usage: bool = True):
+        self.usage = usage
+
+    def _usage(self, messages: list, produced: str):
+        if not self.usage:
+            return None
+        p = sum(len(json.dumps(m)) for m in messages) // 4
+        c = max(1, len(produced) // 4)
+        return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c,
+                "prompt_tokens_details": {"cached_tokens": p // 2},
+                "completion_tokens_details": {"reasoning_tokens": 0}}
 
     def stream(self, model: str, messages: list, tools: list, session_id: str | None = None):
         last = messages[-1]
@@ -135,12 +148,13 @@ class Stub:
             yield ("reasoning", "The user wants a command run.")
             yield ("text", "Running it.")
             yield ("tool_call", {"id": "call_1", "name": "bash", "arguments": json.dumps({"command": cmd})})
-            yield ("done", {"finish": "tool_calls", "usage": None})
+            yield ("done", {"finish": "tool_calls", "usage": self._usage(messages, "Running it." + cmd)})
         elif last["role"] == "tool":
+            out = "Output: " + last["content"].strip()[:200]
             for part in ["Output: ", last["content"].strip()[:200]]:
                 yield ("text", part)
-            yield ("done", {"finish": "stop", "usage": None})
+            yield ("done", {"finish": "stop", "usage": self._usage(messages, out)})
         else:
             for w in ("You ", "said: ", str(last.get("content"))):
                 yield ("text", w)
-            yield ("done", {"finish": "stop", "usage": None})
+            yield ("done", {"finish": "stop", "usage": self._usage(messages, "You said: " + str(last.get("content")))})

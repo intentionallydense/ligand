@@ -226,3 +226,40 @@ Each event: `event: <type>`, `id: <global seq>`, `data: <json>`; reconnect with 
 - Wiki: session edits add a `Ligand-Model: <model>` trailer. history/recent/diff entries have `model`;
   page and index objects have `updated_by_model` (next to `updated_by_session`, `updated_by_session_handle`).
 
+
+## Token usage (12-15; draft — pending Mica's confirmation)
+Every model call ligand makes is recorded with the token counts the provider reports (OpenAI-style streams are
+asked for them with `stream_options: {include_usage: true}`). Counts the provider didn't report are `null`, never
+`0`; totals add only reported counts (a total is `null` if no call reported it) and `unreported` counts calls
+that reported nothing (e.g. interrupted mid-stream). A call that fails before the provider answers (429, HTTP
+error) isn't recorded. `kind`: `turn` (agent loop step), `fold` (memory folding, after turns), `title` (auto-title).
+
+`UsageTotals`:
+```json
+{ "calls": 12, "unreported": 1,
+  "prompt_tokens": 81234 | null, "completion_tokens": 2310 | null, "cached_tokens": 60000 | null,
+  "reasoning_tokens": 512 | null, "total_tokens": 83544 | null }
+```
+- **Session** (additive, optional): `session.usage` = `UsageTotals` plus
+  `"by_kind": { "turn": UsageTotals, "fold": UsageTotals, "title": UsageTotals }` (only kinds that occurred) and
+  `"context_tokens": int | null` (prompt size of the latest `turn` call that reported one: how full the context
+  is). Absent/null on sessions with no recorded calls (including everything before 12-15).
+- **Live**: no new event type. Each recorded call emits `session.updated` with `patch: {"usage": <new session.usage>}`
+  (apply as usual). The event also carries `call`: the `UsageCall` record (outside `patch`; ignore if unused).
+  Recording usage does not change `session.updated` timestamps / list order.
+- `UsageCall`: `{ "id": "use_...", "session": "ses_...", "turn": "trn_..." | null, "kind": "turn" | "fold" | "title",
+  "model": "...", "connection": "go", "started": "...", "ended": "...", "finish": "stop" | "tool_calls" | null,
+  "prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens", "total_tokens" }` (int | null each).
+- `GET /api/usage?since=&until=&group=day|session|model&session=` — calls with `since <= started < until`
+  (UTC; `2026-12-15` or `2026-12-15T10:00:00Z`; both optional; `group` defaults to `day`, bad values -> 400).
+  Only calls in sessions the viewer can see.
+  ```json
+  { "since": "2026-12-01", "until": null, "group": "model", "session": null,
+    "totals": UsageTotals,
+    "groups": [ { "key": "2026-12-15" | "ses_..." | "deepseek-v4.1-flash", ...UsageTotals,
+                  "first": "...", "last": "...",           // started of the first / last call in the group
+                  "connection": "go",                      // group=model only
+                  "title": "...", "handle": "amber-finch"  // group=session only
+                } ] }
+  ```
+  `day` groups are in date order (UTC days); `session` / `model` groups by total tokens, largest first.
