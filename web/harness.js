@@ -1,5 +1,5 @@
 import { escapeHtml, renderMarkdown } from "./markdown.js";
-import { makeClientId, insertItemBySeq, sortItemsBySeq } from "./api.js";
+import { makeClientId, insertItemBySeq, sortItemsBySeq, MAX_ATTACHMENTS, BLOB_UPLOAD_MAX } from "./api.js";
 import { formatTokenCount, formatExactTokens, formatCachePct, renderTokenSpan } from "./usage.js";
 
 function formatClock(iso) {
@@ -228,13 +228,71 @@ function renderSidebarGroupsHtml(state, active) {
     .join("");
 }
 
-function renderModelOptionsHtml(models, connections, selectedId) {
+export function isImageAttachment(a) {
+  if (!a || typeof a !== "object") return false;
+  if (String(a.mime || "").toLowerCase().startsWith("image/")) return true;
+  return /\.(png|jpe?g|gif|webp)$/i.test(String(a.name || ""));
+}
+
+function attachmentUrl(a) {
+  if (!a) return "";
+  if (a.preview_url) return a.preview_url;
+  if (a.blob_id) return `/api/blobs/${encodeURIComponent(a.blob_id)}`;
+  return "";
+}
+
+function formatAttachmentMeta(a) {
+  if (!a) return "";
+  const parts = [];
+  if (a.width && a.height) parts.push(`${a.width}×${a.height}`);
+  if (typeof a.size === "number" && a.size > 0) parts.push(formatBytes(a.size));
+  return parts.join(" · ");
+}
+
+function renderImageAttachmentCard(a) {
+  const url = attachmentUrl(a);
+  const name = a.name || a.blob_id || "image";
+  const meta = formatAttachmentMeta(a);
+  return `
+    <figure class="msg-img-card">
+      <button type="button" class="msg-img-thumb-btn" data-open-image="${escapeHtml(url)}" data-img-name="${escapeHtml(name)}" data-img-meta="${escapeHtml(meta)}" title="View full image: ${escapeHtml(name)}">
+        <img src="${escapeHtml(url)}" alt="${escapeHtml(name)}" loading="lazy">
+      </button>
+      <figcaption class="msg-img-caption">
+        <span class="msg-img-name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
+        ${meta ? `<span class="msg-img-meta">${escapeHtml(meta)}</span>` : ""}
+      </figcaption>
+    </figure>
+  `;
+}
+
+function renderAttachmentsHtml(attachments, extraImgClass = "") {
+  const list = Array.isArray(attachments) ? attachments : [];
+  if (!list.length) return "";
+  const images = list.filter(isImageAttachment);
+  const files = list.filter((a) => !isImageAttachment(a));
+  const imgHtml = images.length
+    ? `<div class="msg-attachments-images${extraImgClass ? ` ${extraImgClass}` : ""}">${images.map(renderImageAttachmentCard).join("")}</div>`
+    : "";
+  const fileHtml = files.length
+    ? `<div class="msg-attachments-files">${files
+        .map(
+          (a) =>
+            `<a class="chip" href="/api/blobs/${encodeURIComponent(a.blob_id)}" target="_blank" rel="noopener noreferrer">📎 ${escapeHtml(a.name || a.blob_id)}</a>`
+        )
+        .join("")}</div>`
+    : "";
+  return `${imgHtml}${fileHtml}`;
+}
+
+export function renderModelOptionsHtml(models, connections, selectedId) {
   const list = Array.isArray(models) && models.length ? models : selectedId ? [{ id: selectedId, label: selectedId }] : [];
   const connById = new Map((connections || []).map((c) => [c.id, c]));
   const distinctConns = new Set(list.map((m) => m.connection || "").filter(Boolean));
+  const formatOptLabel = (m) => `${m.label || m.id}${m.vision === true ? " · vision" : ""}`;
   if (distinctConns.size <= 1) {
     return list
-      .map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === selectedId ? "selected" : ""}>${escapeHtml(m.label || m.id)}</option>`)
+      .map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === selectedId ? "selected" : ""}>${escapeHtml(formatOptLabel(m))}</option>`)
       .join("");
   }
   const byGroup = new Map();
@@ -247,14 +305,92 @@ function renderModelOptionsHtml(models, connections, selectedId) {
     .map(([cid, groupModels]) => {
       const label = connById.get(cid)?.label || (cid === "_other" ? "Other" : cid);
       const opts = groupModels
-        .map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === selectedId ? "selected" : ""}>${escapeHtml(m.label || m.id)}</option>`)
+        .map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === selectedId ? "selected" : ""}>${escapeHtml(formatOptLabel(m))}</option>`)
         .join("");
       return `<optgroup label="${escapeHtml(label)}">${opts}</optgroup>`;
     })
     .join("");
 }
 
-function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCallId, openDetails, activeSession = null }) {
+function getSelectedModelInfo(state, active) {
+  const modelId = active?.model || state?.preferredModel || state?.models?.[0]?.id || "";
+  const meta = (state?.models || []).find((m) => m.id === modelId) || null;
+  return { modelId, meta };
+}
+
+export function renderComposerTrayHtml(state, active) {
+  const cp = state.composerContext;
+  const pending = state.pendingAttachments || [];
+  const { modelId, meta } = getSelectedModelInfo(state, active);
+  const showVisionWarn = pending.length > 0 && meta && meta.vision === false;
+  const visionWarnHtml = showVisionWarn
+    ? `
+      <div class="composer-vision-warn" id="composer-vision-warn" role="alert">
+        <span>⚠ <code>${escapeHtml(modelId)}</code> cannot see images — the server will send a text placeholder unless you switch to a vision model.</span>
+      </div>
+    `
+    : "";
+
+  const errHtml = state.composerAttachError
+    ? `
+      <div class="composer-attach-error" id="composer-attach-error" role="alert">
+        <span>${escapeHtml(state.composerAttachError)}</span>
+        <button type="button" class="ghost-btn compact-btn" id="btn-clear-att-err" style="min-height:20px;padding:0 5px;" aria-label="Dismiss error">✕</button>
+      </div>
+    `
+    : "";
+
+  const composerPillHtml = cp
+    ? `
+      <span class="context-pill">
+        <span>📎 Context: <strong>${escapeHtml(cp.view)}</strong>${cp.slug ? `/${escapeHtml(cp.slug)}` : ""}${
+        cp.selection ? ` (“${escapeHtml(cp.selection.slice(0, 42))}${cp.selection.length > 42 ? "…" : ""}”)` : ""
+      }</span>
+        <button type="button" class="ghost-btn compact-btn" id="btn-clear-ctx" style="min-height:20px;padding:0 4px;" aria-label="Remove context">✕</button>
+      </span>
+    `
+    : "";
+
+  const pendingFilesHtml = pending
+    .map((a, idx) => {
+      const url = attachmentUrl(a);
+      const isImg = isImageAttachment(a);
+      const metaText = formatAttachmentMeta(a);
+      const name = a.name || a.blob_id || "image";
+      return `
+        <div class="composer-img-pill" data-att-idx="${idx}">
+          ${
+            isImg && url
+              ? `<img class="composer-img-thumb" src="${escapeHtml(url)}" alt="${escapeHtml(name)}">`
+              : `<span class="composer-img-icon" aria-hidden="true">📎</span>`
+          }
+          <div class="composer-img-info">
+            <span class="composer-img-name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
+            ${metaText ? `<span class="composer-img-meta">${escapeHtml(metaText)}</span>` : ""}
+          </div>
+          <button type="button" class="ghost-btn compact-btn composer-img-rm" data-rm-att="${idx}" title="Remove attachment" aria-label="Remove ${escapeHtml(name)}">✕</button>
+        </div>
+      `;
+    })
+    .join("");
+
+  const pillsHtml =
+    composerPillHtml || pendingFilesHtml
+      ? `<div class="composer-pills">${composerPillHtml}${pendingFilesHtml}</div>`
+      : "";
+
+  return `${visionWarnHtml}${errHtml}${pillsHtml}`;
+}
+
+function formatToolArgsText(tool, argsObj, canonical = "") {
+  const obj = argsObj && typeof argsObj === "object" ? argsObj : {};
+  const cmd = String(obj.command || obj.cmd || "").replace(/\s+/g, " ").trim();
+  if (cmd) return `$ ${obj.command || obj.cmd}`;
+  if (tool === "notes_update" && typeof obj.notes === "string") return obj.notes;
+  return canonical || JSON.stringify(obj, null, 2);
+}
+
+export function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCallId, openDetails, activeSession = null }) {
   if (!it) return "";
   if (it.type === "steps") return ""; // shown in inspector & compact steps bar
   if (it.type === "tool_result" && it.call_id) return ""; // paired inside tool_call card
@@ -262,7 +398,7 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
   const seqAttr =
     typeof it.seq === "number" && Number.isFinite(it.seq) ? ` data-item-seq="${it.seq}"` : "";
 
-  const actor = participantById.get(it.actor);
+  const actor = participantById?.get(it.actor);
   // /api/participants contains only humans + external agents (sylvia, mica, weft);
   // internal session turns (!actor) display session.handle + (it.model || session.model).
   const actorName = actor
@@ -275,9 +411,26 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
     : it.model || activeSession?.model || "";
 
   if (it.type === "message") {
+    // Stop-hook feedback arrives as a user-role message with hook_feedback: "Stop" (docs/wire.md:334).
+    // Render as a compact system hook note card, NEVER as the human speaking.
+    if (it.hook_feedback) {
+      const fbLabel = typeof it.hook_feedback === "string" ? it.hook_feedback : "Hook";
+      return `
+        <div class="notice-row hook-feedback-row" data-item-id="${escapeHtml(it.id)}"${seqAttr}>
+          <div class="hook-feedback-head">
+            <span class="hook-notice-badge">⚙ ${escapeHtml(fbLabel)} hook feedback</span>
+            <span class="hook-feedback-time">${escapeHtml(formatClock(it.at))}</span>
+          </div>
+          <div class="hook-feedback-body msg-body">${renderMarkdown(it.text || "", { knownSlugs })}</div>
+        </div>
+      `;
+    }
+
     const isQueued = Boolean(it.queued && !it.cancelled);
     const isCancelled = Boolean(it.cancelled);
+    const isHookBlocked = typeof it.hook_blocked === "string" && Boolean(it.hook_blocked);
     const isSteer = it.role === "user" && Boolean(it.steered || it.delivery === "steer") && !isQueued && !isCancelled;
+    const hookContextList = Array.isArray(it.hook_context) ? it.hook_context.filter(Boolean) : [];
     const cv = it.context_view;
     const cvHtml = cv
       ? `
@@ -289,17 +442,20 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
         </div>
       `
       : "";
-    const attHtml = (it.attachments || []).length
-      ? `<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">${it.attachments
-          .map(
-            (a) =>
-              `<a class="chip" href="/api/blobs/${encodeURIComponent(a.blob_id)}" target="_blank" rel="noopener noreferrer">📎 ${escapeHtml(a.name || a.blob_id)}</a>`
-          )
-          .join("")}</div>`
+    const hctxKey = `hctx:${it.id}`;
+    const hctxHtml = hookContextList.length
+      ? `
+        <details class="hook-context-details" data-detail-key="${escapeHtml(hctxKey)}" ${openDetails?.has(hctxKey) ? "open" : ""}>
+          <summary>⚙ Hook context (${hookContextList.length})</summary>
+          <div class="hook-context-content">${escapeHtml(hookContextList.join("\n\n"))}</div>
+        </details>
+      `
       : "";
+    const attHtml = renderAttachmentsHtml(it.attachments);
     const statusChips = [
       isQueued ? `<span class="chip accent queued-pill">queued</span>` : "",
       isCancelled ? `<span class="chip muted-chip">cancelled</span>` : "",
+      isHookBlocked ? `<span class="chip bad">blocked by hook</span>` : "",
       isSteer ? `<span class="chip warn">steer</span>` : "",
     ]
       .filter(Boolean)
@@ -307,11 +463,15 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
     const cancelBtn = isQueued
       ? `<button type="button" class="ghost-btn compact-btn cancel-queued-btn" data-cancel-queued="${escapeHtml(it.id)}" title="Cancel queued message">✕ Cancel</button>`
       : "";
+    const blockedCalloutHtml = isHookBlocked
+      ? `<div class="hook-blocked-callout">Blocked (model did not see this): ${escapeHtml(it.hook_blocked)}</div>`
+      : "";
     const cardClasses = [
       "msg-card",
       `role-${escapeHtml(it.role || "assistant")}`,
       isQueued ? "msg-queued" : "",
       isCancelled ? "msg-cancelled" : "",
+      isHookBlocked ? "msg-hook-blocked" : "",
     ]
       .filter(Boolean)
       .join(" ");
@@ -330,8 +490,10 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
           </span>
         </div>
         ${cvHtml}
-        <div class="msg-body">${renderMarkdown(it.text || "", { knownSlugs })}</div>
+        ${hctxHtml}
+        <div class="msg-body">${it.text ? renderMarkdown(it.text, { knownSlugs }) : ""}</div>
         ${attHtml}
+        ${blockedCalloutHtml}
       </article>
     `;
   }
@@ -352,29 +514,46 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
   }
 
   if (it.type === "tool_call") {
-    const res = toolResultsByCallId.get(it.call_id);
-    const status = res ? (res.ok ? "done" : "error") : it.status || "running";
+    const res = toolResultsByCallId?.get(it.call_id);
+    // Preserve status === "denied" even when paired tool_result { ok: false } exists!
+    const status =
+      it.status === "denied" ? "denied" : res ? (res.ok ? "done" : "error") : it.status || "running";
+    const isDenied = status === "denied";
+    const isDeniedByHook = it.denied_by === "hook";
+    const denyReason = it.denied_reason || (isDenied ? res?.summary || "" : "");
     const statusCls = status === "done" ? "good" : status === "error" || status === "denied" ? "bad" : "warn";
+    const statusLabel = isDenied && isDeniedByHook ? "denied by hook" : status;
     const riskHtml = (it.risk || []).map((r) => `<span class="chip warn">${escapeHtml(r)}</span>`).join(" ");
     const blobHtml = res?.body_ref
       ? `<div style="margin-top:6px;"><a href="/api/blobs/${encodeURIComponent(res.body_ref.blob_id)}" target="_blank" rel="noopener noreferrer">Download full output (${Math.round((res.body_ref.size || 0) / 1024)} KB)</a></div>`
       : "";
     const args = it.args && typeof it.args === "object" ? it.args : {};
-    const cmdText = String(args.command || args.cmd || "").replace(/\s+/g, " ").trim();
-    const recallQuery = typeof args.query === "string" ? args.query.trim() : "";
+    const hasHookArgs = Boolean(it.hook_args && typeof it.hook_args === "object");
+    const effectiveArgs = hasHookArgs ? it.hook_args : args;
+    const cmdText = String(effectiveArgs.command || effectiveArgs.cmd || "").replace(/\s+/g, " ").trim();
+    const recallQuery = typeof effectiveArgs.query === "string" ? effectiveArgs.query.trim() : "";
     const targetHint = cmdText
       ? `$ ${cmdText.length > 78 ? cmdText.slice(0, 75) + "…" : cmdText}`
-      : it.tool === "notes_update" && typeof args.notes === "string"
-      ? `${args.notes.length} chars`
+      : it.tool === "notes_update" && typeof effectiveArgs.notes === "string"
+      ? `${effectiveArgs.notes.length} chars`
       : it.tool === "session_recall"
       ? recallQuery
         ? `"${recallQuery.length > 48 ? recallQuery.slice(0, 45) + "…" : recallQuery}"`
-        : args.call_id || ""
-      : args.slug && args.new_slug
-      ? `[[${args.slug}]] → [[${args.new_slug}]]`
-      : args.slug
-      ? `[[${args.slug}]]`
-      : args.path || args.file || "";
+        : effectiveArgs.call_id || ""
+      : it.tool === "view_image"
+      ? effectiveArgs.path || args.path || ""
+      : effectiveArgs.slug && effectiveArgs.new_slug
+      ? `[[${effectiveArgs.slug}]] → [[${effectiveArgs.new_slug}]]`
+      : effectiveArgs.slug
+      ? `[[${effectiveArgs.slug}]]`
+      : effectiveArgs.path || effectiveArgs.file || "";
+    const hookRewrittenChipHtml = hasHookArgs
+      ? `<span class="chip warn" title="PreToolUse hook modified tool arguments">hook-rewritten</span>`
+      : "";
+    const toolAtts = Array.isArray(res?.attachments) ? res.attachments : [];
+    const imgCountChipHtml = toolAtts.length
+      ? `<span class="chip" title="Attached image${toolAtts.length > 1 ? "s" : ""}">🖼 ${toolAtts.length}</span>`
+      : "";
     const bytesChipHtml =
       typeof res?.bytes === "number" && res.bytes >= 2048
         ? `<span class="chip" title="${res.bytes} bytes">${escapeHtml(formatBytes(res.bytes))}</span>`
@@ -382,22 +561,33 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
     const spillHtml = res?.spill
       ? `<div class="tool-spill-meta">Full output (${escapeHtml(formatBytes(res.bytes || 0))}) saved at <code>${escapeHtml(res.spill)}</code></div>`
       : "";
-    const toolBodyText = cmdText
-      ? `$ ${args.command || args.cmd}`
-      : it.tool === "notes_update" && typeof args.notes === "string"
-      ? args.notes
-      : it.args_canonical || JSON.stringify(args, null, 2);
+    const toolAttsHtml = toolAtts.length
+      ? `<div class="tool-attachments">${renderAttachmentsHtml(toolAtts, "tool-attachments-images")}</div>`
+      : "";
+    const denyCalloutHtml = denyReason
+      ? `<div class="tool-hook-denied">${isDeniedByHook ? "⚙ Denied by hook: " : "Denied: "}${escapeHtml(denyReason)}</div>`
+      : "";
+    const toolBodyText = hasHookArgs
+      ? `--- effective args (hook-rewritten) ---\n${formatToolArgsText(it.tool, it.hook_args, "")}\n\n--- original args ---\n${formatToolArgsText(it.tool, args, it.args_canonical)}`
+      : formatToolArgsText(it.tool, args, it.args_canonical);
+    const summaryNote = denyReason
+      ? ` — ${escapeHtml(denyReason.length > 120 ? denyReason.slice(0, 117) + "…" : denyReason)}`
+      : res?.summary && !cmdText
+      ? ` — ${escapeHtml(res.summary)}`
+      : "";
     const detailKey = `tool:${it.id}`;
     const isOpen = openDetails?.has(detailKey);
     return `
-      <details class="tool-box" data-item-id="${escapeHtml(it.id)}"${seqAttr} data-call-id="${escapeHtml(it.call_id || "")}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
+      <details class="tool-box${isDenied ? " tool-denied" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr} data-call-id="${escapeHtml(it.call_id || "")}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
         <summary>
-          <span class="tool-summary-title"><code>${escapeHtml(it.tool || "tool")}</code>${targetHint ? ` <code style="color:var(--text-secondary);font-weight:400;">${escapeHtml(targetHint)}</code>` : ""}${res?.summary && !cmdText ? ` — ${escapeHtml(res.summary)}` : ""}</span>
-          <span style="display:inline-flex;gap:6px;align-items:center;flex-shrink:0;">${riskHtml}${bytesChipHtml}<span class="chip ${statusCls}">${escapeHtml(status)}</span></span>
+          <span class="tool-summary-title"><code>${escapeHtml(it.tool || "tool")}</code>${targetHint ? ` <code style="color:var(--text-secondary);font-weight:400;">${escapeHtml(targetHint)}</code>` : ""}${summaryNote}</span>
+          <span style="display:inline-flex;gap:6px;align-items:center;flex-shrink:0;">${riskHtml}${hookRewrittenChipHtml}${imgCountChipHtml}${bytesChipHtml}<span class="chip ${statusCls}">${escapeHtml(statusLabel)}</span></span>
         </summary>
+        ${denyCalloutHtml}
         <div class="tool-content">${escapeHtml(toolBodyText)}${
       res ? `\n\n--- output ---\n${escapeHtml(res.text || res.summary || "")}` : ""
     }</div>
+        ${toolAttsHtml}
         ${spillHtml}
         ${blobHtml}
       </details>
@@ -428,6 +618,11 @@ function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCa
   }
 
   if (it.type === "notice") {
+    if (it.kind === "hook") {
+      const isHookWarn = /\b(error|failed|blocked|timeout|timed out|stopped|ending)\b/i.test(String(it.text || ""));
+      const evLabel = it.event ? ` (${escapeHtml(it.event)})` : "";
+      return `<div class="notice-row hook-notice ${isHookWarn ? "warn" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span class="hook-notice-badge">⚙ hook${evLabel}</span><span class="hook-notice-text">${escapeHtml(it.text || "")}</span></div>`;
+    }
     const isWarn = it.kind === "budget_warn" || it.kind === "rate_limit";
     return `<div class="notice-row ${isWarn ? "warn" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span>ℹ ${escapeHtml(it.text || "")}</span></div>`;
   }
@@ -498,7 +693,8 @@ function extractActivityEntries(items, toolResultsByCallId) {
     const args = it.args && typeof it.args === "object" ? it.args : {};
     const tool = String(it.tool || "tool");
     const res = toolResultsByCallId.get(it.call_id);
-    const status = res ? (res.ok ? "done" : "error") : it.status || "running";
+    const status =
+      it.status === "denied" ? "denied" : res ? (res.ok ? "done" : "error") : it.status || "running";
     let kind = "tool";
     let label = tool;
     let href = "";
@@ -1036,6 +1232,35 @@ function wireItemSubtree(root, container, ctx, active) {
       }
     });
   });
+
+  // Open image attachments in modal lightbox (or new tab fallback)
+  root.querySelectorAll?.("[data-open-image]").forEach((btn) => {
+    if (btn._ligandImgWired) return;
+    btn._ligandImgWired = true;
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      const url = btn.getAttribute("data-open-image");
+      const name = btn.getAttribute("data-img-name") || "Image";
+      const meta = btn.getAttribute("data-img-meta") || "";
+      if (!url) return;
+      if (typeof ctx.openModal === "function") {
+        ctx.openModal(
+          name,
+          `
+            <div class="img-lightbox">
+              <img src="${escapeHtml(url)}" alt="${escapeHtml(name)}" class="img-lightbox-img">
+              <div class="img-lightbox-foot">
+                <span class="img-lightbox-meta">${escapeHtml(meta)}</span>
+                <a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" class="secondary-btn compact-btn">Open original ↗</a>
+              </div>
+            </div>
+          `
+        );
+      } else if (typeof window !== "undefined") {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+    });
+  });
 }
 
 function wireSidebarEvents(container, ctx) {
@@ -1114,6 +1339,40 @@ function wireComposerActions(container, ctx, active, submitComposer) {
   });
 }
 
+function wireComposerTray(container, ctx, active) {
+  const { state, setContextPill } = ctx;
+  const trayEl = container?.querySelector("#composer-tray");
+  if (!trayEl) return;
+
+  trayEl.querySelector("#btn-clear-ctx")?.addEventListener("click", () => {
+    setContextPill?.(null);
+    updateComposerTray(container, ctx, active);
+  });
+
+  trayEl.querySelector("#btn-clear-att-err")?.addEventListener("click", () => {
+    state.composerAttachError = "";
+    updateComposerTray(container, ctx, active);
+  });
+
+  trayEl.querySelectorAll("[data-rm-att]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.getAttribute("data-rm-att"));
+      if (Number.isInteger(idx) && idx >= 0 && idx < (state.pendingAttachments || []).length) {
+        state.pendingAttachments.splice(idx, 1);
+      }
+      state.composerAttachError = "";
+      updateComposerTray(container, ctx, active);
+    });
+  });
+}
+
+function updateComposerTray(container, ctx, active) {
+  const trayEl = container?.querySelector("#composer-tray");
+  if (!trayEl) return;
+  trayEl.innerHTML = renderComposerTrayHtml(ctx.state, active);
+  wireComposerTray(container, ctx, active);
+}
+
 function createSubmitComposer(container, ctx) {
   return async function submitComposer(deliveryOverride) {
     const { state, api, refreshSession } = ctx;
@@ -1121,7 +1380,13 @@ function createSubmitComposer(container, ctx) {
     if (!active) return;
     const ta = container.querySelector("#composer-input");
     const text = (ta?.value || "").trim();
-    if (!text && !(state.pendingAttachments || []).length) return;
+    const pending = state.pendingAttachments || [];
+    if (!text && !pending.length) return;
+    if (pending.length > MAX_ATTACHMENTS) {
+      state.composerAttachError = `At most ${MAX_ATTACHMENTS} images per message (currently ${pending.length}).`;
+      updateComposerTray(container, ctx, active);
+      return;
+    }
 
     const delivery =
       deliveryOverride === "steer" && active.state === "running"
@@ -1143,7 +1408,7 @@ function createSubmitComposer(container, ctx) {
       const res = await api.sendInput(active.id, {
         client_id: state.pendingInputClientId,
         text,
-        attachments: [...(state.pendingAttachments || [])],
+        attachments: pending.map((a) => ({ blob_id: a.blob_id, name: a.name })),
         context_view: state.composerContext || null,
         delivery,
       });
@@ -1152,8 +1417,8 @@ function createSubmitComposer(container, ctx) {
       state.pendingInputClientId = null;
       state.pendingAttachments = [];
       state.composerContext = null;
-      const pillsEl = container.querySelector(".composer-pills");
-      if (pillsEl) pillsEl.remove();
+      state.composerAttachError = "";
+      updateComposerTray(container, ctx, active);
 
       if (api.demoMode) {
         await refreshSession(active.id);
@@ -1438,6 +1703,7 @@ export function patchHarnessStream(container, ctx, evt) {
       if (ta) {
         ta.placeholder = composerPlaceholder(active, participantById);
       }
+      updateComposerTray(container, ctx, active);
       updateInspectorDom(container, ctx, active, items);
     }
     return true;
@@ -1516,16 +1782,19 @@ export function patchHarnessStream(container, ctx, evt) {
           contentEl.textContent = it.redacted ? "Thinking content redacted by provider." : it.text || "";
         }
       } else if (it.type === "message") {
-        const isQueued = Boolean(it.queued && !it.cancelled);
-        const isCancelled = Boolean(it.cancelled);
-        existing.classList.toggle("msg-queued", isQueued);
-        existing.classList.toggle("msg-cancelled", isCancelled);
-        const bodyEl = existing.querySelector(".msg-body");
-        if (bodyEl) {
-          bodyEl.innerHTML = renderMarkdown(it.text || "", { knownSlugs });
-        }
-        // Refresh header if queued/cancelled status changed
-        if (evt.payload?.patch && ("queued" in evt.payload.patch || "cancelled" in evt.payload.patch)) {
+        const patch = evt.payload?.patch;
+        const needsCardReplace =
+          Boolean(it.hook_feedback) ||
+          !existing.classList.contains("msg-card") ||
+          (patch &&
+            ("queued" in patch ||
+              "cancelled" in patch ||
+              "hook_blocked" in patch ||
+              "hook_context" in patch ||
+              "hooks_checked" in patch ||
+              "hook_feedback" in patch ||
+              "attachments" in patch));
+        if (needsCardReplace) {
           const tpl = document.createElement("template");
           tpl.innerHTML = renderSingleItemHtml(it, {
             participantById,
@@ -1540,6 +1809,14 @@ export function patchHarnessStream(container, ctx, evt) {
             wireItemSubtree(fresh, container, ctx, active);
           }
         } else {
+          const isQueued = Boolean(it.queued && !it.cancelled);
+          const isCancelled = Boolean(it.cancelled);
+          existing.classList.toggle("msg-queued", isQueued);
+          existing.classList.toggle("msg-cancelled", isCancelled);
+          const bodyEl = existing.querySelector(".msg-body");
+          if (bodyEl) {
+            bodyEl.innerHTML = it.text ? renderMarkdown(it.text, { knownSlugs }) : "";
+          }
           wireItemSubtree(existing, container, ctx, active);
         }
       } else {
@@ -1705,25 +1982,8 @@ export function renderHarnessView(container, ctx) {
     const selectedModel = active.model || state.preferredModel || availableModels[0]?.id || "";
     const modelOpts = renderModelOptionsHtml(availableModels, state.connections, selectedModel);
 
-    // Active context pill in composer
-    const cp = state.composerContext;
-    const composerPillHtml = cp
-      ? `
-        <span class="context-pill">
-          <span>📎 Context: <strong>${escapeHtml(cp.view)}</strong>${cp.slug ? `/${escapeHtml(cp.slug)}` : ""}${
-          cp.selection ? ` (“${escapeHtml(cp.selection.slice(0, 42))}${cp.selection.length > 42 ? "…" : ""}”)` : ""
-        }</span>
-          <button type="button" class="ghost-btn compact-btn" id="btn-clear-ctx" style="min-height:20px;padding:0 4px;" aria-label="Remove context">✕</button>
-        </span>
-      `
-      : "";
-
-    const pendingFilesHtml = (state.pendingAttachments || [])
-      .map(
-        (a, idx) =>
-          `<span class="chip">📎 ${escapeHtml(a.name)} <button type="button" class="ghost-btn compact-btn" data-rm-att="${idx}" style="min-height:18px;padding:0 4px;">✕</button></span>`
-      )
-      .join("");
+    // Composer tray (vision warning, attach error, context pill, pending image thumbnails)
+    const composerTrayHtml = renderComposerTrayHtml(state, active);
 
     mainHtml = `
       ${banners.join("")}
@@ -1765,17 +2025,13 @@ export function renderHarnessView(container, ctx) {
         <button type="button" class="jump-bottom-btn ${state.streamPinnedToBottom ? "hidden" : ""}" id="jump-bottom-btn">↓ Jump to latest</button>
       </div>
 
-      <form class="composer-wrap" id="composer-form">
+      <form class="composer-wrap composer-form" id="composer-form">
         <div class="composer-inner">
-          ${
-            composerPillHtml || pendingFilesHtml
-              ? `<div class="composer-pills">${composerPillHtml}${pendingFilesHtml}</div>`
-              : ""
-          }
+          <div class="composer-tray" id="composer-tray">${composerTrayHtml}</div>
           <div class="composer-row">
-            <label class="secondary-btn icon-btn" title="Attach file" style="cursor:pointer;">
+            <label class="secondary-btn icon-btn" title="Attach images (PNG, JPEG, GIF, WebP — max 8, 15 MB each)" style="cursor:pointer;">
               📎
-              <input type="file" id="composer-file" class="hidden">
+              <input type="file" id="file-attach-input" accept="image/png,image/jpeg,image/gif,image/webp" multiple class="hidden">
             </label>
             <textarea id="composer-input" class="composer-textarea" rows="1" placeholder="${escapeHtml(
               composerPlaceholder(active, participantById)
@@ -2041,30 +2297,65 @@ export function renderHarnessView(container, ctx) {
     await refreshSession(active.id);
   });
 
-  // Composer context & attachments
-  container.querySelector("#btn-clear-ctx")?.addEventListener("click", () => {
-    setContextPill(null);
-    renderHarnessView(container, ctx);
-  });
+  // Composer context, image attachments, paste & drag-and-drop
+  wireComposerTray(container, ctx, active);
 
-  container.querySelectorAll("[data-rm-att]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const idx = Number(btn.getAttribute("data-rm-att"));
-      state.pendingAttachments.splice(idx, 1);
-      renderHarnessView(container, ctx);
-    });
-  });
+  const handleAttachFiles = async (rawFiles, { fromPaste = false } = {}) => {
+    const files = Array.from(rawFiles || []).filter(Boolean);
+    if (!files.length) return;
+    if (!Array.isArray(state.pendingAttachments)) state.pendingAttachments = [];
+    state.composerAttachError = "";
 
-  container.querySelector("#composer-file")?.addEventListener("change", async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const uploaded = await api.uploadBlob(file);
-      state.pendingAttachments.push(uploaded);
-      renderHarnessView(container, ctx);
-    } catch (err) {
-      window.alert(`Upload failed: ${err.message}`);
+    const errors = [];
+    const extForMime = (mime) => {
+      if (mime === "image/jpeg") return "jpg";
+      if (mime === "image/gif") return "gif";
+      if (mime === "image/webp") return "webp";
+      return "png";
+    };
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      if (state.pendingAttachments.length >= MAX_ATTACHMENTS) {
+        errors.push(`Maximum ${MAX_ATTACHMENTS} images per message (extra files skipped).`);
+        break;
+      }
+      const rawName = String(file.name || "").trim();
+      const uploadName =
+        fromPaste && (!rawName || rawName === "image.png")
+          ? `paste-${Date.now()}${i > 0 ? `-${i}` : ""}.${extForMime(file.type)}`
+          : rawName || `image.${extForMime(file.type)}`;
+      if (typeof file.size === "number" && file.size > BLOB_UPLOAD_MAX) {
+        errors.push(`${uploadName}: exceeds 15 MB limit (${(file.size / 1e6).toFixed(1)} MB).`);
+        continue;
+      }
+      try {
+        const uploaded = await api.uploadBlob(file, uploadName);
+        state.pendingAttachments.push(uploaded);
+        state.pendingInputClientId = null;
+        updateComposerTray(container, ctx, active);
+      } catch (err) {
+        const reason =
+          err?.status === 413
+            ? "exceeds 15 MB limit"
+            : err?.status === 415
+            ? "unsupported format (use PNG, JPEG, GIF or WebP)"
+            : err?.message || "upload failed";
+        errors.push(`${uploadName}: ${reason}`);
+      }
     }
+
+    if (errors.length) {
+      state.composerAttachError = errors.join(" · ");
+      updateComposerTray(container, ctx, active);
+    }
+  };
+
+  container.querySelector("#file-attach-input")?.addEventListener("change", async (e) => {
+    const picked = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (!picked.length) return;
+    await handleAttachFiles(picked);
   });
 
   const submitComposer = createSubmitComposer(container, ctx);
@@ -2081,6 +2372,67 @@ export function renderHarnessView(container, ctx) {
     state.composerDraft = ta.value;
     state.pendingInputClientId = null;
   });
+
+  ta?.addEventListener("paste", (e) => {
+    const cd = e.clipboardData;
+    if (!cd) return;
+    const imgFiles = [];
+    if (cd.items && cd.items.length) {
+      for (const item of Array.from(cd.items)) {
+        if (item.kind === "file" && String(item.type || "").startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) imgFiles.push(f);
+        }
+      }
+    } else if (cd.files && cd.files.length) {
+      for (const f of Array.from(cd.files)) {
+        if (String(f.type || "").startsWith("image/")) imgFiles.push(f);
+      }
+    }
+    if (imgFiles.length) {
+      e.preventDefault();
+      handleAttachFiles(imgFiles, { fromPaste: true });
+    }
+  });
+
+  // Drag-and-drop image upload on .harness-main / #composer-form
+  const mainEl = container.querySelector(".harness-main");
+  const formEl = container.querySelector("#composer-form");
+  if (mainEl && active) {
+    let dragDepth = 0;
+    const hasFiles = (e) => {
+      const types = Array.from(e.dataTransfer?.types || []);
+      return types.includes("Files");
+    };
+    const setDragHighlight = (on) => {
+      formEl?.classList.toggle("drag-over", on);
+      mainEl.classList.toggle("drag-over", on);
+    };
+    mainEl.addEventListener("dragenter", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepth += 1;
+      setDragHighlight(true);
+    });
+    mainEl.addEventListener("dragover", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    });
+    mainEl.addEventListener("dragleave", (e) => {
+      if (!hasFiles(e)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) setDragHighlight(false);
+    });
+    mainEl.addEventListener("drop", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepth = 0;
+      setDragHighlight(false);
+      const dropped = Array.from(e.dataTransfer?.files || []);
+      if (dropped.length) handleAttachFiles(dropped);
+    });
+  }
 
   ta?.addEventListener("keydown", (e) => {
     if (e.isComposing || e.keyCode === 229) return;

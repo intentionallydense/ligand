@@ -19,9 +19,17 @@ import {
   applyItemUpdate,
   sortItemsBySeq,
   insertItemBySeq,
+  BLOB_UPLOAD_MAX,
 } from "./api.js";
 import { parseHashRoute } from "./app.js";
-import { patchHarnessStream, selectRecalls } from "./harness.js";
+import {
+  patchHarnessStream,
+  selectRecalls,
+  renderSingleItemHtml,
+  renderModelOptionsHtml,
+  renderComposerTrayHtml,
+  isImageAttachment,
+} from "./harness.js";
 import {
   formatTokenCount,
   formatExactTokens,
@@ -1061,6 +1069,382 @@ test("Live server: queue (Enter) vs steer (⌘↵) while running, cancel queued 
       assert.ok(sse.some((e) => e.type === "session.updated" && e.data?.id === ses.id && e.data.patch?.state === "running"));
       assert.ok(sse.some((e) => e.type === "session.updated" && e.data?.id === ses.id && e.data.patch?.notes === "Goal: verify live notes & spill"));
       assert.ok(sse.some((e) => e.type === "session.updated" && e.data?.id === ses.id && e.data.patch?.state === "idle"));
+    } finally {
+      proc.kill("SIGTERM");
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+const PNG_1X1 = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+  0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+  0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+  0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54,
+  0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+  0x0d, 0x0a, 0x2d, 0xb4,
+  0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+  0xae, 0x42, 0x60, 0x82,
+]);
+
+test("Demo Images UI: model vision flags, composer vision warning, blob sniffing/limits, and image-only input", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  const boot = await api.bootstrap();
+  const ds = boot.models.find((m) => m.id === "deepseek-v4.1-flash");
+  const claude = boot.models.find((m) => m.id === "claude-opus-5-5");
+  const gem = boot.models.find((m) => m.id === "gemini-4-carbon");
+  assert.equal(ds?.vision, false);
+  assert.equal(claude?.vision, true);
+  assert.equal(gem?.vision, true);
+
+  const optsHtml = renderModelOptionsHtml(boot.models, boot.connections, "claude-opus-5-5");
+  assert.match(optsHtml, /Claude Opus 5\.5 \(external\) · vision/);
+  assert.doesNotMatch(optsHtml, /DeepSeek V4\.1 Flash \(Go\) · vision/);
+
+  // Demo uploadBlob sniffs PNG magic bytes, reads 1x1 dimensions, creates data-URL preview, content-addresses
+  const up1 = await api.uploadBlob(PNG_1X1, "cat.png");
+  const up2 = await api.uploadBlob(new Blob([PNG_1X1], { type: "image/png" }), "cat2.png");
+  assert.equal(up1.blob_id, up2.blob_id);
+  assert.equal(up1.mime, "image/png");
+  assert.equal(up1.width, 1);
+  assert.equal(up1.height, 1);
+  assert.equal(up1.size, PNG_1X1.byteLength);
+  assert.ok(up1.preview_url.startsWith("data:image/png;base64,"));
+
+  // Non-image rejects with 415; >15 MB rejects with 413
+  await assert.rejects(
+    () => api.uploadBlob(new TextEncoder().encode("not an image"), "fake.png"),
+    (err) => err.status === 415
+  );
+  await assert.rejects(
+    () => api.uploadBlob({ name: "huge.png", type: "image/png", size: BLOB_UPLOAD_MAX + 1 }),
+    (err) => err.status === 413
+  );
+
+  // Composer tray shows vision warning only when pendingAttachments > 0 and model.vision === false
+  const trayState = {
+    models: boot.models,
+    pendingAttachments: [up1],
+    composerContext: null,
+    composerAttachError: "",
+  };
+  const warnHtml = renderComposerTrayHtml(trayState, { model: "deepseek-v4.1-flash" });
+  assert.match(warnHtml, /composer-vision-warn/);
+  assert.match(warnHtml, /deepseek-v4\.1-flash/);
+  assert.match(warnHtml, /cannot see images/);
+  assert.match(warnHtml, /composer-img-thumb/);
+
+  const okHtml = renderComposerTrayHtml(trayState, { model: "claude-opus-5-5" });
+  assert.doesNotMatch(okHtml, /composer-vision-warn/);
+  assert.match(okHtml, /composer-img-thumb/);
+
+  // Image-only sendInput (text: "") succeeds; >8 attachments or both empty throws 400
+  const imgOnly = await api.sendInput("ses_01JFMOVE001", {
+    client_id: "cli_img_only_1",
+    text: "",
+    attachments: [{ blob_id: up1.blob_id, name: up1.name }],
+  });
+  assert.equal(imgOnly.item.text, "");
+  assert.equal(imgOnly.item.attachments.length, 1);
+  assert.equal(imgOnly.item.attachments[0].mime, "image/png");
+  assert.equal(imgOnly.item.attachments[0].width, 1);
+
+  await assert.rejects(
+    () => api.sendInput("ses_01JFMOVE001", { client_id: "cli_empty_1", text: "", attachments: [] }),
+    (err) => err.status === 400
+  );
+  await assert.rejects(
+    () =>
+      api.sendInput("ses_01JFMOVE001", {
+        client_id: "cli_too_many_1",
+        text: "too many",
+        attachments: Array.from({ length: 9 }, (_, i) => ({ blob_id: up1.blob_id, name: `p${i}.png` })),
+      }),
+    (err) => err.status === 400
+  );
+});
+
+test("Hooks & Images item rendering: denied-by-hook status preserved, hook_args, Stop feedback, hook_blocked, hook_context, view_image", () => {
+  const participantById = new Map([
+    ["ptc_sylvia", { id: "ptc_sylvia", kind: "human", display: "Sylvia" }],
+  ]);
+  const activeSession = { id: "ses_1", handle: "amber-finch", model: "claude-opus-5-5" };
+  const knownSlugs = new Set();
+
+  // 1. tool_call denied by hook + paired tool_result { ok: false } MUST stay "denied" (NOT "error")
+  const deniedToolCall = {
+    id: "itm_tc_denied",
+    seq: 10,
+    type: "tool_call",
+    call_id: "call_rm_1",
+    tool: "bash",
+    args: { command: "rm -rf /tmp/demo" },
+    status: "denied",
+    denied_by: "hook",
+    denied_reason: "PreToolUse:Bash hook error: [guard.sh]: destructive rm blocked",
+  };
+  const deniedToolRes = {
+    id: "itm_tr_denied",
+    seq: 11,
+    type: "tool_result",
+    call_id: "call_rm_1",
+    ok: false,
+    summary: "PreToolUse:Bash hook error: [guard.sh]: destructive rm blocked",
+    text: "PreToolUse:Bash hook error: [guard.sh]: destructive rm blocked",
+  };
+  const deniedHtml = renderSingleItemHtml(deniedToolCall, {
+    participantById,
+    knownSlugs,
+    toolResultsByCallId: new Map([["call_rm_1", deniedToolRes]]),
+    openDetails: new Set(),
+    activeSession,
+  });
+  assert.match(deniedHtml, /tool-denied/);
+  assert.match(deniedHtml, /<span class="chip bad">denied by hook<\/span>/);
+  assert.doesNotMatch(deniedHtml, /<span class="chip bad">error<\/span>/);
+  assert.match(deniedHtml, /destructive rm blocked/);
+
+  // 2. tool_call with hook_args shows hook-rewritten badge + both effective and original args
+  const rewrittenCall = {
+    id: "itm_tc_rw",
+    seq: 12,
+    type: "tool_call",
+    call_id: "call_rw_1",
+    tool: "bash",
+    args: { command: "pytest" },
+    hook_args: { command: "pytest -q --tb=short" },
+    status: "done",
+  };
+  const rewrittenRes = {
+    id: "itm_tr_rw",
+    seq: 13,
+    type: "tool_result",
+    call_id: "call_rw_1",
+    ok: true,
+    summary: "3 passed",
+    text: "3 passed in 0.2s",
+  };
+  const rwHtml = renderSingleItemHtml(rewrittenCall, {
+    participantById,
+    knownSlugs,
+    toolResultsByCallId: new Map([["call_rw_1", rewrittenRes]]),
+    openDetails: new Set(),
+    activeSession,
+  });
+  assert.match(rwHtml, /hook-rewritten/);
+  assert.match(rwHtml, /effective args \(hook-rewritten\)/);
+  assert.match(rwHtml, /pytest -q --tb=short/);
+  assert.match(rwHtml, /original args/);
+  assert.match(rwHtml, /\$ pytest/);
+
+  // 3. Stop-hook feedback renders as compact system hook note card, NEVER as Sylvia/human msg-card
+  const stopMsg = {
+    id: "itm_stop_1",
+    seq: 14,
+    type: "message",
+    role: "user",
+    actor: "ptc_sylvia",
+    at: "2026-12-15T00:10:00Z",
+    text: "Stop hook feedback:\nRun `npm test` before finishing.",
+    hook_feedback: "Stop",
+  };
+  const stopHtml = renderSingleItemHtml(stopMsg, {
+    participantById,
+    knownSlugs,
+    toolResultsByCallId: new Map(),
+    openDetails: new Set(),
+    activeSession,
+  });
+  assert.match(stopHtml, /class="notice-row hook-feedback-row"/);
+  assert.match(stopHtml, /⚙ Stop hook feedback/);
+  assert.doesNotMatch(stopHtml, /class="msg-card/);
+  assert.doesNotMatch(stopHtml, />Sylvia</);
+
+  // 4. Blocked user prompt + collapsed hook_context
+  const blockedMsg = {
+    id: "itm_blk_1",
+    seq: 15,
+    type: "message",
+    role: "user",
+    actor: "ptc_sylvia",
+    at: "2026-12-15T00:11:00Z",
+    text: "Here is my secret key sk-12345",
+    hook_blocked: "Secret scanner blocked prompt containing API key",
+    hook_context: ["<system-reminder>SessionStart: branch main</system-reminder>"],
+  };
+  const blockedHtml = renderSingleItemHtml(blockedMsg, {
+    participantById,
+    knownSlugs,
+    toolResultsByCallId: new Map(),
+    openDetails: new Set(),
+    activeSession,
+  });
+  assert.match(blockedHtml, /msg-hook-blocked/);
+  assert.match(blockedHtml, /<span class="chip bad">blocked by hook<\/span>/);
+  assert.match(blockedHtml, /Blocked \(model did not see this\): Secret scanner blocked prompt containing API key/);
+  assert.match(blockedHtml, /<details class="hook-context-details" data-detail-key="hctx:itm_blk_1"/);
+  assert.match(blockedHtml, /Hook context \(1\)/);
+  assert.match(blockedHtml, /&lt;system-reminder&gt;SessionStart: branch main&lt;\/system-reminder&gt;/);
+
+  // 5. notice with kind === "hook"
+  const hookNoticeHtml = renderSingleItemHtml(
+    { id: "itm_hn_1", seq: 16, type: "notice", kind: "hook", event: "UserPromptSubmit", text: "UserPromptSubmit hook blocked this message: secret" },
+    { participantById, knownSlugs, toolResultsByCallId: new Map(), openDetails: new Set(), activeSession }
+  );
+  assert.match(hookNoticeHtml, /hook-notice warn/);
+  assert.match(hookNoticeHtml, /⚙ hook \(UserPromptSubmit\)/);
+
+  // 6. view_image tool_call + res.attachments + message image vs non-image attachment
+  assert.equal(isImageAttachment({ mime: "image/png", name: "a" }), true);
+  assert.equal(isImageAttachment({ name: "photo.webp" }), true);
+  assert.equal(isImageAttachment({ mime: "text/plain", name: "notes.txt" }), false);
+
+  const viewImgHtml = renderSingleItemHtml(
+    { id: "itm_vi_1", seq: 17, type: "tool_call", call_id: "call_vi_1", tool: "view_image", args: { path: "plots/loss.png" }, status: "done" },
+    {
+      participantById,
+      knownSlugs,
+      toolResultsByCallId: new Map([
+        [
+          "call_vi_1",
+          {
+            call_id: "call_vi_1",
+            ok: true,
+            summary: "image loss.png, 800x600",
+            text: "Attached plots/loss.png",
+            attachments: [{ blob_id: "blob_abc123", name: "loss.png", mime: "image/png", size: 20480, width: 800, height: 600 }],
+          },
+        ],
+      ]),
+      openDetails: new Set(),
+      activeSession,
+    }
+  );
+  assert.match(viewImgHtml, /plots\/loss\.png/);
+  assert.match(viewImgHtml, /tool-attachments/);
+  assert.match(viewImgHtml, /\/api\/blobs\/blob_abc123/);
+  assert.match(viewImgHtml, /800×600/);
+
+  const msgAttHtml = renderSingleItemHtml(
+    {
+      id: "itm_att_1",
+      seq: 18,
+      type: "message",
+      role: "user",
+      actor: "ptc_sylvia",
+      text: "",
+      attachments: [
+        { blob_id: "blob_img1", name: "cat.png", mime: "image/png", size: 4096, width: 320, height: 240 },
+        { blob_id: "blob_txt1", name: "log.txt", mime: "text/plain", size: 512 },
+      ],
+    },
+    { participantById, knownSlugs, toolResultsByCallId: new Map(), openDetails: new Set(), activeSession }
+  );
+  assert.match(msgAttHtml, /msg-img-card/);
+  assert.match(msgAttHtml, /\/api\/blobs\/blob_img1/);
+  assert.match(msgAttHtml, /320×240/);
+  assert.match(msgAttHtml, /📎 log\.txt/);
+});
+
+test("Live server: Images E2E (GET /api/models vision, POST /api/blobs 1x1 PNG, GET /api/blobs/:id, image-only sendInput)", async () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const serverDir = join(here, "..", "server");
+  const dataDir = mkdtempSync(join(tmpdir(), "ligand-ui-img-"));
+  const port = 20900 + Math.floor(Math.random() * 1000);
+  try {
+    execFileSync("python3", ["-m", "ligand", "init", dataDir], { cwd: serverDir });
+    const cfgPath = join(dataDir, "config.json");
+    const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+    cfg.port = port;
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+
+    const outHuman = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "sylvia", "--kind", "human", "--display", "Sylvia"],
+      { cwd: serverDir, encoding: "utf8" }
+    );
+    const key = outHuman.match(/key \(shown once\): (lgk_\S+)/)[1];
+
+    const proc = spawn("python3", ["-m", "ligand", "serve", dataDir], {
+      cwd: serverDir,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("server start timeout")), 5000);
+        proc.stdout.on("data", (chunk) => {
+          if (String(chunk).includes("ligand on http://")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      const baseUrl = `http://127.0.0.1:${port}`;
+      const api = new LigandApi(baseUrl);
+      await api.setToken(key);
+      const boot = await api.bootstrap();
+      assert.equal(boot.demo, false);
+      assert.ok(boot.models.length >= 1);
+      for (const m of boot.models) {
+        assert.equal(typeof m.vision, "boolean", `expected boolean vision flag on model ${m.id}`);
+      }
+
+      // Upload valid 1x1 PNG via raw body (Uint8Array) and via Blob -> same content-addressed blob_id
+      const uploaded = await api.uploadBlob(PNG_1X1, "pixel.png");
+      assert.ok(uploaded.blob_id.startsWith("blob_"));
+      assert.equal(uploaded.mime, "image/png");
+      assert.equal(uploaded.name, "pixel.png");
+      assert.equal(uploaded.size, PNG_1X1.byteLength);
+      assert.equal(uploaded.width, 1);
+      assert.equal(uploaded.height, 1);
+
+      const uploadedBlob = await api.uploadBlob(new Blob([PNG_1X1], { type: "image/png" }), "pixel2.png");
+      assert.equal(uploadedBlob.blob_id, uploaded.blob_id);
+
+      // Serve blob back with Bearer token
+      const blobRes = await fetch(`${baseUrl}/api/blobs/${encodeURIComponent(uploaded.blob_id)}`, {
+        headers: { Authorization: `Bearer ${key}` },
+      });
+      assert.equal(blobRes.status, 200);
+      assert.equal(blobRes.headers.get("content-type"), "image/png");
+      const servedBytes = new Uint8Array(await blobRes.arrayBuffer());
+      assert.deepEqual(servedBytes, PNG_1X1);
+
+      // Non-image upload returns 415
+      await assert.rejects(
+        () => api.uploadBlob(new TextEncoder().encode("plain text"), "not-image.png"),
+        (err) => err.status === 415
+      );
+
+      // Send image-only message (text: "", attachments: [{ blob_id, name }])
+      const ses = await api.createSession({ model: "stub", placement: { kind: "tin", path: dataDir } });
+      await api.sendInput(ses.id, {
+        client_id: "cli_live_img_only",
+        text: "",
+        attachments: [{ blob_id: uploaded.blob_id, name: "pixel.png" }],
+      });
+
+      const deadline = Date.now() + 5000;
+      let snap = null;
+      while (Date.now() < deadline) {
+        snap = await api.getSession(ses.id);
+        if (snap.session.state === "idle" && snap.items.some((it) => it.role === "assistant")) break;
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      assert.equal(snap.session.state, "idle");
+      const userMsg = snap.items.find((it) => it.type === "message" && it.role === "user");
+      assert.ok(userMsg, "expected image-only user message item");
+      assert.equal(userMsg.text, "");
+      assert.equal(userMsg.attachments.length, 1);
+      assert.equal(userMsg.attachments[0].blob_id, uploaded.blob_id);
+      assert.equal(userMsg.attachments[0].mime, "image/png");
+      assert.equal(userMsg.attachments[0].width, 1);
+      assert.equal(userMsg.attachments[0].height, 1);
     } finally {
       proc.kill("SIGTERM");
     }
