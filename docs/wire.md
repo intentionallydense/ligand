@@ -188,6 +188,7 @@ POST   /api/sessions/:id/merge            sandbox, humans only: merge into the c
 POST   /api/sessions/:id/discard          sandbox, humans only: remove the clone (work kept as a ref) / the overlay's changes
 POST   /api/sessions/:id/sandbox          humans only: {on: true, allow_dirty?} | {on: false, discard?}: switch a live session's sandbox
 GET    /api/pending-merges                every sandbox session with unmerged work, oldest first (?refresh=1)
+GET    /api/search?q=                     full-text search across sessions, and the wiki (see Search)
 
 GET    /api/sessions/:id/jobs/:job?lines=40   {job: Job, tail: "last lines of its log", bytes} (see Background jobs)
 POST   /api/sessions/:id/jobs/:job/kill       human only -> {job: Job} (state "killed"); agents use the job_kill tool
@@ -959,3 +960,38 @@ matter (`path_missing: true`, and the model is no longer pointed at it). 404 unk
 **Live**: `context.updated` `{session_id}` after each model call and turn, on every change made here, when notes or the model
 change, and when a fold starts, makes a memory, or ends. Stored on the session: `session.memory` = `{elide_to?,
 last_fold_error?}`. Each control may cost one provider cache miss; none moves the prompt prefix from step to step.
+
+## Search (12-15) — draft, pending Mica's confirmation
+**`GET /api/search?q=&role=user|assistant|tool&session=&since=&until=&before=<cursor>&limit=`**: every session the caller can see
+(the rule of `GET /api/sessions`; agents can call it, for their own sessions). `limit` is 1–100, default 30.
+```json
+{ "results": [ { "session": "ses_...", "handle": "amber-finch", "title": "...", "state": "idle",
+                 "item_id": "itm_..." | null, "seq": 17 | null, "turn": "trn_..." | null,
+                 "type": "message" | "tool_call" | "tool_result" | "title", "role": "user" | "assistant" | "tool" | null,
+                 "tool": "bash" | null, "at": "...", "snippet": "…plain text…", "spans": [ [12, 19] ],
+                 "more_in_session": 17 } ],
+  "next": "<cursor>" | null, "partial": false,
+  "wiki": [ { "namespace": "main" | "talk", "slug": "...", "title": "...", "updated_at": "...", "snippet": "...", "spans": [] } ] }
+```
+- **Matching**: case-insensitive substrings; all words must occur in the same item, anywhere in it. `"quoted words"` match as a
+  phrase (curly quotes work too); a quote counts as one only at the start of a word, so `print("x")` is searched as typed, and an
+  unclosed phrase runs to the end. Any whitespace equals a space. Everything else is literal: there is no query syntax.
+  One- and two-character words work like any others, only slower. Empty `q`: no results. Over 1000 characters: 400.
+- **What**: user and assistant messages (queued ones too, cancelled ones not), the values of tool call arguments (not their names or
+  the tool's), tool outputs, session titles and handles. Not thinking, memories or notices. Of a tool output, the first 24 000 and last
+  8 000 characters are searched (of one over 64 KB, only the inline part); of a message or arguments, the first 150 000 and last 50 000.
+- A **title or handle** hit has `type: "title"`, null `item_id`, `seq`, `turn`, `role`, and the session's creation time as `at`; with
+  `role` set there are none.
+- **Order**: newest first by `at`. Without `session`, only the newest 3 hits of each session are listed, over all pages together;
+  `more_in_session` is how many more it has with the same filters. `session=<id>` lists all its hits, paged (`more_in_session: 0`); 404 if
+  the caller can't see it. Pass `next` back as `before`, with the same other parameters.
+- `since <= at < until`, written as for `/api/usage`.
+- `snippet` is about 240 characters, line breaks kept, `…` where cut. `spans` are `[start, end)` in UTF-16 code units of `snippet`.
+- `partial: true`: the index is still being built or is behind (first start after an upgrade, oldest first), so hits may be missing
+  and counts low; ask again shortly. Otherwise results include everything stored before the request.
+- **`wiki`**: only when `role`, `session` and `before` are all absent. At most 10 pages from both namespaces, latest edit first; the words
+  may be spread over title, slug, summary and body. `since` / `until` apply to `updated_at`. If the wiki can't be read it is `[]` and
+  `wiki_error: true` is added.
+- Errors are `{error}`: 400 for a malformed parameter, 503 if the index can't answer now or a query took over 10 s.
+- The index is `search.db` in the data directory. It is derived from `ligand.db`: it needs no backup and can be deleted while the
+  server is stopped.

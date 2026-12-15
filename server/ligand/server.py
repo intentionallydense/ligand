@@ -20,6 +20,7 @@ from . import context as CX
 from . import media
 from . import memory as M
 from . import switch as SW
+from . import search as S
 from .loop import Runner
 from .wiki import WikiError
 from .project import ProjectError
@@ -37,6 +38,7 @@ HEARTBEAT = 15.0
 class Api:
     def __init__(self, store: Store, runner: Runner, models: list[dict]):
         self.store, self.runner, self.models = store, runner, models
+        self.search = S.Index(store)
         self.routes = [
             ("GET", r"/api/models", self.get_models),
             ("GET", r"/api/connections", self.get_connections),
@@ -58,6 +60,7 @@ class Api:
             ("DELETE", r"/api/sessions/(ses_\w+)/elided/([^/]+)/restore", self.delete_restore),
             ("DELETE", r"/api/sessions/(ses_\w+)/queued/(itm_\w+)", self.delete_queued),
             ("GET", r"/api/usage", self.get_usage),
+            ("GET", r"/api/search", self.get_search),
             ("GET", r"/api/sessions/(ses_\w+)/jobs/(job_\w+)", self.get_job),
             ("GET", r"/api/sessions/(ses_\w+)/diff", self.get_diff),
             ("POST", r"/api/sessions/(ses_\w+)/merge", self.post_merge),
@@ -518,18 +521,55 @@ class Api:
 
     USAGE_TS = re.compile(r"\d{4}-\d{2}-\d{2}([T ][0-9:.]+Z?)?")
 
+    def _period(self, q):
+        """?since= and ?until= as prefixes that compare with stored times; ValueError (400) if malformed."""
+        out = []
+        for v in (self._q(q, "since"), self._q(q, "until")):
+            if v and not self.USAGE_TS.fullmatch(v):
+                raise ValueError(f"bad timestamp {v!r} (use 2026-12-15 or 2026-12-15T10:00:00Z)")
+            # stored times are 2026-12-15T10:00:00.123Z: drop the Z so a bare second sorts before its own milliseconds
+            out.append(v.replace(" ", "T").rstrip("Z") if v else None)
+        return out
+
+    def get_search(self, me, body, q):
+        """Search every session the caller can see (search.py; docs/wire.md, Search)."""
+        text, role, sid = self._q(q, "q"), self._q(q, "role") or None, self._q(q, "session") or None
+        if len(text) > S.Q_MAX:
+            return 400, {"error": f"q is too long (at most {S.Q_MAX} characters)"}
+        if role not in (None, *S.ROLES):
+            return 400, {"error": f"role must be one of {', '.join(S.ROLES)}"}
+        since, until = self._period(q)
+        limit = self._q(q, "limit", "30")
+        if not re.fullmatch(r"[0-9]{1,9}", limit):
+            return 400, {"error": "limit must be a number"}
+        before = self._q(q, "before")
+        cur = re.fullmatch(r"([0-9TZ:.-]{1,40})~([0-9]{1,18})", before)
+        if before and not cur:
+            return 400, {"error": "bad cursor: pass back `next` as it was given"}
+        sessions = {s["id"]: s for s in self.store.sessions() if self._visible(me, s) and sid in (None, s["id"])}
+        if sid and not sessions:
+            return 404, {"error": "no such session"}
+        terms = S.parse(text)
+        try:
+            out = self.search.search(terms, sessions, role, bool(sid), since, until,
+                                     (cur[1], int(cur[2])) if cur else None, min(max(int(limit), 1), 100))
+        except S.Unavailable as e:
+            return 503, {"error": str(e)}
+        if not (role or sid or before):
+            try:
+                out["wiki"] = S.wiki_hits(self.wiki, terms, since, until) if self.wiki else []
+            except Exception as e:  # noqa: BLE001 - the wiki being broken must not break searching sessions
+                print(f"search: wiki: {type(e).__name__}: {e}", flush=True)
+                out.update({"wiki": [], "wiki_error": True})
+        return 200, out
+
     def get_usage(self, me, body, q):
         """Token usage aggregates over model calls started in [since, until) (UTC; ISO date or timestamp)."""
         from . import usage as U
         group = self._q(q, "group", "day") or "day"
         if group not in ("day", "session", "model"):
             return 400, {"error": "group must be day, session or model"}
-        since, until, sid = self._q(q, "since") or None, self._q(q, "until") or None, self._q(q, "session") or None
-        for v in (since, until):
-            if v and not self.USAGE_TS.fullmatch(v):
-                return 400, {"error": f"bad timestamp {v!r} (use 2026-12-15 or 2026-12-15T10:00:00Z)"}
-        # stored times are 2026-12-15T10:00:00.123Z: drop the Z so a bare second sorts before its own milliseconds
-        since, until = [v.replace(" ", "T").rstrip("Z") if v else None for v in (since, until)]
+        (since, until), sid = self._period(q), self._q(q, "session") or None
         sessions = {s["id"]: s for s in self.store.sessions()}
         rows = [r for r in self.store.usage_rows(since, until, sid)
                 if (me["kind"] == "human" and not r.get("session"))
@@ -999,6 +1039,7 @@ def make_handler(api: Api):
 
 def serve(store: Store, runner: Runner, models: list[dict], host: str, port: int) -> ThreadingHTTPServer:
     api = Api(store, runner, models)
+    store.spawn(api.search.run, name="search-index")
     httpd = ThreadingHTTPServer((host, port), make_handler(api))
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, daemon=True, name="http").start()
