@@ -101,6 +101,8 @@ def main(argv=None):
     n = runner.jobs.resume()   # background jobs left running: keep watching (the worker re-adopts them)
     if n:
         print(f"watching {n} background job(s) from a previous process", flush=True)
+    from .sandbox import check_interrupted
+    store.spawn(check_interrupted, (runner,), name="interrupted-merges")
     httpd = serve(store, runner, cfg["models"], cfg["host"], cfg["port"])
     print(f"ligand on http://{cfg['host']}:{cfg['port']}", flush=True)
     stop = threading.Event()
