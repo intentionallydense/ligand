@@ -291,6 +291,50 @@ JOB_WRAP = '"${@:4}" bash -lc "$1" >>"$2" 2>&1 </dev/null; echo $? >"$3.tmp"; mv
 JOB_ID = re.compile(r"job_[A-Za-z0-9]{1,40}")
 TAIL_BYTES = 64 * 1024
 
+# Where systemd is available (tin: iodide has a lingering user manager), each job runs in its own transient
+# user scope `ligand-job-<job>.scope`. That takes it out of the worker's cgroup, so the worker unit can keep
+# KillMode=control-group: `systemctl stop ligand-worker` still kills every foreground tool and hook, while jobs
+# survive worker restarts. Emergency stop for all jobs (as the session user):
+#   systemctl --user stop 'ligand-job-*'
+# Without systemd (tests, local mode) jobs are plain process groups, as before. LIGAND_JOB_SYSTEMD=0 forces that.
+_systemd_ok: bool | None = None
+
+
+def _user_bus_env() -> dict:
+    run = f"/run/user/{os.getuid()}"
+    return {"XDG_RUNTIME_DIR": run, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={run}/bus"}
+
+
+def job_systemd() -> bool:
+    """Can we put jobs in user scopes? Probed once (a no-op scope) and cached."""
+    global _systemd_ok
+    if os.environ.get("LIGAND_JOB_SYSTEMD") == "0":
+        return False
+    if _systemd_ok is None:
+        import shutil
+        env = {**os.environ, **_user_bus_env()}
+        try:
+            _systemd_ok = bool(shutil.which("systemd-run")) and os.path.exists(f"/run/user/{os.getuid()}/bus") and \
+                subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "true"], env=env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=15).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            _systemd_ok = False
+    return _systemd_ok
+
+
+def _job_unit(job: str) -> str:
+    return f"ligand-job-{job}.scope"
+
+
+def _systemctl(*args: str) -> bool:
+    try:
+        return subprocess.run(["systemctl", "--user", *args], env={**os.environ, **_user_bus_env()},
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=15).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
 
 def _job_files(dir: str, job: str) -> tuple[str, str, str, str]:
     if not JOB_ID.fullmatch(job or ""):
@@ -373,12 +417,28 @@ def job_start(ctx: Ctx, dir: str, job: str, command: str) -> ToolResult:
         return ToolResult(False, str(e), "no sandbox")
     os.makedirs(d, mode=0o700, exist_ok=True)
     env = {**os.environ, **ctx.env}
-    p = subprocess.Popen(["bash", "-c", JOB_WRAP, "ligand-job", command, log, exit_p, *prefix], cwd=ctx.cwd, env=env,
+    argv = ["bash", "-c", JOB_WRAP, "ligand-job", command, log, exit_p, *prefix]
+    unit = None
+    if job_systemd():   # systemd-run --scope execs argv itself, so the pid below is still the wrapper's
+        unit = _job_unit(job)
+        env.update(_user_bus_env())
+        argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--", *argv]
+    p = subprocess.Popen(argv, cwd=ctx.cwd, env=env,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)   # own session + process group (pgid = pid): outlives the call
     meta = {"job": job, "pid": p.pid, "start_ticks": _proc_start(p.pid), "command": command, "cwd": ctx.cwd,
-            "started": time.time()}
+            "started": time.time(), "unit": unit}
     threading.Thread(target=p.wait, daemon=True).start()   # reap it while we live; init reaps it after a restart
+    if unit:   # systemd-run joins the scope before it execs the job: wait, so a worker stop now can't take it along
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and p.poll() is None:
+            try:
+                with open(f"/proc/{p.pid}/cgroup") as f:
+                    if unit in f.read():
+                        break
+            except OSError:
+                break
+            time.sleep(0.01)
     with open(meta_p + ".tmp", "w") as f:
         _json.dump(meta, f)
     os.replace(meta_p + ".tmp", meta_p)
@@ -406,8 +466,9 @@ def job_tail(ctx: Ctx, dir: str, job: str, lines: int = 40) -> ToolResult:
 
 
 def job_kill(ctx: Ctx, dir: str, job: str, grace: float = 3.0) -> ToolResult:
-    """SIGTERM the job's process group, SIGKILL it after `grace` s. By the recorded pid (checked against its
-    start time so a reused pid is never hit), never by pattern."""
+    """SIGTERM the job, SIGKILL it after `grace` s: its whole systemd scope when it has one (that also catches
+    children that left the process group), and its process group by the recorded pid (checked against its start
+    time so a reused pid is never hit). Never by pattern."""
     import json as _json
     _, meta_p, log, exit_p = _job_files(dir, job)
     s = _job_state(dir, job)
@@ -420,6 +481,9 @@ def job_kill(ctx: Ctx, dir: str, job: str, grace: float = 3.0) -> ToolResult:
     with open(exit_p + ".kill", "w") as f:
         f.write("killed\n")
     os.replace(exit_p + ".kill", exit_p)
+    unit = meta.get("unit")
+    if unit:
+        _systemctl("kill", "--signal=TERM", unit)
     try:
         os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
@@ -427,6 +491,9 @@ def job_kill(ctx: Ctx, dir: str, job: str, grace: float = 3.0) -> ToolResult:
     deadline = time.monotonic() + grace
     while time.monotonic() < deadline and _proc_start(pgid) == meta.get("start_ticks"):
         time.sleep(0.05)
+    if unit:   # stop also SIGKILLs whatever is left in the scope (after its stop timeout) and removes it
+        _systemctl("kill", "--signal=KILL", unit)
+        _systemctl("stop", unit)
     try:   # stragglers that ignored TERM (a pgid can't be reused while its group still has members)
         os.killpg(pgid, signal.SIGKILL)
     except ProcessLookupError:

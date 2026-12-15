@@ -18,6 +18,14 @@ from ligand.store import Store, new_id, now  # noqa: E402
 from ligand.worker import RemoteExecutor, make_server  # noqa: E402
 
 
+def _kill_quietly(pid):
+    try:
+        if T._proc_start(pid) is not None:
+            os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 class Scripted:
     """Fake model. User text 'bg: CMD' -> bash background; 'fg: CMD' -> bash foreground; 'tool: NAME {json}' ->
     that tool. A job notice -> 'saw: <first line>'. After a tool result -> 'ok'."""
@@ -29,9 +37,15 @@ class Scripted:
         self.calls += 1
         last = messages[-1]
         c = last.get("content") or ""
+        if isinstance(c, str):
+            c = c.split("\n\n")[-1] if c.split("\n\n")[-1].split(":", 1)[0].strip() in ("bg", "fg", "tool") else c
         if last["role"] == "user" and "[ligand job notice]" in c:
             line = c[c.index("[ligand job notice]"):].splitlines()[0]
-            yield ("text", "saw: " + line)
+            if "loop-me" in line:   # an agent that keeps itself busy with short jobs
+                yield ("tool_call", {"id": f"call_{time.time_ns()}", "name": "bash",
+                                     "arguments": json.dumps({"command": "echo loop-me", "background": True})})
+            else:
+                yield ("text", "saw: " + line)
         elif last["role"] == "user" and ":" in c:
             kind, rest = c.split(":", 1)
             kind, rest = kind.strip().split()[-1], rest.strip()
@@ -99,6 +113,45 @@ class WorkerJobs(unittest.TestCase):
         self.assertEqual(T._job_state(self.jd, "job_nope")["state"], "lost")
         with self.assertRaises(ValueError):
             T._job_files(self.jd, "../etc")
+
+    @unittest.skipUnless(T.job_systemd(), "no systemd user manager here")
+    def test_job_runs_in_its_own_user_scope(self):
+        r = json.loads(T.job_start(self.ctx, self.jd, "job_S1", "sleep 5").text)
+        self.addCleanup(T.job_kill, self.ctx, self.jd, "job_S1", 0.5)
+        self.assertEqual(r["unit"], "ligand-job-job_S1.scope")
+        with open(f"/proc/{r['pid']}/cgroup") as f:
+            self.assertIn("ligand-job-job_S1.scope", f.read(), "the job is still in the worker's cgroup")
+
+    @unittest.skipUnless(T.job_systemd(), "no systemd user manager here")
+    def test_kill_reaches_processes_that_left_the_group(self):
+        pidf = os.path.join(self.d, "escapee")
+        T.job_start(self.ctx, self.jd, "job_E1", f"setsid sleep 30 & echo $! > {pidf}; sleep 30")
+        self.until_file(pidf)
+        esc = int(open(pidf).read())
+        self.addCleanup(lambda: _kill_quietly(esc))
+        self.assertNotEqual(os.getpgid(esc), json.loads(T.job_tail(self.ctx, self.jd, "job_E1", 1).text)["pid"])
+        self.assertEqual(json.loads(T.job_kill(self.ctx, self.jd, "job_E1", 1).text)["state"], "killed")
+        t0 = time.time()
+        while time.time() - t0 < 5 and T._proc_start(esc) is not None:
+            time.sleep(0.05)
+        self.assertIsNone(T._proc_start(esc), "a process that left the job's group survived job_kill")
+
+    def test_fallback_without_systemd(self):
+        old = os.environ.get("LIGAND_JOB_SYSTEMD")
+        os.environ["LIGAND_JOB_SYSTEMD"] = "0"
+        self.addCleanup(lambda: os.environ.pop("LIGAND_JOB_SYSTEMD") if old is None else
+                        os.environ.__setitem__("LIGAND_JOB_SYSTEMD", old))
+        r = json.loads(T.job_start(self.ctx, self.jd, "job_F1", "exit 4").text)
+        self.assertIsNone(r["unit"])
+        self.assertEqual(self.wait_state("job_F1", "exited")["exit_code"], 4)
+
+    def until_file(self, p, timeout=5):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if os.path.exists(p) and open(p).read().strip():
+                return
+            time.sleep(0.05)
+        self.fail(f"{p} never appeared")
 
     def test_survives_worker_restart(self):
         path = os.path.join(self.d, "w.sock")
@@ -209,9 +262,10 @@ class RunnerJobs(unittest.TestCase):
 
     def test_rate_limited_waits_for_backoff(self):
         s = self.session()
-        self.say(s["id"], "bg: sleep 0.2")
+        self.say(s["id"], "bg: sleep 1")
         self.until(lambda: not self.runner.busy(s["id"]) and self.jobs(s["id"]))
-        until = (datetime.now(timezone.utc) + timedelta(seconds=1.5)).isoformat(timespec="seconds")
+        self.assertEqual(self.notices(s["id"]), [], "the job ended before the test could rate-limit the session")
+        until = (datetime.now(timezone.utc) + timedelta(seconds=2.5)).isoformat(timespec="milliseconds")
         self.store.update_session(s["id"], {"state": "rate_limited", "backoff_until": until.replace("+00:00", "Z")})
         calls = self.prov.calls
         self.until(lambda: self.notices(s["id"]), msg="job notice")
@@ -273,6 +327,76 @@ if "rewrite-me" in cmd:
         self.assertEqual(self.jobs(s["id"])[0]["command"], "echo rewritten")
         self.assertIn("rewritten", n["text"])
         self.until(lambda: not self.runner.busy(s["id"]))
+
+    def wake_turns(self, sid):
+        return {i["turn"] for i in self.store.items(sid) if i["type"] == "tool_call"}
+
+    def test_job_wakeups_are_capped(self):
+        from ligand import jobs as J
+        s = self.session()
+        self.say(s["id"], "bg: echo loop-me")
+        paused = self.until(lambda: [i for i in self.store.items(s["id"]) if i.get("kind") == "job_wake_paused"],
+                            timeout=20, msg="wake cap")
+        self.assertEqual(paused[0]["reason"], "cap")
+        self.until(lambda: not self.runner.busy(s["id"]) and all(
+            j["state"] != "running" for j in self.jobs(s["id"])))
+        time.sleep(0.4)
+        # the human's turn plus WAKE_CAP job-woken turns, each starting one job; then it stops
+        self.assertEqual(len(self.wake_turns(s["id"])), 1 + J.WAKE_CAP)
+        self.assertEqual(len(self.jobs(s["id"])), 1 + J.WAKE_CAP)
+        self.assertEqual(len(self.notices(s["id"])), 1 + J.WAKE_CAP, "the last notice is still recorded")
+        calls = self.prov.calls
+        time.sleep(0.4)
+        self.assertEqual(self.prov.calls, calls)
+        # a human message resets the count: the next job wakes the agent again
+        self.say(s["id"], "bg: echo after-human")
+        self.until(lambda: any("saw:" in (i.get("text") or "") and "after-human" in i["text"]
+                               for i in self.store.items(s["id"]) if i["type"] == "message"), msg="wake after reset")
+
+    def test_interrupt_stops_wakeups_until_human(self):
+        s = self.session()
+        self.say(s["id"], "bg: sleep 0.6; echo late")
+        self.until(lambda: not self.runner.busy(s["id"]) and self.jobs(s["id"]))
+        self.say(s["id"], "fg: sleep 5")
+        time.sleep(0.2)
+        self.assertTrue(self.runner.interrupt(s["id"]))
+        self.until(lambda: not self.runner.busy(s["id"]))
+        calls = self.prov.calls
+        self.until(lambda: self.notices(s["id"]), msg="job notice")
+        time.sleep(0.4)
+        self.assertEqual(self.prov.calls, calls, "woke a session the user had interrupted")
+        paused = [i for i in self.store.items(s["id"]) if i.get("kind") == "job_wake_paused"]
+        self.assertEqual([p["reason"] for p in paused], ["interrupted"])
+        # the next human message brings the notice along and wakes normally afterwards
+        self.say(s["id"], "hello")
+        self.until(lambda: not self.runner.busy(s["id"]) and self.prov.calls > calls)
+        rendered = self.runner.messages(self.store.session(s["id"]))
+        self.assertTrue(any("late" in str(m["content"]) for m in rendered if m["role"] == "user"))
+        self.assertIsNone(self.runner.jobs.wake_blocked(s["id"]))
+
+    def test_job_notice_after_image_message_renders(self):
+        """Regression: a job notice merged into a user message whose content is image parts (a list)."""
+        import struct
+        import zlib
+
+        def chunk(t, d):
+            return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+        png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 3, 2, 8, 2, 0, 0, 0)) + \
+            chunk(b"IDAT", zlib.compress(b"\0" + b"\0" * 9 + b"\0" + b"\0" * 9)) + chunk(b"IEND", b"")
+        ref = self.store.put_blob(png, "image/png")
+        items = [
+            {"seq": 1, "turn": "t1", "type": "message", "role": "user", "text": "look",
+             "attachments": [{"blob_id": ref["blob_id"], "name": "a.png", "mime": "image/png", "width": 3,
+                              "height": 2}]},
+            {"seq": 2, "turn": "t1", "type": "notice", "kind": "job", "text": "Background job job_X exited 0"}]
+        msgs = self.runner.render(items, cut=None, images=True)
+        self.assertEqual(len(msgs), 1)
+        content = msgs[0]["content"]
+        self.assertIsInstance(content, list)
+        self.assertTrue(all(isinstance(p, dict) for p in content), content[:5])
+        self.assertEqual(content[0], {"type": "text", "text": "look"})
+        self.assertEqual(content[1]["type"], "image_url")
+        self.assertEqual(content[-1], {"type": "text", "text": "[ligand job notice] Background job job_X exited 0"})
 
     def test_ended_session_not_woken(self):
         s = self.session()

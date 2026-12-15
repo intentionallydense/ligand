@@ -8,6 +8,8 @@ the session's job list on `session.jobs` and polls running jobs. When one ends i
 - idle: a new turn starts so the agent can react;
 - rate-limited: the turn starts once `backoff_until` has passed;
 - ended: the notice is recorded, nothing wakes.
+Never more than WAKE_CAP job-woken turns in a row without a human message, and none after the user interrupted
+until they write again (wake_blocked); the notices are still recorded and seen with the next human message.
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ POLL_SECS = 2.0
 MAX_RUNNING = 8          # per session
 KEEP_FINISHED = 20       # finished jobs kept on session.jobs (their logs stay on disk)
 NOTICE_LINES = 20        # output lines quoted in the exit notice
+WAKE_CAP = 5             # job-woken turns in a row without a human message; past that, notices don't wake
 
 
 def _dur(secs: float) -> str:
@@ -232,10 +235,13 @@ class Jobs:
             if running:
                 st.add_item(sid, running, s["agent"], "notice", body)
                 return
+            why = self.wake_blocked(sid)
             t = st.create_turn({"id": new_id("trn"), "session": sid, "actor": s["agent"], "client_id": None,
-                                "started": now(), "ended": None, "wake": "job"})
+                                "started": now(), "ended": None, "wake": None if why else "job"})
             st.add_item(sid, t["id"], s["agent"], "notice", body)
-            if s["state"] == "ended":
+            if s["state"] == "ended" or why:
+                if why:
+                    self.note_not_woken(sid, t["id"], why)
                 st.end_turn(t["id"])
                 return
             if self._backing_off(s):
@@ -244,6 +250,42 @@ class Jobs:
                 self.ensure_watcher()
                 return
             r.start_turn(sid, t)
+
+    def wake_blocked(self, sid: str) -> str | None:
+        """Why a job notice must not start a turn now (None = it may). Worked out from the session's items, so it
+        holds across restarts: since the last human message, the user interrupted the session, or the agent has
+        already been woken WAKE_CAP times (an agent looping on short jobs must not run forever unattended)."""
+        st = self.runner.store
+        s = st.session(sid)
+        items = [i for i in st.items(sid) if not (i.get("queued") or i.get("cancelled"))]
+        humans = {p["id"] for p in st.participants() if p["kind"] == "human"}
+        last = max((n for n, i in enumerate(items) if i["type"] == "message" and i.get("role") == "user"
+                    and i.get("actor") in humans and not i.get("hook_feedback")), default=-1)
+        since = items[last + 1:]
+        if any(i["type"] == "notice" and i.get("interrupted") for i in since):
+            return "interrupted"
+        own = items[last]["turn"] if last >= 0 else None
+        woken = {i["turn"] for i in since if i["turn"] != own and (
+            i["type"] == "tool_call" or (i["type"] == "message" and i.get("role") == "assistant"))}
+        if len(woken) >= WAKE_CAP:
+            return "cap"
+        return None if s else "gone"
+
+    def note_not_woken(self, sid: str, turn: str, why: str) -> None:
+        """Say once (per human message) why a job notice didn't wake the agent."""
+        st = self.runner.store
+        items = st.items(sid)
+        for i in reversed(items):
+            if i["type"] == "message" and i.get("role") == "user" and not i.get("hook_feedback"):
+                break
+            if i["type"] == "notice" and i.get("kind") == "job_wake_paused":
+                return
+        text = {"interrupted": "Background job notices won't wake the agent: the session was interrupted. "
+                               "They will be seen with your next message.",
+                "cap": f"Background job notices won't wake the agent: it has been woken {WAKE_CAP} times in a "
+                       "row without a message from you. They will be seen with your next message."}.get(why, why)
+        st.add_item(sid, turn, st.session(sid)["agent"], "notice", {"kind": "job_wake_paused", "reason": why,
+                                                                    "text": text})
 
     @staticmethod
     def _backing_off(s: dict) -> bool:
@@ -260,6 +302,9 @@ class Jobs:
             if self._backing_off(s):
                 return False
             self.deferred.discard(sid)
+            why = self.wake_blocked(sid)
+            if why:
+                return True
             t = st.create_turn({"id": new_id("trn"), "session": sid, "actor": s["agent"], "client_id": None,
                                 "started": now(), "ended": None, "wake": "job"})
             r.start_turn(sid, t)

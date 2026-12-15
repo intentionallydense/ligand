@@ -444,8 +444,8 @@ class Runner:
                 open_asst = None
             elif _is_job_notice(it):   # a background job ended: the model sees it as a message from ligand
                 text = f"[ligand job notice] {it['text']}"
-                if msgs and msgs[-1]["role"] == "user":
-                    msgs[-1]["content"] += "\n\n" + text
+                if msgs and msgs[-1]["role"] == "user":   # content may be image parts (a list): _join handles both
+                    msgs[-1]["content"] = _join(msgs[-1]["content"], text)
                 else:
                     msgs.append({"role": "user", "content": text})
                 open_asst = None
@@ -550,9 +550,9 @@ class Runner:
             else:
                 st.add_item(sid, turn["id"], session["agent"], "notice",
                             {"kind": "info", "text": f"stopped after {MAX_STEPS} steps"})
-            if cancel.is_set():
+            if cancel.is_set():   # `interrupted` also tells jobs.py not to wake the session until a human writes
                 st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice",
-                            {"kind": "info", "text": "interrupted"})
+                            {"kind": "info", "text": "interrupted", "interrupted": True})
         except Exception as e:  # noqa: BLE001 - surface every loop failure in the session
             st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice", {"kind": "info", "text": f"error: {e}"})
         finally:
@@ -593,7 +593,10 @@ class Runner:
                         i["turn"] == turn["id"] and i["type"] in ("message", "tool_call") for i in live)
                     if live and not cancel.is_set() and (job_note or (
                             live[-1]["type"] == "message" and live[-1]["role"] == "user" and live[-1].get("steered"))):
-                        if job_note and self.jobs._backing_off(st.session(sid)):
+                        why = self.jobs.wake_blocked(sid) if job_note else None
+                        if why:
+                            self.jobs.note_not_woken(sid, turn["id"], why)
+                        elif job_note and self.jobs._backing_off(st.session(sid)):
                             self.jobs.deferred.add(sid)
                             self.jobs.ensure_watcher()
                         else:
