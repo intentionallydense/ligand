@@ -517,7 +517,10 @@ read, diffed and discarded, and their background jobs killed.
   At creation the worker records size, mtime and sha256 of every file in the real folder
   (`overlays/<handle>/base.json`) for the merge-time conflict check.
 Errors: `503 {error}` when bubblewrap is missing (sandboxes are never silently created without it; the worker's
-path needs `pkgs.bubblewrap`), `400 {error}` for anything else.
+path needs `pkgs.bubblewrap`), `400 {error}` for anything else. That includes a folder, or a git repo's top folder or
+`.git`, that is, is inside, or contains a place sandboxes hide: `$HOME` itself, `~/.ssh`, `~/.config` (it contains
+`~/.config/gh`, ...), `~/.password-store`, `/run/secrets`, ligand's cache, `/proc`, ... (sandbox.py `HIDE_HOME`,
+`HIDE_SYSTEM`; by name, so it doesn't matter whether the place exists). `~/.config/nvim` is fine.
 
 ```json
 "placement": { "kind": "sandbox", "workspace": "worktree",
@@ -553,7 +556,7 @@ tests). Exactly:
   the rest of `~/.cache/ligand`. Everything ligand writes outside the sandbox (job files, spill files) is in dirs
   the sandbox can't write, created with `O_EXCL|O_NOFOLLOW` (job exit codes with bash noclobber) and read with
   `O_NOFOLLOW`; a ligand dir that turns out to be a symlink is refused.
-- Covered last (empty tmpfs, or `/dev/null` for files): `/run/user/<uid>` (session bus, gpg/ssh agents),
+- Covered last, after every other mount, so they win over anything bound back (empty tmpfs, or `/dev/null` for files): `/run/user/<uid>` (session bus, gpg/ssh agents),
   `/run/dbus` (system bus), `/run/docker.sock`, `/run/docker`, `/run/podman`, `/run/containerd`, `/run/screen`,
   `/run/tmux`, `/run/ligand-worker`, `/var/run/docker.sock`, `/run/secrets*`, `/run/credentials` (systemd
   LoadCredential), `/run/agenix*`, `/run/keys`, `/var/lib/sops-nix`, `/var/lib/ligand`; plus secret files below a
@@ -590,7 +593,15 @@ tests). Exactly:
   - **Refused snapshots**: `nested_repo` (a `.git` of any kind below the top level, outside ignored folders),
     `bad_path` (names git reserves on some filesystem: `.GIT`, `git~1`, ...), `too_big` (over 100000 files or
     1 GiB; `LIGAND_SNAPSHOT_MAX_FILES` / `LIGAND_SNAPSHOT_MAX_BYTES` in the worker's environment), `unstable`
-    (files changed under the walk, or it took over 300 s).
+    (files changed under the walk, or it took over 300 s). `bad_path` is also folders nested over 256 deep.
+  - **New bare repos**: `/diff` and `/merge` also answer `nested_repo` if the merge would leave a folder laid out like a
+    bare repo (`HEAD` + `objects` + `refs`, or `HEAD` + `commondir`, counting what is on disk there already) that the
+    target commit doesn't have. One that is committed already (a test fixture) is fine and can change. A discard
+    doesn't refuse it (the kept ref is only a commit).
+  - **The human's uncommitted files are never replaced or deleted**: if a merge would put something in the place of a
+    file that isn't in the target commit, untracked or *ignored* (`.env`, `data/`), it is refused with
+    `would_overwrite` (listed in `workspace_status.would_overwrite`, first 200, and in the 409 body). git itself is
+    told the same (`merge --ff-only --no-overwrite-ignore`), should one appear after the check.
   - **The shadow doesn't grow**: each snapshot first deletes every loose object that isn't in the previous snapshot's
     tree (old file versions, trial merges, old commits). Unchanged files aren't read again (stat cache in the
     shadow: size, mtime, inode, ctime, mode). One operation per sandbox at a time (a lock file in the shadow).
@@ -612,7 +623,9 @@ tests). Exactly:
   `-c user.name/-c user.email`. Only configuration can make git run code (hooks, fsmonitor, filter/diff/merge
   drivers), and the only config these commands load is the shadow's (ligand's) or the canonical repo's, which no
   sandbox can write; checked-in
-  `.gitattributes` can name a driver, but only configured ones run. Overlays:
+  `.gitattributes` can name a driver, but only configured ones run. `GIT_LITERAL_PATHSPECS=1` on every git command
+  ligand runs (a file named `:(glob)x` is only a name), except `check-ignore`, which doesn't accept it and gets
+  `./`-prefixed names instead. Overlays:
   see below. Every git command ligand runs elsewhere has `-c core.fsmonitor=false -c core.hooksPath=/dev/null`.
 
 - **Overlays** (upper dir and real folder, for status, diff and merge) are reached only from a directory fd of each
@@ -621,7 +634,9 @@ tests). Exactly:
   is never read or written through: it shows as a conflict, or stops the merge (`merge_failed`).
   - One reading gives the status, the diff, the fingerprint and the list of steps a merge applies, so a merge applies
     the reviewed steps; each file is hashed again as it is copied (to a temp name, then renamed) and must be the
-    reviewed one. Modes are part of the fingerprint and of the diff (`old mode`/`new mode`); setuid, setgid and
+    reviewed one. File modes are part of the fingerprint and of the diff (`new file mode 100755`, `deleted file mode`,
+    `old mode`/`new mode`). Folders that exist keep their mode; new ones get the sandbox's, never writable for group
+    or others. setuid, setgid and
     sticky bits and extended attributes of the sandbox's files aren't copied.
   - Deletions are kernel whiteouts (0/0 device, or the xattr form) and opaque folders only. Files named `.wh.*` are
     ordinary files.
@@ -634,8 +649,10 @@ tests). Exactly:
   - FIFOs, sockets and devices: `skipped_files`. Same refusals as for clones: `too_big` (same limits, over what the
     sandbox changed), `unstable`, `bad_path` (folders nested over 256 deep).
   - If a merge stops part-way, the steps before it stay applied (the error says how many), the sandbox keeps
-    everything, and the next diff shows what is left. A new empty folder, or a changed folder mode, isn't listed
+    everything, and the next diff shows what is left. A new empty folder isn't listed
     in the diff and doesn't count as pending by itself; it is applied along with other changes.
+  - Diff budget: 8 MB of text is read, and 20 s spent comparing changed files (in a child process that is killed then).
+    Files beyond that show as binary: `Binary files a/x and b/x differ (not shown: ...)`, `binary: true`.
 
 **Instruction files (all sessions):** an `AGENTS.md`/`CLAUDE.md` whose real path (checked on the opened file)
 leaves the project root (git root, or the folder outside git) is not read: it appears with `exists: false` and
@@ -671,8 +688,10 @@ change `session.updated` / list order):
   "tree": "<snapshot tree>", "result_tree": "<tree a squash would commit>" | null,   // worktree only
   "mergeable": true,                              // a merge would go through right now
   "merge_blocker": null | "conflicts with main: README (ask the agent to rebase onto it)",
-  "merge_blocker_code": null | "conflict" | "canonical_dirty" | "detached" | "nested_repo" | "bad_path" | "too_big" | "unstable" | "unrelated" | "unknown",
+  "merge_blocker_code": null | "conflict" | "would_overwrite" | "canonical_dirty" | "detached" | "nested_repo" | "bad_path" | "too_big" | "unstable" | "unrelated" | "unknown",
   "conflicts": ["README"],
+  "would_overwrite": [".env"],                    // worktree only: uncommitted (untracked or ignored) files in the canonical
+                                                  // checkout that a merge would replace or delete
   "skipped_files": ["pipe"],                      // FIFOs, sockets, devices left out of the snapshot (first 50)
   "stale": false,                                 // true: not recomputed because a turn or background job is running;
                                                   // the other fields are the last ones computed
@@ -718,7 +737,8 @@ touches changed in the real folder since the overlay was made (size or content; 
 is copied and `conflicts` lists them (also shown beforehand as `workspace_status.mergeable: false`,
 `merge_blocker_code: "conflict"`); after a merge the merged files become the new base. Refusals are
 `409 {merged: false, reason, error, conflicts, workspace_status}` with `reason`:
-`busy` (a turn or background job is running), `nothing_to_merge`, `changed_since_review` (the workspace or the
+`busy` (a turn, a background job, or another merge or discard is running), `would_overwrite` (+ `would_overwrite:
+[paths]`: it would cost the human uncommitted files; they move them, or ask the agent not to touch those paths), `nothing_to_merge`, `changed_since_review` (the workspace or the
 target tip no longer matches `fingerprint`: reload the diff), `diff_truncated` (see above), `canonical_dirty`
 (uncommitted tracked changes or a merge in progress there), `detached`, `nested_repo`, `bad_path`, `too_big`, `unstable`,
 `unrelated`, `conflict` (nothing is committed; ask the agent to `git fetch origin` and rebase onto `origin/<target branch>` in its
@@ -728,16 +748,28 @@ All refusals happen before anything is written to the canonical repo. (`not_on_b
 gone: the snapshot is the clone's files, whatever branch it is on.) Also emits an SSE event
 `session.merge` `{id, by, merged, reason, merge_rev, commit_rev, target_branch}` (session-scoped; log/audit).
 Merging doesn't end the sandbox: the session can keep working and merge again.
+While a merge or discard runs, nothing starts a turn in the session: `POST /input` answers `409 {error, reason:
+"busy"}` and records nothing (send it again), a finished background job wakes the agent afterwards, and `/diff`,
+`/merge` and `/discard` answer `409 busy`. That the session is idle is checked in the same step that blocks it.
+The status recompute at the end of a turn gives up after 60 s (`workspace_status.error` says so, with the last
+counts); the session goes idle regardless.
 
 **`POST /api/sessions/:id/discard`** (humans only; 409 `busy` as above, 409 if already discarded) -> `200
-{discarded: true, branch_rev, kept_ref, kept_rev, trash, kept_error, workspace_status}` (all also on workspace_status).
-Nothing is lost. Worktree: the clone's files as they were (uncommitted and untracked included) are kept as one
+{discarded: true, branch_rev, kept_ref, kept_rev, trash, kept_error, cleanup_error, workspace_status}` (all also on
+workspace_status). **Worktree: files ignored by the clone's `.gitignore` (build output, `node_modules`, an `.env` the
+agent made) and special files are deleted for good**, as is the agent's own commit history; say so in the confirm
+dialog. The rest is kept. Worktree: the clone's files as they were (uncommitted and untracked included) are kept as one
 squashed commit on top of the fork point (never the agent's commits; body lists their subjects), fetched into the
 canonical repo (as for merge) as `kept_ref` = `refs/ligand-discarded/<handle>` (recover: `git branch <name>
 refs/ligand-discarded/<handle>`), then the clone, its shadow and its probe dir are removed (`branch_rev` = the
 clone's HEAD as its git said). A discard never depends on what the agent
 left: if the squashed commit can't be made (a refused or timed-out snapshot, a failed fetch), the clone itself is
-moved to `trash` = `~/.cache/ligand/trash/<UTC time>-<handle>`, `kept_ref` is null and `kept_error` says why. Overlay: the overlay dir (`upper/` = the changes, `base.json`) is moved to `trash` =
+moved to `trash` = `~/.cache/ligand/trash/<UTC time>-<handle>`, `kept_ref` is null and `kept_error` says why (nothing is
+deleted then, ignored files included). `cleanup_error` (null normally): the discard is done, but something couldn't be
+deleted (folders of any depth normally can) or checked; it says what and where, and `trash` is set if any of the
+clone is left. In the trash every `.git` is renamed to `dot-git.disabled`, and `HEAD` in bare-repo layouts to
+`HEAD.disabled`, because their config and hooks are the agent's: copy files out, don't rename it back and run git
+there. Overlay: the overlay dir (`upper/` = the changes, `base.json`) is moved to `trash` =
 `~/.cache/ligand/trash/<UTC yyyymmdd-hhmmss>-<handle>`. The
 session stays (history intact) with `workspace_status.state: "discarded"`; new input to it is refused with 409.
 

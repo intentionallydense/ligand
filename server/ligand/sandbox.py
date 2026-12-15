@@ -15,6 +15,7 @@ EOF on stdin afterwards = cancel; one JSON result line on stdout {ok, text, summ
 """
 from __future__ import annotations
 
+import fnmatch
 import glob
 import json
 import os
@@ -103,9 +104,40 @@ def secret_paths(home: str, uid: int | None = None, exists=os.path.lexists) -> l
     return out
 
 
+def hidden_overlap(path: str, cache: str, home: str | None = None, uid: int | None = None) -> str | None:
+    """How `path` (a real path) overlaps a place sandboxes hide, or None: "is ...", "is inside ..." or
+    "contains ...". By name, so places that don't exist (yet) count; ligand's cache and /proc, /sys, /dev too."""
+    home = os.path.realpath(os.path.expanduser("~")) if home is None else home
+    uid = os.getuid() if uid is None else uid
+    places = [os.path.join(glob.escape(home), p) for p in HIDE_HOME] + [p.format(uid=uid) for p in HIDE_SYSTEM]
+    places += [glob.escape(p) for p, _ in secret_paths(home, uid)] + [glob.escape(cache), "/proc", "/sys", "/dev"]
+    mine = [x for x in path.split("/") if x]
+    for place in places:
+        theirs = [x for x in place.split("/") if x]
+        if all(fnmatch.fnmatchcase(a, b) for a, b in zip(mine, theirs)):
+            name = re.sub(r"\[([*?[])\]", r"\1", place)
+            return f"{'contains' if len(mine) < len(theirs) else 'is' if len(mine) == len(theirs) else 'is inside'} {name}"
+    return None
+
+
 def home_keep(home: str) -> list[str]:
     """The KEEP_HOME entries that exist (bound back read-only at their own path, symlinks resolved)."""
     return [os.path.join(home, p) for p in KEEP_HOME if os.path.exists(os.path.join(home, p))]
+
+
+def _under(p: str, d: str) -> bool:
+    return p == d or p.startswith(d.rstrip("/") + "/")
+
+
+def _via_links(hide: list[tuple[str, bool]], keep: list[str]) -> list[tuple[str, bool]]:
+    """hide, plus the same places as seen through a kept path that is a symlink: with ~/.config/git ->
+    ~/dotfiles/git, the secret is ~/dotfiles/git/credentials but is bound back as ~/.config/git/credentials."""
+    out = list(hide)
+    for k in keep:
+        real = os.path.realpath(k)
+        if real != k:
+            out += [(k + p[len(real):], d) for p, d in hide if _under(p, real)]
+    return out
 
 
 def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: str = "bwrap",
@@ -139,10 +171,13 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
         a += ["--overlay-src", src, "--overlay", sp["upper"], sp["work"], src]
     else:
         raise ValueError(f"unknown sandbox workspace {sp['workspace']!r}")
+    # Last, after every mount above, so these win over whatever was bound back. Only those that the $HOME tmpfs took
+    # away and that no mount touches are left out: they don't exist in there (a cover would show up as an
+    # unreadable ~/.npmrc, say, which some tools fail on).
+    back = [*keep, *[sp[k] for k in ("root", "git_dir", "spill") if sp.get(k)], *([pkg] if pkg else [])]
     for p, is_dir in hide:
-        if home and (p == home or p.startswith(home.rstrip("/") + "/")) \
-                and not any(p == k or p.startswith(k.rstrip("/") + "/") for k in keep):
-            continue   # already gone with the $HOME tmpfs
+        if home and _under(p, home) and p != home and not any(_under(p, m) or _under(m, p) for m in back):
+            continue
         a += ["--tmpfs", p] if is_dir else ["--ro-bind", "/dev/null", p]
     for v in UNSET_ENV:
         a += ["--unsetenv", v]
@@ -184,7 +219,8 @@ class Bwrap:
 
     def argv(self, sp: dict, inner: list[str], chdir: str = "/") -> list[str]:
         home = os.path.realpath(os.path.expanduser("~"))
-        return bwrap_argv(sp, secret_paths(home), chdir, self.bwrap(), home, home_keep(home), PKG_ROOT) + inner
+        keep = home_keep(home)
+        return bwrap_argv(sp, _via_links(secret_paths(home), keep), chdir, self.bwrap(), home, keep, PKG_ROOT) + inner
 
 
 class Passthrough:
@@ -340,6 +376,29 @@ def merge_status(prev: dict | None, raw: dict, created: str) -> dict:
     return st
 
 
+REFRESH_SECONDS = 60
+
+
+def _bounded(runner, name: str, args: dict, seconds: float) -> T.ToolResult:
+    """An internal tool call that gives up after `seconds`, whatever the worker does: a turn ends with one of these,
+    and the session can't go on until it returns. (The worker may still finish the work; the result is dropped.)"""
+    end, box = time.monotonic() + seconds, []
+    ctx = T.Ctx(cwd="/", timeout=seconds, cancelled=lambda: time.monotonic() > end)
+
+    def run():
+        try:
+            box.append(runner.executor(name, args, ctx))
+        except Exception as e:  # noqa: BLE001
+            box.append(T.ToolResult(False, f"{type(e).__name__}: {e}", "error"))
+    t = threading.Thread(target=run, daemon=True, name=name)
+    t.start()
+    t.join(seconds + 1)
+    if not box or (not box[0].ok and time.monotonic() > end):
+        return T.ToolResult(False, f"looking at the sandbox's files took over {seconds:.0f}s; open the diff to try "
+                                   "again", "timeout")
+    return box[0]
+
+
 def refresh(runner, sid: str, raw: dict | None = None, ending_turn: bool = False) -> dict | None:
     """Recompute (or take `raw` from a merge/diff) and store a sandbox session's workspace_status; emits
     session.updated. None for unsandboxed sessions. A failed recompute keeps the last counts and sets `error`.
@@ -359,7 +418,7 @@ def refresh(runner, sid: str, raw: dict | None = None, ending_turn: bool = False
             runner.store.set_workspace_status(sid, st)
         return st
     if raw is None:
-        r = runner.executor("ws_status", {"placement": pl}, T.Ctx(cwd="/", timeout=120))
+        r = _bounded(runner, "ws_status", {"placement": pl}, REFRESH_SECONDS)
         if r.ok:
             raw = {**json.loads(r.text), "error": None}
         else:

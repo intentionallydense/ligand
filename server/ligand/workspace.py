@@ -19,28 +19,29 @@ O_NOFOLLOW; see _snapshot), so git never opens a path in the clone; the agent's 
 the agent's git (HEAD, the fork point, commit subjects) comes from git run inside the sandbox (_probe), as text.
 Merge = a squash: one commit with the reviewed result tree and the reviewed target tip as its only parent, made in
 the shadow, fetched into the canonical repo (fsck on), checked, fast-forwarded with filters off.
+The canonical checkout's untracked and ignored files are never replaced or deleted by it (_would_overwrite).
 Nothing here deletes anything except ws_discard, which only a human can trigger.
 """
 from __future__ import annotations
 
 import contextlib
-import difflib
 import errno
 import hashlib
 import json
 import os
 import re
 import secrets
-import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 
 from . import sandbox as SB
 from . import tools as T
+from .difftext import unified
 
 HANDLE = re.compile(r"[a-z0-9][a-z0-9-]{0,80}")
 # Every git ligand runs here is outside the sandbox, often on trees the sandbox wrote. Only configuration can make
@@ -54,12 +55,14 @@ SAFE_GIT = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c"
             "-c", "credential.helper="]
 SAFE_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
             "GIT_EDITOR": "true", "GIT_OPTIONAL_LOCKS": "0", "GIT_ATTR_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1",
-            "GIT_PROTOCOL_FROM_USER": "0", "GIT_ALLOW_PROTOCOL": "file"}
+            "GIT_PROTOCOL_FROM_USER": "0", "GIT_ALLOW_PROTOCOL": "file", "GIT_LITERAL_PATHSPECS": "1"}
 NO_DRIVERS = ["--no-ext-diff", "--no-textconv"]
 SNAP_ID = {"GIT_AUTHOR_NAME": "ligand", "GIT_AUTHOR_EMAIL": "ligand@localhost",
            "GIT_COMMITTER_NAME": "ligand", "GIT_COMMITTER_EMAIL": "ligand@localhost"}
 DIFF_MAX = 2_000_000      # chars of unified diff returned by ws_diff
 TEXT_MAX = 1_000_000      # overlay files bigger than this are diffed as binary
+DIFF_BYTES = 8_000_000    # text read for one overlay diff; the files beyond it are shown as binary
+DIFF_SECONDS = 20         # ... and time spent comparing changed files; those not done by then, the same
 
 
 class WsError(Exception):
@@ -74,20 +77,24 @@ def _ok(obj) -> T.ToolResult:
 GIT_TIMEOUT = 120         # seconds for any one git command ligand runs (fetch/merge: 600)
 
 
-def _git(args: list, cwd: str | None = None, gd: str | None = None, wt: str | None = None, env: dict | None = None,
-         check: bool = True, conf: list | None = None, input: bytes | None = None,
-         timeout: float = GIT_TIMEOUT, raw: bool = False) -> subprocess.CompletedProcess:
-    """git, outside any sandbox (see SAFE_GIT). raw: stdout as bytes."""
+def _git_cmd(args: list, gd: str | None = None, wt: str | None = None, env: dict | None = None,
+             conf: list | None = None) -> tuple[list, dict]:
     argv = ["git", *SAFE_GIT, *(conf or [])]
     if gd:
         argv += ["--git-dir", gd]
     if wt:
         argv += ["--work-tree", wt]
     e = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}   # nothing inherited steers git
-    e.update(SAFE_ENV)
-    e.update(env or {})
+    return argv + args, {**e, **SAFE_ENV, **(env or {})}
+
+
+def _git(args: list, cwd: str | None = None, gd: str | None = None, wt: str | None = None, env: dict | None = None,
+         check: bool = True, conf: list | None = None, input: bytes | None = None,
+         timeout: float = GIT_TIMEOUT, raw: bool = False) -> subprocess.CompletedProcess:
+    """git, outside any sandbox (see SAFE_GIT). raw: stdout as bytes."""
+    argv, e = _git_cmd(args, gd, wt, env, conf)
     try:
-        r = subprocess.run(argv + args, cwd=cwd or wt or "/", env=e, capture_output=True, input=input,
+        r = subprocess.run(argv, cwd=cwd or wt or "/", env=e, capture_output=True, input=input,
                            timeout=timeout, stdin=None if input is not None else subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         raise WsError(f"git {args[0]} timed out after {timeout:.0f}s")
@@ -146,6 +153,7 @@ def ws_create(ctx: T.Ctx, path: str, handle: str, session: str = "") -> T.ToolRe
         return T.ToolResult(False, f"{src} is not an existing directory", "missing")
     cache = os.path.realpath(os.path.expanduser(SB.CACHE_ROOT))
     try:
+        _not_hidden(src, cache)
         top = _git(["rev-parse", "--show-toplevel"], cwd=src, check=False).stdout.strip()
         if top and _out(["rev-parse", "--is-inside-work-tree"], cwd=src) == "true":
             pl = _create_worktree(src, top, handle, cache, session)
@@ -159,12 +167,26 @@ def ws_create(ctx: T.Ctx, path: str, handle: str, session: str = "") -> T.ToolRe
         return T.ToolResult(False, f"couldn't create the sandbox: {e}", "error")
 
 
+def _not_hidden(path: str, cache: str) -> None:
+    """Refuse a folder (or a repo's .git) that is, is inside, or contains a place sandboxes hide: mounting it or
+    cloning it would hand the agent what is hidden, and a merge would write there."""
+    if cache.startswith(path.rstrip("/") + "/"):
+        raise WsError(f"{path} contains ligand's cache ({cache}), where sandboxes live; pick a narrower folder")
+    why = SB.hidden_overlap(path, cache)
+    if why:
+        raise WsError(f"{path} {why}, which sandboxes hide (credentials, sockets, system state); "
+                      "pick a narrower or different folder")
+
+
 def _create_worktree(src: str, top: str, handle: str, cache: str, session: str = "") -> dict:
     prefix = _out(["rev-parse", "--show-prefix"], cwd=src)
     head = _git(["rev-parse", "--verify", "-q", "HEAD^{commit}"], cwd=top, check=False).stdout.strip()
     if not head:
         raise WsError(f"the git repo {top} has no commits yet; commit something first")
     common = os.path.realpath(_out(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=top))
+    repo_gd = os.path.realpath(_out(["rev-parse", "--absolute-git-dir"], cwd=top))
+    for p in (os.path.realpath(top), common, repo_gd):
+        _not_hidden(p, cache)
     if _out(["rev-parse", "--show-object-format"], cwd=top) != "sha1":
         raise WsError("sha256 repos aren't supported yet")   # ligand writes blob objects itself
     clone = os.path.join(SB.private_dir(os.path.join(cache, "sandboxes")), handle)
@@ -199,16 +221,12 @@ def _create_worktree(src: str, top: str, handle: str, cache: str, session: str =
         _rmtree(shadow)
         raise
     target = _git(["symbolic-ref", "--short", "-q", "HEAD"], cwd=top, check=False).stdout.strip() or None
-    repo_gd = os.path.realpath(_out(["rev-parse", "--absolute-git-dir"], cwd=top))
     return {"kind": "sandbox", "workspace": "worktree", "path": cwd, "source": src, "repo": top, "root": clone,
             "repo_git_dir": repo_gd, "git_dir": common, "shadow": shadow, "branch": branch, "base_rev": head,
             "target_branch": target, "session": session}
 
 
 def _create_overlay(src: str, handle: str, cache: str) -> dict:
-    if src == cache or cache.startswith(src.rstrip("/") + "/"):
-        raise WsError(f"{src} contains ligand's cache ({cache}), where the overlay keeps its changes; "
-                      "pick a narrower folder")
     ov = os.path.join(cache, "overlays", handle)
     if os.path.lexists(ov):
         raise WsError(f"{ov} already exists")
@@ -276,7 +294,7 @@ def _probe(pl: dict, args: list) -> str | None:
                                "--no-replace-objects", *args], chdir=pl["root"])
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.path.expanduser("~"), "LC_ALL": "C",
            "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
-           "GIT_CEILING_DIRECTORIES": os.path.dirname(pl["root"])}
+           "GIT_LITERAL_PATHSPECS": "1", "GIT_CEILING_DIRECTORIES": os.path.dirname(pl["root"])}
     try:
         r = subprocess.run(argv, cwd=pl["root"], env=env, capture_output=True, timeout=120)
     except (OSError, subprocess.SubprocessError):
@@ -414,8 +432,12 @@ def _gc(gd: str) -> None:
         _git(["update-ref", "-d", r], gd=gd, check=False)
 
 
+LOCK_SECONDS = 20         # how long to wait for another look at the same sandbox
+
+
 class _Lock:
-    """One snapshot/merge/discard at a time per sandbox (they share the shadow's objects)."""
+    """One snapshot/merge/discard at a time per sandbox (they share the shadow's objects). OSError if another one
+    doesn't finish in LOCK_SECONDS."""
 
     def __init__(self, pl: dict):
         own = pl.get("shadow") or (pl.get("upper") and os.path.dirname(pl["upper"]))
@@ -425,7 +447,17 @@ class _Lock:
         if self.path and os.path.isdir(os.path.dirname(self.path)):
             import fcntl
             self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-            fcntl.flock(self.fd, fcntl.LOCK_EX)
+            end = time.monotonic() + LOCK_SECONDS
+            while True:
+                try:
+                    fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > end:
+                        os.close(self.fd)
+                        raise OSError(errno.EBUSY, "ligand is still reading this sandbox from an earlier request; "
+                                                   "try again in a minute")
+                    time.sleep(0.05)
         else:
             self.fd = None
         return self
@@ -474,6 +506,9 @@ def _snapshot(pl: dict, S: dict, base: str) -> tuple[str, list]:
                 for drel in level:
                     if _time.time() - t0 > SNAP_MAX_SECONDS:
                         raise Refused("unstable", f"the snapshot took over {SNAP_MAX_SECONDS}s; refusing")
+                    if drel.count("/") >= DEPTH_MAX:
+                        raise Refused("bad_path", f"the sandbox has folders nested over {DEPTH_MAX} deep; ask the "
+                                                  "agent to remove them")
                     dfd = _open_dir(rootfd, drel)
                     try:
                         with os.scandir(dfd) as it:
@@ -507,15 +542,18 @@ def _snapshot(pl: dict, S: dict, base: str) -> tuple[str, list]:
                             items.append((rel, kind, st))
                     finally:
                         os.close(dfd)
-                ask = [f"{r}/" if k == "dir" else r for r, k, _ in items
+                # "./": a name like `:(glob)x` is a name, not pathspec magic (check-ignore refuses
+                # GIT_LITERAL_PATHSPECS, so it is off for this one command)
+                ask = [f"./{r}/" if k == "dir" else f"./{r}" for r, k, _ in items
                        if r not in tracked and r not in tracked_dirs and r not in gitlinks]
                 ignored = set()
                 if ask:
                     r = _git(["-c", "core.excludesFile=/dev/null", "check-ignore", "--stdin", "-z", "--no-index"],
-                             gd=gd, wt=mirror, input=b"\0".join(os.fsencode(p) for p in ask) + b"\0", check=False, raw=True)
+                             gd=gd, wt=mirror, input=b"\0".join(os.fsencode(p) for p in ask) + b"\0", check=False, raw=True,
+                             env={"GIT_LITERAL_PATHSPECS": "0"})
                     if r.returncode not in (0, 1):
                         raise WsError(f"git check-ignore failed: {r.stderr.strip()[:300]}")
-                    ignored = {os.fsdecode(p).rstrip("/") for p in r.stdout.split(b"\0") if p}
+                    ignored = {os.fsdecode(p)[2:].rstrip("/") for p in r.stdout.split(b"\0") if p}
                 level = []
                 by_dir: dict = {}
                 for rel, kind, st in items:
@@ -664,7 +702,24 @@ def _diff_pair(st: dict) -> tuple[str, str] | None:
 def _diff_text(gd: str, pair: tuple[str, str] | None) -> str:
     if not pair:
         return ""
-    return _git(["diff", "--no-renames", "--no-color", *NO_DRIVERS, *pair], gd=gd).stdout
+    argv, env = _git_cmd(["diff", "--no-renames", "--no-color", *NO_DRIVERS, *pair], gd)
+    p = subprocess.Popen(argv, cwd="/", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL)
+    timer = threading.Timer(GIT_TIMEOUT, p.kill)
+    timer.start()
+    try:
+        limit = 4 * (DIFF_MAX + 1)   # bytes: enough to tell that it is over DIFF_MAX characters; never all of it
+        out = p.stdout.read(limit)
+        full = len(out) == limit
+        if full:
+            p.kill()
+        p.stdout.close()
+        if p.wait() and not full:
+            raise WsError("git diff failed or timed out")
+    finally:
+        timer.cancel()
+        p.kill()
+    return out.decode(errors="replace")
 
 
 def _dirty(pl: dict, S: dict, facts: dict, tree: str) -> int:
@@ -676,6 +731,62 @@ def _dirty(pl: dict, S: dict, facts: dict, tree: str) -> int:
     theirs = entries(_probe(pl, ["ls-tree", "-r", "-z", "--full-tree", "HEAD"]) or "")
     ours = entries(_git(["ls-tree", "-r", "-z", "--full-tree", tree], gd=S["gd"]).stdout)
     return len([p for p in set(theirs) | set(ours) if theirs.get(p) != ours.get(p)])
+
+
+def _gitdir_like(has) -> bool:
+    """A folder git takes for a repo without any `.git` (has(name): it is there)."""
+    return has("HEAD") and (has("commondir") or (has("objects") and has("refs")))
+
+
+def _refuse_new_bare(L: _Root, old: dict, new: dict) -> None:
+    """Refuse a result tree that makes a folder of the canonical checkout into a bare repo: its config would run
+    commands for whoever uses git in there. One already laid out so in `old` (a test fixture, say) is fine. What
+    is on disk there counts too: the missing part may be an ignored or empty folder."""
+    seen = {""}   # the top has the checkout's own .git, which git finds first
+    for p, v in new.items():
+        if old.get(p) == v:
+            continue
+        while "/" in p:
+            p = p.rpartition("/")[0]
+            if p in seen:
+                break
+            seen.add(p)
+            if not _gitdir_like(lambda n: f"{p}/{n}" in old) and \
+                    _gitdir_like(lambda n: f"{p}/{n}" in new or L.lstat(f"{p}/{n}") is not None):
+                raise Refused("nested_repo", f"the sandbox made a bare git repo at {p} (HEAD, objects, refs); its "
+                              "config and hooks could run commands in the real folder, so ligand won't merge it. "
+                              "Ask the agent to remove it.")
+
+
+def _would_overwrite(L: _Root, old: dict, new: dict) -> list[str]:
+    """Files in the canonical checkout that aren't in its HEAD commit (untracked, ignored ones too) and that
+    checking out `new` over `old` would replace or delete. git sees an ignored file as expendable; nobody else does.
+    Changed tracked files are the canonical_dirty check's."""
+    out = set()
+    for p, v in new.items():
+        was = old.get(p)
+        if v[1] == "tree" or was == v or (was and was[1] == "blob"):
+            continue
+        try:
+            parts = p.split("/")
+            for i in range(1, len(parts)):
+                q = "/".join(parts[:i])
+                if q in old and old[q][1] == "blob":
+                    break   # a tracked file becomes a folder
+                st = L.lstat(q)
+                if st is None or not stat.S_ISDIR(st.st_mode):
+                    if st is not None:
+                        out.add(q)
+                    break
+            else:
+                st = L.lstat(p)
+                if st is not None and stat.S_ISDIR(st.st_mode):
+                    out.update(f for f in L.files(p) if f not in old)
+                elif st is not None:
+                    out.add(p)
+        except OSError:
+            out.add(p)   # can't tell: don't
+    return sorted(out)
 
 
 def _worktree_status(pl: dict) -> dict:
@@ -690,7 +801,7 @@ def _worktree_status(pl: dict) -> dict:
           "target_rev": tgt, "head_rev": facts["head"], "ahead": len(facts["subjects"]), "behind": 0,
           "dirty_files": 0, "files": 0, "insertions": 0, "deletions": 0, "pending": False, "mergeable": False,
           "merge_blocker": None, "merge_blocker_code": None, "conflicts": [], "tree": None, "result_tree": None,
-          "fingerprint": None}
+          "fingerprint": None, "would_overwrite": []}
     if base is None:
         return {**st, "pending": True, "merge_blocker_code": "unrelated",
                 "merge_blocker": f"the sandbox shares no history with {tgt_branch or 'the canonical checkout'}"}
@@ -698,7 +809,7 @@ def _worktree_status(pl: dict) -> dict:
         tree, skipped = _snapshot(pl, S, base)
     except Refused as e:
         return {**st, "pending": True, "merge_blocker_code": e.code, "merge_blocker": str(e)}
-    st["skipped_files"] = skipped
+    refused, st = st, {**st, "skipped_files": skipped}
     st.update(tree=tree, behind=int(_out(["rev-list", "--count", f"{base}..{tgt}"], gd=gd)),
               dirty_files=_dirty(pl, S, facts, tree))
     if tgt == base:
@@ -710,6 +821,14 @@ def _worktree_status(pl: dict) -> dict:
         conflicts = [ln for ln in r.stdout.split("\n")[1:] if ln][:200] if r.returncode == 1 else []
         mt_err = None if r.returncode in (0, 1) else r.stderr.strip()[:300]
     st["result_tree"] = result
+    with _Root(os.path.realpath(pl["repo"])) as L:
+        old, new = _tree_entries(gd, tgt if result else base), _tree_entries(gd, result or tree)
+        try:
+            _refuse_new_bare(L, old, new)
+        except Refused as e:
+            return {**refused, "pending": True, "merge_blocker_code": e.code, "merge_blocker": str(e)}
+        over = _would_overwrite(L, old, new) if result else []
+    st["would_overwrite"] = over[:200]
     pending = result != _out(["rev-parse", f"{tgt}^{{tree}}"], gd=gd) if result else True
     files = _numstat(gd, *_diff_pair(st)) if pending else []
     blocker, code = None, None
@@ -719,6 +838,11 @@ def _worktree_status(pl: dict) -> dict:
         code, blocker = "canonical_dirty", "the canonical checkout has a merge in progress"
     elif _out(["status", "--porcelain", "--untracked-files=no"], **CN):
         code, blocker = "canonical_dirty", "the canonical checkout has uncommitted changes"
+    elif over:
+        code = "would_overwrite"
+        blocker = "the merge would replace or delete files in the canonical checkout that aren't in git (untracked or " \
+                  "ignored): " + ", ".join(over[:10]) + (f" and {len(over) - 10} more" if len(over) > 10 else "") + \
+                  "; move them away, or ask the agent not to touch those paths"
     elif conflicts:
         code = "conflict"
         blocker = f"conflicts with {tgt_branch}: " + ", ".join(conflicts[:10]) + \
@@ -962,7 +1086,7 @@ def _opaque(fd) -> bool:
 
 def _overlay_plan(U: _Root, L: _Root) -> tuple[list[tuple], list[dict], list[str]]:
     """What applying the upper dir to the real folder does: ops in order, (op, rel path, detail), with op "rm" |
-    "dir" ([mode, replaces a file or link]) | "file" ([sha256, mode]) | "link" (target); the per-file change list [{path, status}];
+    "dir" (a new folder: [mode, replaces a file or link]) | "file" ([sha256, mode]) | "link" (target); the per-file change list [{path, status}];
     and the special files skipped. Only names listed from an fd make paths, so none can leave the folder."""
     ops: list[tuple] = []
     files: list[dict] = []
@@ -977,9 +1101,9 @@ def _overlay_plan(U: _Root, L: _Root) -> tuple[list[tuple], list[dict], list[str
             below = L.files(rel) if stat.S_ISDIR(st.st_mode) else []
             files.extend({"path": f, "status": "deleted"} for f in below or [rel])
 
-    todo = [""]
+    todo = [("", False)]
     while todo:
-        rel = todo.pop()
+        rel, hidden = todo.pop()
         if rel.count("/") >= DEPTH_MAX:
             raise Refused("bad_path", f"the sandbox has folders nested over {DEPTH_MAX} deep; ask the agent to "
                                       "remove them")
@@ -989,7 +1113,8 @@ def _overlay_plan(U: _Root, L: _Root) -> tuple[list[tuple], list[dict], list[str
             raise Refused("unstable", f"can't read the sandbox's {rel or 'files'} ({e.strerror}); try again when "
                                       "the agent is idle")
         try:
-            opaque, present = bool(rel) and _opaque(ufd), set()
+            # overlayfs marks only the topmost replaced folder: everything below it hides the real one's too
+            opaque, present = hidden or (bool(rel) and _opaque(ufd)), set()
             for n in sorted(os.listdir(ufd)):
                 r = f"{rel}/{n}" if rel else n
                 count += 1
@@ -1009,10 +1134,9 @@ def _overlay_plan(U: _Root, L: _Root) -> tuple[list[tuple], list[dict], list[str
                         ldir = lst is not None and stat.S_ISDIR(lst.st_mode)
                         if lst is not None and not ldir:
                             files.append({"path": r, "status": "deleted", "replaced": True})   # ... by a folder
-                        mode = st.st_mode & 0o777
-                        if not ldir or mode != lst.st_mode & 0o777:
-                            ops.append(("dir", r, [mode, lst is not None and not ldir]))
-                        todo.append(r)
+                        if not ldir:   # an existing folder keeps its mode
+                            ops.append(("dir", r, [st.st_mode & 0o755 | 0o700, lst is not None]))
+                        todo.append((r, opaque))
                         continue
                     if stat.S_ISLNK(st.st_mode):
                         op, detail = "link", os.readlink(n, dir_fd=ufd)
@@ -1074,53 +1198,102 @@ def _refuse_git(U: _Root, L: _Root, ops: list[tuple]) -> None:
             def has(n):
                 p = f"{parent}/{n}" if parent else n
                 return U.lstat(p) is not None or L.lstat(p) is not None
-            if has("HEAD") and (has("commondir") or (has("objects") and has("refs"))):
+            if _gitdir_like(has):
                 raise Refused("nested_repo", f"the sandbox made or changed a bare git repo at {parent or 'the top'} "
                               "(HEAD, objects, refs); its config and hooks could run commands in the real folder, so "
                               "ligand won't merge it. Ask the agent to remove it, or discard the sandbox.")
 
 
-def _text(R: _Root, rel: str) -> list[str] | None:
-    """Lines of a file (a symlink: its target); [] if missing; None if binary, too big or unreadable."""
+def _text(R: _Root, rel: str) -> str | None:
+    """A file's text (a symlink: its target); "" if missing; None if binary, too big or unreadable."""
     try:
         st = R.lstat(rel)
         if st is None:
-            return []
+            return ""
         if stat.S_ISLNK(st.st_mode):
-            return [f"-> {R.readlink(rel)}\n"]
+            return f"-> {R.readlink(rel)}\n"
         if not stat.S_ISREG(st.st_mode):
-            return []
+            return ""
         with R.open(rel) as f:
             data = f.read(TEXT_MAX + 1)
         if len(data) > TEXT_MAX or b"\0" in data:
             return None
-        return data.decode("utf-8").splitlines(keepends=True)
+        return data.decode("utf-8")
     except (UnicodeDecodeError, OSError):
         return None
 
 
+def _mode(st: os.stat_result | None) -> str | None:
+    """As in a git diff, but with all the permission bits (they are what a merge applies)."""
+    if st is None or not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+        return None
+    return "120000" if stat.S_ISLNK(st.st_mode) else f"{st.st_mode & 0o100777:o}"
+
+
+def _compare(pairs: list[tuple]) -> list[list[str] | None]:
+    """difflib's unified diff of each (from name, to name, old, new), None for those not done in DIFF_SECONDS. In
+    a child process, smallest first: difflib can't be interrupted, and one shaped file could keep it for hours."""
+    order = sorted(range(len(pairs)), key=lambda i: len(pairs[i][2]) + len(pairs[i][3]))
+    out: list = [None] * len(pairs)
+    if not pairs:
+        return out
+    p = subprocess.Popen([sys.executable, "-m", "ligand.difftext"], cwd="/", stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         env={**os.environ, "PYTHONPATH": SB.PKG_ROOT, "PYTHONSAFEPATH": "1"})
+    try:
+        done, _ = p.communicate(json.dumps([pairs[i] for i in order]).encode(), timeout=DIFF_SECONDS)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        done, _ = p.communicate()
+    for i, line in zip(order, done.split(b"\n")):
+        with contextlib.suppress(ValueError):   # the line it was killed in
+            out[i] = json.loads(line)
+    return out
+
+
 def _overlay_diff(U: _Root, L: _Root, files: list[dict]) -> str:
-    """The unified diff of the planned changes; adds insertions/deletions/binary to each of `files`."""
-    chunks = []
+    """The unified diff of the planned changes; adds insertions/deletions/binary to each of `files`. Text beyond
+    DIFF_BYTES, or not compared within DIFF_SECONDS, is shown as binary (and says why)."""
+    left, parts, pairs = DIFF_BYTES, [], []
     for f in files:
-        rel = f["path"]
-        a = _text(L, rel) if f["status"] != "added" else []
-        b = _text(U, rel) if f["status"] != "deleted" else []
-        head = f"diff --ligand a/{rel} b/{rel}\n"
-        if f["status"] == "modified":   # a change of mode alone is a change too: show it
-            x, y = L.lstat(rel), U.lstat(rel)
-            if x and y and stat.S_ISREG(x.st_mode) and stat.S_ISREG(y.st_mode) and (x.st_mode ^ y.st_mode) & 0o777:
-                head += f"old mode {x.st_mode & 0o100777:o}\nnew mode {y.st_mode & 0o100777:o}\n"
-        if a is None or b is None:
+        rel, kind = f["path"], f["status"]
+        x, y = (L.lstat(rel) if kind != "added" else None), (U.lstat(rel) if kind != "deleted" else None)
+        a, b, why = None, None, ""
+        need = sum(st.st_size for st in (x, y) if st and stat.S_ISREG(st.st_mode) and st.st_size <= TEXT_MAX)
+        if need > left:
+            why = " (not shown: the diff is over its size budget)"
+        else:
+            left -= need
+            a, b = _text(L, rel) if x else "", _text(U, rel) if y else ""
+        head, mx, my = f"diff --ligand a/{rel} b/{rel}\n", _mode(x), _mode(y)
+        if kind == "added" and my:
+            head += f"new file mode {my}\n"
+        elif kind == "deleted" and mx:
+            head += f"deleted file mode {mx}\n"
+        elif mx and my and mx != my:   # a change of mode alone is a change too: show it
+            head += f"old mode {mx}\nnew mode {my}\n"
+        names = "/dev/null" if kind == "added" else f"a/{rel}", "/dev/null" if kind == "deleted" else f"b/{rel}"
+        body = None
+        if a is not None and b is not None:
+            if a and b and a != b:
+                body = len(pairs)   # filled in below
+                pairs.append((*names, a, b))
+            else:
+                body = unified(a, b, *names)   # all added, all deleted or the same: nothing to search for
+        parts.append((f, head, body, why))
+    done, chunks = _compare(pairs), []
+    for f, head, body, why in parts:
+        if isinstance(body, int):
+            body = done[body]
+            why = " (not shown: comparing them took too long)"
+        if body is None:
             f.update(insertions=0, deletions=0, binary=True)
-            chunks.append(head + f"Binary files a/{rel} and b/{rel} differ\n")
+            chunks.append(head + f"Binary files a/{f['path']} and b/{f['path']} differ{why}\n")
             continue
-        lines = list(difflib.unified_diff(a, b, "/dev/null" if f["status"] == "added" else f"a/{rel}",
-                                          "/dev/null" if f["status"] == "deleted" else f"b/{rel}"))
-        f.update(insertions=sum(1 for ln in lines[2:] if ln.startswith("+")),
-                 deletions=sum(1 for ln in lines[2:] if ln.startswith("-")), binary=False)
+        f.update(insertions=sum(1 for ln in body[2:] if ln.startswith("+")),
+                 deletions=sum(1 for ln in body[2:] if ln.startswith("-")), binary=False)
         chunks.append(head + "".join(
-            ln if ln.endswith("\n") else ln + "\n\\ No newline at end of file\n" for ln in lines))
+            ln if ln.endswith("\n") else ln + "\n\\ No newline at end of file\n" for ln in body))
     return "".join(chunks)
 
 
@@ -1167,15 +1340,14 @@ def _apply_op(U: _Root, L: _Root, op: str, rel: str, detail) -> None:
         if op == "rm":
             return _rm_at(d, n)
         if op == "dir":
-            try:
+            with contextlib.suppress(FileNotFoundError):
                 st = os.stat(n, dir_fd=d, follow_symlinks=False)
-                if not stat.S_ISDIR(st.st_mode):
-                    if not detail[1]:
-                        raise OSError(errno.ENOTDIR, "it was a folder when the diff was made")
-                    os.unlink(n, dir_fd=d)   # a file or symlink replaced by a folder: never written through
-                    os.mkdir(n, 0o700, dir_fd=d)
-            except FileNotFoundError:
-                os.mkdir(n, 0o700, dir_fd=d)
+                if stat.S_ISDIR(st.st_mode):
+                    return   # made there meanwhile: it isn't ours to change
+                if not detail[1]:
+                    raise OSError(errno.ENOTDIR, "it wasn't there when the diff was made")
+                os.unlink(n, dir_fd=d)   # a file or symlink replaced by a folder: never written through
+            os.mkdir(n, 0o700, dir_fd=d)
             fd = os.open(n, DIR_FLAGS, dir_fd=d)
             try:
                 os.fchmod(fd, (os.fstat(fd).st_mode & 0o7000) | detail[0])
@@ -1240,30 +1412,106 @@ def _overlay_apply(pl: dict, ops: list[tuple], files: list[dict]) -> str | None:
     return err
 
 
-def _rm_onexc(fn, p, exc):
-    """overlayfs leaves work/work with mode 000: make it removable and retry."""
-    try:   # never through a symlink (a sandbox's clone is removed with this too)
-        if not os.path.islink(os.path.dirname(p)):
-            os.chmod(os.path.dirname(p), 0o700)
-        if not os.path.islink(p):
-            os.chmod(p, 0o700)
-    except OSError:
-        pass
-    if os.path.isdir(p) and not os.path.islink(p):
-        shutil.rmtree(p, ignore_errors=True)
-    else:
+def _enter(dirfd: int, name: str) -> int:
+    """An fd of folder dirfd/name (never through a symlink), made readable and writable for its owner first."""
+    pfd = os.open(name, PATH_FLAGS, dir_fd=dirfd)
+    try:
+        if os.fstat(pfd).st_mode & 0o700 != 0o700:
+            os.chmod(f"/proc/self/fd/{pfd}", 0o700)   # exactly the folder that fd is
+        return os.open(".", DIR_FLAGS, dir_fd=pfd)
+    finally:
+        os.close(pfd)
+
+
+RM_SECONDS = 120
+
+
+def _rmtree(p: str, seconds: float | None = None) -> None:
+    """Delete p, whatever its shape: folders inside folders are first moved up next to each other, so neither depth
+    nor path length matters, and only a few fds are open at a time. OSError if it can't be finished."""
+    if not os.path.lexists(p):
+        return
+    end, n_moved = time.monotonic() + (RM_SECONDS if seconds is None else seconds), 0
+    with _Root(os.path.realpath(os.path.dirname(p))) as R:
+        name = os.path.basename(p)
+        if not stat.S_ISDIR(os.stat(name, dir_fd=R.fd, follow_symlinks=False).st_mode):
+            return os.unlink(name, dir_fd=R.fd)
+        top = _enter(R.fd, name)
         try:
-            os.unlink(p)
-        except FileNotFoundError:
-            pass
+            while True:
+                names = os.listdir(top)
+                if not names:
+                    break
+                for n in names:
+                    if time.monotonic() > end:
+                        raise OSError(errno.ETIMEDOUT, "deleting it took too long")
+                    if not stat.S_ISDIR(os.stat(n, dir_fd=top, follow_symlinks=False).st_mode):
+                        os.unlink(n, dir_fd=top)
+                        continue
+                    fd = _enter(top, n)
+                    try:
+                        for c in os.listdir(fd):
+                            if not stat.S_ISDIR(os.stat(c, dir_fd=fd, follow_symlinks=False).st_mode):
+                                os.unlink(c, dir_fd=fd)
+                                continue
+                            os.close(_enter(fd, c))   # moving a folder needs write access to it
+                            n_moved += 1
+                            os.rename(c, f".ligand-rm-{n_moved}-{secrets.token_hex(6)}", src_dir_fd=fd, dst_dir_fd=top)
+                    finally:
+                        os.close(fd)
+                    os.rmdir(n, dir_fd=top)
+        finally:
+            os.close(top)
+        os.rmdir(name, dir_fd=R.fd)
 
 
-def _rmtree(p: str) -> None:
-    if os.path.lexists(p):
-        if sys.version_info >= (3, 12):
-            shutil.rmtree(p, onexc=_rm_onexc)
-        else:
-            shutil.rmtree(p, onerror=_rm_onexc)
+DISARMED = "dot-git.disabled"
+DISARM_SECONDS = 30
+
+
+def _disarm(path: str) -> str | None:
+    """Make the git dirs in a trashed sandbox inert: `.git` (any case; folder, file or link, anywhere) is renamed to
+    dot-git.disabled, and HEAD in a folder laid out like a git dir to HEAD.disabled, so git finds no repo there and
+    runs nothing the agent configured. Nothing is deleted. Returns what couldn't be checked, or None."""
+    end, missed, todo = time.monotonic() + DISARM_SECONDS, [], [""]
+    with _Root(path) as R:
+        while todo:
+            rel = todo.pop()
+            if time.monotonic() > end:
+                missed.append("it has too many folders to check them all")
+                break
+            if rel.count("/") >= DEPTH_MAX:
+                missed.append(f"folders nested over {DEPTH_MAX} deep weren't checked")
+                continue
+            try:
+                if rel:
+                    with R.at(rel) as (d, n):
+                        fd = _enter(d, n)
+                else:
+                    fd = os.open(".", DIR_FLAGS, dir_fd=R.fd)
+            except OSError as e:
+                missed.append(f"{rel} couldn't be opened ({e.strerror})")
+                continue
+            try:
+                names = set(os.listdir(fd))
+
+                def rename(n, to):
+                    while to in names:
+                        to += "_"
+                    os.rename(n, to, src_dir_fd=fd, dst_dir_fd=fd)
+                    names.discard(n)
+                    names.add(to)
+                for n in [n for n in names if _bad_name(n)]:
+                    rename(n, DISARMED)
+                if _gitdir_like(names.__contains__):
+                    rename("HEAD", "HEAD.disabled")
+                todo += [f"{rel}/{n}" if rel else n for n in names
+                         if stat.S_ISDIR(os.stat(n, dir_fd=fd, follow_symlinks=False).st_mode)]
+            except OSError as e:
+                missed.append(f"{rel or 'its top folder'}: {e.strerror}")
+            finally:
+                os.close(fd)
+    return "; ".join(dict.fromkeys(missed))[:500] or None
 
 
 # ---- internal tools -------------------------------------------------------------------------------------
@@ -1365,7 +1613,7 @@ def _ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str
             return _ok(_moved(st, expect))
         if st["merge_blocker_code"]:
             return _ok({"merged": False, "reason": st["merge_blocker_code"], "error": st["merge_blocker"],
-                        "conflicts": st["conflicts"], "status": st})
+                        "conflicts": st["conflicts"], "would_overwrite": st["would_overwrite"], "status": st})
         tr = _truncated(len(_diff_text(S["gd"], _diff_pair(st))), force_truncated)
         if tr:
             return _ok({**tr, "status": st})
@@ -1374,7 +1622,8 @@ def _ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str
         incoming = f"refs/ligand-incoming/{handle}"
         _fetch(pl, S, commit, incoming)
         try:   # a fast-forward of the reviewed tip only; filters off for the checkout of sandbox-made files
-            r = _git(["merge", "--ff-only", "-q", commit], **CN, conf=_no_filters(CN), check=False, timeout=600)
+            # --no-overwrite-ignore: git's own refusal, should an ignored file appear after the check above
+            r = _git(["merge", "--ff-only", "--no-overwrite-ignore", "-q", commit], **CN, conf=_no_filters(CN), check=False, timeout=600)
         finally:
             _git(["update-ref", "-d", incoming], **CN, check=False)
         if r.returncode:
@@ -1388,28 +1637,49 @@ def _ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str
         return T.ToolResult(False, str(e), "error")
 
 
+def _to_trash(path: str, name: str) -> str:
+    """Move a folder into ~/.cache/ligand/trash; returns where it went."""
+    trash = os.path.realpath(SB.private_dir(os.path.join(SB.CACHE_ROOT, "trash")))
+    dest = os.path.join(trash, f"{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{name}")
+    if os.path.lexists(dest):
+        dest += f"-{secrets.token_hex(3)}"
+    with _Root(os.path.realpath(os.path.dirname(path))) as R:
+        os.close(_enter(R.fd, os.path.basename(path)))   # moving a folder needs write access to it
+    os.rename(path, dest)
+    return dest
+
+
 def _ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
-    """Remove the session's workspace, keeping everything recoverable (nothing in ligand deletes work):
-    worktree: the clone's files (uncommitted ones included) are kept as one squashed commit on top of the base
-    it forked from, fetched into the canonical repo as refs/ligand-discarded/<handle> (never the agent's
-    commits); then the clone and its shadow are removed. Recover with
-    `git branch <name> refs/ligand-discarded/<handle>`. If that can't be made (a refused or timed-out snapshot:
-    nothing an agent leaves there can block a discard), the clone itself is moved to
+    """Remove the session's workspace, keeping what can be kept:
+    worktree: the clone's files (uncommitted ones included, ignored ones not) are kept as one squashed commit on
+    top of the base it forked from, fetched into the canonical repo as refs/ligand-discarded/<handle> (never the
+    agent's commits); then the clone and its shadow are deleted. Recover with
+    `git branch <name> refs/ligand-discarded/<handle>`. If that commit can't be made (a refused or timed-out
+    snapshot: nothing an agent leaves there can block a discard), the whole clone is moved to
     ~/.cache/ligand/trash/<time>-<handle> instead and `kept_error` says why.
-    overlay: the overlay dir (upper = the changes, base.json) moves to ~/.cache/ligand/trash/<time>-<handle>."""
-    import time as _time
-    pl = placement
-    stamp = _time.strftime("%Y%m%d-%H%M%S", _time.gmtime())
+    overlay: the overlay dir (upper = the changes, base.json) moves to ~/.cache/ligand/trash/<time>-<handle>.
+    In the trash, git dirs are made inert (_disarm). `cleanup_error`: what couldn't be deleted or checked."""
+    pl, problems = placement, []
+
+    def disarm(path):
+        try:
+            missed = _disarm(path)
+        except (WsError, OSError) as e:
+            missed = str(e)
+        if missed:
+            problems.append(f"don't run git in {path}: not every git dir in it could be switched off ({missed})")
     try:
         if pl["workspace"] == "overlay":
-            ov = os.path.dirname(pl["upper"])
-            trash = os.path.join(SB.private_dir(os.path.join(SB.CACHE_ROOT, "trash")),
-                                 f"{stamp}-{handle or os.path.basename(ov)}")
+            ov, trash = os.path.dirname(pl["upper"]), None
             if os.path.isdir(ov):
-                os.rename(ov, trash)
-            return _ok({"discarded": True, "branch_rev": None, "kept_ref": None, "kept_rev": None, "trash": trash})
-        branch = pl["branch"]
-        handle = handle or branch.split("/", 1)[1]
+                with contextlib.suppress(WsError, OSError):
+                    _empty(pl["work"])   # overlayfs's scratch space: nothing of the agent's
+                trash = _to_trash(ov, handle or os.path.basename(ov))
+                disarm(trash)
+            return _ok({"discarded": True, "branch_rev": None, "kept_ref": None, "kept_rev": None, "trash": trash,
+                        "kept_error": None if trash else f"the overlay {ov} was already gone; there was nothing to keep",
+                        "cleanup_error": "; ".join(problems) or None})
+        handle = handle or pl["branch"].split("/", 1)[1]
         kept_ref, head, keep, why, trash = f"refs/ligand-discarded/{handle}", None, None, None, None
         if os.path.lexists(pl["root"]):
             try:
@@ -1423,16 +1693,30 @@ def _ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
                 _fetch(pl, S, keep, kept_ref)
             except (WsError, OSError, Refused, ValueError) as e:
                 keep, why = None, str(e)[:500]
-            if why:   # the human's decision stands whatever the agent left there: the clone goes to the trash whole
-                trash = os.path.join(SB.private_dir(os.path.join(SB.CACHE_ROOT, "trash")), f"{stamp}-{handle}")
-                os.rename(pl["root"], trash)
+            # the human's decision stands whatever the agent left there: first out of the way, in one step
+            trash = _to_trash(pl["root"], handle)
+            if why:
+                disarm(trash)
+                why = (f"the sandbox's files couldn't be saved as a git ref ({why}). Nothing was deleted: the whole "
+                       f"folder is now {trash}, with its .git renamed to {DISARMED}, because its config and hooks are "
+                       "the agent's. Copy files out of it; don't rename it back and run git there")
             else:
-                _rmtree(pl["root"])
-        _rmtree(pl["shadow"])
-        _rmtree(os.path.join(os.path.expanduser(SB.CACHE_ROOT), "probes", handle))
+                try:
+                    _rmtree(trash)
+                    trash = None
+                except (WsError, OSError) as e:
+                    problems.append(f"the work is kept as {kept_ref}, but the sandbox's folder couldn't be deleted "
+                                    f"completely ({getattr(e, 'strerror', None) or e}); what is left of it is in {trash}")
+                    disarm(trash)
+        else:
+            why = f"the sandbox's folder {pl['root']} was already gone; there was nothing to keep"
+        for p in (pl["shadow"], os.path.join(os.path.expanduser(SB.CACHE_ROOT), "probes", handle)):
+            try:
+                _rmtree(p)
+            except (WsError, OSError) as e:
+                problems.append(f"{p} couldn't be deleted ({getattr(e, 'strerror', None) or e})")
         return _ok({"discarded": True, "branch_rev": head, "kept_ref": kept_ref if keep else None,
-                    "kept_rev": keep, "trash": trash,
-                    "kept_error": why and f"no squashed ref was kept ({why}); the clone is in {trash}"})
+                    "kept_rev": keep, "trash": trash, "kept_error": why, "cleanup_error": "; ".join(problems) or None})
     except (WsError, OSError, ValueError, KeyError) as e:
         return T.ToolResult(False, str(e), "error")
 
@@ -1444,7 +1728,7 @@ def _locked(fn):
             with _Lock(placement):
                 return fn(ctx, placement, *a, **kw)
         except OSError as e:
-            return T.ToolResult(False, f"couldn't lock the sandbox: {e}", "error")
+            return T.ToolResult(False, f"couldn't lock the sandbox: {e.strerror or e}", "error")
     run.__doc__ = fn.__doc__
     return run
 

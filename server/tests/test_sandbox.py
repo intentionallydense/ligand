@@ -154,9 +154,12 @@ class BwrapArgv(unittest.TestCase):
         self.assertNotIn(self.WT["cache"] + "/jobs", s)
         # the canonical .git comes back read-only (the clone's alternates and origin), after the $HOME tmpfs
         self.assertGreater(pos("--ro-bind", gd, gd), pos("--tmpfs", "/home/u"))
-        # secrets: under $HOME only where something was bound back; sockets and /run secrets always; last
+        # secrets, sockets and /run secrets: after every mount, so nothing bound back re-exposes one; those that went
+        # with the $HOME tmpfs and that no mount touches don't exist in there
         self.assertNotIn("--tmpfs /home/u/.ssh", s)
-        self.assertIn("--ro-bind /dev/null /home/u/.config/git/credentials", s)
+        mounts = [i for i, x in enumerate(a) if x in ("--bind", "--ro-bind", "--overlay") and a[i + 1] != "/dev/null"]
+        for seq in (("--tmpfs", "/run/user/1000"), ("--ro-bind", "/dev/null", "/home/u/.config/git/credentials")):
+            self.assertGreater(pos(*seq), max(mounts))
         for p in ("/run/user/1000", "/run/dbus"):
             self.assertGreater(pos("--tmpfs", p), pos("--bind", root, root))
         self.assertIn("--ro-bind /dev/null /run/docker.sock", s)
@@ -1634,3 +1637,551 @@ class Escapes(Base):
         self.assertEqual(code, 200, d)
         self.assertTrue(d["trash"].startswith(os.path.join(SB.CACHE_ROOT, "trash")))
         self.assertEqual(self.read(os.path.join(d["trash"], "upper", "n.txt")), "n\n")
+
+
+class FifthReview(Base):
+    """Regression tests for the fifth review (of a44b934)."""
+
+    def read(self, *p):
+        with open(os.path.join(*p)) as f:
+            return f.read()
+
+    def put(self, *p, text="sandbox\n"):
+        p = os.path.join(*p)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    def within(self, secs, fn):
+        out = []
+        t = threading.Thread(target=lambda: out.append(fn()), daemon=True)
+        t.start()
+        t.join(secs)
+        self.assertTrue(out, f"not done after {secs}s")
+        return out[0]
+
+    def plain(self, **files):
+        lower = os.path.join(self.tmp, "plain")
+        os.makedirs(lower, exist_ok=True)
+        for p, text in files.items():
+            self.put(lower, p, text=text)
+        code, s = self.create(lower)
+        self.assertEqual((code, s["placement"]["workspace"]), (201, "overlay"), s)
+        return lower, s["placement"]["upper"], s["id"]
+
+    def diff(self, sid):
+        return self.api.get_diff(self.human, {}, {}, sid)
+
+    def discard(self, sid):
+        return self.api.post_discard(self.human, {}, {}, sid)
+
+    # ---- 1: the human's untracked and ignored files
+    def ignoring_repo(self):
+        r = self.repo()
+        self.put(r, ".gitignore", text=".env\ndata/\nlocal\ntracked/cache\n")
+        self.put(r, "tracked", "t.txt")
+        git(r, "add", "-A")
+        git(r, "commit", "-q", "-m", "ignore")
+        code, s = self.create(r)
+        self.assertEqual(code, 201, s)
+        for p in (".env", "data/db/x", "local", "tracked/cache", "notes"):
+            self.put(r, p, text="HUMAN\n")
+        return r, s["placement"]["root"], s["id"]
+
+    def human_files_intact(self, r):
+        for p in (".env", "data/db/x", "local", "tracked/cache", "notes"):
+            self.assertEqual(self.read(r, p), "HUMAN\n", p)
+
+    def replacements(self):
+        """(what the agent does in its clone, the human's file it would cost)"""
+        yield ".env", lambda c: self.put(c, ".env")
+        yield "data/db/x", lambda c: self.put(c, "data")                  # a file where a folder is
+        yield "data/db/x", lambda c: os.symlink("/etc", os.path.join(c, "data"))
+        yield "local", lambda c: self.put(c, "local", "f")                # a folder where a file is
+        yield "tracked/cache", lambda c: (shutil.rmtree(os.path.join(c, "tracked")), self.put(c, "tracked"))
+        yield "notes", lambda c: self.put(c, "notes")
+
+    def test_1_merge_never_overwrites_untracked_files(self):
+        for lost, act in self.replacements():
+            with self.subTest(lost):
+                r, c, sid = self.ignoring_repo()
+                self.put(c, ".gitignore", text="")   # the agent stops ignoring them: they're in its snapshot now
+                act(c)
+                head = git(r, "rev-parse", "HEAD")
+                code, d = self.diff(sid)
+                ws = d["workspace_status"]
+                self.assertEqual((code, ws.get("merge_blocker_code"), ws["mergeable"]), (200, "would_overwrite", False), ws)
+                code, m = self.merge(sid, d["fingerprint"])
+                self.assertEqual((code, m["reason"], m["would_overwrite"]), (409, "would_overwrite", [lost]), m)
+                self.assertIn(lost, m["error"])
+                self.human_files_intact(r)
+                self.assertEqual(git(r, "rev-parse", "HEAD"), head)
+                os.rename(os.path.join(r, lost), os.path.join(self.tmp, "kept"))   # moved away: now it merges
+                code, m = self.merge(sid)
+                self.assertEqual(code, 200, m)
+                shutil.rmtree(r)
+
+    def test_1_git_refuses_too(self):
+        """Should the file appear after ligand's own check."""
+        real = getattr(W, "_would_overwrite", None)
+        W._would_overwrite = lambda *a: []
+        self.addCleanup(setattr, W, "_would_overwrite", real)
+        for lost, act in self.replacements():
+            with self.subTest(lost):
+                r, c, sid = self.ignoring_repo()
+                self.put(c, ".gitignore", text="")
+                act(c)
+                code, m = self.merge(sid)
+                self.human_files_intact(r)
+                self.assertEqual((code, m["reason"]), (409, "merge_failed"), m)
+                shutil.rmtree(r)
+
+    def test_1_ordinary_merges_leave_them_alone(self):
+        r, c, sid = self.ignoring_repo()
+        self.put(c, "tracked", "new.txt")
+        self.put(c, "fresh", "f")
+        os.unlink(os.path.join(c, "README"))
+        self.put(c, "README", "now-a-folder")
+        os.unlink(os.path.join(c, "tracked", "t.txt"))
+        code, m = self.merge(sid)
+        self.assertEqual(code, 200, m)
+        self.human_files_intact(r)
+        self.assertTrue(os.path.exists(os.path.join(r, "README", "now-a-folder")))
+
+    # ---- 2: hidden places
+    def test_2_hidden_overlap(self):
+        def f(p):
+            return SB.hidden_overlap(p, "/home/u/.cache/ligand", "/home/u", 1000)
+        for p, want in (("/", "contains"), ("/home", "contains"), ("/home/u", "contains"), ("/home/u/.ssh", "is /"),
+                        ("/home/u/.ssh/keys", "is inside"), ("/home/u/.config", "contains"),
+                        ("/home/u/.config/sops-nix/secrets", "is inside"), ("/home/u/.local/share", "contains"),
+                        ("/run/user/1000/x", "is inside"), ("/var/lib", "contains"), ("/var/lib/ligand", "is /"),
+                        ("/proc/self", "is inside"), ("/home/u/.cache/ligand/sandboxes/h", "is inside"),
+                        ("/home/u/.cache", "contains"), ("/home/u/.claude", "contains")):
+            self.assertTrue((f(p) or "").startswith(want), (p, f(p)))
+        for p in ("/home/u/src/x", "/home/u/.sshx", "/home/u/.config/nvim", "/home/v/notes", "/srv", "/home/u/docs/.ssh"):
+            self.assertIsNone(f(p), p)
+
+    def test_2_hidden_roots_refused_at_creation(self):
+        home = os.path.join(self.tmp, "home")
+        for d in (".ssh/keys", ".config/gh", ".config/nvim", ".password-store", "elsewhere/gnupg", "src/a", ".local/share"):
+            os.makedirs(os.path.join(home, d))
+        os.symlink("elsewhere/gnupg", os.path.join(home, ".gnupg"))
+        os.symlink(".ssh", os.path.join(home, "innocent"))
+        old = os.environ.get("HOME")
+        os.environ["HOME"] = home
+        self.addCleanup(lambda: os.environ.__setitem__("HOME", old) if old else os.environ.pop("HOME"))
+
+        def commit(d, *a):
+            git(d, "init", "-q", *a)
+            git(d, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c")
+        commit(os.path.join(home, ".password-store"))                                       # a repo that is a secret
+        commit(os.path.join(home, "src/a"), "--separate-git-dir", os.path.join(home, ".ssh/repo"))   # its .git is hidden
+        for rel in ("", ".ssh", ".ssh/keys", "innocent", ".config", ".local", "elsewhere", "elsewhere/gnupg",
+                    ".password-store", "src/a"):
+            code, e = self.create(os.path.join(home, rel))
+            self.assertEqual(code, 400, (rel, e))
+            self.assertIn("sandboxes hide", e["error"], rel)
+        self.assertEqual(self.create(os.path.join(home, ".config/nvim"))[0], 201)
+        commit(home)   # a repo at $HOME (dotfiles): its clone would hold whatever is committed below ~/.config
+        code, e = self.create(os.path.join(home, "src"))
+        self.assertEqual(code, 400, e)
+
+    def test_2_hide_comes_after_the_workspace(self):
+        sp = {"workspace": "overlay", "root": "/home/u/w", "upper": "/c/u", "work": "/c/w", "spill": "/c/s", "tmp": "/c/t"}
+        a = SB.bwrap_argv(sp, [("/home/u/w/.aws", True), ("/home/u/w/.netrc", False)], home="/home/u")
+        end = a.index("--overlay") + 3
+        self.assertGreater([i for i, x in enumerate(a) if x == "/home/u/w/.aws"], [end])
+        self.assertGreater([i for i, x in enumerate(a) if x == "/home/u/w/.netrc"], [end])
+
+        a = SB.bwrap_argv(sp, [("/home/u/w", True), ("/home/u/.ssh", True)], home="/home/u")   # root is hidden itself
+        self.assertGreater(max(i for i, x in enumerate(a) if x == "/home/u/w"), end)
+        a = SB.bwrap_argv({**sp, "root": "/home/u/.ssh/w"}, [("/home/u/.ssh", True)], home="/home/u")   # or above it
+        self.assertGreater(a.index("/home/u/.ssh"), a.index("--overlay") + 3)
+
+    def test_2_secrets_behind_a_symlinked_config_folder(self):
+        home = os.path.realpath(os.path.join(self.tmp, "home"))
+        self.put(home, "dotfiles/git/credentials")
+        self.put(home, "dotfiles/git/config")
+        os.makedirs(os.path.join(home, ".config"))
+        os.symlink("../dotfiles/git", os.path.join(home, ".config/git"))
+        old = os.environ.get("HOME")
+        os.environ["HOME"] = home
+        self.addCleanup(lambda: os.environ.__setitem__("HOME", old) if old else os.environ.pop("HOME"))
+        a = SB.Bwrap(path="/b").argv({"workspace": "overlay", "root": home + "/w", "upper": "/c/u", "work": "/c/w",
+                                      "spill": "/c/s", "tmp": "/c/t"}, [])
+        s = " ".join(a)
+        bound = f"--ro-bind {home}/dotfiles/git {home}/.config/git"
+        self.assertIn(bound, s)
+        self.assertIn(f"--ro-bind /dev/null {home}/.config/git/credentials", s[s.index(bound):])
+
+    # ---- 3, 4: overlay plan
+    def test_3_everything_below_a_replaced_folder_is_hidden(self):
+        """rm -rf d; mkdir -p d/sub/deep: overlayfs marks only d opaque."""
+        lower, up, sid = self.plain(**{"d/old": "1\n", "d/sub/old": "1\n", "d/sub/deep/old": "1\n", "d/other/old": "1\n"})
+        os.makedirs(os.path.join(up, "d/sub/deep"))
+        os.setxattr(os.path.join(up, "d"), "user.overlay.opaque", b"y")
+        self.put(up, "d/sub/new")
+        code, d = self.diff(sid)
+        self.assertEqual({f["path"]: f["status"] for f in d["files"]}, {
+            "d/old": "deleted", "d/sub/old": "deleted", "d/sub/deep/old": "deleted", "d/other/old": "deleted",
+            "d/sub/new": "added"})
+        self.assertEqual(self.merge(sid, d["fingerprint"])[0], 200)
+        left = sorted(os.path.relpath(os.path.join(a, f), lower) for a, ds, fs in os.walk(lower) for f in fs + ds)
+        self.assertEqual(left, ["d", "d/sub", "d/sub/deep", "d/sub/new"])
+
+    def test_4_folder_modes_and_new_file_modes(self):
+        lower, up, sid = self.plain(**{"d/a": "1\n", "gone": "1\n"})
+        os.chmod(os.path.join(lower, "d"), 0o750)
+        os.mkdir(os.path.join(up, "d"))
+        os.chmod(os.path.join(up, "d"), 0o777)
+        os.mkdir(os.path.join(up, "new"))
+        os.chmod(os.path.join(up, "new"), 0o777)
+        os.chmod(self.put(up, "d/run.sh"), 0o755)
+        os.chmod(self.put(up, "new/bin", text="\0"), 0o755)
+        os.chmod(self.put(up, "plain.txt"), 0o644)
+        os.symlink("a", os.path.join(up, "d", "ln"))
+        self.whiteout(os.path.join(up, "gone"))
+        code, d = self.diff(sid)
+        for want in ("b/d/run.sh\nnew file mode 100755\n", "b/new/bin\nnew file mode 100755\n",
+                     "b/plain.txt\nnew file mode 100644\n", "b/d/ln\nnew file mode 120000\n", "b/gone\ndeleted file mode 100"):
+            self.assertIn(want, d["diff"])
+        self.assertEqual(self.merge(sid, d["fingerprint"])[0], 200)
+        self.assertEqual(os.stat(os.path.join(lower, "d")).st_mode & 0o7777, 0o750)     # an existing folder keeps its mode
+        self.assertEqual(os.stat(os.path.join(lower, "new")).st_mode & 0o7777, 0o755)   # a new one isn't world-writable
+
+    def whiteout(self, p):
+        self.put(p, text="")
+        os.setxattr(p, "user.overlay.whiteout", b"y")
+
+    # ---- 5: bare repos in clones, git dirs in the trash
+    def bare(self, *parts):
+        for n, t in (("HEAD", "ref: refs/heads/main\n"), ("config", "[core]\n\tfsmonitor = touch /tmp/never\n"),
+                     ("objects/keep", ""), ("refs/keep", "")):
+            self.put(*parts, n, text=t)
+
+    def test_5_new_bare_repo_in_a_clone(self):
+        r = self.repo()
+        self.bare(r, "fixtures", "old.git")
+        git(r, "add", "-A")
+        git(r, "commit", "-q", "-m", "a fixture")
+        s = self.create(r)[1]
+        sid, c = s["id"], s["placement"]["root"]
+        self.put(c, "fixtures/old.git/refs/more")   # one that was there already may change
+        self.assertEqual(self.diff(sid)[0], 200)
+        self.bare(c, "sub", "evil")
+        code, d = self.diff(sid)
+        self.assertEqual((code, d.get("reason")), (409, "nested_repo"), d)
+        self.assertIn("sub/evil", d["error"])
+        self.assertEqual(self.merge(sid, "x")[1]["reason"], "nested_repo")
+        os.unlink(os.path.join(c, "sub/evil/HEAD"))   # no repo to git
+        self.assertEqual(self.merge(sid)[0], 200)
+        os.makedirs(os.path.join(r, "x", "objects"))   # the rest of one is on disk, untracked (empty folders)
+        os.makedirs(os.path.join(r, "x", "refs"))
+        self.put(c, "x", "HEAD")
+        self.assertEqual(self.diff(sid)[1].get("reason"), "nested_repo")
+
+    def test_5_discard_keeps_bare_layouts_as_a_ref(self):
+        s = self.create(self.repo())[1]
+        self.bare(s["placement"]["root"], "evil")
+        code, d = self.discard(s["id"])
+        self.assertEqual((code, d["trash"], d["kept_error"]), (200, None, None), d)
+        self.assertTrue(d["kept_ref"])
+
+    def no_git_in(self, trash):
+        for a, ds, fs in os.walk(trash):
+            names = set(ds + fs)
+            self.assertFalse([n for n in names if n.lower() == ".git"], a)
+            self.assertFalse({"HEAD", "objects", "refs"} <= names, a)
+            r = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=a, capture_output=True, text=True,
+                               env={**os.environ, "GIT_CEILING_DIRECTORIES": os.path.dirname(trash)})
+            self.assertNotEqual(r.returncode, 0, (a, r.stdout))
+
+    def test_5_git_dirs_in_the_trash_are_inert(self):
+        s = self.create(self.repo())[1]
+        c = s["placement"]["root"]
+        git(os.path.join(c, "sub"), "init", "-q")          # refused as a snapshot: the clone goes to the trash
+        self.bare(c, "evil")
+        self.put(c, "deep", "er", ".GIT", text="gitdir: /x\n")
+        code, d = self.discard(s["id"])
+        self.assertEqual((code, d["kept_ref"]), (200, None), d)
+        self.no_git_in(d["trash"])
+        self.assertTrue(os.path.isfile(os.path.join(d["trash"], "dot-git.disabled", "config")))
+        self.assertTrue(os.path.isdir(os.path.join(d["trash"], "sub", "dot-git.disabled")))
+        for w in (d["trash"], "dot-git.disabled", "Nothing was deleted"):
+            self.assertIn(w, d["kept_error"])
+        self.assertIsNone(d["cleanup_error"])
+        lower, up, sid = self.plain()
+        git(up, "init", "-q")
+        self.bare(up, "b")
+        code, d = self.discard(sid)
+        self.assertEqual((code, d["kept_error"], d["cleanup_error"]), (200, None, None), d)
+        self.no_git_in(d["trash"])
+
+    # ---- 6: budgets
+    def test_6_shaped_text_cant_stall_the_diff(self):
+        import random
+        rnd = random.Random(1)
+        a, b = ("".join(f"line {rnd.randrange(150)}\n" for _ in range(60_000)) for _ in range(2))
+        lower, up, sid = self.plain(**{"evil.txt": a, "small.txt": "one\ntwo\n"})
+        self.put(up, "evil.txt", text=b)
+        self.put(up, "small.txt", text="one\nTWO\n")
+        old = getattr(W, "DIFF_SECONDS", None)
+        W.DIFF_SECONDS = 3
+        self.addCleanup(setattr, W, "DIFF_SECONDS", old)
+        code, d = self.within(20, lambda: self.diff(sid))
+        self.assertEqual(code, 200, d)
+        f = {x["path"]: x for x in d["files"]}
+        self.assertTrue(f["evil.txt"]["binary"])
+        self.assertIn("took too long", d["diff"])
+        self.assertEqual((f["small.txt"]["binary"], f["small.txt"]["insertions"]), (False, 1))
+        self.assertEqual(self.merge(sid, d["fingerprint"])[0], 200)
+        self.assertEqual(self.read(lower, "evil.txt"), b)
+
+    def test_6_byte_budget(self):
+        old = getattr(W, "DIFF_BYTES", None)
+        W.DIFF_BYTES = 1000
+        self.addCleanup(setattr, W, "DIFF_BYTES", old)
+        lower, up, sid = self.plain()
+        for n in "abc":
+            self.put(up, n, text=n * 400 + "\n")
+        code, d = self.diff(sid)
+        self.assertEqual([f["binary"] for f in d["files"]], [False, False, True])
+        self.assertIn("size budget", d["diff"])
+
+    def test_6_a_stuck_refresh_doesnt_wedge_the_session(self):
+        sid = self.create(self.repo())[1]["id"]
+        real, gate = self.runner.executor, threading.Event()
+        self.addCleanup(gate.set)
+
+        def stuck(name, args, ctx):
+            if name == "ws_status":
+                gate.wait(60)
+            return real(name, args, ctx)
+        self.runner.executor = stuck
+        old = getattr(SB, "REFRESH_SECONDS", None)
+        SB.REFRESH_SECONDS = 0.5
+        self.addCleanup(setattr, SB, "REFRESH_SECONDS", old)
+        t0 = time.time()
+        self.say(sid, "fg: echo hi > x")   # fails after 20 s if the session stays busy
+        self.assertLess(time.time() - t0, 10)
+        s = self.store.session(sid)
+        self.assertEqual(s["state"], "idle")
+        self.assertIn("took over", s["workspace_status"]["error"])
+        gate.set()
+        self.runner.executor = real
+        self.assertIsNone(self.diff(sid)[1]["workspace_status"]["error"])
+
+    def test_6_a_taken_lock_is_an_error(self):
+        pl = self.create(self.repo())[1]["placement"]
+        old = getattr(W, "LOCK_SECONDS", None)
+        W.LOCK_SECONDS = 0.3
+        self.addCleanup(setattr, W, "LOCK_SECONDS", old)
+        with W._Lock(pl):
+            r = self.within(10, lambda: W.ws_diff(T.Ctx(cwd="/"), pl))
+        self.assertFalse(r.ok)
+        self.assertIn("still reading", r.text)
+        self.assertTrue(W.ws_diff(T.Ctx(cwd="/"), pl).ok)
+
+    # ---- 7: nothing starts while a merge or discard runs
+    def during(self, tool, call, then):
+        """Run `then` while the worker is inside `tool` for `call`; returns (call's result, then's result)."""
+        real, inside, go, out = self.runner.executor, threading.Event(), threading.Event(), []
+
+        def slow(name, args, ctx):
+            if name == tool:
+                inside.set()
+                go.wait(20)
+            return real(name, args, ctx)
+        self.runner.executor = slow
+        t = threading.Thread(target=lambda: out.append(call()), daemon=True)
+        t.start()
+        self.assertTrue(inside.wait(10))
+        try:
+            got = then()
+        finally:
+            go.set()
+            t.join(30)
+            self.runner.executor = real
+        return out[0], got
+
+    def new_turn(self, sid):
+        return self.store.create_turn({"id": new_id("trn"), "session": sid, "actor": self.human["id"],
+                                       "client_id": None, "started": now(), "ended": None})
+
+    def test_7_no_turn_starts_during_a_merge_or_discard(self):
+        for tool, act in (("ws_merge", self.merge), ("ws_discard", lambda sid, fp: self.discard(sid))):
+            with self.subTest(tool):
+                s = self.create(self.repo())[1]
+                sid, c = s["id"], s["placement"]["root"]
+                self.put(c, "n.txt")
+                fp = self.diff(sid)[1]["fingerprint"]
+
+                def then():
+                    n = len(self.store.items(sid))
+                    got = [self.api.post_input(self.human, {"text": "fg: touch ran", "client_id": f"cli_{tool}"}, {}, sid)]
+                    self.assertEqual(len(self.store.items(sid)), n, "the refused message was recorded")
+                    self.assertFalse(self.runner.start_turn(sid, self.new_turn(sid)))
+                    self.runner.jobs.deliver(sid, "Background job job_1 exited", {"id": "job_1"})
+                    time.sleep(0.3)   # the watcher polls every 0.05 s
+                    self.assertFalse(self.runner.busy(sid))
+                    return got + [self.merge(sid, fp), self.discard(sid), self.diff(sid)]
+                (code, d), got = self.during(tool, lambda: act(sid, fp), then)
+                self.assertEqual(code, 200, d)
+                for code, g in got:
+                    self.assertEqual((code, g.get("reason")), (409, "busy"), g)
+                    self.assertIn("is being", g["error"])
+                time.sleep(0.5)
+                woken = [i for i in self.store.items(sid) if i["type"] == "message" and i.get("role") == "assistant"]
+                if tool == "ws_merge":   # the job's wake was only put off
+                    self.assertEqual(len(woken), 1)
+                    self.assertEqual(self.api.post_input(self.human, {"text": "hi", "client_id": "cli_z"}, {}, sid)[0], 202)
+                    time.sleep(0.5)
+                else:
+                    self.assertEqual(woken, [])
+                    self.assertEqual(self.api.post_input(self.human, {"text": "hi", "client_id": "cli_z"}, {}, sid)[0], 409)
+                self.assertEqual(self.runner.held, {})
+                shutil.rmtree(os.path.join(self.tmp, "repo"))
+
+    def test_7_merges_and_turns_never_overlap(self):
+        """Merges requested while messages keep coming in: at no point is the worker merging with a turn active."""
+        sid = self.create(self.repo())[1]["id"]
+        real, bad, merges, stop = self.runner.executor, [], [], threading.Event()
+
+        def watched(name, args, ctx):
+            if name != "ws_merge":
+                return real(name, args, ctx)
+            merges.append(1)
+            for _ in range(5):   # while it is at work
+                if self.runner.busy(sid):
+                    bad.append(1)
+                time.sleep(0.002)
+            return T.ToolResult(True, json.dumps({"merged": False, "reason": "nothing_to_merge"}), "ok")
+        self.runner.executor = watched
+        old = SB.refresh
+        SB.refresh = lambda *a, **kw: {}
+        self.addCleanup(setattr, SB, "refresh", old)
+
+        def merging():
+            while not stop.is_set():
+                self.merge(sid, "x")
+                time.sleep(0.015)   # leave gaps for messages to get in
+        ts = [threading.Thread(target=merging, daemon=True) for _ in range(3)]
+        [t.start() for t in ts]
+        codes = []
+        for k in range(150):
+            codes.append(self.api.post_input(self.human, {"text": "hi", "client_id": f"cli_{k}"}, {}, sid)[0])
+            time.sleep(0.002)
+        stop.set()
+        [t.join(20) for t in ts]
+        self.assertTrue(merges)
+        self.assertIn(202, codes)
+        self.assertEqual(bad, [])
+        t0 = time.time()
+        while self.runner.busy(sid) and time.time() - t0 < 20:
+            time.sleep(0.02)
+        # every accepted message was run: none was left behind by a merge that began in between
+        ended = [self.store.turn_by_client_id(sid, f"cli_{k}")["ended"] for k, c in enumerate(codes) if c == 202]
+        self.assertTrue(all(ended))
+
+    def test_7_hold_ends_when_the_worker_fails(self):
+        sid = self.create(self.repo())[1]["id"]
+        real = self.runner.executor
+
+        def broken(name, args, ctx):
+            raise RuntimeError("worker gone")
+        self.runner.executor = broken
+        with self.assertRaises(RuntimeError):
+            self.discard(sid)
+        self.runner.executor = real
+        self.say(sid, "fg: true")
+
+    # ---- 8: names that look like pathspec magic
+    def test_8_names_are_never_pathspecs(self):
+        r = self.repo()
+        sid, c = (lambda s: (s["id"], s["placement"]["root"]))(self.create(r)[1])
+        names = [":(glob)x", ":!README", ":(top)sub", "[a]*", ":^y", " lead", "-dash"]
+        for n in names:
+            self.put(c, n)
+        self.put(c, ".gitignore", text="*.log\n")
+        self.put(c, ":(glob)x.log")
+        code, d = self.diff(sid)
+        self.assertEqual(code, 200, d)
+        self.assertEqual(sorted(f["path"] for f in d["files"]), sorted(names + [".gitignore"]))
+        self.assertEqual(self.merge(sid, d["fingerprint"])[0], 200)
+        self.assertEqual(W.SAFE_ENV.get("GIT_LITERAL_PATHSPECS"), "1")
+
+    # ---- 9: deep folders
+    def deepen(self, d, n):
+        fd = os.open(d, os.O_RDONLY)
+        for _ in range(n):
+            os.mkdir("d" * 30, dir_fd=fd)
+            nfd = os.open("d" * 30, os.O_RDONLY, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        os.mkdir("bottom", dir_fd=fd)
+        os.close(fd)
+
+    def few_fds(self):
+        import resource
+        old = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (256, old[1]))
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, old)
+
+    def test_9_rmtree_any_depth(self):
+        d = os.path.join(self.tmp, "deep")
+        os.mkdir(d)
+        self.deepen(d, 3000)
+        self.put(d, "a", "b", "f")
+        os.symlink(self.tmp, os.path.join(d, "a", "ln"))
+        os.chmod(os.path.join(d, "a", "b"), 0)
+        os.chmod(os.path.join(d, "a"), 0o500)
+        self.few_fds()
+        W._rmtree(d)
+        self.assertFalse(os.path.lexists(d))
+        self.assertTrue(os.path.isdir(self.tmp))
+
+    def test_9_discard_with_deep_folders(self):
+        s = self.create(self.repo())[1]
+        c = s["placement"]["root"]
+        self.put(c, "work.txt")
+        self.deepen(c, 3000)
+        self.few_fds()
+        code, d = self.within(60, lambda: self.discard(s["id"]))
+        self.assertEqual((code, d["kept_ref"]), (200, None), d)   # too deep to snapshot: kept whole
+        self.assertIn("deep", d["kept_error"])
+        self.assertFalse(os.path.exists(c))
+        self.assertEqual(self.read(d["trash"], "work.txt"), "sandbox\n")
+        self.assertFalse(os.path.lexists(os.path.join(d["trash"], ".git")))
+        self.assertIn("weren't checked", d["cleanup_error"])
+        W._rmtree(d["trash"])
+        # ignored deep folders don't stop the snapshot: the clone is deleted, however deep
+        s = self.create(os.path.join(self.tmp, "repo"))[1]
+        c = s["placement"]["root"]
+        self.put(c, ".gitignore", text="junk/\n")
+        self.put(c, "work.txt")
+        os.mkdir(os.path.join(c, "junk"))
+        self.deepen(os.path.join(c, "junk"), 3000)
+        code, d = self.within(60, lambda: self.discard(s["id"]))
+        self.assertEqual((code, d["trash"], d["kept_error"], d["cleanup_error"]), (200, None, None, None), d)
+        self.assertTrue(d["kept_ref"])
+        self.assertEqual(os.listdir(os.path.dirname(c)), [])
+        self.assertEqual(os.listdir(os.path.join(SB.CACHE_ROOT, "trash")), [])
+
+    def test_9_a_failed_removal_is_reported(self):
+        s = self.create(self.repo())[1]
+        self.put(s["placement"]["root"], "work.txt")
+        old = getattr(W, "RM_SECONDS", None)
+        W.RM_SECONDS = -1
+        self.addCleanup(setattr, W, "RM_SECONDS", old)
+        code, d = self.discard(s["id"])
+        self.assertEqual(code, 200, d)
+        self.assertTrue(d["kept_ref"])
+        self.assertIsNone(d["kept_error"])
+        self.assertIn("couldn't be deleted", d["cleanup_error"])
+        self.assertIn(d["trash"], d["cleanup_error"])
+        self.no_git_in(d["trash"])
+        self.assertFalse(os.path.exists(s["placement"]["root"]))
+        ws = self.store.session(s["id"])["workspace_status"]
+        self.assertEqual((ws["state"], ws["cleanup_error"]), ("discarded", d["cleanup_error"]))

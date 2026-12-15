@@ -267,6 +267,7 @@ class Runner:
         self.active: dict[str, threading.Event] = {}  # session id -> cancel flag
         self.active_turn: dict[str, str] = {}         # session id -> running turn id
         self.queue: dict[str, list] = {}              # session id -> [(turn, item id)] waiting for the turn to end
+        self.held: dict[str, str] = {}                # session id -> what is being done to its sandbox (hold)
         self.lock = threading.RLock()
         self.jobs = J.Jobs(self, SPILL_DIR)   # background jobs (bash background=true); jobs.py
 
@@ -340,11 +341,40 @@ class Runner:
         """A sandboxed session while the `sandboxes` config key is off: it can be viewed and discarded, not run."""
         return not self.sandboxes and ((session or {}).get("placement") or {}).get("kind") == "sandbox"
 
-    def start_turn(self, sid: str, turn: dict) -> bool:
-        if self.sandbox_off(self.store.session(sid)):   # whoever asks; post_input and job wakes say why
-            self.store.end_turn(turn["id"])
-            return False
+    def in_use(self, sid: str) -> dict | None:
+        """409 body if the session's sandbox is in use (merge, discard, turn, background job), else None."""
         with self.lock:
+            if sid in self.held:
+                return {"error": f"the sandbox is being {self.held[sid]}; try again when that's done", "reason": "busy"}
+            if sid in self.active:
+                return {"error": "the session is running; merge or discard between turns", "reason": "busy"}
+            if any(j["state"] == "running" for j in (self.store.session(sid) or {}).get("jobs") or []):
+                return {"error": "background jobs are still running in the sandbox; wait for them or kill them",
+                        "reason": "busy"}
+        return None
+
+    @contextlib.contextmanager
+    def hold(self, sid: str, what: str):
+        """Keep the session's sandbox still: no turn starts in it (a message, the queue, a job wake) until this ends.
+        Yields None, or the 409 body if it is in use already. Checked and taken in one step under the runner's lock,
+        which everything that starts a turn holds too."""
+        with self.lock:
+            busy = self.in_use(sid)
+            if not busy:
+                self.held[sid] = what
+        try:
+            yield busy
+        finally:
+            if not busy:
+                with self.lock:
+                    self.held.pop(sid, None)
+
+    def start_turn(self, sid: str, turn: dict) -> bool:
+        with self.lock:
+            s = self.store.session(sid)
+            if sid in self.held or self.sandbox_off(s) or ((s or {}).get("workspace_status") or {}).get("state") == "discarded":
+                self.store.end_turn(turn["id"])   # the last resort: post_input and job wakes check first and say why
+                return False
             if sid in self.active:
                 return False
             cancel = threading.Event()

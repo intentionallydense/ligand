@@ -513,7 +513,11 @@ class Api:
         if atts and me["kind"] == "agent":   # an image from another agent is outside input (taint.py)
             from . import taint as TT
             TT.mark(self.store, s, "image:agent")
-        with self.runner.lock:   # decide atomically against the loop finishing a turn
+        with self.runner.lock:   # decide atomically against the loop finishing a turn, a merge or a discard
+            if sid in self.runner.held:
+                return 409, self.runner.in_use(sid)
+            if ((self.store.session(sid) or {}).get("workspace_status") or {}).get("state") == "discarded":
+                return 409, {"error": "this session's sandbox was discarded; start a new session"}
             running = self.runner.active_turn.get(sid)
             if running and delivery == "steer":
                 # recorded as its own (already ended) turn for client_id dedupe; the item joins the running turn,
@@ -529,8 +533,8 @@ class Api:
                 self.runner.queue.setdefault(sid, []).append((turn, it["id"]))
                 return 202, {"turn": turn, "queued": True}
             self.store.add_item(sid, turn["id"], me["id"], "message", msg)
-        if me["id"] != s["agent"]:
-            self.runner.start_turn(sid, turn)
+            if me["id"] != s["agent"]:
+                self.runner.start_turn(sid, turn)
         if s["title"] in (UNTITLED, "untitled", ""):
             self.runner.auto_title(sid, text or ", ".join(a["name"] for a in atts))
         return 202, {"turn": turn, "queued": False}
@@ -589,20 +593,11 @@ class Api:
             return None, (409, {"error": "the sandbox was already discarded", "reason": "discarded"})
         return s, None
 
-    def _idle(self, s):
-        """409 body if the session's sandbox is in use (a turn or a background job), else None."""
-        if self.runner.busy(s["id"]):
-            return {"error": "the session is running; merge or discard between turns", "reason": "busy"}
-        if any(j["state"] == "running" for j in s.get("jobs") or []):
-            return {"error": "background jobs are still running in the sandbox; wait for them or kill them",
-                    "reason": "busy"}
-        return None
-
     def get_diff(self, me, body, q, sid):
         s, err = self._sandbox(me, sid, human=True)   # snapshot content: humans only (it's for review)
         if err:
             return err
-        busy = self._idle(s)
+        busy = self.runner.in_use(sid)
         if busy:   # the agent may be writing: the last status, not a diff of a moving target
             return 409, {**busy, "workspace_status": {**(s.get("workspace_status") or {}), "stale": True}}
         from .tools import Ctx
@@ -625,9 +620,13 @@ class Api:
         fp = body.get("fingerprint")
         if not isinstance(fp, str) or not fp:
             return 400, {"error": "pass the fingerprint from GET /diff: merge only what was reviewed"}
-        busy = self._idle(s)
-        if busy:
-            return 409, busy
+        with self.runner.hold(sid, "merged") as busy:
+            if busy:
+                return 409, busy
+            s, err = self._sandbox(me, sid, human=True)   # as it is now that nothing else can change it
+            return err or self._merge(me, sid, s, fp, body)
+
+    def _merge(self, me, sid, s, fp, body):
         from .tools import Ctx
         from . import sandbox as SB
         r = self.runner.executor("ws_merge", {"placement": s["placement"], "handle": s.get("handle") or sid,
@@ -648,9 +647,13 @@ class Api:
         s, err = self._sandbox(me, sid, human=True)
         if err:
             return err
-        busy = self._idle(s)
-        if busy:
-            return 409, busy
+        with self.runner.hold(sid, "discarded") as busy:
+            if busy:
+                return 409, busy
+            s, err = self._sandbox(me, sid, human=True)
+            return err or self._discard(me, sid, s)
+
+    def _discard(self, me, sid, s):
         from .tools import Ctx
         r = self.runner.executor("ws_discard", {"placement": s["placement"], "handle": s.get("handle") or ""},
                                  Ctx(cwd="/", timeout=300))
@@ -661,10 +664,11 @@ class Api:
         st = {**prev, "state": "discarded", "pending": False, "mergeable": False, "merge_blocker": "discarded",
               "discarded_at": now(), "discarded_by": me["id"], "branch_rev": d.get("branch_rev"),
               "kept_ref": d.get("kept_ref"), "kept_rev": d.get("kept_rev"), "trash": d.get("trash"),
-              "kept_error": d.get("kept_error"),
+              "kept_error": d.get("kept_error"), "cleanup_error": d.get("cleanup_error"),
               "pending_since": None, "updated_at": now()}
         self.store.set_workspace_status(sid, st)
-        return 200, {"discarded": True, **{k: d.get(k) for k in ("branch_rev", "kept_ref", "kept_rev", "trash", "kept_error")},
+        return 200, {"discarded": True, **{k: d.get(k) for k in ("branch_rev", "kept_ref", "kept_rev", "trash", "kept_error",
+                                                        "cleanup_error")},
                      "workspace_status": st}
 
     def pending_merges(self, me, body, q):
@@ -680,7 +684,7 @@ class Api:
             if pl.get("kind") != "sandbox" or not self._visible(me, s):
                 continue
             st = s.get("workspace_status") or {}
-            if refresh and st.get("state") != "discarded" and not self._idle(s):
+            if refresh and st.get("state") != "discarded" and not self.runner.in_use(s["id"]):
                 st = SB.refresh(self.runner, s["id"]) or st
             if st.get("state") == "discarded" or not st.get("pending"):
                 continue
