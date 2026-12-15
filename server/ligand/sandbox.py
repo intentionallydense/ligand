@@ -490,6 +490,17 @@ def merge_status(prev: dict | None, raw: dict, created: str) -> dict:
 REFRESH_SECONDS = 60
 
 
+def _put(runner, sid: str, pl: dict, st: dict) -> dict | None:
+    """Store a recomputed status, unless that sandbox was discarded, switched off or replaced while it was worked out.
+    Returns the status the session has now."""
+    with runner.store.lock:
+        s = runner.store.session(sid)
+        if s.get("placement") != pl or (s.get("workspace_status") or {}).get("state") == "discarded":
+            return s.get("workspace_status")
+        runner.store.set_workspace_status(sid, st)
+    return st
+
+
 def _bounded(runner, name: str, args: dict, seconds: float) -> T.ToolResult:
     """An internal tool call that gives up after `seconds`, whatever the worker does: a turn ends with one of these,
     and the session can't go on until it returns. (The worker may still finish the work; the result is dropped.)"""
@@ -525,9 +536,7 @@ def refresh(runner, sid: str, raw: dict | None = None, ending_turn: bool = False
     running = any(j.get("state") == "running" for j in s.get("jobs") or [])
     if raw is None and (running or (runner.busy(sid) and not ending_turn)):
         st = {**prev, "stale": True}
-        if prev and not prev.get("stale"):
-            runner.store.set_workspace_status(sid, st)
-        return st
+        return _put(runner, sid, pl, st) if prev and not prev.get("stale") else st
     if raw is None:
         r = _bounded(runner, "ws_status", {"placement": pl}, REFRESH_SECONDS)
         if r.ok:
@@ -537,9 +546,7 @@ def refresh(runner, sid: str, raw: dict | None = None, ending_turn: bool = False
                    "state": prev.get("state", "active"), "error": r.text[:500]}
     else:
         raw = {**raw, "error": None}
-    st = {**merge_status(prev, raw, s["created"]), "stale": False}
-    runner.store.set_workspace_status(sid, st)
-    return st
+    return _put(runner, sid, pl, {**merge_status(prev, raw, s["created"]), "stale": False})
 
 
 def check_interrupted(runner) -> list[str]:

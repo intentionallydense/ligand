@@ -102,6 +102,8 @@ def main(argv=None):
     n = runner.jobs.resume()   # background jobs left running: keep watching (the worker re-adopts them)
     if n:
         print(f"watching {n} background job(s) from a previous process", flush=True)
+    from .switch import resume
+    resume(runner)   # before the first request: finish switching off sandboxes that a crash cut short
     from .sandbox import check_interrupted
     store.spawn(check_interrupted, (runner,), name="interrupted-merges")
     httpd = serve(store, runner, cfg["models"], cfg["host"], cfg["port"])

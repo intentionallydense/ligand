@@ -347,6 +347,30 @@ class Store:
             self.cv.notify_all()
         return s
 
+    def switch_sandbox(self, sid: str, patch: dict, notice: dict, actor: str, skip_state: bool = False) -> dict:
+        """A session's new placement and the notice that says so, in one transaction (switch.py): a crash leaves both
+        or neither. skip_state: the project-state pass won't look at items up to here."""
+        t = now()
+        turn = {"id": new_id("trn"), "session": sid, "actor": actor, "client_id": None, "started": t, "ended": t}
+        with self.lock:
+            s = self.session(sid)
+            r = self.db.execute("SELECT COALESCE(MAX(seq),0) FROM items WHERE session=?", (sid,)).fetchone()
+            it = {"id": new_id("itm"), "session": sid, "turn": turn["id"], "seq": r[0] + 1, "actor": actor, "at": t,
+                  "type": "notice", **notice}
+            if skip_state:
+                patch = {**patch, "project_state_seq": it["seq"]}
+            s = {**s, **patch, "updated": t}
+            with self._tx():
+                self.db.execute("INSERT INTO turns VALUES(?,?,?,?)", (turn["id"], sid, None, canon(turn)))
+                self._append("turn.started", turn, session=sid, actor=actor)
+                self.db.execute("INSERT INTO items VALUES(?,?,?,?)", (it["id"], sid, it["seq"], canon(it)))
+                self._append("item.created", it, session=sid, actor=actor)
+                self._append("turn.ended", {"id": turn["id"], "ended": t}, session=sid)
+                self.db.execute("UPDATE sessions SET data=?, updated=? WHERE id=?", (canon(s), t, sid))
+                self._append("session.updated", {"id": sid, "patch": patch}, session=sid, actor=actor)
+            self.cv.notify_all()
+        return s
+
     def update_memory(self, sid: str, patch: dict) -> dict:
         """Merge `patch` into session.memory ({elide_to, last_fold_error}: how the session's context is condensed).
         `updated` is left alone, as for usage."""

@@ -118,7 +118,8 @@ def transcript(items: list[dict]) -> str:
 
 
 def sandbox_note(pl: dict) -> str | None:
-    """The system-prompt note for a sandboxed session (docs/wire.md, Sandboxes); fixed for the session's life."""
+    """The system-prompt note for a sandboxed session (docs/wire.md, Sandboxes); fixed until a person
+    switches the sandbox (switch.py)."""
     if pl.get("kind") != "sandbox":
         return None
     if pl.get("workspace") == "worktree":
@@ -127,7 +128,8 @@ def sandbox_note(pl: dict) -> str | None:
                  + (f" (made from {tb})" if tb else "")
                  + ". Commit your work on that branch; the canonical repo is the clone's `origin` (read-only), so "
                    "if a merge conflicts you may be asked to `git fetch origin` and rebase onto "
-                   f"{'origin/' + tb if tb else 'the canonical branch'}.")
+                   f"{'origin/' + tb if tb else 'the canonical branch'}. The canonical folder itself isn't visible to your "
+                   f"tools: {pl.get('repo')}/... is {pl.get('root')}/... here.")
     else:
         where = (f"an overlay of {pl.get('source')}: you see the real folder, but your changes are kept apart "
                  "until merged.")
@@ -375,6 +377,11 @@ class StatePass:
         with self.lock:
             self.start_fp.setdefault(sid, fp)
 
+    def forget(self, sid: str) -> None:
+        """The session works somewhere else now: its old work-tree fingerprint means nothing."""
+        with self.lock:
+            self.start_fp.pop(sid, None)
+
     def kick(self, sid: str) -> None:
         with self.lock:
             if sid in self.busy:
@@ -418,14 +425,18 @@ class StatePass:
             return None
         with self.lock:
             self.start_fp.pop(sid, None)
-        mark = {"project_state_seq": new[-1]["seq"]}
+
+        def mark():   # never back: switching the sandbox off may have moved it on meanwhile
+            with st.lock:
+                st.update_session(sid, {"project_state_seq": max(new[-1]["seq"],
+                                                                 st.session(sid).get("project_state_seq") or 0)})
         tgt = p.target(files)
         if not tgt:
-            st.update_session(sid, mark)
+            mark()
             return None
         stale = p.call("stale_refs", {"path": tgt["path"], "cwd": files["cwd"]})["missing"] if tgt["exists"] else []
         text = self._revise(session, tgt, stale, transcript(new))
-        st.update_session(sid, mark)
+        mark()
         if text is None or text.strip() == tgt["text"].strip():
             return None
         prop = {"id": new_id("prp"), "session": sid, "path": tgt["path"], "base_sha": tgt["sha"],

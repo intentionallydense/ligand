@@ -58,6 +58,15 @@ def is_user(it: dict) -> bool:
     return it["type"] == "message" and it.get("role") == "user"
 
 
+def notice_text(it: dict) -> str | None:
+    """What the model is told by a notice (as a message from ligand), or None: most are for people only."""
+    if it["type"] == "notice" and it.get("kind") == "job":   # a background job ended
+        return f"[ligand job notice] {it.get('text') or ''}"
+    if it["type"] == "notice" and it.get("kind") == "sandbox":   # a person switched the sandbox on or off (switch.py)
+        return f"[ligand sandbox notice] {it.get('model_text') or it.get('text') or ''}"
+    return None
+
+
 def _images(it: dict, old: bool = False) -> int:
     return len(it.get("attachments") or []) * (IMAGE_STUB_CHARS if old else IMAGE_CHARS)
 
@@ -69,9 +78,7 @@ def _size(it: dict) -> int:
         return len(json.dumps(it.get("args"), ensure_ascii=False)) + 40
     if it["type"] == "tool_result":
         return min(len(it.get("text") or ""), RESULT_CAP) + 40 + _images(it)
-    if it["type"] == "notice" and it.get("kind") == "job":   # rendered to the model (background job ended)
-        return len(it.get("text") or "")
-    return 0
+    return len(notice_text(it) or "")
 
 
 STUB_CHARS = 300          # an elided tool output is sent as a pointer of about this size
@@ -252,7 +259,7 @@ def last_user_before(items: list[dict], seq: int) -> dict | None:
 
 def continuing(items: list[dict], first: dict, tn: dict) -> dict | None:
     """When a stretch starts mid-turn, the user message it continues (as a synthetic, verbatim reminder)."""
-    if first["type"] == "message" and first.get("role") == "user":
+    if is_user(first) or notice_text(first):   # a user-side message either way
         return None
     u = last_user_before(items, first["seq"])
     text = (u or {}).get("text", "")

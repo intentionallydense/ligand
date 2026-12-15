@@ -511,8 +511,8 @@ class Runner:
                 else:
                     msgs.append({"role": "user", "content": content})
                 open_asst = None
-            elif _is_job_notice(it):   # a background job ended: the model sees it as a message from ligand
-                text = f"[ligand job notice] {it['text']}"
+            elif M.notice_text(it):   # a background job ended, the sandbox was switched: a message from ligand
+                text = M.notice_text(it)
                 trace.add("other", text)
                 if msgs and msgs[-1]["role"] == "user":   # content may be image parts (a list): _join handles both
                     msgs[-1]["content"] = _join(msgs[-1]["content"], text)
