@@ -30,7 +30,19 @@ from . import sandbox as SB
 from . import tools as T
 
 HANDLE = re.compile(r"[a-z0-9][a-z0-9-]{0,80}")
-SAFE_GIT = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+# Every git ligand runs here is outside the sandbox, often on trees the sandbox wrote. Only configuration can make
+# git run code (hooks, fsmonitor, filter/diff/merge drivers, textconv, credential/ssh helpers), so: no hooks, no
+# fsmonitor, no attributes file, no system or global config (env below), and the only config left is the repo's
+# own ($GIT_COMMON_DIR/config, and config.worktree), which the sandbox can't write (read-only binds). Checked-in
+# .gitattributes can name a filter driver, but only configured drivers run. Repos are always given explicitly
+# (--git-dir/--work-tree from the placement recorded at creation), never discovered from a path.
+SAFE_GIT = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.attributesFile=/dev/null",
+            "-c", "submodule.recurse=false", "-c", "core.sshCommand=false",
+            "-c", "credential.helper="]
+SAFE_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
+            "GIT_EDITOR": "true", "GIT_OPTIONAL_LOCKS": "0", "GIT_ATTR_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_PROTOCOL_FROM_USER": "0", "GIT_ALLOW_PROTOCOL": "file"}
+NO_DRIVERS = ["--no-ext-diff", "--no-textconv"]
 SNAP_ID = {"GIT_AUTHOR_NAME": "ligand", "GIT_AUTHOR_EMAIL": "ligand@localhost",
            "GIT_COMMITTER_NAME": "ligand", "GIT_COMMITTER_EMAIL": "ligand@localhost"}
 DIFF_MAX = 2_000_000      # chars of unified diff returned by ws_diff
@@ -46,16 +58,15 @@ def _ok(obj) -> T.ToolResult:
 
 
 def _git(args: list, cwd: str | None = None, gd: str | None = None, wt: str | None = None, env: dict | None = None,
-         check: bool = True) -> subprocess.CompletedProcess:
-    argv = ["git", *SAFE_GIT]
+         check: bool = True, conf: list | None = None) -> subprocess.CompletedProcess:
+    argv = ["git", *SAFE_GIT, *(conf or [])]
     if gd:
         argv += ["--git-dir", gd]
     if wt:
         argv += ["--work-tree", wt]
-    e = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", "GIT_OPTIONAL_LOCKS": "0", **(env or {})}
-    for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
-        if k not in (env or {}):
-            e.pop(k, None)
+    e = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}   # nothing inherited steers git
+    e.update(SAFE_ENV)
+    e.update(env or {})
     r = subprocess.run(argv + args, cwd=cwd or wt or "/", env=e, capture_output=True, text=True)
     if check and r.returncode:
         raise WsError((r.stderr.strip() or r.stdout.strip() or f"git {args[0]} failed")[-2000:])
@@ -66,12 +77,28 @@ def _out(*a, **kw) -> str:
     return _git(*a, **kw).stdout.strip()
 
 
-def _identity(cwd: str, name: str) -> dict:
-    """Author = the session; committer = the user's own git identity, or the session's if none is configured."""
+def _user() -> tuple[str, str] | None:
+    """The user's own git identity, from their global config only (read outside any repo)."""
+    e = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    e["GIT_CONFIG_NOSYSTEM"] = "1"
+    try:
+        got = [subprocess.run(["git", "config", "--global", "--get", k], cwd="/", env=e, capture_output=True,
+                              text=True, timeout=10).stdout.strip() for k in ("user.name", "user.email")]
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (got[0], got[1]) if all(got) else None
+
+
+def _identity(cwd: str, name: str) -> tuple[dict, list]:
+    """(env, -c args): author = the session; committer = the user's own git identity (global config, or the
+    canonical repo's), else the session's. Global config itself is never loaded by the git commands here."""
     env = {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": f"{name}@ligand.local"}
-    if not _git(["config", "user.email"], cwd=cwd, check=False).stdout.strip():
-        env.update({"GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": f"{name}@ligand.local"})
-    return env
+    u = _user()
+    if not u:
+        rn = _git(["config", "--get", "user.name"], cwd=cwd, check=False).stdout.strip()
+        re_ = _git(["config", "--get", "user.email"], cwd=cwd, check=False).stdout.strip()
+        u = (rn, re_) if rn and re_ else (name, f"{name}@ligand.local")
+    return env, ["-c", f"user.name={u[0]}", "-c", f"user.email={u[1]}"]
 
 
 # ---- creating -------------------------------------------------------------------------------------------
@@ -116,13 +143,25 @@ def _create_worktree(src: str, top: str, handle: str, cache: str, session: str =
         raise WsError(f"branch {branch} already exists")
     os.makedirs(os.path.dirname(wt), mode=0o700, exist_ok=True)
     _git(["worktree", "add", "-q", "-b", branch, wt, head], cwd=top)
+    gitdirs = os.path.join(cache, "gitdirs")
+    wgd = os.path.join(gitdirs, handle)
     try:
-        wgd = os.path.realpath(_out(["rev-parse", "--absolute-git-dir"], cwd=wt))
+        reg = os.path.realpath(_out(["rev-parse", "--absolute-git-dir"], cwd=wt))   # common/worktrees/<id>
         for d in ("refs/heads/ligand", "logs/refs/heads/ligand", "objects"):
             os.makedirs(os.path.join(common, d), exist_ok=True)
-        cfg = os.path.join(wgd, "config.worktree")   # read-only in the sandbox (see sandbox.bwrap_argv)
-        if not os.path.exists(cfg):
-            open(cfg, "a").close()
+        # The worktree's own git dir (HEAD, index, logs: what commits and rebases write) lives in ligand's cache,
+        # not in the repo's .git, so the whole .git stays read-only to the sandbox except objects/ and
+        # refs/heads/ligand/ (git replaces index/HEAD by renaming lock files, so single files can't be bound
+        # writable). The registration in .git/worktrees/<id> stays, pinning the branch to this worktree.
+        os.makedirs(gitdirs, mode=0o700, exist_ok=True)
+        shutil.copytree(reg, wgd, symlinks=True)
+        with open(os.path.join(wgd, "commondir"), "w") as f:
+            f.write(common + "\n")
+        with open(os.path.join(wgd, "gitdir"), "w") as f:
+            f.write(os.path.join(wt, ".git") + "\n")
+        open(os.path.join(wgd, "config.worktree"), "a").close()   # pointer + config files: read-only inside
+        with open(os.path.join(wt, ".git"), "w") as f:
+            f.write(f"gitdir: {wgd}\n")
         cwd = os.path.join(wt, prefix).rstrip("/") if prefix else wt
         os.makedirs(cwd, exist_ok=True)   # an untracked subfolder isn't in the worktree: it starts empty
         # who made this branch, from where: in the common .git, which no sandbox can write (checked at merge)
@@ -132,9 +171,12 @@ def _create_worktree(src: str, top: str, handle: str, cache: str, session: str =
     except Exception:
         _git(["worktree", "remove", "--force", wt], cwd=top, check=False)
         _git(["branch", "-D", branch], cwd=top, check=False)
+        _rmtree(wgd)
         raise
     target = _git(["symbolic-ref", "--short", "-q", "HEAD"], cwd=top, check=False).stdout.strip() or None
+    repo_gd = os.path.realpath(_out(["rev-parse", "--absolute-git-dir"], cwd=top))
     return {"kind": "sandbox", "workspace": "worktree", "path": cwd, "source": src, "repo": top, "root": wt,
+            "repo_git_dir": repo_gd,
             "git_dir": common, "wt_git_dir": wgd, "branch": branch, "base_rev": head, "target_branch": target}
 
 
@@ -153,13 +195,39 @@ def _create_overlay(src: str, handle: str, cache: str) -> dict:
 
 
 # ---- worktree internals ---------------------------------------------------------------------------------
+def _open_nf(p: str):
+    """Read a file a sandbox may have written: never through a symlink, never a fifo/device."""
+    fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(f"{p} is not a regular file")
+    return os.fdopen(fd, "rb")
+
+
+def _no_symlinks(p: str) -> None:
+    """Refuse a recorded path if any part of it (below $HOME, or all of it outside $HOME) is now a symlink."""
+    home, q = os.path.abspath(os.path.expanduser("~")), os.path.abspath(p)
+    while q not in ("/", home):
+        if os.path.islink(q):
+            raise WsError(f"{q} is a symlink now; refusing to run git on it")
+        q = os.path.dirname(q)
+
+
+def _canon(pl: dict) -> dict:
+    """The canonical checkout, given explicitly (its own git dir + work tree), never discovered from a cwd."""
+    _no_symlinks(pl["repo"])
+    return {"gd": pl.get("repo_git_dir") or pl["git_dir"], "wt": pl["repo"]}
+
+
 def _wt(pl: dict) -> tuple[str, str]:
     """(git dir, work tree) for git run on the worktree, after checking its metadata wasn't redirected."""
     gd, wt = pl["wt_git_dir"], pl["root"]
+    for p in (wt, gd, pl["git_dir"]):
+        _no_symlinks(p)
     if not os.path.isdir(wt) or not os.path.isdir(gd):
         raise WsError(f"the worktree {wt} is gone")
-    with open(os.path.join(gd, "commondir")) as f:
-        common = os.path.realpath(os.path.join(gd, f.read().strip()))
+    with _open_nf(os.path.join(gd, "commondir")) as f:
+        common = os.path.realpath(os.path.join(gd, f.read(4096).decode(errors="replace").strip()))
     if common != os.path.realpath(pl["git_dir"]):
         raise WsError(f"the worktree's commondir points at {common}, not {pl['git_dir']}; refusing to touch it")
     return gd, wt
@@ -184,11 +252,11 @@ def _snapshot(gd: str, wt: str, head: str, msg: str = "ligand snapshot") -> tupl
 
 def _numstat(gd: str, a: str, b: str) -> list[dict]:
     st = {}
-    names = _git(["diff", "--name-status", "--no-renames", "-z", a, b], gd=gd).stdout.split("\0")
+    names = _git(["diff", *NO_DRIVERS, "--name-status", "--no-renames", "-z", a, b], gd=gd).stdout.split("\0")
     for code, p in zip(names[0::2], names[1::2]):
         st[p] = {"A": "added", "D": "deleted", "T": "modified"}.get(code[:1], "modified")
     out = []
-    for line in _git(["diff", "--numstat", "--no-renames", "-z", a, b], gd=gd).stdout.split("\0"):
+    for line in _git(["diff", *NO_DRIVERS, "--numstat", "--no-renames", "-z", a, b], gd=gd).stdout.split("\0"):
         if not line:
             continue
         ins, dels, p = line.split("\t", 2)
@@ -201,15 +269,17 @@ def _numstat(gd: str, a: str, b: str) -> list[dict]:
 def _worktree_status(pl: dict) -> dict:
     gd, wt = _wt(pl)
     top, branch = pl["repo"], pl["branch"]
+    CN = _canon(pl)
     head = _out(["rev-parse", "HEAD"], gd=gd)
     head_ref = _git(["symbolic-ref", "-q", "HEAD"], gd=gd, check=False).stdout.strip()
-    tgt_branch = _git(["symbolic-ref", "--short", "-q", "HEAD"], cwd=top, check=False).stdout.strip() or None
-    tgt = _out(["rev-parse", "HEAD"], cwd=top)
-    base = _git(["merge-base", tgt, head], cwd=top, check=False).stdout.strip() or None
-    ahead = int(_out(["rev-list", "--count", f"{tgt}..{head}"], cwd=top))
-    behind = int(_out(["rev-list", "--count", f"{head}..{tgt}"], cwd=top))
+    tgt_branch = _git(["symbolic-ref", "--short", "-q", "HEAD"], **CN, check=False).stdout.strip() or None
+    tgt = _out(["rev-parse", "HEAD"], **CN)
+    base = _git(["merge-base", tgt, head], **CN, check=False).stdout.strip() or None
+    ahead = int(_out(["rev-list", "--count", f"{tgt}..{head}"], **CN))
+    behind = int(_out(["rev-list", "--count", f"{head}..{tgt}"], **CN))
     tree, snap = _snapshot(gd, wt, head)
-    dirty = len([p for p in _git(["diff", "--name-only", "--no-renames", "-z", head, tree], gd=gd).stdout.split("\0")
+    dirty = len([p for p in _git(["diff", *NO_DRIVERS, "--name-only", "--no-renames", "-z", head, tree],
+                                 gd=gd).stdout.split("\0")
                  if p])
     files = _numstat(gd, base, tree) if base else []
     pending = ahead > 0 or dirty > 0
@@ -219,14 +289,14 @@ def _worktree_status(pl: dict) -> dict:
                                           "ask the agent to check it out")
     elif not tgt_branch:
         code, blocker = "detached", "the canonical checkout isn't on a branch (detached HEAD)"
-    elif _git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=top, check=False).returncode == 0:
+    elif _git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], **CN, check=False).returncode == 0:
         code, blocker = "canonical_dirty", "the canonical checkout has a merge in progress"
-    elif _out(["status", "--porcelain", "--untracked-files=no"], cwd=top):
+    elif _out(["status", "--porcelain", "--untracked-files=no"], **CN):
         code, blocker = "canonical_dirty", "the canonical checkout has uncommitted changes"
     elif base is None:
         code, blocker = "unrelated", f"{branch} shares no history with {tgt_branch}"
     elif pending:   # a trial merge in the object store only: nothing checked out changes
-        r = _git(["merge-tree", "--write-tree", "--name-only", "--no-messages", tgt, snap], cwd=top, check=False)
+        r = _git(["merge-tree", "--write-tree", "--name-only", "--no-messages", tgt, snap], **CN, check=False)
         if r.returncode == 1:
             conflicts = [ln for ln in r.stdout.split("\n")[1:] if ln][:200]
             code = "conflict"
@@ -260,7 +330,7 @@ def _fstate(p: str, with_sha: bool = True) -> list | None:
     h = None
     if with_sha:
         d = hashlib.sha256()
-        with open(p, "rb") as f:
+        with _open_nf(p) as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 d.update(chunk)
         h = d.hexdigest()
@@ -355,7 +425,7 @@ def _same(up: str, lp: str, st: os.stat_result) -> bool:
     if stat.S_ISREG(st.st_mode):
         if st.st_size != lst.st_size or stat.S_IMODE(st.st_mode) != stat.S_IMODE(lst.st_mode):
             return False
-        with open(up, "rb") as a, open(lp, "rb") as b:
+        with _open_nf(up) as a, _open_nf(lp) as b:
             while True:
                 x, y = a.read(1 << 20), b.read(1 << 20)
                 if x != y:
@@ -436,7 +506,7 @@ def _text(p: str) -> list[str] | None:
             return []
         if os.path.getsize(p) > TEXT_MAX:
             return None
-        with open(p, "rb") as f:
+        with _open_nf(p) as f:
             data = f.read()
         if b"\0" in data:
             return None
@@ -597,6 +667,7 @@ def _branch_tampered(pl: dict, handle: str, session: str) -> str | None:
     Before merging, check the branch is this session's: the record written at creation (in the common .git, which
     no sandbox can write) names the session, and the tip descends from the base it was created at."""
     top, branch = pl["repo"], pl["branch"]
+    CN = _canon(pl)
     try:
         with open(os.path.join(pl["git_dir"], "ligand", "branches", handle)) as f:
             rec = json.load(f)
@@ -605,7 +676,7 @@ def _branch_tampered(pl: dict, handle: str, session: str) -> str | None:
     if rec.get("branch") != branch or (session and rec.get("session") not in (session, "")):
         return f"{branch} was created by another session ({rec.get('session')}); refusing to merge it"
     base = rec.get("base_rev") or pl.get("base_rev")
-    if _git(["merge-base", "--is-ancestor", base, f"refs/heads/{branch}"], cwd=top, check=False).returncode:
+    if _git(["merge-base", "--is-ancestor", base, f"refs/heads/{branch}"], **CN, check=False).returncode:
         return (f"{branch} no longer descends from {base[:12]}, where this session started: something rewrote or "
                 "moved it; refusing to merge it")
     return None
@@ -640,6 +711,7 @@ def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str 
         st = _worktree_status(pl)
         gd, wt = _wt(pl)
         top, branch = pl["repo"], pl["branch"]
+        CN = _canon(pl)
         if not st["pending"]:
             return _ok({"merged": False, "reason": "nothing_to_merge", "error": "no changes to merge"})
         if _moved(st, expect):
@@ -651,22 +723,22 @@ def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str 
             return _ok({"merged": False, "reason": st["merge_blocker_code"], "error": st["merge_blocker"],
                         "conflicts": []})
         commit = None
+        ident = _identity(top, handle)
         if st["dirty_files"]:
             _git(["add", "-A"], gd=gd, wt=wt)
             _git(["commit", "-q", "--no-verify", "-m", f"ligand: uncommitted work from session {handle}\n\n"
                   f"Committed by ligand when the session was merged.\n\nLigand-Session: {session}"],
-                 gd=gd, wt=wt, env=_identity(top, handle))
+                 gd=gd, wt=wt, env=ident[0], conf=ident[1])
             commit = _out(["rev-parse", "HEAD"], gd=gd)
         msg = f"ligand: merge session {handle}" + (f" ({title})" if title else "") + \
               f"\n\nLigand-Session: {session}"
-        env = _identity(top, handle)
-        env.pop("GIT_AUTHOR_NAME"), env.pop("GIT_AUTHOR_EMAIL")
-        r = _git(["merge", "--no-ff", "--no-edit", "-m", msg, f"refs/heads/{branch}"], cwd=top, env=env, check=False)
+        r = _git(["merge", "--no-ff", "--no-edit", "-m", msg, f"refs/heads/{branch}"], **CN, conf=ident[1],
+                 check=False)
         if r.returncode:
-            conflicts = [p for p in _git(["diff", "--name-only", "--diff-filter=U"], cwd=top,
+            conflicts = [p for p in _git(["diff", *NO_DRIVERS, "--name-only", "--diff-filter=U"], **CN,
                                          check=False).stdout.splitlines() if p]
-            if _git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=top, check=False).returncode == 0:
-                _git(["merge", "--abort"], cwd=top, check=False)
+            if _git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], **CN, check=False).returncode == 0:
+                _git(["merge", "--abort"], **CN, check=False)
             detail = (r.stdout + r.stderr).strip()[-1500:]
             return _ok({"merged": False, "reason": "conflict" if conflicts else "merge_failed",
                         "error": (f"merging {branch} into {st['target_branch']} conflicts in " + ", ".join(conflicts[:20])
@@ -674,7 +746,7 @@ def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str 
                         + "; the canonical checkout was left as it was. Ask the agent to rebase onto "
                           f"{st['target_branch']} in its sandbox.",
                         "conflicts": conflicts, "commit_rev": commit, "status": _worktree_status(pl)})
-        return _ok({"merged": True, "merge_rev": _out(["rev-parse", "HEAD"], cwd=top), "commit_rev": commit,
+        return _ok({"merged": True, "merge_rev": _out(["rev-parse", "HEAD"], **CN), "commit_rev": commit,
                     "target_branch": st["target_branch"], "status": _worktree_status(pl)})
     except (WsError, OSError, ValueError) as e:
         return T.ToolResult(False, str(e), "error")
@@ -698,8 +770,9 @@ def ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
                 os.rename(ov, trash)
             return _ok({"discarded": True, "branch_rev": None, "kept_ref": None, "kept_rev": None, "trash": trash})
         top, branch, wt = pl["repo"], pl["branch"], pl["root"]
+        CN = _canon(pl)
         handle = handle or branch.split("/", 1)[1]
-        rev = _git(["rev-parse", "-q", "--verify", f"refs/heads/{branch}"], cwd=top, check=False).stdout.strip()
+        rev = _git(["rev-parse", "-q", "--verify", f"refs/heads/{branch}"], **CN, check=False).stdout.strip()
         keep = rev or None
         if os.path.isdir(wt):
             try:
@@ -712,14 +785,16 @@ def ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
                     raise WsError(f"couldn't snapshot the worktree before discarding it ({e}); nothing removed")
         kept_ref = f"refs/ligand-discarded/{handle}"
         if keep:
-            _git(["update-ref", "-m", "ligand discard", kept_ref, keep], cwd=top)
+            _git(["update-ref", "-m", "ligand discard", kept_ref, keep], **CN)
         if os.path.isdir(wt):
-            r = _git(["worktree", "remove", "--force", "--force", wt], cwd=top, check=False)
+            r = _git(["worktree", "remove", "--force", "--force", wt], **CN, check=False)
             if r.returncode and os.path.isdir(wt):
                 _rmtree(wt)
-        _git(["worktree", "prune"], cwd=top, check=False)
+        _git(["worktree", "prune"], **CN, check=False)
+        if os.path.isdir(pl["wt_git_dir"]) and not pl["wt_git_dir"].startswith(pl["git_dir"].rstrip("/") + "/"):
+            _rmtree(pl["wt_git_dir"])   # ligand's copy (the snapshot ref above keeps the work)
         if rev:
-            _git(["branch", "-D", branch], cwd=top)
+            _git(["branch", "-D", branch], **CN)
         rec = os.path.join(pl["git_dir"], "ligand", "branches", os.path.basename(branch))
         if os.path.exists(rec):
             os.unlink(rec)

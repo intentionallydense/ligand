@@ -91,16 +91,11 @@ def chain(cwd: str) -> list[str]:
 SAFE_GIT = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
 
 
-def sandboxed_path(p: str) -> bool:
-    """Inside a sandbox workspace (worktree or overlay store): agent-controlled, so no git run out here."""
-    from .sandbox import CACHE_ROOT
-    return _inside(os.path.realpath(p), os.path.realpath(os.path.expanduser(CACHE_ROOT)))
-
-
 def fingerprint(cwd: str) -> str | None:
-    """A cheap 'did any file change' mark for a git work tree: HEAD + porcelain status. None outside git, and
-    None for sandbox workspaces: `git status` there would read repo config the sandbox wrote (filters, ...)."""
-    if not git_root(cwd) or sandboxed_path(cwd):
+    """A cheap 'did any file change' mark for a git work tree: HEAD + porcelain status. None outside git.
+    Never called for sandboxed sessions (context_files(sandboxed=True)): git status runs clean filters and reads
+    repo config, so it must never run outside the sandbox on anything a sandbox can write."""
+    if not git_root(cwd):
         return None
     try:
         out = subprocess.run(["git", *SAFE_GIT, "-C", cwd, "status", "--porcelain=v1", "-z",
@@ -123,8 +118,11 @@ def fingerprint(cwd: str) -> str | None:
     return h.hexdigest()[:32]
 
 
-def context_files(ctx: Ctx, path: str, house: str, with_fingerprint: bool = False) -> ToolResult:
-    """Internal: house rules + every project instruction candidate (existing or not) for a session folder."""
+def context_files(ctx: Ctx, path: str, house: str, with_fingerprint: bool = False,
+                  sandboxed: bool = False) -> ToolResult:
+    """Internal: house rules + every project instruction candidate (existing or not) for a session folder.
+    sandboxed (from the session's placement.kind, never guessed from a path): no fingerprint, ever. The caller
+    passes the canonical folder (placement.source), never the agent-writable workspace."""
     cwd = os.path.realpath(os.path.expanduser(path))
     if not os.path.isdir(cwd):
         return ToolResult(False, f"{cwd} is not a directory", "missing")
@@ -142,7 +140,7 @@ def context_files(ctx: Ctx, path: str, house: str, with_fingerprint: bool = Fals
                     seen[real] = fp
             project.append(f)
     out = {"house": _read(house), "root": git_root(cwd), "cwd": cwd, "project": project}
-    if with_fingerprint:
+    if with_fingerprint and not sandboxed:
         out["fingerprint"] = fingerprint(cwd)
     return ToolResult(True, json.dumps(out, ensure_ascii=False), "ok")
 

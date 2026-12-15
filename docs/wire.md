@@ -528,10 +528,15 @@ tests). Exactly:
 - `/tmp` = the session's own dir (`~/.cache/ligand/sessions/<sid>/tmp`, bound rw): private to the session, not the
   host's /tmp, and kept between calls (a fresh tmpfs per call would lose files between two bash calls). ligand never
   reads or writes anything in it.
-- Writable: the workspace only. Worktree: the worktree; the repo's `.git` is bound back read-only with only
-  `objects/`, `refs/heads/ligand/`, `logs/refs/heads/ligand/` and the worktree's own gitdir writable (its pointer
-  files `commondir`, `gitdir`, `config.worktree` and the worktree's `.git` file stay read-only). Overlay: the folder
-  through the kernel overlay.
+- Writable: the workspace only. Worktree: the worktree, and its own git dir (index, HEAD, logs; what commits and
+  rebases write), which ligand keeps at `~/.cache/ligand/gitdirs/<handle>` rather than in the repo's `.git` (git
+  replaces index/HEAD by renaming lock files, so single files can't be bound writable). The repo's `.git` is bound
+  back read-only with only `objects/`, `refs/heads/ligand/`, `logs/refs/heads/ligand/` writable. Pointer and config
+  files (the worktree's `.git` file, `commondir`, `gitdir`, `config.worktree`) stay read-only. The repo's
+  `.git/worktrees/<id>` registration stays (read-only, stale HEAD), which keeps the branch pinned to the worktree. Commits/rebases inside print a harmless
+  `Unable to create '<repo>/.git/packed-refs.lock': Read-only file system` (git's files backend touches packed-refs
+  in its ref transaction; the commit itself succeeds — checked with git 2.53 and, live on tin, 2.56).
+  Overlay: the folder through the kernel overlay.
 - Never mounted: the session cache dir itself, its `jobs/` dir (job pid/exit/log files), other sessions' files,
   the rest of `~/.cache/ligand`. Everything ligand writes outside the sandbox (job files, spill files) is in dirs
   the sandbox can't write, created with `O_EXCL|O_NOFOLLOW` (job exit codes with bash noclobber) and read with
@@ -544,9 +549,21 @@ tests). Exactly:
   private /tmp. Unset: `SSH_AUTH_SOCK`, `SSH_AGENT_PID`, `GPG_AGENT_INFO`, `XDG_RUNTIME_DIR`,
   `DBUS_SESSION_BUS_ADDRESS`, `CREDENTIALS_DIRECTORY`. setuid helpers (sudo) don't work inside (no_new_privs).
 - If bwrap is missing at call time the call fails with an error; it never runs unsandboxed.
-- Out-of-sandbox git on agent-writable trees: none for the prompt (no `git status` fingerprint for sandbox
-  workspaces); merge/diff/status use explicit `--git-dir`/`--work-tree` from the stored placement. Every git
-  command ligand runs has `-c core.fsmonitor=false -c core.hooksPath=/dev/null`.
+- Nothing outside the sandbox reads the workspace for the prompt: whether a session is sandboxed comes from
+  `placement.kind`, passed explicitly (never guessed from a path). Sandboxed sessions' instruction files
+  (AGENTS.md / CLAUDE.md, project-files endpoints, stale refs) come from the canonical folder `placement.source`;
+  no `git status` fingerprint runs for them; the project-state pass doesn't run.
+- git that ligand runs outside the sandbox on sandbox-written trees (workspace status, diff, the merge's
+  leftovers commit, the merge, the discard snapshot): repos given explicitly (`--git-dir`/`--work-tree` recorded
+  at creation, the canonical checkout's own git dir included), never discovered from a cwd; refused if any part of
+  a recorded path is now a symlink; env `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
+  `GIT_ATTR_NOSYSTEM=1`, no inherited `GIT_*`; `-c core.hooksPath=/dev/null -c core.fsmonitor=false
+  -c core.attributesFile=/dev/null -c submodule.recurse=false -c credential.helper=`; diffs with `--no-ext-diff
+  --no-textconv`; the committer identity is read from the user's global config separately and passed with
+  `-c user.name/-c user.email`. Only configuration can make git run code (hooks, fsmonitor, filter/diff/merge
+  drivers), and the only config these commands load is the repo's own, which the sandbox can't write; checked-in
+  `.gitattributes` can name a driver, but only configured ones run. Overlay upper-dir files are read with
+  `O_NOFOLLOW`. Every git command ligand runs elsewhere has `-c core.fsmonitor=false -c core.hooksPath=/dev/null`.
 
 **Instruction files (all sessions):** an `AGENTS.md`/`CLAUDE.md` whose real path (checked on the opened file)
 leaves the project root (git root, or the folder outside git) is not read: it appears with `exists: false` and

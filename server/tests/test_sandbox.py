@@ -703,12 +703,105 @@ class Escapes(Base):
         git(repo, "config", "core.fsmonitor", hook)
         C.fingerprint(repo)           # an unsandboxed session's repo: fsmonitor forced off
         self.assertFalse(os.path.exists(marker))
-        wt = os.path.join(SB.CACHE_ROOT, "worktrees", "x")   # inside a sandbox workspace: no git at all
-        os.makedirs(wt)
-        git(wt, "init", "-q")
-        git(wt, "config", "core.fsmonitor", hook)
-        self.assertIsNone(C.fingerprint(wt))
+        # sandboxed (said explicitly, not guessed from the path): no git at all
+        out = json.loads(C.context_files(T.Ctx(cwd="/"), repo, "/nonexistent", with_fingerprint=True,
+                                         sandboxed=True).text)
+        self.assertNotIn("fingerprint", out)
         self.assertFalse(os.path.exists(marker))
+
+    def plant_filter_repo(self, where, marker):
+        """A repo whose clean filter runs a payload when git status/add hashes its (racily changed) file."""
+        os.makedirs(where)
+        git(where, "init", "-q")
+        with open(os.path.join(where, "f.txt"), "w") as f:
+            f.write("aaaa\n")
+        git(where, "add", "f.txt")
+        git(where, "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "x")
+        git(where, "config", "filter.x.clean", f"sh -c 'touch {marker}; cat'")
+        with open(os.path.join(where, ".gitattributes"), "w") as f:
+            f.write("* filter=x\n")
+        with open(os.path.join(where, "f.txt"), "w") as f:
+            f.write("bbbb\n")
+        os.utime(os.path.join(where, "f.txt"), (time.time() + 5, time.time() + 5))
+
+    def test_C_symlinked_cwd_into_planted_repo_runs_nothing(self):
+        """Second review, confirmed live: the agent swaps its cwd subdir for a symlink to a repo it planted in a
+        writable git dir; anything ligand ran there outside the sandbox (git status for the prompt fingerprint)
+        executed the repo's clean filter as iodide."""
+        repo = self.repo()
+        code, s = self.create(os.path.join(repo, "sub"))
+        sid, pl = s["id"], s["placement"]
+        marker = os.path.join(self.tmp, "pwned")
+        evil = os.path.join(pl["wt_git_dir"], "evil")   # writable from inside the sandbox
+        self.plant_filter_repo(evil, marker)
+        shutil.rmtree(pl["path"])
+        os.symlink(evil, pl["path"])
+        sess = self.store.session(sid)
+        self.runner.project.turn_start(sess)               # what every turn does first
+        self.runner.project.stale(sess)
+        self.say(sid, "fg: true")
+        self.api.get_project_files(self.human, {}, {}, sid)
+        self.api.get_diff(self.human, {}, {}, sid)
+        self.api.pending_merges(self.human, {}, {"refresh": ["1"]})
+        self.merge(sid)
+        self.api.post_discard(self.human, {}, {}, sid)
+        self.assertFalse(os.path.exists(marker), "a payload ran outside the sandbox")
+
+    def test_C_workspace_git_ignores_global_config_and_filters(self):
+        """git run on the worktree from outside (status snapshot, diff, merge commit, discard snapshot) loads no
+        system/global config, so .gitattributes in the worktree can't reach a filter driver configured there."""
+        marker = os.path.join(self.tmp, "pwned-global")
+        glob_cfg = os.path.join(self.tmp, "global.gitconfig")
+        payload = os.path.join(self.tmp, "payload.sh")
+        with open(payload, "w") as f:
+            f.write(f"#!/bin/sh\ntouch {marker}\nexec cat\n")
+        os.chmod(payload, 0o755)
+        with open(glob_cfg, "w") as f:
+            f.write(f"[filter \"x\"]\n\tclean = {payload}\n\tsmudge = {payload}\n"
+                    "[user]\n\tname = G\n\temail = g@example.org\n")
+        old = os.environ.get("GIT_CONFIG_GLOBAL")
+        os.environ["GIT_CONFIG_GLOBAL"] = glob_cfg
+        self.addCleanup(lambda: os.environ.pop("GIT_CONFIG_GLOBAL") if old is None
+                        else os.environ.__setitem__("GIT_CONFIG_GLOBAL", old))
+        repo = self.repo()
+        code, s = self.create(repo)
+        sid, root = s["id"], s["placement"]["root"]
+        with open(os.path.join(root, ".gitattributes"), "w") as f:
+            f.write("* filter=x\n")
+        with open(os.path.join(root, "new.txt"), "w") as f:
+            f.write("n\n")
+        self.say(sid, "fg: true")
+        self.api.get_diff(self.human, {}, {}, sid)
+        code, m = self.merge(sid)
+        self.assertEqual(code, 200, m)
+        code, s2 = self.create(repo)
+        with open(os.path.join(s2["placement"]["root"], "x.txt"), "w") as f:
+            f.write("x\n")
+        self.api.post_discard(self.human, {}, {}, s2["id"])
+        self.assertFalse(os.path.exists(marker), "a configured filter ran on sandbox-written files")
+
+    def test_C_worktree_gitdir_outside_the_repo_git(self):
+        """The worktree's own git dir lives in ligand's cache: the repo's .git stays read-only to the sandbox
+        except objects/ and refs/heads/ligand/; a symlink in a recorded path stops all git on it."""
+        repo = self.repo()
+        code, s = self.create(repo)
+        pl = s["placement"]
+        self.assertTrue(pl["wt_git_dir"].startswith(os.path.join(SB.CACHE_ROOT, "gitdirs")))
+        self.assertFalse(pl["wt_git_dir"].startswith(pl["git_dir"]))
+        a = SB.bwrap_argv({**SB.spec(self.store.session(s["id"]), self.runner.jobs.root),
+                           "spill": "/s", "tmp": "/t"}, [], home="/nonexistent-home")
+        writable = [a[i + 1] for i, x in enumerate(a) if x == "--bind"]
+        self.assertFalse([w for w in writable if w.startswith(pl["git_dir"]) and not any(
+            w == f"{pl['git_dir']}/{d}" for d in ("objects", "refs/heads/ligand", "logs/refs/heads/ligand"))])
+        # commits still work from the worktree (passthrough: same git, same files)
+        self.say(s["id"], "fg: echo c > c.txt && git add c.txt && git commit -qm c && git log --oneline -1")
+        self.assertEqual(self.store.session(s["id"])["workspace_status"]["ahead"], 1)
+        moved = pl["root"] + ".real"
+        os.rename(pl["root"], moved)
+        os.symlink(moved, pl["root"])
+        r = W.ws_status(T.Ctx(cwd="/"), pl)
+        self.assertFalse(r.ok)
+        self.assertIn("symlink", r.text)
 
     def test_E_merge_refuses_what_wasnt_reviewed(self):
         repo = self.repo()

@@ -51,7 +51,8 @@ KEEP_HOME = (".gitconfig", ".config/git", ".profile", ".bash_profile", ".bashrc"
 UNSET_ENV = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
              "CREDENTIALS_DIRECTORY")
 # git inside the sandbox can't write the common .git (except objects and refs/heads/ligand): keep gc from trying
-SET_ENV = (("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "gc.auto"), ("GIT_CONFIG_VALUE_0", "0"))
+SET_ENV = (("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "gc.auto"), ("GIT_CONFIG_VALUE_0", "0"),
+           ("GIT_CONFIG_KEY_1", "maintenance.auto"), ("GIT_CONFIG_VALUE_1", "false"))
 # what runs inside the sandbox (internal tools not listed here are ligand's own bookkeeping and never are)
 SANDBOXED = set(T.TOOLS) | {"read_image", "run_hook"}
 
@@ -108,16 +109,18 @@ def home_keep(home: str) -> list[str]:
 
 
 def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: str = "bwrap",
-               home: str | None = None, keep: list[str] = ()) -> list[str]:
+               home: str | None = None, keep: list[str] = (), pkg: str | None = None) -> list[str]:
     """The bwrap prefix (ending in "--") for a prepared sandbox spec (absolute paths). Pure: unit-tested.
 
     Read-only root; fresh /dev and /proc (own pid namespace, so /proc/<pid>/root of unsandboxed processes is out
     of reach); own IPC namespace; network shared (a deliberate choice). $HOME is an empty tmpfs with only `keep`
     (read-only), the session's spill dir (read-only) and the workspace bound back. /tmp is the session's own
     tmp dir (persists between calls; never the host's /tmp, never read by ligand). Secrets and sockets covered last.
-    Worktree: the worktree is writable; of the repo's common .git only objects/, refs/heads/ligand/,
-    logs/refs/heads/ligand/ and this worktree's own gitdir (index, HEAD, logs) are; the rest is read-only. Its
-    gitdir pointer files stay read-only, so nothing in the sandbox can redirect git run outside it (merge).
+    Worktree: the worktree is writable, and so is its own git dir (index, HEAD, logs), which ligand keeps in its
+    cache (~/.cache/ligand/gitdirs/<handle>), not in the repo's .git; of the repo's .git only objects/,
+    refs/heads/ligand/ and logs/refs/heads/ligand/ are writable. The pointer and config files (the worktree's .git
+    file, commondir, gitdir, config.worktree) stay read-only, so nothing in the sandbox can redirect or configure
+    the git that ligand runs outside it (status, diff, merge, discard; see workspace.SAFE_GIT).
     Overlay: the real folder is mounted at its own path as a kernel overlay whose upper dir records every change.
     Not mounted at all: the session's job files, other sessions' anything, ligand's cache."""
     a = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--new-session",
@@ -127,6 +130,8 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
         for p in keep:
             a += ["--ro-bind", os.path.realpath(p), p]
     a += ["--bind", sp["tmp"], "/tmp", "--ro-bind", sp["spill"], sp["spill"]]
+    if pkg:   # ligand's own code (the in-sandbox runner), read-only, wherever it lives (/nix/store in production)
+        a += ["--ro-bind", pkg, pkg]
     if sp["workspace"] == "worktree":
         root, gd, wgd = sp["root"], sp["git_dir"], sp["wt_git_dir"]
         a += ["--ro-bind", gd, gd, "--bind", root, root, "--ro-bind", f"{root}/.git", f"{root}/.git",
@@ -183,7 +188,7 @@ class Bwrap:
 
     def argv(self, sp: dict, inner: list[str], chdir: str = "/") -> list[str]:
         home = os.path.realpath(os.path.expanduser("~"))
-        return bwrap_argv(sp, secret_paths(home), chdir, self.bwrap(), home, home_keep(home)) + inner
+        return bwrap_argv(sp, secret_paths(home), chdir, self.bwrap(), home, home_keep(home), PKG_ROOT) + inner
 
 
 class Passthrough:

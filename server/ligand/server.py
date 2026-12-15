@@ -153,7 +153,8 @@ class Api:
         s = self._session_for(me, sid)
         if not s:
             return 404, {"error": "no such session"}
-        files = self.project.call("context_files", {"path": s["placement"]["path"], "house": self.project.house_path})
+        from .project import files_args
+        files = self.project.call("context_files", files_args(s, self.project.house_path))
         tgt = self.project.target(files)
         return 200, {"cwd": files["cwd"], "root": files["root"], "state_file": tgt["path"] if tgt else None,
                      "editable_by_viewer": me["kind"] == "human",
@@ -168,7 +169,8 @@ class Api:
             return 404, {"error": "no such session"}
         if me["kind"] != "human":
             return 403, {"error": "humans only (agents edit project files from their sessions)"}
-        files = self.project.call("context_files", {"path": s["placement"]["path"], "house": self.project.house_path})
+        from .project import files_args
+        files = self.project.call("context_files", files_args(s, self.project.house_path))
         path = body.get("path")
         if path not in {f["path"] for f in files["project"]}:
             return 400, {"error": "path must be one of this session's instruction files (see project-files)"}
