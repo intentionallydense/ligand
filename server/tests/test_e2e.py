@@ -303,13 +303,16 @@ class E2E(unittest.TestCase):
         for i in range(8):
             self.req("POST", f"/api/sessions/{s['id']}/input", {"client_id": f"k{i}", "text": "run: " + big % i})
             self.wait_idle(s["id"])
+        tools = [m for m in self.runner.messages(self.store.session(s["id"])) if m["role"] == "tool"]
+        self.assertEqual([f"MARK{i}" in t["content"] for i, t in enumerate(tools)], [True] * 8)   # all in full
+        self.store.update_memory(s["id"], {"elide_to": 4})   # as "Fold now" does
         msgs = self.runner.messages(self.store.session(s["id"]))
         tools = [m for m in msgs if m["role"] == "tool"]
         self.assertEqual(len(tools), 8)
         # same provider call_id every turn: each call must still get its own output
         ids = [c["id"] for m in msgs for c in (m.get("tool_calls") or [])]
         self.assertEqual(len(set(ids)), 8, ids)
-        # 8 user turns, keep 3, batch 4 -> turns 1-4 elided, 5-8 in full
+        # turns 1-4 elided, 5-8 in full
         self.assertTrue(all("elided" in t["content"] for t in tools[:4]), [t["content"][:80] for t in tools[:4]])
         for i, t in enumerate(tools[4:], 4):
             self.assertIn(f"MARK{i}", t["content"])

@@ -7,7 +7,7 @@ import re
 import struct
 
 UPLOAD_MAX = 15 * 1024 * 1024    # bytes, POST /api/blobs (Mica: ~15 MB)
-VIEW_MAX = 5 * 1024 * 1024       # bytes, view_image (it is resent on every step until elided)
+VIEW_MAX = 5 * 1024 * 1024       # bytes, view_image (it is resent on every step until it is set aside or folded)
 MAX_SIDE = 8000                  # pixels per side; larger images are not sent to a model
 IMAGE_MIMES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 

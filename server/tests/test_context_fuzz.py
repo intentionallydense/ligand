@@ -1,8 +1,8 @@
 """Random sequences of turns, folds and Context controls, with invariants on every request that gets built.
 
 FUZZ_N seeds from FUZZ_FROM (default 2 from 0); FUZZ_OPS weighs the operations by letter (see ops()); FUZZ_KEEP and
-FUZZ_HARD set the size limits (by default odd seeds have roomier ones, where outputs get set aside before they are
-folded); FUZZ_STATS=1 prints what was covered. E.g. FUZZ_N=100 python -m unittest tests.test_context_fuzz
+FUZZ_ROOM set the size limits (chars of conversation in the budget; by default odd seeds have roomier ones);
+FUZZ_STATS=1 prints what was covered. E.g. FUZZ_N=100 python -m unittest tests.test_context_fuzz
 """
 import collections
 import faulthandler
@@ -29,11 +29,11 @@ FROM = int(os.environ.get("FUZZ_FROM", 0))
 SEEDS = range(FROM, FROM + int(os.environ.get("FUZZ_N", 2)))
 STATS = collections.Counter()
 LEVELS = 5      # of memories; more than these short histories reach
-OPS = os.environ.get("FUZZ_OPS", "TTTTTTTAFFPPPPUEERRRXSMB")
+OPS = os.environ.get("FUZZ_OPS", "TTTTTTTTTTYYAFFPPPPUEERRRXSMMBZ")
 
 
 class Fuzz(TC.Context):
-    SMALL = {**TC.Context.SMALL, "PIN_MAX_CHARS": 3000, "LEDGER_PER_RECALL": 600, "LEDGER_ITEM": 300, "HARD_CHARS": 14000}
+    SMALL = {**TC.Context.SMALL, "PIN_MAX_CHARS": 3000, "LEDGER_PER_RECALL": 600, "LEDGER_ITEM": 300}
 
     def mark(self):
         """A text prefix no other item has, so each can be found in a request."""
@@ -93,6 +93,8 @@ class Fuzz(TC.Context):
         flat = [m["content"] if isinstance(m["content"], str) else " ".join(p.get("text", "") for p in m["content"] or [])
                 for m in msgs]
         items = M.live(self.store.items(sid))
+        _, rail, mem = self.runner._fitted(s)
+        self.unforced(s, items, v, rail, mem)
         n = collections.Counter()
         for t in v["timeline"]:
             for it in items:
@@ -113,6 +115,9 @@ class Fuzz(TC.Context):
             mark = (it.get("text") or "").split(">")[0] + ">"
             if it["type"] not in ("message", "tool_result", "notice") or not mark.startswith("<"):
                 continue
+            if rail.get("cap") and len(it["text"]) > rail["cap"]:
+                STATS["shortened"] += 1
+                continue
             hits = sum(f.count(it["text"]) for f in flat)
             if raw and raw["from_seq"] <= it["seq"]:
                 if it["type"] == "tool_result":
@@ -123,9 +128,6 @@ class Fuzz(TC.Context):
             if it.get("pinned"):
                 said = sum(f.count(it["text"]) for f, m in zip(flat, msgs) if m["role"] != "tool")   # session_recall quotes
                 self.assertEqual(said, 1, it)     # there, and only once
-        rec = sum(n_ for _, n_ in tr.recalls)
-        sent = sum(CX.content_size(m["content"]) for m in msgs[1:])
-        self.assertLessEqual(sent - rec, M.HARD_CHARS + 3500, v["timeline"])   # + lead and stub
         flatsum = sum(map(CX.message_size, msgs))
         self.assertLessEqual(sum(tr.sections.values()), flatsum + 2)
         for e in v["elided"]:
@@ -133,21 +135,35 @@ class Fuzz(TC.Context):
         self.assertLess(flatsum - sum(tr.sections.values()), 300 * len(msgs))
         for level, many in collections.Counter(r["level"] for r, _ in tr.recalls).items():
             self.assertLessEqual(many, M.FANOUT + M.KEEP_FINE, f"level {level}")
-        self.bounded(msgs)
+        self.bounded(msgs, self.runner.tool_schemas())
 
-    def bounded(self, msgs):
-        """No request, a fold's included, outgrows what the limits allow: raw history and pins up to HARD_CHARS, and
-        FANOUT + KEEP_FINE recalls of each level (framing, user's words and text: at most 1500 chars each here)."""
-        size = sum(CX.content_size(m["content"]) for m in msgs[1:])
-        self.biggest = max(self.biggest, size)
-        recalls = LEVELS * (M.FANOUT + M.KEEP_FINE) * 1500
-        if size > M.HARD_CHARS + 3500 + recalls:
-            self.oversize.append(size)
+    def unforced(self, s, items, v, rail, mem):
+        """Nothing is condensed except by a person, by a pass (opened at fold_at_tokens) or for the rail."""
+        lim, was = self.runner.limits(s), mem.get("rail") or {}
+        self.assertLessEqual(v["used_tokens"], lim.rail + 2, (rail, v["timeline"]))
+        if was.get("budget") != lim.budget and not mem.get("pass") and self.runner.unrailed(s, items) <= lim.rail:
+            STATS["unforced"] += 1
+            self.assertEqual(rail, {})
+            self.assertNotIn("cut", [t["fidelity"] for t in v["timeline"]])
+            tn = M.turn_numbers(items)
+            self.assertTrue(all(tn[e["seq"]] <= (mem.get("elide_to") or 0) for e in v["elided"]))
+        for k in rail:
+            STATS["rail " + k] += 1
+        STATS["staged"] += any(r["pending"] for r in v["recalls"])
+
+    def bounded(self, msgs, tools, **kw):
+        """No request, a fold's included, is over the rail that holds when it's made."""
+        size = (sum(map(CX.message_size, msgs)) + CX.tools_size(tools)) // self.model.rate
+        rail = self.runner.limits({**self.store.session(self.sid), **kw}).rail
+        self.fullest = max(self.fullest, size / rail)
+        if size > rail + 2:
+            self.oversize.append((size, rail, "turn" if tools else "fold"))
         self.assertEqual(self.oversize, [])
 
     def ops(self, R):
         """One operation: T turn, A automatic folding, F Fold now, P/U pin/unpin, E edit a memory, R restore an output or
-        undo it, S notes, M model, B sandbox notice, X server restart."""
+        undo it, S notes, M model (`small` has a smaller window), B sandbox notice, X server restart, Y a real turn, Z folds
+        start or stop failing."""
         items = self.store.items(self.sid)
         op = R.choice(OPS)
         if op == "T":
@@ -173,7 +189,11 @@ class Fuzz(TC.Context):
         elif op == "S":
             self.store.update_session(self.sid, {"notes": R.choice(["", "n" * 50])})
         elif op == "M":
-            self.store.update_session(self.sid, {"model": R.choice(["m", "blind"])})
+            self.store.update_session(self.sid, {"model": R.choice(["m", "blind", "small"])})
+        elif op == "Y":
+            self.say(self.mark() + "y" * R.choice([5, 900]))
+        elif op == "Z":
+            self.broken = not self.broken
         elif op == "B":     # what switch.py leaves in the conversation
             with self.runner.hold(self.sid, "switched") as busy:
                 if not busy:
@@ -183,19 +203,37 @@ class Fuzz(TC.Context):
 
     def prep(self, seed):
         self.setUp()
-        self.k, self.biggest, self.oversize = 0, 0, []
+        self.k, self.fullest, self.oversize, self.broken = 0, 0, [], False
         self.blob = self.store.put_blob(png(8, 8), "image/png")["blob_id"]
         self.runner.models["blind"] = "p"
         self.runner.model_meta.append({"id": "blind", "provider": "p", "label": "b", "vision": False})
         self.real = False
         self.runner.jobs.interval = .05
-        M.RAW_KEEP_CHARS = int(os.environ.get("FUZZ_KEEP", 20_000 if seed % 2 else 4000))
-        M.HARD_CHARS = int(os.environ.get("FUZZ_HARD", 30_000 if seed % 2 else 14_000))
+        M.RAW_KEEP_CHARS = int(os.environ.get("FUZZ_KEEP", 4000))
+        self.due_at(int(os.environ.get("FUZZ_ROOM", 40_000 if seed % 2 else 16_000)))
+        self.runner.models["small"] = "p"
+        self.runner.model_meta.append({"id": "small", "provider": "p", "label": "s", "vision": True, "limit": {
+            "context": self.runner.fold_budget * 3 // 4, "output": 1000}})
+        good, flaky = self.model.stream, random.Random(seed)
+
+        def stream(model, messages, tools, session_id=None):
+            if self.broken and not tools and flaky.random() < .5:
+                raise ProviderError("HTTP 500: x")
+            try:
+                self.bounded(messages, tools, model=model)
+            except AssertionError:
+                pass     # kept in self.oversize
+            return good(model, messages, tools, session_id)
+        self.model.stream = stream
 
     def requests_bounded(self):
-        for msgs, _ in self.model.calls:
-            self.bounded(msgs)
-        STATS["biggest request"] = max(STATS["biggest request"], self.biggest)
+        self.assertEqual(self.oversize, [])
+        STATS["fullest request, % of the rail"] = max(STATS["fullest request, % of the rail"], round(self.fullest * 100))
+
+    def due(self, s):
+        mem = s.get("memory") or {}
+        return bool(mem.get("pass") or mem.get("rail")
+                    or self.runner.unrailed(s, M.live(self.store.items(self.sid))) >= self.runner.limits(s).high)
 
     def test_sequential(self):
         for seed in SEEDS:
@@ -204,14 +242,19 @@ class Fuzz(TC.Context):
                 R, log = random.Random(seed), []
                 try:
                     for _ in range(120):
+                        s = self.store.session(self.sid)
+                        before = len(self.recalls()), self.due(s)
                         log.append(self.ops(R))
                         self.settle()
+                        if log[-1] not in "FXY" and not before[1]:
+                            self.assertEqual(len(self.recalls()), before[0], "folded below 80% of the budget")
                         if log[-1] == "X":
                             self.runner = Runner(self.store, {"p": self.model}, self.runner.models,
-                                                 house_rules=self.house, model_meta=self.runner.model_meta)
+                                                 house_rules=self.house, model_meta=self.runner.model_meta,
+                                                 fold_budget_tokens=self.runner.fold_budget)
                             self.api = Api(self.store, self.runner, [])
                         self.check()
-                        if log[-1] == "F":
+                        if log[-1] == "F" and not self.broken:
                             self.assertIsNone(self.runner.folder.plan(self.sid, manual=True))
                     self.requests_bounded()
                 except AssertionError as e:
@@ -284,7 +327,7 @@ class Fuzz(TC.Context):
 
     def ops_threadsafe(self, r):
         class RR:     # never a synthetic turn while real ones run
-            choice = staticmethod(lambda xs: r.choice([x for x in xs if x not in "TX"] if isinstance(xs, str) else xs))
+            choice = staticmethod(lambda xs: r.choice([x for x in xs if x not in "TXYZ"] if isinstance(xs, str) else xs))
             random = r.random
         return self.ops(RR)
 

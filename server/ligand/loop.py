@@ -95,8 +95,7 @@ WIKI_TOOLS = {
 
 
 SPILL_MIN = 2048        # tool outputs larger than this are also saved to a file the agent can reopen
-KEEP_TURNS = 3          # tool outputs from the last N user turns are always sent in full
-ELIDE_BATCH = 4         # the elision boundary moves in steps of N turns, so the prompt prefix stays cacheable
+KEEP_TURNS = 3          # outputs from the last N user turns aren't set aside (by "Fold now", or over the rail)
 ELIDE_MIN = 1024        # outputs shorter than this are never elided
 SPILL_DIR = "~/.cache/ligand/sessions"
 RECALL_BLOB_MAX = 4_000_000   # chars of one stored output that session_recall will read
@@ -250,13 +249,16 @@ class Runner:
     def __init__(self, store: Store, providers: dict, models: dict, executor=None, wiki=None,
                  model_meta: list | None = None, auto_models: dict | None = None, house_rules: str | None = None,
                  state_model: str | None = None, owner: str | None = None, sandboxes: bool = False,
-                 sandbox_ro_paths: list | None = None):
+                 sandbox_ro_paths: list | None = None, fold_budget_tokens: int | None = None):
         from .worker import local_executor
         self.wiki = wiki
         self.sandboxes = sandboxes is True   # config `sandboxes`: off unless it is exactly true
         if not isinstance(sandbox_ro_paths or [], list):
             raise ValueError("config sandbox_ro_paths must be a list of paths")
         self.sandbox_ro_paths = sandbox_ro_paths or []   # shown read-only in every sandbox (sandbox.ro_mounts)
+        self.fold_budget = M.FOLD_BUDGET_TOKENS if fold_budget_tokens is None else fold_budget_tokens   # see memory.py
+        if not isinstance(self.fold_budget, int) or isinstance(self.fold_budget, bool) or self.fold_budget <= 0:
+            raise ValueError("config fold_budget_tokens must be a positive whole number")
         self.folder = M.Folder(self)
         self.project = P.Project(self, house_rules, state_model, owner)   # system prompt files + AGENTS.md pass
         self.connection_meta: dict = {}
@@ -315,7 +317,8 @@ class Runner:
         conn = self.models[model]
         prov = self.providers[conn]
         started, answered, raw, finish = now(), False, None, None
-        size = CX.measure(messages, tools, model) if kind == "turn" else {}   # what the reported prompt_tokens measure
+        # what the reported prompt_tokens measure; and the window, for when the provider's model list can't be read
+        size = {**CX.measure(messages, tools, model), "context_limit": self.context_limit(model)} if kind == "turn" else {}
         try:
             for ev in prov.stream(model, messages, tools, session_id=session_id):
                 answered = True
@@ -341,15 +344,29 @@ class Runner:
         return T.Ctx(cwd=session["placement"]["path"], sandbox=SB.spec(session, self.jobs.root, self.sandbox_ro_paths),
                      session=session["id"], **kw)
 
-    def context_limit(self, model_id: str) -> int | None:
-        """The model's context window, if the provider's /models (as last read) says: OpenCode Go and models.dev use
-        limit.context, OpenRouter context_length."""
+    def _window(self, model_id: str) -> tuple[int | None, int | None]:
+        """(context window, longest reply) of a model, if known. Config `limit: {context, output}` of the model wins;
+        then the provider's /models (as last read): OpenCode Go and models.dev use that shape too, OpenRouter has
+        context_length."""
+        meta = next((m for m in self.model_meta if m["id"] == model_id), None) or {}
         info = getattr(self.providers.get(self.models.get(model_id)), "model_info", {}).get(model_id) or {}
-        lim = info.get("limit")
-        for v in (lim.get("context") if isinstance(lim, dict) else None, info.get("context_length")):
-            if isinstance(v, int) and not isinstance(v, bool) and v > 0:
-                return v
-        return None
+        own, lim = (x.get("limit") if isinstance(x.get("limit"), dict) else {} for x in (meta, info))
+
+        def first(*vals):
+            return next((v for v in vals if isinstance(v, int) and not isinstance(v, bool) and v > 0), None)
+        return first(own.get("context"), lim.get("context"), info.get("context_length")), \
+            first(own.get("output"), lim.get("output"))
+
+    def context_limit(self, model_id: str) -> int | None:
+        return self._window(model_id)[0]
+
+    def limits(self, session: dict) -> M.Limits:
+        """When this session folds, and how large its requests may be (memory.Limits)."""
+        model, last = session["model"], self.store.last_prompt(session["id"])
+        context, output = self._window(model)
+        if not context and last and last.get("model") == model:
+            context = last.get("context_limit")   # known when that request was sent: don't fold for a lost model list
+        return M.Limits(self.fold_budget, context, output, last, model)
 
     def supports_images(self, model_id: str, refresh: bool = True) -> bool:
         """Config `vision: true|false` wins; then what the provider's /models says; then media's table; else False.
@@ -457,14 +474,10 @@ class Runner:
     ELIDE_MIN, KEEP_TURNS = ELIDE_MIN, KEEP_TURNS
 
     @staticmethod
-    def elision(items: list[dict], raw: list[dict], session: dict | None = None) -> tuple[int, int]:
+    def elision(items: list[dict], raw: list[dict], to: int | None) -> tuple[int, int]:
         """(cut, offset): outputs up to absolute user turn `cut` are elided; `offset` = user turns already folded.
-        The cut moves in batches of ELIDE_BATCH so the prompt prefix stays stable; "Fold now" moves it at once
-        (session.memory.elide_to)."""
-        all_users = sum(1 for it in items if it["type"] == "message" and it.get("role") == "user")
-        raw_users = sum(1 for it in raw if it["type"] == "message" and it.get("role") == "user")
-        floor = ((session or {}).get("memory") or {}).get("elide_to") or 0
-        return max(floor, (all_users - KEEP_TURNS) // ELIDE_BATCH * ELIDE_BATCH), all_users - raw_users
+        `to` is where "Fold now" put the cut (session.memory.elide_to), or the rail (fit); nothing else moves it."""
+        return to or 0, sum(map(M.is_user, items)) - sum(map(M.is_user, raw))
 
     def image_parts(self, atts: list, images: bool | None, old: bool) -> tuple[list, str]:
         """(image_url parts, placeholder text) for attachments. images=None: stubs only (memory folding);
@@ -488,10 +501,10 @@ class Runner:
         return parts, " ".join(notes)
 
     def render(self, items: list[dict], cut: int | None, result_cap: int | None = None, offset: int = 0,
-               text_cap: int | None = None, images: bool | None = None, trace=CX.OFF) -> list:
+               text_cap: int | None = None, images: bool | None = None, trace=CX.OFF, more: str = "") -> list:
         """Items -> provider messages. Outputs from user turns <= `cut` (counted within `items`) are elided to a
-        pointer; `result_cap` truncates every output instead. Each assistant message is followed directly by
-        its tool results; calls without one are closed as interrupted. Image attachments become OpenAI-style
+        pointer; `result_cap` truncates every output instead, saying how much is missing (and `more`). Each assistant
+        message is followed directly by its tool results; calls without one are closed as interrupted. Image attachments become OpenAI-style
         image_url parts when `images` is True (view_image results as a user message after the tool results);
         otherwise, and in turns <= `cut`, a text stub. `trace` is told which section each piece belongs to."""
         msgs: list = []
@@ -504,7 +517,7 @@ class Runner:
             if it["type"] == "message" and it.get("role") == "user":
                 seen_user += 1
                 text = it["text"] if not text_cap or len(it["text"]) <= text_cap else \
-                    it["text"][:text_cap] + f"\n[... {len(it['text']) - text_cap} more chars]"
+                    it["text"][:text_cap] + f"\n[... {len(it['text']) - text_cap} more chars{more}]"
                 trace.add("messages", text)
                 if it.get("hook_context"):   # SessionStart / UserPromptSubmit hook output, persisted at send time
                     trace.add("other", "\n".join(it["hook_context"]))
@@ -558,7 +571,7 @@ class Runner:
                     content = (f"[ligand: older output elided to save context: {it.get('summary') or 'output'}, "
                                f"{it.get('bytes') or len(content)} bytes. {where}session_recall(call_id={it['call_id']!r})]")
                 elif result_cap and len(content) > result_cap:
-                    content = content[:result_cap] + f"\n[... {len(content) - result_cap} more chars]"
+                    content = content[:result_cap] + f"\n[... {len(content) - result_cap} more chars{more}]"
                 elif it.get("restored") and it.get("spill_missing") and it.get("body_ref"):
                     content += (f"\n[ligand: the file {it['spill']} is gone; session_recall(call_id={it['call_id']!r}, "
                                 "offset=...) has the full output]")
@@ -599,22 +612,103 @@ class Runner:
 
     def build(self, session: dict, trace=CX.OFF, items: list | None = None) -> list:
         """The messages of the session's next request. `trace` (context.Trace) is told what each piece is."""
+        return self._fitted(session, trace, items)[0]
+
+    def _fitted(self, session: dict, trace=CX.OFF, items: list | None = None) -> tuple[list, dict, dict]:
+        """(messages, what the rail does to them, session.memory)."""
+        images = self.supports_images(session["model"], refresh=trace is CX.OFF)   # may read the model list: limits next
         items = M.live(self.store.items(session["id"]) if items is None else items)
-        turn = self.active_turn.get(session["id"])
-        if turn:   # a memory finished mid-turn waits for the next turn, so the prompt prefix stays stable
-            first = min((it["seq"] for it in items if it.get("turn") == turn), default=None)
-            if first is not None:
-                items = [it for it in items if not (it["type"] == "recall" and it["seq"] > first)]
+        # read after the items: a memory among them was staged (memory.pass) before it was stored
+        mem = self.store.session(session["id"]).get("memory") or {}
+        rail, msgs = self.fit(session, items, mem, images)
+        return (msgs if trace is CX.OFF else self.compose(session, items, mem, rail, images, trace)), rail, mem
+
+    @staticmethod
+    def chars(msgs: list) -> int:
+        return sum(map(CX.message_size, msgs))
+
+    def unrailed(self, session: dict, items: list[dict]) -> int:
+        """Tokens of the next request if the pass were over and there were no rail: what folding goes by."""
+        mem = session.get("memory") or {}
+        msgs = self.compose(session, items, {**mem, "pass": None}, {}, self.supports_images(session["model"], refresh=False))
+        return self.limits(session).tokens(self.chars(msgs) + CX.tools_size(self.tool_schemas()))
+
+    def fit(self, session: dict, items: list[dict], mem: dict, images: bool) -> tuple[dict, list]:
+        """(what has to be condensed for the next request to stay under the rail, its messages). {} if nothing has: the
+        usual case. Starts from what the last request needed (session.memory.rail, unless the budget has changed), so it
+        stays put until that isn't enough, then goes through the steps again. Keys, all optional: `upto` staged memories
+        up to this seq are used; `elide_to` as for "Fold now"; `words: false` and `recalls_from` as in
+        memory.remembered; `from_seq` where the raw history starts; `cap` the longest output or message, in chars."""
+        lim = self.limits(session)
+        rail = dict(mem.get("rail") or {}) if (mem.get("rail") or {}).get("budget") == lim.budget else {}
+        fixed = CX.tools_size(self.tool_schemas())
+
+        def size():
+            return fixed + self.chars(msgs)
+
+        def enough(goal: float, **kw) -> bool:
+            nonlocal msgs
+            rail.update(kw, budget=lim.budget)
+            msgs = self.compose(session, items, mem, rail, images)
+            return lim.tokens(size()) <= goal
+        msgs = self.compose(session, items, mem, rail, images)
+        if lim.tokens(size()) <= lim.rail or not items:
+            return rail, msgs
+        goal = lim.rail * M.RAIL_GOAL
+        staged = [it["seq"] for it in items if it["type"] == "recall" and it["seq"] > (rail.get("upto") or 0)
+                  and it["seq"] > (mem.get("pass") or {}).get("after", it["seq"])]
+        if staged and enough(goal, upto=staged[-1]):
+            return rail, msgs
+        to = sum(map(M.is_user, items)) - self.KEEP_TURNS
+        if to > max(rail.get("elide_to") or 0, mem.get("elide_to") or 0) and enough(goal, elide_to=to):
+            return rail, msgs
+        shown = self.unstaged(items, mem, rail)
+        sel, raw = M.split(shown)
+        words, since = M.trim([r for r in sel if r["to_seq"] >= (rail.get("recalls_from") or 0)], items,
+                              lim.chars(lim.rail * M.RAIL_MEMORIES))
+        if not words and (rail.get("words", True) or since) and enough(
+                goal, words=False, recalls_from=max(since, rail.get("recalls_from") or 0)):
+            return rail, msgs
+        sizes, _ = M.load(shown, raw, *self.elision(shown, raw, max(rail.get("elide_to") or 0, mem.get("elide_to") or 0)),
+                          ELIDE_MIN)
+        h = next((i for i, it in enumerate(raw) if it["seq"] >= (rail.get("from_seq") or 0)), 0)
+        bounds = [b for b in M.boundaries(raw) if b > h]
+        rail.pop("cap", None)   # it was for a step that can go now
+        while bounds:
+            drop = size() - lim.chars(lim.rail * M.RAIL_CUT)
+            b = next((b for b in bounds if sum(sizes[h:b]) >= drop), bounds[-1])
+            if enough(lim.rail, from_seq=raw[b]["seq"]):
+                return rail, msgs
+            h, bounds = b, [x for x in bounds if x > b]
+        # the newest step alone is too long: shorten what's in it. Nothing is lost: session_recall has it in full
+        cap = T.INLINE_LIMIT
+        while not enough(lim.rail, cap=cap) and cap > 250:
+            cap //= 2
+        return rail, msgs
+
+    @staticmethod
+    def unstaged(items: list[dict], mem: dict, rail: dict) -> list[dict]:
+        """The items without the memories of a pass that isn't over: a request gets them all at once, so its prefix
+        changes once. (Unless the rail needed them: those up to rail.upto.)"""
+        p = mem.get("pass")
+        if not p:
+            return items
+        seen = max(p["after"], rail.get("upto") or 0)
+        return [it for it in items if it["type"] != "recall" or it["seq"] <= seen]
+
+    def compose(self, session: dict, items: list[dict], mem: dict, rail: dict, images: bool, trace=CX.OFF) -> list:
+        """The messages of a request made of `items`, condensed as `mem` (session.memory) and `rail` (see fit) say."""
+        items = self.unstaged(items, mem, rail)
         recalls, raw = M.split(items)
         tn = M.turn_numbers(items)
-        cut, folded_users = self.elision(items, raw, session)
-        out = [self.system_message(session, trace)] + M.remembered(recalls, items, trace)
+        cut, folded_users = self.elision(items, raw, max(mem.get("elide_to") or 0, rail.get("elide_to") or 0))
+        out = [self.system_message(session, trace)] + M.remembered(
+            recalls, items, trace, rail.get("words", True), rail.get("recalls_from") or 0)
         if raw:
-            sizes, pins = M.load(items, raw, cut, folded_users, ELIDE_MIN)
-            h = M.hard_cut(raw, sizes, pins)
-            if h:   # folding fell behind: never send more than the hard cap (the cut moves in jumps)
+            h = next((i for i, it in enumerate(raw) if it["seq"] >= (rail.get("from_seq") or 0)), 0)
+            if h:   # folding fell behind
                 skipped, raw = raw[:h], raw[h:]
-                folded_users += sum(1 for it in skipped if it["type"] == "message" and it.get("role") == "user")
+                folded_users += sum(map(M.is_user, skipped))
                 out += [{"role": "user", "content": f"[ligand memory] (User turns {tn[skipped[0]['seq']]}-"
                                                     f"{tn[skipped[-1]['seq']]} aren't folded into memory yet. "
                                                     "session_recall can search them.)"},
@@ -625,8 +719,8 @@ class Runner:
             if lead:   # raw starts mid-turn (assistant or tool call), so a user message goes first
                 out.append(lead)
                 trace.add("messages", lead["content"])
-            images = self.supports_images(session["model"], refresh=trace is CX.OFF)
-            out += self.render(raw, cut, offset=folded_users, images=images, trace=trace)
+            out += self.render(raw, cut, rail.get("cap"), folded_users, rail.get("cap"), images, trace,
+                               " left out for lack of room; session_recall has them")
         notes = (session.get("notes") or "").strip()
         if notes:   # carried on the latest user message, so earlier history (and the provider's cache) is untouched
             for m in reversed(out):
@@ -745,7 +839,7 @@ class Runner:
                                 say_late(t["id"])
                             self.start_turn(sid, t)
                     if sid not in self.active and st.session(sid).get("state") != "rate_limited":
-                        self.folder.kick(sid)   # idle: fold older history into memories, a few units at a time
+                        self.folder.kick(sid)   # idle: fold older history into memories, if it's due
                         self.project.state.kick(sid)   # and, if files changed, revise the project's AGENTS.md
                     elif sid in self.folder.manual:
                         self.jobs.ensure_watcher()   # resumes the interrupted "Fold now" after the backoff
@@ -789,8 +883,10 @@ class Runner:
         items = st.items(sid)
         self.saw[sid] = items[-1]["seq"] if items else 0
         try:
-            with contextlib.closing(self.stream("turn", sid, turn["id"], model, self.messages(session, items), schemas,
-                                                session_id=sid)) as events:
+            msgs, rail, mem = self._fitted(session, items=items)
+            if rail != (mem.get("rail") or {}):   # the next requests start from it, so the prefix stays put
+                st.update_memory(sid, {"rail": rail or None})
+            with contextlib.closing(self.stream("turn", sid, turn["id"], model, msgs, schemas, session_id=sid)) as events:
                 for kind, val in events:
                     if cancel.is_set():
                         break

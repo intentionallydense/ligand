@@ -10,6 +10,9 @@ real model:
   truncate  oldest history simply dropped, raw tail only (lower bound)
   full      no compression (upper bound, if it fits the model's window)
 
+All of them work to the same token budget, as in a real session (memory.Limits): they compress when the request is at
+80% of it, down to 65%. --budget sets it; the default here is small, so that an 80-turn session is compressed at all.
+
 Finally the model is asked all twelve questions in one turn and graded by keywords.
 
   python3 eval/memory_eval.py --model deepseek-v4.1-flash --strategies rolling,summary,truncate,full --seeds 2
@@ -22,6 +25,7 @@ import argparse
 import json
 import os
 import random
+import shutil
 import sys
 import tempfile
 import time
@@ -104,22 +108,31 @@ SUMMARY_PROMPT = ("[ligand memory] Summarise the conversation above so it can re
                   "decisions, important facts, names, numbers and preferences, and current state. Under 600 words.")
 
 
+def cut_point(runner: Runner, sid: str):
+    """For the baselines, at the same sizes as ligand's folding: (items, recalls, raw, where to cut raw) once the request
+    is at the high mark, so that what stays raw brings it to the low mark or just under; else None."""
+    session = runner.store.session(sid)
+    items, lim = runner.store.items(sid), runner.limits(session)
+    total = runner.unrailed(session, items)
+    sel, raw = M.split(items)
+    if total < lim.high or not raw:
+        return None
+    sizes, gone = M.sent_sizes(raw, 0, 0, 0), 0
+    for a, b in zip([0] + M.boundaries(raw), M.boundaries(raw)):
+        gone += sum(sizes[a:b])
+        if total - lim.tokens(gone) <= lim.low:
+            return items, sel, raw, b
+    return None
+
+
 def fold_summary(runner: Runner, sid: str) -> bool:
     """Baseline: one summary (level 99) of everything before the raw tail, re-summarised as history grows."""
     st = runner.store
     session = st.session(sid)
-    items = [it for it in st.items(sid)]
-    sel, raw = M.split(items)
-    sizes = [M._size(it) for it in raw]
-    if sum(sizes) <= M.RAW_KEEP_CHARS + M.CHUNK_CHARS:
+    at = cut_point(runner, sid)
+    if not at:
         return False
-    cuts = M.boundaries(raw)
-    end = None
-    for b in cuts:   # cut as late as possible while leaving RAW_KEEP_CHARS raw
-        if sum(sizes[b:]) >= M.RAW_KEEP_CHARS:
-            end = b
-    if end is None:
-        return False
+    items, sel, raw, end = at
     chunk = raw[:end]
     prev = [m for r in sel for m in M.exchange(r)]
     convo = [runner.system_message(session)] + prev + runner.render(chunk, cut=None, result_cap=M.RESULT_CAP)
@@ -137,17 +150,10 @@ def fold_summary(runner: Runner, sid: str) -> bool:
 
 def fold_truncate(runner: Runner, sid: str) -> bool:
     st = runner.store
-    items = st.items(sid)
-    sel, raw = M.split(items)
-    sizes = [M._size(it) for it in raw]
-    if sum(sizes) <= M.RAW_KEEP_CHARS + M.CHUNK_CHARS:
+    at = cut_point(runner, sid)
+    if not at:
         return False
-    end = None
-    for b in M.boundaries(raw):
-        if sum(sizes[b:]) >= M.RAW_KEEP_CHARS:
-            end = b
-    if end is None:
-        return False
+    items, sel, raw, end = at
     tn = M.turn_numbers(items)
     st.add_item(sid, items[-1]["turn"], st.session(sid)["agent"], "recall",
                 {"level": 99 + sum(it["type"] == "recall" for it in items), "no_ledger": True, "from_seq": 1, "to_seq": raw[end - 1]["seq"], "from_turn": 1,
@@ -156,12 +162,13 @@ def fold_truncate(runner: Runner, sid: str) -> bool:
     return True
 
 
-def run_one(model: str, strategy: str, seed: int, turns: int, prov) -> dict:
+def run_one(model: str, strategy: str, seed: int, turns: int, prov, budget: int | None = None) -> dict:
     rng = random.Random(seed)
-    store = Store(tempfile.mkdtemp())
+    tmp = tempfile.mkdtemp()
+    store = Store(tmp)
     human, _ = store.add_participant("u", "human", "User")
     agent, _ = store.add_participant("a", "agent", "Agent", model, "ligand")
-    runner = Runner(store, {"go": prov}, {model: "go"})
+    runner = Runner(store, {"go": prov}, {model: "go"}, fold_budget_tokens=10**9 if strategy == "full" else budget)
     sid = new_id("ses")
     store.create_session({"id": sid, "title": "eval", "agent": agent["id"], "model": model,
                           "placement": {"kind": "tin", "path": "/tmp"}, "mode": "bypass", "state": "idle",
@@ -172,9 +179,7 @@ def run_one(model: str, strategy: str, seed: int, turns: int, prov) -> dict:
     t0, calls = time.time(), 0
     for i in range(1, turns + 1):   # fold as the session grows, like the real after-turn kick
         add_turn(store, sid, human, agent, i, facts, rng)
-        for _ in range(M.MAX_UNITS):
-            if not step(sid):
-                break
+        while step(sid):
             calls += 1
     msgs = runner.messages(store.session(sid))
     questions = [(f"What is the {f['thing']}?", f["value"], f) for f in facts]
@@ -201,7 +206,9 @@ def run_one(model: str, strategy: str, seed: int, turns: int, prov) -> dict:
                        "ok": val.lower() in a, "stale": bool(f.get("old")) and f["old"].lower() in a,
                        "answer": a[:120]})
     recalls = [it for it in store.items(sid) if it["type"] == "recall"]
-    return {"at": now(), "model": model, "strategy": strategy, "seed": seed, "turns": turns,
+    store.close()
+    shutil.rmtree(tmp, ignore_errors=True)
+    return {"at": now(), "model": model, "strategy": strategy, "seed": seed, "turns": turns, "budget": budget,
             "fold_calls": calls, "seconds": round(time.time() - t0, 1),
             "context_chars": sum(len(json.dumps(m)) for m in msgs),
             "recall_levels": [r["level"] for r in M.select(recalls)],
@@ -215,15 +222,17 @@ def main():
     ap.add_argument("--strategies", default="rolling,summary,truncate,full")
     ap.add_argument("--seeds", type=int, default=1)
     ap.add_argument("--turns", type=int, default=80)
-    ap.add_argument("--keep", type=int, default=None, help="override RAW_KEEP_CHARS (smaller = more folding)")
+    ap.add_argument("--budget", type=int, default=40_000, help="fold_budget_tokens (smaller = more folding)")
+    ap.add_argument("--keep", type=int, default=None, help="override RAW_KEEP_CHARS, the raw history folding leaves alone")
     a = ap.parse_args()
     if a.keep:
         M.RAW_KEEP_CHARS = a.keep
     prov = OpenAICompat("https://opencode.ai/zen/go/v1", "file:" + os.path.expanduser("~/.config/ligand/go_key"))
+    prov.list_models()   # the model's window, so that "full" may fill it
     out = os.path.join(os.path.dirname(__file__), "results.jsonl")
     for seed in range(a.seeds):
         for strat in a.strategies.split(","):
-            r = run_one(a.model, strat, seed, a.turns, prov)
+            r = run_one(a.model, strat, seed, a.turns, prov, a.budget)
             with open(out, "a") as f:
                 f.write(json.dumps(r) + "\n")
             g = r["graded"]
