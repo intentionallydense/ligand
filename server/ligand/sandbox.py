@@ -39,7 +39,15 @@ HIDE_HOME = (".ssh", ".gnupg", ".config/sops*", ".password-store", ".local/share
              ".config/git/credentials", ".pypirc", ".npmrc", ".docker/config.json", ".claude/.credentials.json",
              ".codex/auth.json", ".local/share/opencode/auth.json", ".config/with-secret")
 HIDE_SYSTEM = ("/run/secrets", "/run/secrets.d", "/run/secrets-for-users", "/run/credentials", "/run/agenix",
-               "/run/agenix.d", "/run/keys", "/var/lib/sops-nix", "/var/lib/ligand", "/run/user/{uid}")
+               "/run/agenix.d", "/run/keys", "/var/lib/sops-nix", "/var/lib/ligand",
+               # sockets that would let the sandbox act outside it: the user's session bus, gpg/ssh agents
+               # (/run/user/<uid>), system dbus, container daemons, screen/tmux, ligand's own worker
+               "/run/user/{uid}", "/run/dbus", "/run/docker.sock", "/run/docker", "/run/podman", "/run/containerd",
+               "/run/screen", "/run/tmux", "/run/ligand-worker", "/var/run/docker.sock")
+# $HOME is an empty tmpfs inside the sandbox; only these come back, read-only (shell + git + nix config).
+# Secrets below them (e.g. ~/.config/git/credentials) are covered again.
+KEEP_HOME = (".gitconfig", ".config/git", ".profile", ".bash_profile", ".bashrc", ".nix-profile",
+             ".local/state/nix", ".config/nix", ".nix-defexpr")
 UNSET_ENV = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
              "CREDENTIALS_DIRECTORY")
 # git inside the sandbox can't write the common .git (except objects and refs/heads/ligand): keep gc from trying
@@ -65,6 +73,19 @@ def spec(session: dict, cache_root: str | None = None) -> dict | None:
     return {**{k: pl[k] for k in keys if k in pl}, "cache": cache_dir(session["id"], cache_root)}
 
 
+def private_dir(path: str) -> str:
+    """Worker side: make a ligand-owned dir (0700) and refuse it if any part of it is a symlink, so files ligand
+    writes outside the sandbox can't be redirected. Returns the absolute path."""
+    p = os.path.abspath(os.path.expanduser(path))
+    os.makedirs(p, mode=0o700, exist_ok=True)
+    home, q = os.path.abspath(os.path.expanduser("~")), p
+    while q not in ("/", home):   # symlinks above $HOME (e.g. /home -> /data/home) are the admin's, not a sandbox's
+        if os.path.islink(q):
+            raise OSError(f"{q} is a symlink; refusing to write ligand files through it")
+        q = os.path.dirname(q)
+    return p
+
+
 def secret_paths(home: str, uid: int | None = None, exists=os.path.lexists) -> list[tuple[str, bool]]:
     """[(path, is_dir)] of the secret places that exist (as real paths, so a symlinked ~/.ssh is covered too)."""
     uid = os.getuid() if uid is None else uid
@@ -81,21 +102,35 @@ def secret_paths(home: str, uid: int | None = None, exists=os.path.lexists) -> l
     return out
 
 
-def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: str = "bwrap") -> list[str]:
-    """The bwrap prefix (ending in "--") for a sandbox spec with absolute paths. Pure: unit-tested.
+def home_keep(home: str) -> list[str]:
+    """The KEEP_HOME entries that exist (bound back read-only at their own path, symlinks resolved)."""
+    return [os.path.join(home, p) for p in KEEP_HOME if os.path.exists(os.path.join(home, p))]
+
+
+def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: str = "bwrap",
+               home: str | None = None, keep: list[str] = ()) -> list[str]:
+    """The bwrap prefix (ending in "--") for a prepared sandbox spec (absolute paths). Pure: unit-tested.
 
     Read-only root; fresh /dev and /proc (own pid namespace, so /proc/<pid>/root of unsandboxed processes is out
-    of reach); /tmp, the session cache dir and the workspace writable; secrets covered last. Network is shared.
-    Worktree: the worktree is writable, and of the repo's common .git only objects/, refs/heads/ligand/,
-    logs/refs/heads/ligand/ and this worktree's own gitdir (index, HEAD, logs) are. Its gitdir pointer files stay
-    read-only, so nothing in the sandbox can redirect git run outside it (merge) to another config or hooks.
-    Overlay: the real folder is mounted at its own path as a kernel overlay whose upper dir records every change."""
-    a = [bwrap, "--die-with-parent", "--unshare-pid", "--new-session",
-         "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-         "--bind", "/tmp", "/tmp", "--bind", sp["cache"], sp["cache"]]
+    of reach); own IPC namespace; network shared (a deliberate choice). $HOME is an empty tmpfs with only `keep`
+    (read-only), the session's spill dir (read-only) and the workspace bound back. /tmp is the session's own
+    tmp dir (persists between calls; never the host's /tmp, never read by ligand). Secrets and sockets covered last.
+    Worktree: the worktree is writable; of the repo's common .git only objects/, refs/heads/ligand/,
+    logs/refs/heads/ligand/ and this worktree's own gitdir (index, HEAD, logs) are; the rest is read-only. Its
+    gitdir pointer files stay read-only, so nothing in the sandbox can redirect git run outside it (merge).
+    Overlay: the real folder is mounted at its own path as a kernel overlay whose upper dir records every change.
+    Not mounted at all: the session's job files, other sessions' anything, ligand's cache."""
+    a = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--new-session",
+         "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    if home:
+        a += ["--tmpfs", home]
+        for p in keep:
+            a += ["--ro-bind", os.path.realpath(p), p]
+    a += ["--bind", sp["tmp"], "/tmp", "--ro-bind", sp["spill"], sp["spill"]]
     if sp["workspace"] == "worktree":
         root, gd, wgd = sp["root"], sp["git_dir"], sp["wt_git_dir"]
-        a += ["--bind", root, root, "--ro-bind", f"{root}/.git", f"{root}/.git", "--bind", wgd, wgd]
+        a += ["--ro-bind", gd, gd, "--bind", root, root, "--ro-bind", f"{root}/.git", f"{root}/.git",
+              "--bind", wgd, wgd]
         for f in ("commondir", "gitdir", "config.worktree"):
             a += ["--ro-bind", f"{wgd}/{f}", f"{wgd}/{f}"]
         for d in ("objects", "refs/heads/ligand", "logs/refs/heads/ligand"):
@@ -106,6 +141,9 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
     else:
         raise ValueError(f"unknown sandbox workspace {sp['workspace']!r}")
     for p, is_dir in hide:
+        if home and (p == home or p.startswith(home.rstrip("/") + "/")) \
+                and not any(p == k or p.startswith(k.rstrip("/") + "/") for k in keep):
+            continue   # already gone with the $HOME tmpfs
         a += ["--tmpfs", p] if is_dir else ["--ro-bind", "/dev/null", p]
     for v in UNSET_ENV:
         a += ["--unsetenv", v]
@@ -144,7 +182,8 @@ class Bwrap:
                                            "folders outside git can't be sandboxed")
 
     def argv(self, sp: dict, inner: list[str], chdir: str = "/") -> list[str]:
-        return bwrap_argv(sp, secret_paths(os.path.expanduser("~")), chdir, self.bwrap()) + inner
+        home = os.path.realpath(os.path.expanduser("~"))
+        return bwrap_argv(sp, secret_paths(home), chdir, self.bwrap(), home, home_keep(home)) + inner
 
 
 class Passthrough:
@@ -164,10 +203,12 @@ RUNNER = Bwrap()
 
 
 def prepare(sp: dict) -> dict:
-    """Worker side: absolute paths, and the session cache dir exists (bwrap binds need their sources)."""
+    """Worker side: absolute paths; the session's spill dir (read-only inside) and its private /tmp exist.
+    The session cache dir itself, and its jobs/ dir, are never mounted into the sandbox."""
     sp = dict(sp)
-    sp["cache"] = os.path.realpath(os.path.expanduser(sp["cache"]))
-    os.makedirs(sp["cache"], mode=0o700, exist_ok=True)
+    sp["cache"] = private_dir(sp["cache"])
+    sp["spill"] = private_dir(os.path.join(sp["cache"], "spill"))
+    sp["tmp"] = private_dir(os.path.join(sp["cache"], "tmp"))
     return sp
 
 

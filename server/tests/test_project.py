@@ -205,13 +205,22 @@ class Project(unittest.TestCase):
                                   {"path": agents, "text": "A2\n", "base_sha": "0" * 64})[0], 409)
         self.assertEqual(self.read(agents), "A1\n")
 
-    def test_write_text_follows_symlink(self):
+    def test_write_text_refuses_symlinks(self):
+        """A project file symlinked elsewhere (e.g. to ~/.claude/CLAUDE.md) must not get past the owner-only rule:
+        instruction files are written only at their real path; house rules (allow_symlink) may be links."""
         d = tempfile.mkdtemp(dir=self.root)
         self.write(os.path.join(d, "AGENTS.md"), "one\n")
         os.symlink("AGENTS.md", os.path.join(d, "CLAUDE.md"))
         link = os.path.join(d, "CLAUDE.md")
         cur = json.loads(C.read_text(T.Ctx(cwd="/"), link).text)
-        r = json.loads(C.write_text(T.Ctx(cwd="/"), link, "two\n", cur["sha"]).text)
+        r = C.write_text(T.Ctx(cwd="/"), link, "two\n", cur["sha"])
+        self.assertFalse(r.ok)
+        self.assertIn("symlink", r.text)
+        self.assertEqual(self.read(os.path.join(d, "AGENTS.md")), "one\n")
+        linked_dir = os.path.join(self.root, "via-link")
+        os.symlink(d, linked_dir)
+        self.assertFalse(C.write_text(T.Ctx(cwd="/"), os.path.join(linked_dir, "AGENTS.md"), "x\n", cur["sha"]).ok)
+        r = json.loads(C.write_text(T.Ctx(cwd="/"), link, "two\n", cur["sha"], allow_symlink=True).text)
         self.assertTrue(r["ok"])
         self.assertTrue(os.path.islink(link))
         self.assertEqual(self.read(os.path.join(d, "AGENTS.md")), "two\n")

@@ -198,7 +198,7 @@ class Wiki:
         name, email = env_author or ("ligand", "ligand@localhost")
         env.update({"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
                     "GIT_COMMITTER_NAME": "ligand", "GIT_COMMITTER_EMAIL": "ligand@localhost"})
-        r = subprocess.run(["git", "-C", self.root, "-c", "core.hooksPath=/dev/null", *args],
+        r = subprocess.run(["git", "-C", self.root, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
                            capture_output=True, text=True, env=env)
         if check and r.returncode:
             raise WikiError(500, f"git {args[0]} failed: {r.stderr.strip()[:300]}")
@@ -227,7 +227,7 @@ class Wiki:
         if rev:
             if not re.fullmatch(r"[0-9a-f]{7,40}", rev):
                 raise WikiError(400, "bad rev")
-            r = subprocess.run(["git", "-C", self.root, "show", "--end-of-options", f"{rev}:{rel}"],
+            r = subprocess.run(["git", "-C", self.root, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "show", "--end-of-options", f"{rev}:{rel}"],
                                capture_output=True, text=True)
             if r.returncode:
                 raise WikiError(404, f"{slug} has no revision {rev}")

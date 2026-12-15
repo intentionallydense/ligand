@@ -116,11 +116,12 @@ class Api:
         f = self.project.call("read_text", {"path": self.project.house_path})
         return 200, {**f, "editable_by_viewer": self._is_owner(me)}
 
-    def _cas_write(self, path, body):
+    def _cas_write(self, path, body, house=False):
         text = body.get("text")
         if not isinstance(text, str) or len(text.encode()) > 1_000_000:
             return None, (400, {"error": "text must be a string of at most 1 MB"})
-        r = self.project.call("write_text", {"path": path, "content": text, "base_sha": body.get("base_sha")})
+        r = self.project.call("write_text", {"path": path, "content": text, "base_sha": body.get("base_sha"),
+                                             "allow_symlink": house})   # house rules may live in a dotfiles repo
         if not r["ok"]:
             return None, (409, {"error": "the file changed since you loaded it; reload and retry",
                                 "current": r["current"]})
@@ -130,7 +131,7 @@ class Api:
         """{text, base_sha (null = file must not exist yet)}. Owner only."""
         if not self._is_owner(me):
             return 403, {"error": "only the owner of this ligand can edit the house rules"}
-        sha, err = self._cas_write(self.project.house_path, body)
+        sha, err = self._cas_write(self.project.house_path, body, house=True)
         if err:
             return err
         self.store.emit("prompt.updated", {"kind": "house", "path": self.project.house_path, "sha": sha}, actor=me["id"])
@@ -600,13 +601,16 @@ class Api:
         s, err = self._sandbox(me, sid, human=True)
         if err:
             return err
+        fp = body.get("fingerprint")
+        if not isinstance(fp, str) or not fp:
+            return 400, {"error": "pass the fingerprint from GET /diff: merge only what was reviewed"}
         busy = self._idle(s)
         if busy:
             return 409, busy
         from .tools import Ctx
         from . import sandbox as SB
         r = self.runner.executor("ws_merge", {"placement": s["placement"], "handle": s.get("handle") or sid,
-                                              "session": sid, "title": s.get("title") or ""},
+                                              "session": sid, "title": s.get("title") or "", "expect": fp},
                                  Ctx(cwd="/", timeout=600))
         if not r.ok:
             return 502, {"error": r.text}
@@ -626,16 +630,19 @@ class Api:
         if busy:
             return 409, busy
         from .tools import Ctx
-        r = self.runner.executor("ws_discard", {"placement": s["placement"]}, Ctx(cwd="/", timeout=300))
+        r = self.runner.executor("ws_discard", {"placement": s["placement"], "handle": s.get("handle") or ""},
+                                 Ctx(cwd="/", timeout=300))
         if not r.ok:
             return 502, {"error": r.text}
         d = json.loads(r.text)
         prev = s.get("workspace_status") or {}
         st = {**prev, "state": "discarded", "pending": False, "mergeable": False, "merge_blocker": "discarded",
               "discarded_at": now(), "discarded_by": me["id"], "branch_rev": d.get("branch_rev"),
+              "kept_ref": d.get("kept_ref"), "kept_rev": d.get("kept_rev"), "trash": d.get("trash"),
               "pending_since": None, "updated_at": now()}
         self.store.set_workspace_status(sid, st)
-        return 200, {"discarded": True, "branch_rev": d.get("branch_rev"), "workspace_status": st}
+        return 200, {"discarded": True, **{k: d.get(k) for k in ("branch_rev", "kept_ref", "kept_rev", "trash")},
+                     "workspace_status": st}
 
     def pending_merges(self, me, body, q):
         """Every sandboxed session with work not yet in its canonical copy, oldest first (nothing is ever

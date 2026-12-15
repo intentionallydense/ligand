@@ -287,7 +287,8 @@ def hook_settings(ctx: Ctx, path: str | None = None) -> ToolResult:
 # worker (or server) re-adopts running jobs from these files; a job whose process is gone with no exit file
 # is "lost" (e.g. the machine rebooted).
 # Arguments after $3 are a sandbox prefix (bwrap ... --) for the command itself; the wrapper stays outside it.
-JOB_WRAP = '"${@:4}" bash -lc "$1" >>"$2" 2>&1 </dev/null; echo $? >"$3.tmp"; mv -f "$3.tmp" "$3"'
+# The exit file is written with noclobber (O_EXCL: never through a planted symlink) and renamed into place.
+JOB_WRAP = '"${@:4}" bash -lc "$1" >>"$2" 2>&1 </dev/null; c=$?; set -C; echo $c >"$3.$$"; mv -f "$3.$$" "$3"'
 JOB_ID = re.compile(r"job_[A-Za-z0-9]{1,40}")
 TAIL_BYTES = 64 * 1024
 
@@ -310,9 +311,29 @@ def _proc_start(pid: int) -> int | None:
     return None if fields[0] in ("Z", "X") else int(fields[19])
 
 
+def _open_ro(path: str):
+    """Open a job/spill file for reading without following a symlink, and only if it's a regular file."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        import stat as _st
+        if not _st.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _write_new(path: str, data: bytes, mode: int = 0o600) -> None:
+    """Create `path` exclusively (O_EXCL | O_NOFOLLOW): never overwrites, never follows a symlink."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
 def _tail(path: str, lines: int) -> str:
     try:
-        with open(path, "rb") as f:
+        with _open_ro(path) as f:
             f.seek(0, 2)
             n = f.tell()
             f.seek(max(0, n - TAIL_BYTES))
@@ -327,7 +348,7 @@ def _job_state(dir: str, job: str, lines: int = 0) -> dict:
     import json as _json
     _, meta_p, log, exit_p = _job_files(dir, job)
     try:
-        with open(meta_p) as f:
+        with _open_ro(meta_p) as f:
             meta = _json.load(f)
     except (OSError, ValueError):
         return {"job": job, "state": "lost", "exit_code": None, "ended": None, "log": log,
@@ -336,9 +357,9 @@ def _job_state(dir: str, job: str, lines: int = 0) -> dict:
     def ended():
         code = None
         try:
-            with open(exit_p) as f:
-                code = f.read().strip()
-            return code, os.path.getmtime(exit_p)
+            with _open_ro(exit_p) as f:
+                code = f.read(64).decode(errors="replace").strip()
+                return code, os.fstat(f.fileno()).st_mtime
         except OSError:
             return None, None
     code, at = ended()
@@ -355,7 +376,7 @@ def _job_state(dir: str, job: str, lines: int = 0) -> dict:
             st = {"state": "exited", "exit_code": int(code) if code.lstrip("-").isdigit() else None, "ended": at}
     out = {"job": job, "pid": meta["pid"], "log": log, **st}
     try:
-        out["bytes"] = os.path.getsize(log)
+        out["bytes"] = os.lstat(log).st_size
     except OSError:
         out["bytes"] = 0
     if lines:
@@ -371,7 +392,12 @@ def job_start(ctx: Ctx, dir: str, job: str, command: str) -> ToolResult:
         prefix = job_prefix(ctx)   # sandboxed session: the job runs in bwrap too (never outside it)
     except RuntimeError as e:
         return ToolResult(False, str(e), "no sandbox")
-    os.makedirs(d, mode=0o700, exist_ok=True)
+    from .sandbox import private_dir
+    try:
+        private_dir(d)   # never mounted into a sandbox; refused if anything in it was replaced by a symlink
+        _write_new(log, b"")   # ours, a regular file: the wrapper only appends to it
+    except OSError as e:
+        return ToolResult(False, f"can't use the job dir: {e}", "error")
     env = {**os.environ, **ctx.env}
     p = subprocess.Popen(["bash", "-c", JOB_WRAP, "ligand-job", command, log, exit_p, *prefix], cwd=ctx.cwd, env=env,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -379,9 +405,9 @@ def job_start(ctx: Ctx, dir: str, job: str, command: str) -> ToolResult:
     meta = {"job": job, "pid": p.pid, "start_ticks": _proc_start(p.pid), "command": command, "cwd": ctx.cwd,
             "started": time.time()}
     threading.Thread(target=p.wait, daemon=True).start()   # reap it while we live; init reaps it after a restart
-    with open(meta_p + ".tmp", "w") as f:
-        _json.dump(meta, f)
-    os.replace(meta_p + ".tmp", meta_p)
+    tmp = f"{meta_p}.{os.getpid()}.{threading.get_ident()}.tmp"
+    _write_new(tmp, _json.dumps(meta).encode())
+    os.replace(tmp, meta_p)
     return ToolResult(True, _json.dumps({**meta, "log": log}), "started")
 
 
@@ -413,13 +439,15 @@ def job_kill(ctx: Ctx, dir: str, job: str, grace: float = 3.0) -> ToolResult:
     s = _job_state(dir, job)
     if s["state"] != "running":
         return ToolResult(True, _json.dumps(s), s["state"])
-    with open(meta_p) as f:
+    with _open_ro(meta_p) as f:
         meta = _json.load(f)
     pgid = meta["pid"]
     # mark it first, so a poll during the grace period never mistakes the dying job for a lost one
-    with open(exit_p + ".kill", "w") as f:
-        f.write("killed\n")
-    os.replace(exit_p + ".kill", exit_p)
+    tmp = f"{exit_p}.{os.getpid()}.kill"
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    _write_new(tmp, b"killed\n")
+    os.replace(tmp, exit_p)
     try:
         os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
@@ -434,7 +462,25 @@ def job_kill(ctx: Ctx, dir: str, job: str, grace: float = 3.0) -> ToolResult:
     return ToolResult(True, _json.dumps(_job_state(dir, job, 20)), "killed")
 
 
-INTERNAL = {"check_dir": check_dir, "list_dirs": list_dirs, "find_projects": find_projects, "read_image": read_image,
+def spill_write(ctx: Ctx, dir: str, name: str, content: str) -> ToolResult:
+    """Internal: save a large tool output for the agent to reopen. In the session's spill dir (read-only inside a
+    sandbox), created exclusively and never through a symlink; a taken name gets a -N suffix. Text = the path."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", name or "") or name.startswith("."):
+        return ToolResult(False, f"bad spill name {name!r}", "bad arguments")
+    from .sandbox import private_dir
+    d = private_dir(dir)
+    stem, ext = os.path.splitext(name)
+    for i in range(100):
+        fp = os.path.join(d, name if i == 0 else f"{stem}-{i}{ext}")
+        try:
+            _write_new(fp, content.encode("utf-8"))
+            return ToolResult(True, fp, "spilled")
+        except FileExistsError:
+            continue
+    return ToolResult(False, "no free spill name", "error")
+
+
+INTERNAL = {"spill_write": spill_write, "check_dir": check_dir, "list_dirs": list_dirs, "find_projects": find_projects, "read_image": read_image,
             "run_hook": run_hook, "hook_settings": hook_settings,
             "job_start": job_start, "job_poll": job_poll, "job_tail": job_tail, "job_kill": job_kill}
 

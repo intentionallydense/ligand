@@ -831,11 +831,11 @@ class Runner:
         body_ref, text, spill = None, res.text, None
         raw = res.text.encode()
         if SPILL_MIN < len(raw) < 3_500_000 and name not in SESSION_TOOLS and name not in WIKI_TOOLS:  # worker line cap 4 MB
-            spill = f"{SPILL_DIR}/{_safe(sid)}/{_spill_name(call_id)}.txt"
-            try:
-                w = self.executor("write_file", {"path": spill, "content": res.text}, T.Ctx(cwd=ctx.cwd))
-                if not w.ok:
-                    spill = None
+            try:   # in the session's spill dir: ligand's own, read-only inside a sandbox (tools.spill_write)
+                w = self.executor("spill_write", {"dir": f"{self.jobs.root}/{_safe(sid)}/spill",
+                                                  "name": f"{_spill_name(call_id)}.txt", "content": res.text},
+                                  T.Ctx(cwd="/"))
+                spill = w.text if w.ok else None
             except Exception:  # noqa: BLE001 - a failed spill only costs the file pointer
                 spill = None
         if len(raw) > T.INLINE_LIMIT:

@@ -58,7 +58,7 @@ Items are an ordered, append-only list; the UI renders by `type`:
   "status": "pending" | "running" | "done" | "error" | "denied" }`
 - `tool_result`: `{ "call_id": "...", "ok": true, "summary": "...", "text": "inline if <= 64 KB",
   "body_ref": null | { "blob_id": "blob_...", "sha256": "...", "size": 291044, "mime": "text/plain" },
-  "spill": null | "~/.cache/ligand/sessions/<sid>/<call_id>.txt", "bytes": 291044 }`. `spill` is a copy of
+  "spill": null | "/home/iodide/.cache/ligand/sessions/<sid>/spill/<call_id>-<hash>.txt", "bytes": 291044 }`. `spill` is a copy of
   outputs > 2 KB in the session user's home that agents can reopen; older outputs are elided from the model's
   context (not from items) with a pointer to it and to the `session_recall` tool. Additive, optional fields.
 - `recall`: `{ "level": 1, "from_seq": 12, "to_seq": 80, "from_turn": 1, "to_turn": 6, "text": "I remember ...",
@@ -479,17 +479,42 @@ path needs `pkgs.bubblewrap`), `400 {error}` for anything else.
 ```
 
 **Running tools:** every tool call of a sandbox session (bash, file tools, web_fetch, view_image, background
-jobs, and its hooks) runs inside bubblewrap: read-only `/`, fresh `/dev` and `/proc` (own pid namespace),
-writable only the workspace (worktree; or the overlay), the session cache dir
-(`~/.cache/ligand/sessions/<sid>`: spill files, job logs) and `/tmp`. Network stays on. For a worktree, of the
-repo's shared `.git` only `objects/`, `refs/heads/ligand/`, `logs/refs/heads/ligand/` and the worktree's own
-gitdir are writable, so the agent can commit (and rebase) on its branch but can't move other branches or change
-`.git/config` or hooks. Secrets are covered with empty tmpfs (files: `/dev/null`): `~/.ssh`, `~/.gnupg`,
-`~/.config/sops*`, `~/.password-store`, keyrings, `~/.config/gh`, `~/.aws`, `~/.kube`, `~/.netrc`,
-`~/.git-credentials`, `~/.npmrc`, `~/.pypirc`, Claude/Codex/OpenCode credential files, `/run/secrets*`,
-`/run/credentials` (systemd LoadCredential), `/run/agenix`, `/run/keys`, `/var/lib/ligand`, `/run/user/<uid>`;
-`SSH_AUTH_SOCK` etc. are unset. setuid helpers (sudo) don't work inside. If bwrap is missing at call time the call
-fails with an error; it never runs unsandboxed. (server/ligand/sandbox.py; the runner is injectable for tests.)
+jobs, and its hooks) runs inside bubblewrap (server/ligand/sandbox.py `bwrap_argv`; the runner is injectable for
+tests). Exactly:
+- `--ro-bind / /`, fresh `--dev /dev`, `--proc /proc`; `--unshare-pid` (no `/proc/<pid>/root` of outside
+  processes), `--unshare-ipc`, `--new-session`, `--die-with-parent`. **Network stays on** (Sylvia's choice); this
+  also leaves *abstract* unix sockets (net-namespace scoped, e.g. `@/tmp/.X11-unix`) reachable.
+- `--tmpfs $HOME`: the home dir is empty. Bound back read-only: `~/.gitconfig`, `~/.config/git`, `~/.profile`,
+  `~/.bash_profile`, `~/.bashrc`, `~/.nix-profile`, `~/.local/state/nix`, `~/.config/nix`, `~/.nix-defexpr` (those
+  that exist, symlinks resolved), and the session's spill dir `~/.cache/ligand/sessions/<sid>/spill`.
+- `/tmp` = the session's own dir (`~/.cache/ligand/sessions/<sid>/tmp`, bound rw): private to the session, not the
+  host's /tmp, and kept between calls (a fresh tmpfs per call would lose files between two bash calls). ligand never
+  reads or writes anything in it.
+- Writable: the workspace only. Worktree: the worktree; the repo's `.git` is bound back read-only with only
+  `objects/`, `refs/heads/ligand/`, `logs/refs/heads/ligand/` and the worktree's own gitdir writable (its pointer
+  files `commondir`, `gitdir`, `config.worktree` and the worktree's `.git` file stay read-only). Overlay: the folder
+  through the kernel overlay.
+- Never mounted: the session cache dir itself, its `jobs/` dir (job pid/exit/log files), other sessions' files,
+  the rest of `~/.cache/ligand`. Everything ligand writes outside the sandbox (job files, spill files) is in dirs
+  the sandbox can't write, created with `O_EXCL|O_NOFOLLOW` (job exit codes with bash noclobber) and read with
+  `O_NOFOLLOW`; a ligand dir that turns out to be a symlink is refused.
+- Covered last (empty tmpfs, or `/dev/null` for files): `/run/user/<uid>` (session bus, gpg/ssh agents),
+  `/run/dbus` (system bus), `/run/docker.sock`, `/run/docker`, `/run/podman`, `/run/containerd`, `/run/screen`,
+  `/run/tmux`, `/run/ligand-worker`, `/var/run/docker.sock`, `/run/secrets*`, `/run/credentials` (systemd
+  LoadCredential), `/run/agenix*`, `/run/keys`, `/var/lib/sops-nix`, `/var/lib/ligand`; plus secret files below a
+  bound-back home path (e.g. `~/.config/git/credentials`). tmux/screen sockets under /tmp are out of reach with the
+  private /tmp. Unset: `SSH_AUTH_SOCK`, `SSH_AGENT_PID`, `GPG_AGENT_INFO`, `XDG_RUNTIME_DIR`,
+  `DBUS_SESSION_BUS_ADDRESS`, `CREDENTIALS_DIRECTORY`. setuid helpers (sudo) don't work inside (no_new_privs).
+- If bwrap is missing at call time the call fails with an error; it never runs unsandboxed.
+- Out-of-sandbox git on agent-writable trees: none for the prompt (no `git status` fingerprint for sandbox
+  workspaces); merge/diff/status use explicit `--git-dir`/`--work-tree` from the stored placement. Every git
+  command ligand runs has `-c core.fsmonitor=false -c core.hooksPath=/dev/null`.
+
+**Instruction files (all sessions):** an `AGENTS.md`/`CLAUDE.md` whose real path (checked on the opened file)
+leaves the project root (git root, or the folder outside git) is not read: it appears with `exists: false` and
+`error: "refused: it resolves to ..."`. `PUT /api/sessions/:id/project-files` and accepted proposals never write
+through a symlink (or a symlinked folder): edit the real file (for `CLAUDE.md -> AGENTS.md`, the AGENTS.md entry;
+its `same_as` names it). The house rules file may be a symlink.
 
 **System prompt:** sandboxed sessions get a fixed `<sandbox>` block after the base prompt: that the session is
 sandboxed, its workspace path and branch (or overlaid folder), that changes reach the canonical copy only when a
@@ -529,13 +554,16 @@ change `session.updated` / list order):
 }
 ```
 
-**`GET /api/sessions/:id/diff`** -> `{workspace, base_rev, target_branch, files: [{path, status: "added" |
+**`GET /api/sessions/:id/diff`** -> `{workspace, base_rev, target_branch, head_rev (worktree), fingerprint,
+files: [{path, status: "added" |
 "modified" | "deleted", insertions, deletions, binary}], diff: "unified diff text (git format; overlays: difflib,
 `diff --ligand a/x b/x` headers)", truncated: bool (diff capped at 2 MB), workspace_status}`. Worktree: from the
 merge base to the worktree as it is now, uncommitted and untracked (not ignored) files included. 400 if the session
-isn't sandboxed, 409 if discarded.
+isn't sandboxed, 409 if discarded. `fingerprint` identifies exactly this content (worktree: merge base + tree;
+overlay: every changed path with its content hash, binaries included); pass it to merge.
 
-**`POST /api/sessions/:id/merge`** (humans only; runs in the worker as iodide, outside the sandbox, with git
+**`POST /api/sessions/:id/merge`** `{fingerprint}` (required: the one `/diff` returned, so only what was reviewed
+is merged; missing -> 400) (humans only; runs in the worker as iodide, outside the sandbox, with git
 hooks and fsmonitor off) -> `200 {merged: true, merge_rev, commit_rev | null, target_branch, workspace_status}`
 (overlay: `{merged: true, files, workspace_status}`). Worktree: uncommitted work is first committed on the session
 branch ("ligand: uncommitted work from session <handle>", author = the session handle, trailer
@@ -546,7 +574,8 @@ touches changed in the real folder since the overlay was made (size or content; 
 is copied and `conflicts` lists them (also shown beforehand as `workspace_status.mergeable: false`,
 `merge_blocker_code: "conflict"`); after a merge the merged files become the new base. Refusals are
 `409 {merged: false, reason, error, conflicts, workspace_status}` with `reason`:
-`busy` (a turn or background job is running), `nothing_to_merge`, `canonical_dirty` (uncommitted tracked changes
+`busy` (a turn or background job is running), `nothing_to_merge`, `changed_since_review` (the workspace no longer
+matches `fingerprint`: reload the diff), `canonical_dirty` (uncommitted tracked changes
 or a merge in progress there), `detached`, `not_on_branch` (the worktree isn't on its branch), `unrelated`,
 `branch_tampered` (see Branch ownership),
 `conflict` (the merge was aborted, the canonical checkout is untouched; the leftovers commit stays on the session
@@ -556,8 +585,12 @@ Before anything is committed, `canonical_dirty` / `detached` / `not_on_branch` r
 Merging doesn't end the sandbox: the session can keep working and merge again.
 
 **`POST /api/sessions/:id/discard`** (humans only; 409 `busy` as above, 409 if already discarded) -> `200
-{discarded: true, branch_rev, workspace_status}`. Removes the worktree and deletes the branch (`branch_rev` is its
-last commit: recoverable with `git branch <name> <rev>` until git gc), or removes the overlay's upper dir. The
+{discarded: true, branch_rev, kept_ref, kept_rev, trash, workspace_status}` (all also on workspace_status).
+Nothing is lost. Worktree: the work as it was (uncommitted and untracked files included, as a snapshot commit on top
+of the branch) is kept as `kept_ref` = `refs/ligand-discarded/<handle>` (recover: `git branch <name>
+refs/ligand-discarded/<handle>`), then the worktree is removed and the branch deleted (`branch_rev` = its last
+tip). Overlay: the overlay dir (`upper/` = the changes, `base.json`) is moved to `trash` =
+`~/.cache/ligand/trash/<UTC yyyymmdd-hhmmss>-<handle>`. The
 session stays (history intact) with `workspace_status.state: "discarded"`; new input to it is refused with 409.
 
 **`GET /api/pending-merges`** (`?refresh=1` recomputes idle sessions first) -> sessions the viewer can see,

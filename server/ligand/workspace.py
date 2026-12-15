@@ -16,6 +16,7 @@ Nothing here deletes anything except ws_discard, which only a human can trigger.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -164,7 +165,7 @@ def _wt(pl: dict) -> tuple[str, str]:
     return gd, wt
 
 
-def _snapshot(gd: str, wt: str, head: str) -> tuple[str, str]:
+def _snapshot(gd: str, wt: str, head: str, msg: str = "ligand snapshot") -> tuple[str, str]:
     """(tree, commit) of the worktree as it is now, uncommitted and untracked (not ignored) files included,
     without touching its index: a copy of the index takes the `git add -A`. commit == head when clean."""
     with tempfile.TemporaryDirectory(prefix="ligand-ws-") as td:
@@ -178,7 +179,7 @@ def _snapshot(gd: str, wt: str, head: str) -> tuple[str, str]:
         tree = _out(["write-tree"], gd=gd, wt=wt, env=env)
     if tree == _out(["rev-parse", f"{head}^{{tree}}"], gd=gd):
         return tree, head
-    return tree, _out(["commit-tree", tree, "-p", head, "-m", "ligand snapshot"], gd=gd, env=SNAP_ID)
+    return tree, _out(["commit-tree", tree, "-p", head, "-m", msg], gd=gd, env=SNAP_ID)
 
 
 def _numstat(gd: str, a: str, b: str) -> list[dict]:
@@ -239,7 +240,9 @@ def _worktree_status(pl: dict) -> dict:
             "dirty_files": dirty, "files": len(files), "insertions": sum(f["insertions"] for f in files),
             "deletions": sum(f["deletions"] for f in files), "pending": pending,
             "mergeable": blocker is None, "merge_blocker": blocker, "merge_blocker_code": code,
-            "conflicts": conflicts, "fingerprint": tree}
+            "conflicts": conflicts, "tree": tree,
+            # what a review saw: the content a merge would bring, and where it would be measured from
+            "fingerprint": hashlib.sha1(f"{base}:{tree}".encode()).hexdigest()}
 
 
 # ---- overlay base record (conflict check) ------------------------------------------------------------------
@@ -479,7 +482,7 @@ def _overlay_status(pl: dict) -> dict:
             "insertions": sum(f["insertions"] for f in files), "deletions": sum(f["deletions"] for f in files),
             "pending": bool(files), "mergeable": not conflicts, "merge_blocker": blocker,
             "merge_blocker_code": "conflict" if conflicts else None, "conflicts": conflicts[:200],
-            "fingerprint": hashlib.sha1(diff.encode()).hexdigest() if files else None}
+            "fingerprint": _overlay_fingerprint(pl, files) if files else None}
 
 
 def _overlay_apply(pl: dict) -> int:
@@ -576,15 +579,16 @@ def ws_diff(ctx: T.Ctx, placement: dict) -> T.ToolResult:
             gd, wt = _wt(pl)
             files, diff = [], ""
             if st["base_rev"]:
-                files = _numstat(gd, st["base_rev"], st["fingerprint"])
+                files = _numstat(gd, st["base_rev"], st["tree"])
                 diff = _git(["diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", st["base_rev"],
-                             st["fingerprint"]], gd=gd).stdout
+                             st["tree"]], gd=gd).stdout
         else:
             st = _overlay_status(pl)
             files, diff = _overlay_diff(pl)
     except (WsError, OSError, ValueError) as e:
         return T.ToolResult(False, str(e), "error")
-    return _ok({"base_rev": st["base_rev"], "target_branch": st["target_branch"], "files": files,
+    return _ok({"base_rev": st["base_rev"], "target_branch": st["target_branch"], "head_rev": st.get("head_rev"),
+                "fingerprint": st["fingerprint"], "files": files,
                 "diff": diff[:DIFF_MAX], "truncated": len(diff) > DIFF_MAX, "status": st})
 
 
@@ -607,15 +611,26 @@ def _branch_tampered(pl: dict, handle: str, session: str) -> str | None:
     return None
 
 
-def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str = "") -> T.ToolResult:
+def _moved(st: dict, expect: str | None) -> dict | None:
+    if expect is not None and st["fingerprint"] != expect:
+        return {"merged": False, "reason": "changed_since_review", "conflicts": [], "status": st,
+                "error": "the sandbox changed since that diff was loaded; review the new diff, then merge"}
+    return None
+
+
+def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str = "",
+             expect: str | None = None) -> T.ToolResult:
     """Merge the session's work into the canonical copy. {"merged": true, ...} or {"merged": false, "reason",
-    "error", "conflicts"} (the server answers 409); a ToolResult error means something broke."""
+    "error", "conflicts"} (the server answers 409); a ToolResult error means something broke.
+    expect: the fingerprint the reviewed diff had; anything else is refused (changed_since_review)."""
     pl = placement
     try:
         if pl["workspace"] == "overlay":
             st = _overlay_status(pl)
             if not st["pending"]:
                 return _ok({"merged": False, "reason": "nothing_to_merge", "error": "no changes to merge"})
+            if _moved(st, expect):
+                return _ok(_moved(st, expect))
             if st["conflicts"]:   # never let the sandbox's version silently overwrite a newer real file
                 return _ok({"merged": False, "reason": "conflict", "conflicts": st["conflicts"], "status": st,
                             "error": st["merge_blocker"] + ". Nothing was copied; reconcile those files (or ask "
@@ -627,6 +642,8 @@ def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str 
         top, branch = pl["repo"], pl["branch"]
         if not st["pending"]:
             return _ok({"merged": False, "reason": "nothing_to_merge", "error": "no changes to merge"})
+        if _moved(st, expect):
+            return _ok(_moved(st, expect))
         bad = _branch_tampered(pl, handle, session)
         if bad:
             return _ok({"merged": False, "reason": "branch_tampered", "error": bad, "conflicts": []})
@@ -663,16 +680,39 @@ def ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str 
         return T.ToolResult(False, str(e), "error")
 
 
-def ws_discard(ctx: T.Ctx, placement: dict) -> T.ToolResult:
-    """Remove the worktree and its branch, or the overlay's upper dir. {"discarded": true, "branch_rev"}:
-    branch_rev is the branch's last commit, recoverable with `git branch <name> <rev>` until git gc prunes it."""
+def ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
+    """Remove the session's workspace, keeping everything recoverable (nothing in ligand deletes work):
+    worktree: the work, uncommitted files included, is committed (a snapshot commit, not on any branch) and kept
+    as refs/ligand-discarded/<handle>; then the worktree and the branch are removed. Recover with
+    `git branch <name> refs/ligand-discarded/<handle>`.
+    overlay: the overlay dir (upper = the changes, base.json) moves to ~/.cache/ligand/trash/<time>-<handle>."""
+    import time as _time
     pl = placement
+    stamp = _time.strftime("%Y%m%d-%H%M%S", _time.gmtime())
     try:
         if pl["workspace"] == "overlay":
-            _rmtree(os.path.dirname(pl["upper"]))
-            return _ok({"discarded": True, "branch_rev": None})
+            ov = os.path.dirname(pl["upper"])
+            trash = os.path.join(SB.private_dir(os.path.join(SB.CACHE_ROOT, "trash")),
+                                 f"{stamp}-{handle or os.path.basename(ov)}")
+            if os.path.isdir(ov):
+                os.rename(ov, trash)
+            return _ok({"discarded": True, "branch_rev": None, "kept_ref": None, "kept_rev": None, "trash": trash})
         top, branch, wt = pl["repo"], pl["branch"], pl["root"]
+        handle = handle or branch.split("/", 1)[1]
         rev = _git(["rev-parse", "-q", "--verify", f"refs/heads/{branch}"], cwd=top, check=False).stdout.strip()
+        keep = rev or None
+        if os.path.isdir(wt):
+            try:
+                gd, wt = _wt(pl)
+                head = _out(["rev-parse", "HEAD"], gd=gd)
+                _, keep = _snapshot(gd, wt, head, f"ligand: work of session {handle} when it was discarded "
+                                                  "(uncommitted files included)")
+            except (WsError, OSError) as e:   # tampered/broken worktree: keep the branch tip at least
+                if not keep:
+                    raise WsError(f"couldn't snapshot the worktree before discarding it ({e}); nothing removed")
+        kept_ref = f"refs/ligand-discarded/{handle}"
+        if keep:
+            _git(["update-ref", "-m", "ligand discard", kept_ref, keep], cwd=top)
         if os.path.isdir(wt):
             r = _git(["worktree", "remove", "--force", "--force", wt], cwd=top, check=False)
             if r.returncode and os.path.isdir(wt):
@@ -683,9 +723,20 @@ def ws_discard(ctx: T.Ctx, placement: dict) -> T.ToolResult:
         rec = os.path.join(pl["git_dir"], "ligand", "branches", os.path.basename(branch))
         if os.path.exists(rec):
             os.unlink(rec)
-        return _ok({"discarded": True, "branch_rev": rev or None})
+        return _ok({"discarded": True, "branch_rev": rev or None, "kept_ref": kept_ref if keep else None,
+                    "kept_rev": keep, "trash": None})
     except (WsError, OSError, ValueError) as e:
         return T.ToolResult(False, str(e), "error")
+
+
+def _overlay_fingerprint(pl: dict, files: list[dict]) -> str:
+    """Hash of every change's path, kind and upper-dir content (binary files included)."""
+    import hashlib
+    h = hashlib.sha1()
+    for f in files:
+        st = _fstate(os.path.join(pl["upper"], f["path"])) if f["status"] != "deleted" else None
+        h.update(f"{f['path']}\0{f['status']}\0{st[2] if st else ''}\n".encode())
+    return h.hexdigest()
 
 
 INTERNAL = {"ws_create": ws_create, "ws_status": ws_status, "ws_diff": ws_diff, "ws_merge": ws_merge,
