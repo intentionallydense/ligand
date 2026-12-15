@@ -204,7 +204,80 @@ def read_image(ctx: Ctx, path: str, max_bytes: int = 5 * 1024 * 1024) -> ToolRes
     return ToolResult(True, _json.dumps({"path": fp, "b64": base64.b64encode(data).decode()}), f"{len(data)} bytes")
 
 
-INTERNAL = {"check_dir": check_dir, "list_dirs": list_dirs, "find_projects": find_projects, "read_image": read_image}
+HOOK_OUTPUT_MAX = 1_000_000   # bytes of stdout / stderr kept from one hook run
+
+
+def run_hook(ctx: Ctx, command: str, stdin: str = "", args: list | None = None, env: dict | None = None) -> ToolResult:
+    """Internal: run one Claude-Code-style command hook as the session user. Shell form (`bash -c command`) unless
+    `args` is given (exec form: [command, *args], no shell). JSON text: {code, stdout, stderr, timed_out, error}.
+    code is null when the hook didn't start, timed out or was cancelled."""
+    import json as _json
+    argv = [command, *[str(a) for a in args]] if args is not None else ["bash", "-c", command]
+    out = {"code": None, "stdout": "", "stderr": "", "timed_out": False, "error": None}
+    try:
+        p = subprocess.Popen(argv, cwd=ctx.cwd, env={**os.environ, **ctx.env, **(env or {})}, stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    except OSError as e:
+        out["error"] = f"failed to start: {e.strerror or e}"
+        return ToolResult(False, _json.dumps(out), "hook failed to start")
+    bufs: dict[str, bytes] = {}
+
+    def pump(name, f):
+        bufs[name] = f.read(HOOK_OUTPUT_MAX)
+        f.read()   # drain the rest so the hook never blocks on a full pipe
+
+    readers = [threading.Thread(target=pump, args=(n, f), daemon=True) for n, f in (("o", p.stdout), ("e", p.stderr))]
+    for r in readers:
+        r.start()
+    try:
+        p.stdin.write(stdin.encode())
+        p.stdin.close()
+    except OSError:   # the hook didn't read its input (exited early): fine
+        pass
+    deadline = time.monotonic() + ctx.timeout
+    while p.poll() is None:
+        if ctx.cancelled() or time.monotonic() > deadline:
+            out["timed_out"] = not ctx.cancelled()
+            out["error"] = "timed out" if out["timed_out"] else "cancelled"
+            os.killpg(p.pid, signal.SIGKILL)  # the whole group, by pgid
+            p.wait()
+            break
+        time.sleep(0.02)
+    for r in readers:
+        r.join(5)   # a background child that kept the pipes open is not waited for
+    for f in (p.stdout, p.stderr):
+        if not any(r.is_alive() for r in readers):
+            f.close()
+    out["stdout"] = bufs.get("o", b"").decode("utf-8", errors="replace")
+    out["stderr"] = bufs.get("e", b"").decode("utf-8", errors="replace")
+    if out["error"] is None:
+        out["code"] = p.returncode
+    return ToolResult(True, _json.dumps(out), f"hook exit {out['code']}")
+
+
+def hook_settings(ctx: Ctx, path: str | None = None) -> ToolResult:
+    """Internal: the session user's home, plus only the `hooks` and `disableAllHooks` keys of their Claude Code
+    settings (default ~/.claude/settings.json; nothing else in that file, e.g. `env`, ever leaves the worker)."""
+    import json as _json
+    home = os.path.expanduser("~")
+    out = {"home": home, "hooks": {}, "disableAllHooks": False, "error": None}
+    if path:
+        fp = os.path.expanduser(path)
+        try:
+            with open(fp, encoding="utf-8") as f:
+                s = _json.load(f)
+            if isinstance(s, dict):
+                out["hooks"] = s.get("hooks") if isinstance(s.get("hooks"), dict) else {}
+                out["disableAllHooks"] = bool(s.get("disableAllHooks"))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as e:
+            out["error"] = f"can't read {fp}: {type(e).__name__}"
+    return ToolResult(True, _json.dumps(out), "ok")
+
+
+INTERNAL = {"check_dir": check_dir, "list_dirs": list_dirs, "find_projects": find_projects, "read_image": read_image,
+            "run_hook": run_hook, "hook_settings": hook_settings}
 
 
 def _schema(name, desc, props, required):

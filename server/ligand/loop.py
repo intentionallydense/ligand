@@ -16,6 +16,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from . import media
+from . import hooks as H
 from . import memory as M
 from . import tools as T
 from . import usage as U
@@ -252,6 +253,9 @@ class Runner:
         self.auto_models = auto_models   # {"provider": "go", "exclude": [...]} -> list live from the provider
         self._models_at = 0.0
         self.executor = executor or local_executor   # RemoteExecutor(socket) in production
+        self.hooks: H.Hooks | None = None             # Claude-Code-compatible hooks (__main__ sets them up)
+        self.hook_started: set[str] = set()           # sessions whose SessionStart hooks ran in this process
+        self.hook_floor: dict[str, int] = {}          # session -> first item seq of the running turn
         self.store = store
         self.providers = providers          # name -> provider object
         self.models = models                # model id -> provider name
@@ -416,6 +420,8 @@ class Runner:
                 seen_user += 1
                 text = it["text"] if not text_cap or len(it["text"]) <= text_cap else \
                     it["text"][:text_cap] + f"\n[... {len(it['text']) - text_cap} more chars]"
+                if it.get("hook_context"):   # SessionStart / UserPromptSubmit hook output, persisted at send time
+                    text = "\n".join(it["hook_context"]) + "\n\n" + text
                 parts, stub = self.image_parts(it.get("attachments"), images, bool(cut and seen_user <= cut))
                 text = (text + "\n" + stub).strip() if stub else text
                 content = ([{"type": "text", "text": text}] if text else []) + parts if parts else text
@@ -511,6 +517,9 @@ class Runner:
         st = self.store
         try:
             st.update_session(sid, {"state": "running", "backoff_until": None})
+            items = st.items(sid)   # prompt hooks look at user messages from here on (queued and steered too)
+            self.hook_floor[sid] = min((it["seq"] for it in items if it.get("turn") == turn["id"]), default=None) \
+                or max((it["seq"] for it in items if it["type"] == "message" and it.get("role") == "user"), default=0)
             for _ in range(MAX_STEPS):
                 if cancel.is_set():
                     break
@@ -532,6 +541,9 @@ class Runner:
             if s["state"] != "rate_limited":
                 st.update_session(sid, {"state": "idle"})
             nxt = None
+            self.hook_floor.pop(sid, None)
+            if self.hooks:
+                self.hooks.stop_blocks.pop(sid, None)
             with self.lock:
                 self.active.pop(sid, None)
                 self.active_turn.pop(sid, None)
@@ -562,7 +574,10 @@ class Runner:
         model = session["model"]
         schemas = [s for s, _ in T.TOOLS.values()] + [s for s, _ in SESSION_TOOLS.values()] \
             + ([s for s, _ in WIKI_TOOLS.values()] if self.wiki else [])
+        if self.hooks and not self._prompt_hooks(session, turn, cancel):
+            return False
         msg_item = think_item = None
+        said = []   # this step's assistant text, for Stop hooks
         buf = {"text": "", "thinking": ""}
         last_flush = time.monotonic()
         calls = []
@@ -596,6 +611,7 @@ class Runner:
                         break
                     if kind == "text":
                         buf["text"] += val
+                        said.append(val)
                     elif kind == "reasoning":
                         buf["thinking"] += val
                     elif kind == "tool_call":
@@ -612,14 +628,91 @@ class Runner:
             st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text": f"provider error: {e}"})
             return False
         flush(force=True)
-        if not calls or cancel.is_set():
+        if cancel.is_set():
             return False
+        if not calls:
+            return bool(self.hooks) and self._stop_hooks(session, turn, "".join(said), cancel)
+        if self.hooks:
+            self.hooks.stop_blocks.pop(sid, None)   # Claude Code resets the continuation count on a tool call
         used = {it.get("call_id") for it in st.items(sid) if it["type"] == "tool_call"}
         recorded = [self._record_call(session, turn, c, used) for c in calls]
         for item, args, bad in recorded:
             if cancel.is_set():
                 break
-            self._exec_call(session, turn, item, args, bad, cancel)
+            if self._exec_call(session, turn, item, args, bad, cancel):
+                return False   # a hook returned continue: false
+        return True
+
+    # ---- hooks (hooks.py) -------------------------------------------------------------------
+    def _hook_notices(self, session, turn, event: str, o: H.Outcome):
+        for t in o.notices:
+            self.store.add_item(session["id"], turn["id"], session["agent"], "notice",
+                                {"kind": "hook", "event": event, "text": t})
+        if o.stop:
+            self.store.add_item(session["id"], turn["id"], session["agent"], "notice",
+                                {"kind": "hook", "event": event, "text": o.stop_reason})
+
+    def _prompt_hooks(self, session: dict, turn: dict, cancel) -> bool:
+        """SessionStart (first prompt this process sees for the session) and UserPromptSubmit, once per user
+        message. Context is persisted on the message (hook_context); a blocked message gets hook_blocked and
+        leaves the model's view. False = nothing left to answer (or continue: false)."""
+        st, sid = self.store, session["id"]
+        floor = self.hook_floor.get(sid, 0)
+        items = M.live(st.items(sid))
+        todo = [it for it in items if it["type"] == "message" and it.get("role") == "user" and it["seq"] >= floor
+                and not it.get("hooks_checked")]
+        for it in todo:
+            ctx = []
+            if sid not in self.hook_started:
+                self.hook_started.add(sid)
+                src = "resume" if any(i["type"] == "message" and i.get("role") == "assistant" for i in items) \
+                    else "startup"
+                o = self.hooks.run(session, "SessionStart", {"source": src, "model": session["model"]}, src,
+                                   cancel.is_set)
+                o.stop = False   # SessionStart can't stop anything
+                self._hook_notices(session, turn, "SessionStart", o)
+                ctx += [H.reminder("SessionStart", c) for c in o.context]
+            o = self.hooks.run(session, "UserPromptSubmit", {"prompt": it["text"]}, None, cancel.is_set)
+            self._hook_notices(session, turn, "UserPromptSubmit", o)
+            patch: dict = {"hooks_checked": True}
+            if o.blocked:
+                patch["hook_blocked"] = o.reason
+                st.add_item(sid, turn["id"], session["agent"], "notice",
+                            {"kind": "hook", "event": "UserPromptSubmit",
+                             "text": f"UserPromptSubmit hook blocked this message: {o.reason}"})
+            else:
+                ctx += [H.reminder("UserPromptSubmit", c) for c in o.context]
+            if ctx:
+                patch["hook_context"] = ctx
+            st.update_item(sid, it["id"], patch=patch)
+            if o.stop or cancel.is_set():
+                return False
+        if not todo:
+            return True
+        # live() drops blocked messages: is there anything left in this turn for the model to answer?
+        return any(it["type"] in ("message", "tool_call", "tool_result")
+                   for it in M.live(st.items(sid)) if it["seq"] >= floor)
+
+    def _stop_hooks(self, session: dict, turn: dict, said: str, cancel) -> bool:
+        """Stop hooks when the model ends its turn. True = a hook sent it back to work (its reason becomes a
+        user-role message marked hook_feedback: "Stop")."""
+        sid = session["id"]
+        n = self.hooks.stop_blocks.get(sid, 0)
+        o = self.hooks.run(session, "Stop", {"stop_hook_active": n > 0, "last_assistant_message": said}, None,
+                           cancel.is_set)
+        self._hook_notices(session, turn, "Stop", o)
+        if o.stop or cancel.is_set() or not (o.blocked or o.context):
+            return False
+        if n >= H.STOP_BLOCK_CAP:
+            self.store.add_item(sid, turn["id"], session["agent"], "notice", {
+                "kind": "hook", "event": "Stop", "text": f"Stop hooks continued the turn {n} times in a row; ending it"})
+            return False
+        self.hooks.stop_blocks[sid] = n + 1
+        parts = (["Stop hook feedback:\n" + "\n".join(o.feedback)] if o.blocked else []) + \
+            [H.reminder("Stop", c) for c in o.context]
+        self.store.add_item(sid, turn["id"], session["agent"], "message", {
+            "role": "user", "text": "\n\n".join(parts), "attachments": [], "context_view": None,
+            "hook_feedback": "Stop", "hooks_checked": True})
         return True
 
     def _record_call(self, session: dict, turn: dict, c: dict, used: set | None = None):
@@ -660,15 +753,32 @@ class Runner:
         return {**p, "session": session["id"], "session_handle": self.store.session_handle(session["id"]),
                 "model": session.get("model")}
 
-    def _exec_call(self, session, turn, item, args, bad, cancel):
+    def _exec_call(self, session, turn, item, args, bad, cancel) -> bool:
+        """Run one recorded call. True = a hook asked to end the turn (continue: false)."""
         st, sid, agent = self.store, session["id"], session["agent"]
         call_id, name = item["call_id"], item["tool"]
         if bad:
             st.update_item(sid, item["id"], patch={"status": "error"})
             st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": False, "summary": bad,
                                                                 "text": bad, "body_ref": None})
-            return
+            return False
+        pre = None
+        if self.hooks:
+            pre, new_args = self.hooks.pre_tool(session, name, args, call_id, cancel.is_set)
+            self._hook_notices(session, turn, "PreToolUse", pre)
+            if pre.blocked:   # exit 2 / deny: the model gets the reason as the tool's error
+                st.update_item(sid, item["id"], patch={"status": "denied", "denied_by": "hook",
+                                                       "denied_reason": pre.reason})
+                text = "\n\n".join([pre.reason] + [H.reminder(f"PreToolUse:{H.cc_name(name)}", c) for c in pre.context])
+                st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": False,
+                                                                    "summary": pre.reason[:300], "text": text,
+                                                                    "body_ref": None})
+                return pre.stop
+            if new_args is not None:   # updatedInput: run with the hook's args; the model's own stay in `args`
+                args = new_args
+                st.update_item(sid, item["id"], patch={"hook_args": args})
         st.update_item(sid, item["id"], patch={"status": "running"})
+        t0 = time.monotonic()
         ctx = T.Ctx(cwd=session["placement"]["path"], cancelled=cancel.is_set)
         try:
             if name in SESSION_TOOLS:
@@ -695,6 +805,17 @@ class Runner:
             body_ref = st.put_blob(raw)
             where = f"the file {spill}" if spill else f"session_recall(call_id={call_id!r}, offset=...)"
             text = res.text[: T.INLINE_LIMIT // 2] + f"\n[... truncated; full output in {where}]"
+        extra, stop = [], bool(pre and pre.stop)
+        if pre:
+            extra += [H.reminder(f"PreToolUse:{H.cc_name(name)}", c) for c in pre.context]
+        if self.hooks and res.ok and not cancel.is_set():   # Claude Code runs PostToolUse after successful calls
+            post = self.hooks.post_tool(session, name, args, call_id, res, int((time.monotonic() - t0) * 1000),
+                                        cancel.is_set)
+            self._hook_notices(session, turn, "PostToolUse", post)
+            extra += post.feedback + [H.reminder(f"PostToolUse:{H.cc_name(name)}", c) for c in post.context]
+            stop = stop or post.stop
+        if extra:   # hook output rides along with the result the model sees
+            text = "\n\n".join([text] + extra)
         st.update_item(sid, item["id"], patch={"status": "done" if res.ok else "error"})
         st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": res.ok, "summary": res.summary,
                                                             "text": text, "body_ref": body_ref, "spill": spill,
@@ -703,3 +824,4 @@ class Runner:
         if res.taints and not session.get("taint"):
             st.update_session(sid, {"taint": True})
             session["taint"] = True
+        return stop

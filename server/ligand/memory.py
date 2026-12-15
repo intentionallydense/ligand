@@ -316,4 +316,4 @@ class Folder:
 
 
 def live(items: list[dict]) -> list[dict]:
-    return [it for it in items if not (it.get("queued") or it.get("cancelled"))]
+    return [it for it in items if not (it.get("queued") or it.get("cancelled") or it.get("hook_blocked"))]
