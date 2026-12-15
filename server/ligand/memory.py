@@ -41,6 +41,7 @@ HIGH, LOW = 0.80, 0.65     # a turn that ends at HIGH * budget starts a pass, wh
 UNKNOWN_LIMIT = 128_000    # tokens: a model's window if its provider doesn't say
 RESERVE_TOKENS = 32_000    # most room kept free in the window for the model's reply (see Limits)
 CHARS_PER_TOKEN = 3        # assumed for text the provider hasn't counted yet. Prose has ~4, code and tool output ~3
+MAX_CHARS_PER_TOKEN = 8    # a count that comes to more is wrong (some providers leave out what they had cached)
 RAIL_GOAL, RAIL_CUT = 0.90, 0.75   # over the rail, a step that gets down to RAIL_GOAL of it is enough; leaving turns
                            # out goes down to RAIL_CUT. The room this makes keeps the prefix still for a while
 RAIL_MEMORIES = 0.40       # ... and memories may take this much of it
@@ -75,6 +76,12 @@ LN_PROMPT = (
     "was superseded or finished without consequence. Don't use tools. Under {w} words.")
 
 
+def text_size(s: str) -> int:
+    """How long a text is for every estimate here ("chars"): its UTF-8 bytes, so plain English counts as its length. Other
+    scripts take more tokens a char (Chinese about one), and more bytes too (Chinese three)."""
+    return len(s) if s.isascii() else len(s.encode("utf-8", "replace"))
+
+
 class Limits:
     """The sizes that decide about folding, in tokens, for one session and its model; and the one estimate of what a
     request takes, used by the trigger, the rail and GET /context alike.
@@ -92,7 +99,8 @@ class Limits:
         reserve = max(context // 20, min(output or RESERVE_TOKENS, RESERVE_TOKENS, context // 8))
         self.rail = min(self.budget, context - reserve)
         last = last or {}
-        self.counted, self.counted_chars = last.get("prompt_tokens") or 0, last.get("prompt_chars") or 0
+        self.counted, self.counted_chars = last.get("prompt_tokens") or 0, last.get("prompt_bytes") or 0
+        self.counted = max(self.counted, round(self.counted_chars / MAX_CHARS_PER_TOKEN))
         if not self.counted or not self.counted_chars or last.get("model") != model:
             rate = self.counted / self.counted_chars if self.counted and self.counted_chars else 0
             self.counted = self.counted_chars = 0
@@ -131,12 +139,12 @@ def _images(it: dict, old: bool = False) -> int:
 
 def _size(it: dict) -> int:
     if it["type"] == "message":
-        return len(it.get("text") or "") + _images(it)
+        return text_size(it.get("text") or "") + _images(it)
     if it["type"] == "tool_call":
-        return len(json.dumps(it.get("args"), ensure_ascii=False)) + 40
+        return text_size(json.dumps(it.get("args"), ensure_ascii=False)) + 40
     if it["type"] == "tool_result":
-        return min(len(it.get("text") or ""), RESULT_CAP) + 40 + _images(it)
-    return len(notice_text(it) or "")
+        return text_size((it.get("text") or "")[:RESULT_CAP]) + 40 + _images(it)
+    return text_size(notice_text(it) or "")
 
 
 STUB_CHARS = 300          # an elided tool output is sent as a pointer of about this size
@@ -152,10 +160,10 @@ def sent_sizes(raw: list[dict], cut: int, offset: int, elide_min: int) -> list[i
             seen += 1
         old = bool(cut and seen <= cut) and not it.get("restored")
         if it["type"] == "tool_result":
-            n = len(it.get("text") or it.get("summary") or "")
-            out.append((STUB_CHARS if old and n > elide_min else n) + 40 + _images(it, old))
+            text = it.get("text") or it.get("summary") or ""
+            out.append((STUB_CHARS if old and len(text) > elide_min else text_size(text)) + 40 + _images(it, old))
         elif it["type"] == "message":
-            out.append(len(it.get("text") or "") + _images(it, old))
+            out.append(text_size(it.get("text") or "") + _images(it, old))
         else:
             out.append(_size(it))
     return out
@@ -164,7 +172,7 @@ def sent_sizes(raw: list[dict], cut: int, offset: int, elide_min: int) -> list[i
 def load(items: list[dict], raw: list[dict], cut: int, offset: int, elide_min: int) -> tuple[list[int], int]:
     """(size of each raw item as sent, size of every pinned message). Pinned messages are sent wherever the raw tail
     starts, so their text counts in the second number only."""
-    sizes = [max(0, n - len(it["text"])) if it.get("pinned") and it["type"] == "message" else n
+    sizes = [max(0, n - text_size(it["text"])) if it.get("pinned") and it["type"] == "message" else n
              for it, n in zip(raw, sent_sizes(raw, cut, offset, elide_min))]
     return sizes, sum(map(pin_size, pinned(items)))
 
@@ -270,9 +278,9 @@ def remembered(recalls: list[dict], items: list[dict], trace=None, words: bool =
 
 def trim(recalls: list[dict], items: list[dict], room: int) -> tuple[bool, int]:
     """(words, since) for remembered(), so that the recalls take at most `room` chars (pinned messages aside)."""
-    if sum(len(m["content"]) for r in recalls for m in exchange(r, items)) <= room:
+    if sum(text_size(m["content"]) for r in recalls for m in exchange(r, items)) <= room:
         return True, 0
-    sizes = [sum(len(m["content"]) for m in exchange(r)) for r in recalls]
+    sizes = [sum(text_size(m["content"]) for m in exchange(r)) for r in recalls]
     n = 0
     while n < len(recalls) and sum(sizes[n:]) > room:
         n += 1

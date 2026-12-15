@@ -20,10 +20,10 @@ RECALL_TEXT_MAX = 8_000   # chars; memories are sent with every request
 
 # ---- measuring a request ---------------------------------------------------------------------------------------
 def content_size(content) -> int:
-    """Chars of a message's content; an image counts as memory.IMAGE_CHARS, never its base64."""
+    """Size of a message's content in chars (memory.text_size); an image counts as memory.IMAGE_CHARS, never its base64."""
     if isinstance(content, list):
-        return sum(M.IMAGE_CHARS if p.get("type") == "image_url" else len(p.get("text") or "") for p in content)
-    return len(content or "")
+        return sum(M.IMAGE_CHARS if p.get("type") == "image_url" else M.text_size(p.get("text") or "") for p in content)
+    return M.text_size(content or "")
 
 
 def call_size(c: dict) -> int:
@@ -35,7 +35,7 @@ def message_size(m: dict) -> int:
 
 
 def tools_size(tools: list) -> int:
-    return len(json.dumps(tools, ensure_ascii=False)) if tools else 0
+    return M.text_size(json.dumps(tools, ensure_ascii=False)) if tools else 0
 
 
 def digest(messages: list, tools: list, model: str) -> str:
@@ -43,8 +43,9 @@ def digest(messages: list, tools: list, model: str) -> str:
 
 
 def measure(messages: list, tools: list, model: str) -> dict:
-    """Recorded with a turn call's usage, so its reported prompt_tokens can be compared with later requests."""
-    return {"prompt_chars": sum(map(message_size, messages)) + tools_size(tools), "prompt_msgs": len(messages),
+    """Recorded with a turn call's usage, so its reported prompt_tokens can be compared with later requests. (It was
+    `prompt_chars`, in real chars, until 12-15.)"""
+    return {"prompt_bytes": sum(map(message_size, messages)) + tools_size(tools), "prompt_msgs": len(messages),
             "prompt_sha": digest(messages, tools, model)}
 
 
@@ -62,7 +63,7 @@ class Trace:
             for p in content:
                 self.sections["images" if p.get("type") == "image_url" else section] += content_size([p])
         else:
-            self.sections[section] += len(content or "")
+            self.sections[section] += content_size(content)
 
     def recall(self, r: dict, msgs: list[dict]) -> None:
         n = sum(content_size(m["content"]) for m in msgs)
@@ -119,7 +120,7 @@ def view(runner, session: dict) -> dict:
     tr.sections["tools"] = tools_size(tools)
     total = sum(map(message_size, msgs)) + tools_size(tools)
     last, lim = st.last_prompt(sid) or {}, runner.limits(session)
-    reported, then, n = last.get("prompt_tokens"), last.get("prompt_chars"), last.get("prompt_msgs") or 0
+    reported, then, n = last.get("prompt_tokens"), last.get("prompt_bytes"), last.get("prompt_msgs") or 0
     tail = msgs[n:]
     # the request the provider counted, plus at most the model's own answer to it (not in that count): exact
     exact = bool(reported and then and len(tail) <= 1 and all(m["role"] == "assistant" and not m.get("tool_calls")
@@ -153,7 +154,7 @@ def view(runner, session: dict) -> dict:
                     "tokens": round(now_ * ratio), "saved_tokens": round(max(0, full - now_) * ratio)}
                    for it, now_, full in tr.elided],
         "pins": [{"item_id": it["id"], "seq": it["seq"], "turn": tn[it["seq"]], "role": it["role"],
-                  "tokens": round(len(it["text"]) * ratio)} for it in M.pinned(items)],
+                  "tokens": round(M.text_size(it["text"]) * ratio)} for it in M.pinned(items)],
         "cache": {"hit_rate": round(cached / reported, 4), "cached_tokens": cached, "prompt_tokens": reported}
         if reported and cached is not None else None,
         "folding": runner.folder.folding(sid), "last_fold_error": (session.get("memory") or {}).get("last_fold_error")}

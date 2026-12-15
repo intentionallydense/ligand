@@ -346,15 +346,30 @@ class Budget(TC.Context):
         for c in (1000, 32_000, 128_000, 200_000, 450_000):
             self.assertGreater(lim(context=c, output=c).rail, lim(context=c).high)
         self.assertEqual(lim().tokens(3000), 1000)       # nothing counted: 3 chars a token
-        prose = lim(prompt_tokens=1000, prompt_chars=5000, model="m")
+        prose = lim(prompt_tokens=1000, prompt_bytes=5000, model="m")
         self.assertEqual((prose.tokens(5000), prose.tokens(2500), prose.tokens(8000)), (1000, 500, 2000))     # what's new: 3
-        dense = lim(prompt_tokens=1000, prompt_chars=2000, model="m")
+        dense = lim(prompt_tokens=1000, prompt_bytes=2000, model="m")
         self.assertEqual((dense.tokens(2000), dense.tokens(3000)), (1000, 1500))
-        self.assertEqual(lim(prompt_tokens=1000, prompt_chars=5000, model="other").tokens(6000), 2000)
+        self.assertEqual(lim(prompt_tokens=1000, prompt_bytes=5000, model="other").tokens(6000), 2000)
         self.assertEqual(lim(prompt_tokens=777, model="m").tokens(6000), 2000)      # of how many chars isn't known
         for x in (prose, dense, big):
             for t in (10, 999, 1000, 5000):
                 self.assertAlmostEqual(x.tokens(x.chars(t)), t, delta=1)
+
+    def test_text_that_isnt_latin(self):
+        """A Chinese char is about a token: counted as a third of one, a paste went out at three times the window."""
+        self.model.model_info["m"] = {"limit": {"context": 60_000, "output": 8000}}
+        self.go()      # (counted: plain English)
+        self.go("\u4e2d\u6587" * 60_000)
+        real = [sum(len(m["content"]) for m in msgs if m["content"]) for msgs in self.sent]
+        self.assertLess(real[-1], 60_000)
+        self.assertIn("\u4e2d", self.sent[-1][-1]["content"])
+        self.assertEqual([M.text_size(t) for t in ("abc", "\u4e2d\u6587", "\u043f\u0440", "\ud800")], [3, 6, 4, 1])
+
+    def test_a_provider_that_counts_only_what_wasnt_cached(self):
+        low = M.Limits(400_000, None, None, {"prompt_tokens": 50, "prompt_bytes": 400_000, "model": "m"}, "m")
+        self.assertEqual(low.tokens(400_000), 50_000)
+        self.assertAlmostEqual(low.tokens(low.chars(70_000)), 70_000, delta=1)
 
     def test_window_outlives_the_model_list(self):
         self.go()

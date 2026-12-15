@@ -618,7 +618,7 @@ class Runner:
                 past = bool(cut and seen_user <= cut)
                 old = past and not it.get("restored")   # a person may have asked for it in full again (context.py)
                 big = len(content) > ELIDE_MIN
-                full = len(content) + M._images(it)
+                full = M.text_size(content) + M._images(it)
                 if old and big:
                     where = f"full output in {it['spill']} (read_file / grep it) or " \
                         if it.get("spill") and not it.get("spill_missing") else ""

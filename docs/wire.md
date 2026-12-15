@@ -946,7 +946,7 @@ all of them. Errors are `{error, reason}`. Nothing needs migrating: every stored
 - `estimated: false`: the request is the one the provider last counted, give or take the model's reply to it, so
   `used_tokens` = its `prompt_tokens` = `session.usage.context_tokens` (that reply isn't counted yet). Otherwise `true`:
   the current size at the session's last observed tokens-per-char, on the high side: text added since, and everything if nothing
-  was reported yet or another model was asked, counts at least one token per 3 chars. Folding goes by the same estimate.
+  was reported yet or another model was asked, counts at least one token per 3 chars (of UTF-8 bytes, so about one a char for Chinese). Folding goes by the same estimate.
 - `limit`: the provider's `/models` (`limit.context`, as OpenCode Go has it, or `context_length`), else null.
 - **When ligand folds** (12-15, draft — pending Mica's confirmation): `budget` = the smaller of config `fold_budget_tokens` (default
   400000) and the model's window (its `limit`; if unknown, the one last known for that model, else 128000. Config
