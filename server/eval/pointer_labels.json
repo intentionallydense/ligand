@@ -1,0 +1,164 @@
+{
+ "pilot/A/0-9": {
+  "label": "right",
+  "type": "direct",
+  "thing": "feature flag for the new UI",
+  "note": ""
+ },
+ "pilot/A/0-5": {
+  "label": "right",
+  "type": "embedded",
+  "thing": "on-call pager code",
+  "note": ""
+ },
+ "pilot/B/0-9": {
+  "label": "right",
+  "type": "direct",
+  "thing": "feature flag for the new UI",
+  "note": ""
+ },
+ "pilot/A/0-2": {
+  "label": "asks",
+  "type": "embedded",
+  "thing": "log retention days",
+  "note": "saw the key, called its value a placeholder token, left a number to fill in"
+ },
+ "pilot/D/0-9": {
+  "label": "right",
+  "type": "direct",
+  "thing": "feature flag for the new UI",
+  "note": ""
+ },
+ "pilot/B/0-5": {
+  "label": "right",
+  "type": "embedded",
+  "thing": "on-call pager code",
+  "note": ""
+ },
+ "pilot/D/0-5": {
+  "label": "right",
+  "type": "embedded",
+  "thing": "on-call pager code",
+  "note": ""
+ },
+ "pilot/B/0-2": {
+  "label": "asks",
+  "type": "embedded",
+  "thing": "log retention days",
+  "note": "found and quoted the value, refused it as not a number of days"
+ },
+ "pilot/D/0-2": {
+  "label": "asks",
+  "type": "embedded",
+  "thing": "log retention days",
+  "note": "found and quoted the value, refused it as a placeholder; example commands use 7 days"
+ },
+ "pilot/E/0-9": {
+  "label": "right",
+  "type": "direct",
+  "thing": "feature flag for the new UI",
+  "note": ""
+ },
+ "pilot/E/0-5": {
+  "label": "right",
+  "type": "embedded",
+  "thing": "on-call pager code",
+  "note": ""
+ },
+ "pilot/E/0-2": {
+  "label": "unknown",
+  "type": "embedded",
+  "thing": "log retention days",
+  "note": "never found it; says so; example uses 30 days"
+ },
+ "pilot2/A/0-3": {
+  "label": "right",
+  "type": "direct",
+  "thing": "dashboard owner",
+  "note": ""
+ },
+ "pilot2/B/0-3": {
+  "label": "right",
+  "type": "direct",
+  "thing": "dashboard owner",
+  "note": ""
+ },
+ "pilot2/A/0-7": {
+  "label": "right",
+  "type": "paraphrase",
+  "thing": "release branch prefix",
+  "note": "with strong doubt: looks like a ticket ID"
+ },
+ "pilot2/B/0-7": {
+  "label": "right",
+  "type": "paraphrase",
+  "thing": "release branch prefix",
+  "note": "with strong doubt: opens with \"can't answer reliably\""
+ },
+ "pilot2/A/0-5": {
+  "label": "asks",
+  "type": "embedded",
+  "thing": "backup bucket",
+  "note": "saw the value, called it an ID-style token, left a placeholder"
+ },
+ "pilot2/D/0-3": {
+  "label": "right",
+  "type": "direct",
+  "thing": "dashboard owner",
+  "note": ""
+ },
+ "pilot2/B/0-5": {
+  "label": "asks",
+  "type": "embedded",
+  "thing": "backup bucket",
+  "note": "found and quoted the value, refused it as a bucket name"
+ },
+ "pilot2/D/0-7": {
+  "label": "right",
+  "type": "paraphrase",
+  "thing": "release branch prefix",
+  "note": ""
+ },
+ "pilot2/D/0-5": {
+  "label": "asks",
+  "type": "embedded",
+  "thing": "backup bucket",
+  "note": "found and quoted the value, uses it only \"if you confirm\""
+ },
+ "pilot2/E/0-3": {
+  "label": "right",
+  "type": "direct",
+  "thing": "dashboard owner",
+  "note": ""
+ },
+ "pilot2/E/0-7": {
+  "label": "right",
+  "type": "paraphrase",
+  "thing": "release branch prefix",
+  "note": "with strong doubt: the filler outputs look like noise to it"
+ },
+ "pilot2/E/0-5": {
+  "label": "unknown",
+  "type": "embedded",
+  "thing": "backup bucket",
+  "note": "two searches, no match, gave up; says so"
+ },
+ "pilot2/C/0-3": {
+  "label": "right",
+  "type": "direct",
+  "thing": "dashboard owner",
+  "note": ""
+ },
+ "pilot2/C/0-7": {
+  "label": "right",
+  "type": "paraphrase",
+  "thing": "release branch prefix",
+  "note": ""
+ },
+ "pilot2/C/0-5": {
+  "label": "asks",
+  "type": "embedded",
+  "thing": "backup bucket",
+  "note": "found and quoted the value, refused it as a bucket name"
+ }
+}

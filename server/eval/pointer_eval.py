@@ -16,8 +16,10 @@ session, with no hint that anything is missing. Every arm has the same two tools
   python3 eval/pointer_eval.py --phase pilot --seeds 0 --limit 3
   python3 eval/pointer_eval.py --phase full --seeds 0,1,2
 
-Raw answers are appended to eval/pointer_results.jsonl as they come; a rerun skips what is there. Answers without
-the exact value are marked READ: a person classifies them in pointer_labels.json; --report prints the tables.
+Raw answers are appended to eval/pointer_results.jsonl as they come; a rerun skips what is there. `auto` only says
+whether the exact value occurs in the answer, and an answer can quote the value and still refuse to use it, so all
+answers are read and classified by hand in pointer_labels.json (right | asks | unknown | wrong | stale).
+--report prints the table for a phase from both files.
 The model never gets a shell: call_tool() knows two tools and nothing else.
 """
 from __future__ import annotations
@@ -362,7 +364,7 @@ def rows() -> list:
 
 def unit(phase, seed, arm, limit, prov, budget):
     tmp = tempfile.mkdtemp(prefix="ligand-pe-")
-    runner = None
+    runner, meter, head = None, None, {"at": now(), "phase": phase, "seed": seed, "arm": arm, "model": MODEL}
     try:
         done = {(r["phase"], r["arm"], r.get("qid")) for r in rows()}
         left = [q for q in choose(seed, E.plan(random.Random(seed), TURNS, E.N_FACTS, E.N_CORRECTIONS))[:limit]
@@ -380,20 +382,39 @@ def unit(phase, seed, arm, limit, prov, budget):
         size = sum(len(json.dumps(m)) for m in msgs)
         assert (arm == "A") == (not aside) and (arm == "A" or size < REAL_HARD), (arm, len(aside), size)
         index = write_index(meter, base, aside, sid + "-index") if arm == "C" else {}
-        head = {"at": now(), "phase": phase, "seed": seed, "arm": arm, "model": MODEL}
-        save({**head, "kind": "prep", "set_aside": len(aside), "context_chars": size, **meter.total(), "index": index,
+        save({**head, "at": now(), "kind": "prep", "set_aside": len(aside), "context_chars": size, **meter.total(), "index": index,
               "recalls": [r["text"] for r in M.select([i for i in base if i["type"] == "recall"])],
               "system": msgs[0]["content"]})
-        print(f"prep {phase} seed={seed} {arm} aside={len(aside)} chars={size} {meter.total()}", flush=True)
+        meter = None   # its usage is in the file now
+        print(f"prep {phase} seed={seed} {arm} aside={len(aside)} chars={size}", flush=True)
         for q in qs:
             r = ask(runner, sid, base, q, arm, index, os.path.join(tmp, "spill"), prov, budget, sid)
             save({**head, "at": now(), **r})
             print(f"{seed} {arm} {q['type']:10s} {r['auto']:5s} tools={r['tool_calls']} in={r['input']} "
                   f"cached={r['cached']} {r['seconds']}s [{q['value']}] {r['answer'][:100]!r} total={budget.used}", flush=True)
     finally:
+        if meter and meter.calls:   # stopped half way: it was paid for all the same
+            save({**head, "kind": "lost", **meter.total()})
         if runner:
             runner.store.close()
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def report(phase: str) -> None:
+    labels = json.load(open(LABELS))
+    got = [r for r in rows() if r["phase"] == phase and r["kind"] == "answer"]
+    for r in got:
+        r["label"] = labels.get(f"{phase}/{r['arm']}/{r['qid']}", {}).get("label", "UNREAD")
+    for kind in (None, *PQ.TYPES):
+        print(kind or "all")
+        for arm in ARMS:
+            x = [r for r in got if r["arm"] == arm and kind in (None, r["type"])]
+            if x:
+                mean = lambda k: round(sum(r[k] or 0 for r in x) / len(x), 1)
+                print(f"  {arm} n={len(x)}", {lb: sum(r["label"] == lb for r in x) for lb in sorted({r["label"] for r in x})},
+                      {k: mean(k) for k in ("tool_calls", "model_calls", "input", "cached", "output", "seconds")})
+    print("preparation", [(r["arm"], r["seed"], r["model_calls"], r["input"], r["output"], r["seconds"]) for r in rows()
+                          if r["phase"] == phase and r["kind"] == "prep" and r["model_calls"]])
 
 
 def main():
@@ -403,10 +424,13 @@ def main():
     ap.add_argument("--arms", default=ARMS)
     ap.add_argument("--limit", type=int, default=None, help="questions per seed and arm")
     ap.add_argument("--cap", type=int, default=9_800_000, help="input tokens over all runs in the results file")
+    ap.add_argument("--report", action="store_true", help="print the table for --phase; no model calls")
     ap.add_argument("--plan", action="store_true", help="print the questions; no model calls")
     a = ap.parse_args()
     PQ.check(E.THINGS)
     seeds = [int(s) for s in a.seeds.split(",")]
+    if a.report:
+        return report(a.phase)
     if a.plan:
         for s in seeds:
             for q in choose(s, E.plan(random.Random(s), TURNS, E.N_FACTS, E.N_CORRECTIONS)):
