@@ -179,7 +179,7 @@ class Jobs:
             try:
                 if not self.poll_once():
                     with self.lock:
-                        if not self.deferred and not any(
+                        if not self.deferred and not self.runner.folder.parked() and not any(
                                 j["state"] == "running" for s in self.runner.store.sessions()
                                 for j in s.get("jobs") or []):
                             self._thread = None
@@ -213,6 +213,9 @@ class Jobs:
         for sid in list(self.deferred):
             if not self._try_deferred(sid):
                 pending = True
+        for sid in self.runner.folder.parked():   # a "Fold now" waiting out a rate limit
+            self.runner.folder.resume(sid)
+            pending = True
         return pending
 
     def _finish(self, sid: str, job: dict, st: dict) -> None:

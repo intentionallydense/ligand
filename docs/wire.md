@@ -181,6 +181,9 @@ PATCH  /api/sessions/:id                  update {title?, model?, mode?} (betwee
 GET    /api/sessions/:id/items?after=seq&upto=seq   paging; `upto` (optional, inclusive): a memory's original turns are after=from_seq-1&upto=to_seq
 GET    /api/sessions/:id/context          what is in the model's context window; POST fold, recalls, pins, elided: see Context
 POST   /api/sessions/:id/input            {client_id, text, attachments[], context_view?} -> idempotent on client_id
+                                          A message still queued when the server restarts isn't answered on its own: it
+                                          moves to the end of the conversation as a new item (`recovered: true`; the old
+                                          one gets `cancelled: true, moved_to`), with a notice, and the next turn includes it
 POST   /api/sessions/:id/interrupt
 POST   /api/sessions/:id/grants           add/remove a grant (human only)
 GET    /api/sessions/:id/diff             sandbox: unified diff against the canonical copy + per-file list (see Sandboxes)
@@ -904,8 +907,9 @@ all of them. Errors are `{error, reason}`. Nothing needs migrating: every stored
                          | "notes" | "other", "tokens": 1234 } ],       // always all ten, in this order
   "recalls": [ { "id": "itm_...", "active": true, "level": 1, "from_seq": 1, "to_seq": 80, "from_turn": 1, "to_turn": 6,
                  "tokens": 900, "text": "...", "sha": "sha256 of text", "model": "...",
-                 "edited": null | { "by": "ptc_...", "handle": "sylvia", "at": "...", "original_text": "..." },
-                 "edits": [ { "by", "handle", "at", "recall_id" } ] } ],  // human edits to memories merged into this one
+                 "edited": null | { "by": "ptc_...", "handle": "sylvia", "at": "...", "original_text": "..." },  // the last edit
+                 "edits": [ { "by", "handle", "at", "recall_id" } ] } ],  // earlier human edits: to this memory by other
+                                                  // people (recall_id = its own id), and to memories merged into it
   "timeline": [ { "from_seq", "to_seq", "from_turn", "to_turn", "fidelity": "recall" | "cut" | "raw",
                   "level": 1, "recall_id": "itm_..." } ],                // level 0 and no recall_id unless "recall"
   "elided": [ { "call_id", "seq", "tool", "summary", "bytes", "path": "/home/..." | null, "restored": false,
@@ -935,18 +939,22 @@ all of them. Errors are `{error, reason}`. Nothing needs migrating: every stored
 tool outputs (restored ones too), folds everything older than the last 3 user turns, merges levels sooner. Only if those 3
 turns alone are over the automatic threshold (~116k chars) is their oldest part folded, as automatic folding does.
 `202 {folding: bool, set_aside: n}` (`folding: false`: setting outputs aside was all there was to do); it then runs in the
-background. 409 `reason`: `running`, `folding`, `rate_limited` (+ `backoff_until`), `busy` (sandbox being merged or
+background until nothing is left. `set_aside` counts user messages whose images were set aside, too. 409 `reason`: `running`, `folding`, `rate_limited` (+ `backoff_until`), `busy` (sandbox being merged or
 discarded), `nothing_to_fold`. A message sent meanwhile starts its turn at once; the pass carries on when the session is
-idle again. If a fold fails, the pass ends and `last_fold_error` says why until a fold succeeds (it never quotes the provider).
+idle again, or, if that turn hit a rate limit, when the backoff is over (a server restart drops what was left of it). If a fold fails, the pass ends and `last_fold_error` says why until a fold succeeds (it never quotes the provider).
 
 **`PATCH /api/sessions/:id/recalls/:rid`** `{text, base_sha}` -> `200 {recall}` (as above, without `active` and `tokens`). `text: null`
-restores the original; at most 20 000 chars. 409 `reason`: `conflict` (+ `current: {text, sha}`, `current_sha`), `folding`,
+restores the original. At most 8 000 chars, or the length it already has if that is more (400 `too_long`, + `limit_chars`).
+409 `reason`: `conflict` (+ `current: {text, sha}`, `current_sha`), `folding`,
 `merged` (it isn't in use any more). The model is told that the memory was edited, by whom and when; so is the model that
-merges it, and the merged memory stays marked (`edits`).
+merges it, and the merged memory stays marked (`edits`). Everyone who edited it is named, not just the last.
 
 **`POST` / `DELETE /api/sessions/:id/pins/:item_id`** -> `200 {item_id, pinned}`, fine to repeat. User and assistant messages
 only (400 otherwise). A pinned message stays verbatim, with its turn number, right after the memory that covers it; pinning one
-that is already folded brings it back. Its images become `[image: name]` once folded. Pins count toward ligand's own size
+that is already folded brings it back. **Unpinning after a fold can leave a gap**: a memory made while the message was pinned
+was told not to repeat it, so once unpinned, what it said may be nowhere in the context (a user message comes back in the
+memory's list of the user's words, up to 1 500 chars; an assistant message doesn't). The agent can still find it with
+session_recall, and pinning it again brings it back; worth a line in the UI. Its images become `[image: name]` once folded. Pins count toward ligand's own size
 limits: 413 `{reason: "pins_full", limit_chars, used_chars, item_chars}` past 40 000 chars in total. 409: `not_sent` (queued,
 cancelled, blocked), `running` (a reply of the running turn). The item carries `pinned: null | {by, handle, at}`.
 

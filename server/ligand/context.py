@@ -16,7 +16,7 @@ from .tools import Ctx
 SECTIONS = ("base", "house", "project", "tools", "recalls", "messages", "tool_results", "images", "notes", "other")
 MSG_OVERHEAD = 16        # chars counted per message for its role and framing
 CHARS_PER_TOKEN = 4      # until the provider has reported a prompt size for this session
-RECALL_TEXT_MAX = 20_000
+RECALL_TEXT_MAX = 8_000   # chars; memories are sent with every request
 
 
 # ---- measuring a request ---------------------------------------------------------------------------------------
@@ -196,6 +196,8 @@ def fold_now(runner, me: dict, sid: str) -> tuple[int, dict]:
             if it["type"] == "tool_result" and seen <= to and (it.get("restored") or (
                     seen > cut and (len(it.get("text") or "") > runner.ELIDE_MIN or it.get("attachments")))):
                 aside.append(it)
+            elif M.is_user(it) and it.get("attachments") and cut < seen <= to:
+                aside.append(it)   # its images
         work = folder.plan(sid, manual=True) is not None
         if not aside and not work:
             return 409, {"error": "nothing to fold: everything older than the last few turns is already folded",
@@ -214,10 +216,8 @@ def fold_now(runner, me: dict, sid: str) -> tuple[int, dict]:
 def edit_recall(runner, me: dict, sid: str, rid: str, body: dict) -> tuple[int, dict]:
     """{text, base_sha}: replace a memory's text (null = the original again), keeping the original on the item."""
     st, text = runner.store, body.get("text")
-    if "text" not in body or not (text is None or isinstance(text, str) and text.strip()
-                                  and len(text) <= RECALL_TEXT_MAX):
-        return 400, {"error": f"text must be a non-empty string of at most {RECALL_TEXT_MAX} chars, or null for the "
-                              "original"}
+    if "text" not in body or not (text is None or isinstance(text, str) and text.strip()):
+        return 400, {"error": "text must be a non-empty string, or null for the original"}
     with runner.folder.lock, st.lock:   # a fold picks its work under the folder's lock, so none can start meanwhile
         if runner.folder.folding(sid):
             return 409, {"error": "memories are being folded; try again when that's done", "reason": "folding"}
@@ -231,9 +231,16 @@ def edit_recall(runner, me: dict, sid: str, rid: str, body: dict) -> tuple[int, 
                          "current": {"text": r["text"], "sha": sha(r["text"])}, "current_sha": sha(r["text"])}
         original = (r.get("edited") or {}).get("original_text", r["text"])
         new = original if text is None else text
+        most = max(RECALL_TEXT_MAX, len(r["text"]), len(original))   # one that is longer already can still be edited
+        if len(new) > most:
+            return 400, {"error": f"text must be at most {most} chars", "reason": "too_long", "limit_chars": most}
         if new != r["text"]:
-            r = st.update_item(sid, rid, patch={"text": new, "edited": None if new == original else
-                                                {**_mark(me), "original_text": original}})
+            if new == original:
+                patch = {"text": new, "edited": None, "edits": [e for e in r.get("edits") or [] if e["recall_id"] != rid]}
+            else:   # earlier editors stay on record, each with their latest edit
+                patch = {"text": new, "edited": {**_mark(me), "original_text": original},
+                         "edits": [e for e in M.edits(r) if e["recall_id"] != rid or e["by"] != me["id"]]}
+            r = st.update_item(sid, rid, patch=patch)
             M.changed(st, sid, me["id"])
     return 200, {"recall": recall_json(r)}
 

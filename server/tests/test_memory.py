@@ -1,6 +1,7 @@
 """Rolling memory: folding old history into first-person recalls, merging levels, and what the model sees."""
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -40,7 +41,9 @@ class Memory(unittest.TestCase):
     def setUp(self):
         self.saved = {k: getattr(M, k) for k in ("RAW_KEEP_CHARS", "CHUNK_CHARS", "FANOUT", "KEEP_FINE")}
         M.RAW_KEEP_CHARS, M.CHUNK_CHARS, M.FANOUT, M.KEEP_FINE = 2000, 1000, 3, 1
-        self.store = Store(tempfile.mkdtemp())
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        self.store = Store(tmp)
         self.addCleanup(self.store.close)
         self.human, _ = self.store.add_participant("s", "human", "S")
         self.agent, _ = self.store.add_participant("f", "agent", "F", "m", "ligand")

@@ -2,6 +2,7 @@
 read it back over HTTP and SSE, check idempotency, interrupt, and the hash chain."""
 import json
 import os
+import shutil
 import socket
 import sys
 import tempfile
@@ -15,7 +16,7 @@ from ligand.__main__ import DEFAULT_CONFIG  # noqa: E402
 from ligand.loop import Runner  # noqa: E402
 from ligand.provider import Stub  # noqa: E402
 from ligand.server import serve  # noqa: E402
-from ligand.store import Store  # noqa: E402
+from ligand.store import Store, new_id, now  # noqa: E402
 
 
 def free_port():
@@ -45,6 +46,8 @@ class E2E(unittest.TestCase):
     def tearDownClass(cls):
         cls.httpd.shutdown()
         cls.store.close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+        shutil.rmtree(cls.work, ignore_errors=True)
 
     def req(self, method, path, body=None, key=None, csrf=True):
         h = {"Authorization": f"Bearer {key or self.hkey}", "Content-Type": "application/json"}
@@ -234,6 +237,41 @@ class E2E(unittest.TestCase):
         msgs = self.runner.messages(self.store.session(sid))
         self.assertNotIn("never mind", [m.get("content") for m in msgs])
         self.assertEqual(self.req("DELETE", f"/api/sessions/{sid}/queued/{cancel_id}")[0], 404)
+
+    def test_queued_message_survives_a_restart(self):
+        """The queue is in memory: after a restart the message joins the conversation, unanswered, and says so."""
+        s = self.new_session()
+        sid = s["id"]
+        st = self.store
+        t = st.create_turn({"id": new_id("trn"), "session": sid, "actor": self.human["id"], "client_id": "r0",
+                            "started": now(), "ended": None})
+        q = st.create_turn({"id": new_id("trn"), "session": sid, "actor": self.human["id"], "client_id": "r1",
+                            "started": now(), "ended": None})
+        st.add_item(sid, t["id"], self.human["id"], "message", {"role": "user", "text": "first"})
+        old = st.add_item(sid, q["id"], self.human["id"], "message", {"role": "user", "text": "was queued", "queued": True})
+        gone = st.add_item(sid, q["id"], self.human["id"], "message", {"role": "user", "text": "never mind",
+                                                                       "queued": False, "cancelled": True})
+        st.add_item(sid, t["id"], s["agent"], "message", {"role": "assistant", "text": "half an answer"})
+        st.recover()
+        items = st.items(sid)
+        new = next(i for i in items if i.get("recovered"))
+        self.assertEqual((new["text"], new["queued"], new["actor"]), ("was queued", False, self.human["id"]))
+        was = st.item(sid, old["id"])
+        self.assertEqual((was["cancelled"], was["queued"], was["moved_to"]), (True, False, new["id"]))
+        self.assertNotIn("moved_to", st.item(sid, gone["id"]))
+        notes = [i["text"] for i in items if i["type"] == "notice" and i["turn"] == q["id"]]
+        self.assertEqual(len(notes), 1)      # what happened to it; not also "this turn was cut off"
+        self.assertIn("was queued, so it wasn't answered", notes[0])
+        self.assertTrue(st.turn_by_client_id(sid, "r1")["ended"])
+        self.assertFalse(self.runner.busy(sid))
+        st.recover()      # again: nothing more happens
+        self.assertEqual(st.items(sid), items)
+        self.req("POST", f"/api/sessions/{sid}/input", {"client_id": "r2", "text": "go on"})
+        self.wait_idle(sid)
+        msgs = self.runner.messages(st.session(sid))
+        self.assertEqual(json.dumps(msgs).count("was queued"), 2)      # the message, and the stub's echo of it
+        self.assertEqual(msgs[-2]["content"], "was queued\n\ngo on")
+        self.assertTrue(st.verify_chain()[0])
 
     def test_late_steer_answered(self):
         s = self.new_session()
