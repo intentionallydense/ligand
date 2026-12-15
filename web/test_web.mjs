@@ -2583,3 +2583,57 @@ test("#276 round-6 wire contract: lost_on_discard confirm warning, lost on disca
   const keptBanner = renderDiscardKeptHtml(disc.workspace_status);
   assert.match(keptBanner, /Deleted permanently: 2 ignored items: \.env, node_modules\/; 1 edited submodule: vendor\/x; 1 stash/);
 });
+
+test("#278 ad6bb70 polish: workspace_status.note, active-overlay cleanup_error, and lost_on_discard.submodules.unknown", async () => {
+  // 1. Active overlay with cleanup_error from an interrupted swap renders warning row
+  const activeOverlay = {
+    id: "ses_ov_cleanup",
+    state: "idle",
+    placement: { kind: "sandbox", workspace: "overlay", source: "/home/iodide/paint-sim" },
+    workspace_status: {
+      state: "active",
+      workspace: "overlay",
+      files: 1,
+      insertions: 4,
+      deletions: 0,
+      pending: true,
+      mergeable: true,
+      fingerprint: "fp_ov_1",
+      cleanup_error: "a merge was cut short and left files in the real folder; look at them before deleting: /home/iodide/paint-sim/.ligand-merge-0123456789abcdef",
+    },
+  };
+  const ovBar = renderWorkspaceBarHtml(activeOverlay, { features: { sandboxes: true } });
+  assert.match(ovBar, /⚠ cleanup/);
+  assert.match(ovBar, /\.ligand-merge-0123456789abcdef/);
+
+  // 2. Worktree with merge-base note renders note row
+  const notedWorktree = {
+    id: "ses_wt_note",
+    state: "idle",
+    placement: { kind: "sandbox", workspace: "worktree", source: "/home/iodide/ligand" },
+    workspace_status: {
+      state: "active",
+      workspace: "worktree",
+      branch: "ligand/amber-finch",
+      target_branch: "main",
+      files: 2,
+      insertions: 10,
+      deletions: 1,
+      pending: true,
+      mergeable: true,
+      fingerprint: "fp_wt_1",
+      note: "the sandbox's last merge isn't in the target branch's history (undone, amended, or another branch), so its changes are offered again",
+      lost_on_discard: {
+        ignored: { count: 0, names: [] },
+        submodules: { count: 0, names: [], unknown: ["vendor/huge-sub"] },
+        stashes: { count: 0, names: [] },
+      },
+    },
+  };
+  const wtBar = renderWorkspaceBarHtml(notedWorktree, { features: { sandboxes: true } });
+  assert.match(wtBar, /last merge isn&#39;t in the target branch&#39;s history/);
+
+  // 3. lost_on_discard.submodules.unknown warns even when edited count is 0
+  const confirmUnknownSub = buildDiscardConfirmText(notedWorktree.workspace_status);
+  assert.match(confirmUnknownSub, /1 unchecked submodule: vendor\/huge-sub/);
+});

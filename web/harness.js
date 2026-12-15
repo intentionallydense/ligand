@@ -1131,12 +1131,19 @@ function summarizeLostCategories(lostObj, { maxNames = 5 } = {}) {
   for (const [key, label] of defs) {
     const entry = lostObj[key];
     const count = Number(entry?.count || 0);
-    if (count <= 0) continue;
-    const names = Array.isArray(entry?.names) ? entry.names.map((n) => String(n)).filter(Boolean) : [];
-    const plural = label === "stash" ? (count === 1 ? "stash" : "stashes") : label === "ignored" ? (count === 1 ? "ignored item" : "ignored items") : count === 1 ? label : `${label}s`;
-    const sample = names.slice(0, maxNames).join(", ");
-    const more = names.length > maxNames || count > maxNames ? ` (+${Math.max(count, names.length) - maxNames} more)` : "";
-    parts.push(`${count} ${plural}${sample ? `: ${sample}${more}` : ""}`);
+    if (count > 0) {
+      const names = Array.isArray(entry?.names) ? entry.names.map((n) => String(n)).filter(Boolean) : [];
+      const plural = label === "stash" ? (count === 1 ? "stash" : "stashes") : label === "ignored" ? (count === 1 ? "ignored item" : "ignored items") : count === 1 ? label : `${label}s`;
+      const sample = names.slice(0, maxNames).join(", ");
+      const more = names.length > maxNames || count > maxNames ? ` (+${Math.max(count, names.length) - maxNames} more)` : "";
+      parts.push(`${count} ${plural}${sample ? `: ${sample}${more}` : ""}`);
+    }
+    const unknown = Array.isArray(entry?.unknown) ? entry.unknown.map((n) => String(n)).filter(Boolean) : [];
+    if (unknown.length > 0) {
+      const uSample = unknown.slice(0, maxNames).join(", ");
+      const uMore = unknown.length > maxNames ? ` (+${unknown.length - maxNames} more)` : "";
+      parts.push(`${unknown.length} unchecked submodule${unknown.length === 1 ? "" : "s"}: ${uSample}${uMore}`);
+    }
   }
   return parts;
 }
@@ -1260,6 +1267,14 @@ export function renderWorkspaceBarHtml(active, state) {
   const skippedHtml = skippedFiles.length
     ? `<div class="workspace-blocker-row"><span class="workspace-blocker-text">ℹ Skipped non-regular file(s): ${escapeHtml(skippedFiles.slice(0, 8).join(", "))}${skippedFiles.length > 8 ? ` (+${skippedFiles.length - 8} more)` : ""}</span></div>`
     : "";
+  const cleanupError = ws.cleanup_error ? String(ws.cleanup_error) : "";
+  const cleanupHtml = cleanupError
+    ? `<div class="workspace-blocker-row"><span class="workspace-blocker-text"><span class="chip warn">⚠ cleanup</span> ${escapeHtml(cleanupError)}</span></div>`
+    : "";
+  const wsNote = ws.note ? String(ws.note) : "";
+  const noteHtml = wsNote
+    ? `<div class="workspace-blocker-row"><span class="workspace-blocker-text">ℹ ${escapeHtml(wsNote)}</span></div>`
+    : "";
 
   const blockerText =
     ws.merge_blocker ||
@@ -1314,6 +1329,8 @@ export function renderWorkspaceBarHtml(active, state) {
         </div>
       </div>
       ${blockerHtml}
+      ${cleanupHtml}
+      ${noteHtml}
       ${skippedHtml}
       <div id="ws-action-error" class="workspace-blocker-row hidden"></div>
     </div>
@@ -2608,7 +2625,7 @@ export function patchHarnessStream(container, ctx, evt) {
     updatePendingMergesDom(container, ctx, active);
     const wsSlot = container.querySelector("#workspace-bar-slot");
     if (wsSlot) {
-      wsSlot.innerHTML = renderWorkspaceBarHtml(active);
+      wsSlot.innerHTML = renderWorkspaceBarHtml(active, state);
       wireWorkspaceBar(container, ctx, active);
     }
     return true;
@@ -3626,6 +3643,14 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
       const lostModalWarnHtml = lostModalParts.length
         ? `<div class="notice-row warn">⚠ Discarding this sandbox permanently deletes: ${escapeHtml(lostModalParts.join("; "))}.</div>`
         : "";
+      const activeCleanupError = diffRes?.cleanup_error || ws.cleanup_error || "";
+      const cleanupModalHtml = activeCleanupError
+        ? `<div class="notice-row warn"><span class="chip warn">⚠ cleanup</span> ${escapeHtml(String(activeCleanupError))}</div>`
+        : "";
+      const diffNote = diffRes?.note || ws.note || "";
+      const noteModalHtml = diffNote
+        ? `<div class="notice-row warn">ℹ ${escapeHtml(String(diffNote))}</div>`
+        : "";
 
       const mergeLabel = wsKind === "overlay" ? `Merge into ${escapeHtml(targetName)}` : `Squash & Merge into ${escapeHtml(targetName)}`;
 
@@ -3643,9 +3668,11 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
           </div>
           ${notice ? `<div class="notice-row warn">⚠ ${escapeHtml(notice)}</div>` : ""}
           ${blockerHtml}
+          ${cleanupModalHtml}
           ${skippedModalHtml}
           ${lostModalWarnHtml}
           ${truncatedHtml}
+          ${noteModalHtml}
           ${filesTableHtml}
           ${renderUnifiedDiffHtml(diffText)}
           <div id="diff-modal-err" class="notice-row warn hidden"></div>
