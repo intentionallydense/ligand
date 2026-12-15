@@ -7,6 +7,7 @@ Invariants (Mica #204):
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
@@ -16,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import memory as M
 from . import tools as T
+from . import usage as U
 from .provider import ProviderError, RateLimited
 from .store import Store, now
 
@@ -236,6 +238,29 @@ class Runner:
                 self._models_at = time.time() - 540  # retry in a minute
         return self.model_meta
 
+    # ---- model calls -----------------------------------------------------------------------
+    def stream(self, kind: str, sid: str, turn: str | None, model: str, messages: list, tools: list,
+               session_id: str | None = None):
+        """prov.stream, plus one usage record per call (kind: turn | fold | title). Counts the provider didn't
+        report are None. A call that fails before the provider answers (429, HTTP error) isn't recorded."""
+        conn = self.models[model]
+        prov = self.providers[conn]
+        started, answered, raw, finish = now(), False, None, None
+        try:
+            for ev in prov.stream(model, messages, tools, session_id=session_id):
+                answered = True
+                if ev[0] == "done" and isinstance(ev[1], dict):
+                    raw, finish = ev[1].get("usage"), ev[1].get("finish")
+                yield ev
+        finally:
+            if answered:
+                try:
+                    self.store.record_usage({"session": sid, "turn": turn, "kind": kind, "model": model,
+                                             "connection": conn, "started": started, "ended": now(),
+                                             "finish": finish, **U.normalize(raw)})
+                except Exception:  # noqa: BLE001 - accounting must never break a turn
+                    pass
+
     # ---- public ----------------------------------------------------------------------------
     def start_turn(self, sid: str, turn: dict) -> bool:
         with self.lock:
@@ -265,9 +290,8 @@ class Runner:
             title = " ".join(words[:6]) + ("…" if len(words) > 6 else "")
             s = self.store.session(sid)
             try:
-                prov = self.providers[self.models[s["model"]]]
                 out = ""
-                for kind, val in prov.stream(s["model"], [
+                for kind, val in self.stream("title", sid, None, s["model"], [
                         {"role": "system", "content": "You name chat sessions. Reply with only a 2-6 word title, "
                                                       "no quotes, no trailing punctuation."},
                         {"role": "user", "content": first_text[:2000]}], [], session_id=sid + "-title"):
@@ -437,7 +461,6 @@ class Runner:
     def _step(self, session: dict, turn: dict, cancel: threading.Event) -> bool:
         st, sid, agent = self.store, session["id"], session["agent"]
         model = session["model"]
-        prov = self.providers[self.models[model]]
         schemas = [s for s, _ in T.TOOLS.values()] + [s for s, _ in SESSION_TOOLS.values()] \
             + ([s for s, _ in WIKI_TOOLS.values()] if self.wiki else [])
         msg_item = think_item = None
@@ -467,16 +490,18 @@ class Runner:
             last_flush = time.monotonic()
 
         try:
-            for kind, val in prov.stream(model, self.messages(session), schemas, session_id=sid):
-                if cancel.is_set():
-                    break
-                if kind == "text":
-                    buf["text"] += val
-                elif kind == "reasoning":
-                    buf["thinking"] += val
-                elif kind == "tool_call":
-                    calls.append(val)
-                flush()
+            with contextlib.closing(self.stream("turn", sid, turn["id"], model, self.messages(session), schemas,
+                                                session_id=sid)) as events:
+                for kind, val in events:
+                    if cancel.is_set():
+                        break
+                    if kind == "text":
+                        buf["text"] += val
+                    elif kind == "reasoning":
+                        buf["thinking"] += val
+                    elif kind == "tool_call":
+                        calls.append(val)
+                    flush()
         except RateLimited as e:
             flush(force=True)
             until = (datetime.now(timezone.utc) + timedelta(seconds=e.retry_after)).isoformat(timespec="seconds")

@@ -75,6 +75,11 @@ CREATE TABLE IF NOT EXISTS items (
   id TEXT PRIMARY KEY, session TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL,
   UNIQUE(session, seq));
 CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, size INTEGER, mime TEXT);
+CREATE TABLE IF NOT EXISTS usage (
+  id TEXT PRIMARY KEY, session TEXT, turn TEXT, kind TEXT NOT NULL, model TEXT, connection TEXT,
+  started TEXT NOT NULL, ended TEXT, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS usage_started ON usage(started);
+CREATE INDEX IF NOT EXISTS usage_session ON usage(session, started);
 """
 
 
@@ -375,6 +380,42 @@ class Store:
                 self.update_session(s["id"], {"state": "idle"})
                 n += 1
         return n
+
+    # ---- token usage (one row per model call; ligand/usage.py) --------------------------------
+    def record_usage(self, rec: dict) -> dict:
+        """Store one model call's usage and fold it into its session's `usage` totals. The session.updated event
+        (patch: {usage}) is the live signal; it also carries the call record as `call`. `updated` is left alone so
+        background calls (memory folding) don't reorder the session list."""
+        from . import usage as U
+        rec = {"id": new_id("use"), **rec}
+        with self.lock:
+            s = self.session(rec["session"]) if rec.get("session") else None
+            with self._tx():
+                self.db.execute("INSERT INTO usage VALUES(?,?,?,?,?,?,?,?,?)",
+                                (rec["id"], rec.get("session"), rec.get("turn"), rec["kind"], rec.get("model"),
+                                 rec.get("connection"), rec["started"], rec.get("ended"), canon(rec)))
+                if s is not None:
+                    s["usage"] = U.session_totals(s.get("usage"), rec)
+                    self.db.execute("UPDATE sessions SET data=? WHERE id=?", (canon(s), s["id"]))
+                    self._append("session.updated", {"id": s["id"], "patch": {"usage": s["usage"]}, "call": rec},
+                                 session=s["id"])
+            self.cv.notify_all()
+        return rec
+
+    def usage_rows(self, since: str | None = None, until: str | None = None,
+                   session: str | None = None) -> list[dict]:
+        q, args = "SELECT data FROM usage WHERE 1=1", []
+        if since:
+            q += " AND started >= ?"
+            args.append(since)
+        if until:
+            q += " AND started < ?"
+            args.append(until)
+        if session:
+            q += " AND session = ?"
+            args.append(session)
+        with self.lock:
+            return [json.loads(r[0]) for r in self.db.execute(q + " ORDER BY started", args)]
 
     # ---- blobs (tool outputs > 64 KB) ------------------------------------------------------
     def put_blob(self, data: bytes, mime: str = "text/plain") -> dict:

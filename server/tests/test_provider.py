@@ -81,6 +81,7 @@ class T(unittest.TestCase):
         self.assertEqual(h["x-opencode-session"], "ses_X")
         self.assertEqual(h["authorization"], "Bearer sk-test")
         self.assertTrue(SEEN["body"]["stream"])
+        self.assertEqual(SEEN["body"]["stream_options"], {"include_usage": True})   # else streams carry no usage
 
     def test_429(self):
         MODE["m"] = "429"
