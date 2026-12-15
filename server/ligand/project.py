@@ -251,22 +251,25 @@ class Project:
                 out.append({**f, "kind": "project"})
         return out
 
-    def assemble(self, session: dict, snap: dict | None = None) -> str:
+    def assemble(self, session: dict, snap: dict | None = None, trace=None) -> str:
         snap = snap or self.snapshot(session)
         agent = self.store.participant(session["agent"]) or {"display": "Agent"}
         name = session.get("handle") if agent.get("internal") or not agent.get("display") else agent["display"]
-        parts = [_render_base(snap["base"]["text"], name or "an agent", session["placement"]["path"]).rstrip()]
+        parts = [("base", _render_base(snap["base"]["text"], name or "an agent", session["placement"]["path"]).rstrip())]
         note = sandbox_note(session.get("placement") or {})
         if note:
-            parts.append(note)
+            parts.append(("base", note))
         for f in self.in_prompt(snap.get("files")):
             if f["kind"] == "house":
-                parts.append(f'<house-rules path="{f["path"]}">\n(Shared by every agent on tin.)\n'
-                             f'{_cap(f["text"]).strip()}\n</house-rules>')
+                parts.append(("house", f'<house-rules path="{f["path"]}">\n(Shared by every agent on tin.)\n'
+                                       f'{_cap(f["text"]).strip()}\n</house-rules>'))
             else:
-                parts.append(f'<project-instructions path="{f["path"]}">\n{_cap(f["text"]).strip()}\n'
-                             '</project-instructions>')
-        return "\n\n".join(p for p in parts if p)
+                parts.append(("project", f'<project-instructions path="{f["path"]}">\n{_cap(f["text"]).strip()}\n'
+                                         '</project-instructions>'))
+        if trace:
+            for section, p in parts:
+                trace.add(section, p)
+        return "\n\n".join(p for _, p in parts if p)
 
     def describe(self, snap: dict) -> dict:
         """Metadata about a snapshot (no file texts) for the assembled-prompt endpoint."""

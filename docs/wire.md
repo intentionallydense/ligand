@@ -171,7 +171,8 @@ GET    /api/sessions                      list (filters: owner, state, participa
 POST   /api/sessions                      create {title, agent, model, placement, mode, grants}
 GET    /api/sessions/:id                  session + last N items (plus any active pending approval)
 PATCH  /api/sessions/:id                  update {title?, model?, mode?} (between turns) and/or {notes} (any time; string <= 6000 chars). session.notes = the agent's own working notes (notes_update tool), sent to the model on the latest user message
-GET    /api/sessions/:id/items?after=seq  paging
+GET    /api/sessions/:id/items?after=seq&upto=seq   paging; `upto` (optional, inclusive): a memory's original turns are after=from_seq-1&upto=to_seq
+GET    /api/sessions/:id/context          what is in the model's context window; POST fold, recalls, pins, elided: see Context
 POST   /api/sessions/:id/input            {client_id, text, attachments[], context_view?} -> idempotent on client_id
 POST   /api/sessions/:id/interrupt
 POST   /api/sessions/:id/grants           add/remove a grant (human only)
@@ -214,6 +215,7 @@ Each event: `event: <type>`, `id: <global seq>`, `data: <json>`; reconnect with 
 | `approval.resolved` | full `Approval` |
 | `wiki.edited` | `WikiEdit` |
 | `presence` | `{participant, session, viewing}` (live cursors/pills; send-time context is persisted on `message.context_view`) |
+| `context.updated` | `{session_id}`: GET /context would answer differently now (see Context) |
 | `stream.resync` | `{reason: "cursor_expired", latest_seq}` (emitted when `Last-Event-ID` fell off the ring buffer so UI refetches cleanly) |
 
 ## Open / Resolved Notes
@@ -837,3 +839,72 @@ including ended ones, whose sandbox has unmerged work, oldest first:
 ```
 For the UI (Mica #250): a Pending Merges section from this list, and a global badge from `count` (or from list
 items with `workspace_status.pending` true; it is false once discarded).
+
+## Context (12-15) — draft, pending Mica's confirmation
+What is in a session's context window, what the memory system is doing with it, and a few human controls. Anyone who can
+read the session can read it; every write is **humans only** (403). Writes answer 404 for a session the caller can't see,
+409 `{reason: "ended" | "discarded"}` for one that can't run again, and the usual 503 `sandboxes_disabled`; the GET works for
+all of them. Errors are `{error, reason}`. Nothing needs migrating: every stored field below is optional.
+
+**`GET /api/sessions/:id/context`**: no model call, and it doesn't wait for the provider's model list once that was read.
+```json
+{ "used_tokens": 45210, "estimated": false, "limit": 1000000 | null, "fold_at_tokens": 61800,
+  "sections": [ { "key": "base" | "house" | "project" | "tools" | "recalls" | "messages" | "tool_results" | "images"
+                         | "notes" | "other", "tokens": 1234 } ],       // always all ten, in this order
+  "recalls": [ { "id": "itm_...", "active": true, "level": 1, "from_seq": 1, "to_seq": 80, "from_turn": 1, "to_turn": 6,
+                 "tokens": 900, "text": "...", "sha": "sha256 of text", "model": "...",
+                 "edited": null | { "by": "ptc_...", "handle": "sylvia", "at": "...", "original_text": "..." },
+                 "edits": [ { "by", "handle", "at", "recall_id" } ] } ],  // human edits to memories merged into this one
+  "timeline": [ { "from_seq", "to_seq", "from_turn", "to_turn", "fidelity": "recall" | "cut" | "raw",
+                  "level": 1, "recall_id": "itm_..." } ],                // level 0 and no recall_id unless "recall"
+  "elided": [ { "call_id", "seq", "tool", "summary", "bytes", "path": "/home/..." | null, "restored": false,
+                "tokens": 40, "saved_tokens": 2100 } ],
+  "pins": [ { "item_id", "seq", "turn", "role": "user" | "assistant", "tokens" } ],
+  "cache": null | { "hit_rate": 0.93, "cached_tokens", "prompt_tokens" },   // the latest turn call that reported them
+  "folding": false, "last_fold_error": null | "the provider answered with an error (HTTP 400)" }
+```
+- The numbers come from building the next request with the code that builds the real one. Sections add up to `used_tokens`
+  exactly. `messages` = user and assistant text, tool calls' arguments and pinned messages; `recalls` includes the user's words
+  quoted with a memory; `base` includes the sandbox note; `other` = hook context, job notices, framing.
+- `estimated: false`: the request is the one the provider last counted, give or take the model's reply to it, so
+  `used_tokens` = its `prompt_tokens` = `session.usage.context_tokens` (that reply isn't counted yet). Otherwise `true`:
+  the current size at the session's last observed tokens-per-char (4 chars a token if nothing was ever reported).
+- `limit`: the provider's `/models` (`limit.context`, as OpenCode Go has it, or `context_length`), else null.
+- `fold_at_tokens`: the size at which automatic folding starts (after a turn) if the conversation goes on growing.
+  At or below `used_tokens`: it is due.
+- `recalls`: all of them, oldest first. `active` = in the request now; the rest were merged into an active one (their
+  `tokens` = what they would take). A memory finished during a turn becomes active at the next turn.
+- `timeline`: oldest first. `cut` = too long to send and not folded yet: the model gets a one-line stub for it.
+- `elided`: tool outputs (and images from tools) past the set-aside line, whether replaced by a pointer or `restored`.
+  `tokens` = what it takes now, `saved_tokens` = the full size minus that (0 when restored). `path` is null if there is
+  no file or it was found missing. Outputs folded into a memory aren't listed.
+- Between turns the prompt files are those of the last turn (GET /prompt re-reads them).
+
+**`POST /api/sessions/:id/fold`** ("Fold now", no body): the whole memory pass below the automatic thresholds: sets aside old
+tool outputs (restored ones too), folds everything older than the last 3 user turns, merges levels sooner. Only if those 3
+turns alone are over the automatic threshold (~116k chars) is their oldest part folded, as automatic folding does.
+`202 {folding: bool, set_aside: n}` (`folding: false`: setting outputs aside was all there was to do); it then runs in the
+background. 409 `reason`: `running`, `folding`, `rate_limited` (+ `backoff_until`), `busy` (sandbox being merged or
+discarded), `nothing_to_fold`. A message sent meanwhile starts its turn at once; the pass carries on when the session is
+idle again. If a fold fails, the pass ends and `last_fold_error` says why until a fold succeeds (it never quotes the provider).
+
+**`PATCH /api/sessions/:id/recalls/:rid`** `{text, base_sha}` -> `200 {recall}` (as above, without `active` and `tokens`). `text: null`
+restores the original; at most 20 000 chars. 409 `reason`: `conflict` (+ `current: {text, sha}`, `current_sha`), `folding`,
+`merged` (it isn't in use any more). The model is told that the memory was edited, by whom and when; so is the model that
+merges it, and the merged memory stays marked (`edits`).
+
+**`POST` / `DELETE /api/sessions/:id/pins/:item_id`** -> `200 {item_id, pinned}`, fine to repeat. User and assistant messages
+only (400 otherwise). A pinned message stays verbatim, with its turn number, right after the memory that covers it; pinning one
+that is already folded brings it back. Its images become `[image: name]` once folded. Pins count toward ligand's own size
+limits: 413 `{reason: "pins_full", limit_chars, used_chars, item_chars}` past 40 000 chars in total. 409: `not_sent` (queued,
+cancelled, blocked), `running` (a reply of the running turn). The item carries `pinned: null | {by, handle, at}`.
+
+**`POST /api/sessions/:id/elided/:call_id/restore`** (URL-encode the id) -> `200 {call_id, restored: true, path, path_missing, truncated}`:
+sends the output in full again, as it was first sent (`truncated`: it was over 64 KB, so that was a shortened copy), until the
+next Fold now or until that part of the conversation is folded. It comes from ligand's store, so a missing file doesn't
+matter (`path_missing: true`, and the model is no longer pointed at it). 404 unknown id; 409 `not_set_aside`, `folded`, `folding`;
+413 `no_room`. **`DELETE`** on the same path undoes it -> `200 {call_id, restored: false}`, fine to repeat.
+
+**Live**: `context.updated` `{session_id}` after each model call and turn, on every change made here, when notes or the model
+change, and when a fold starts, makes a memory, or ends. Stored on the session: `session.memory` = `{elide_to?,
+last_fold_error?}`. Each control may cost one provider cache miss; none moves the prompt prefix from step to step.

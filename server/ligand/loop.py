@@ -15,6 +15,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
+from . import context as CX
 from . import media
 from . import hooks as H
 from . import memory as M
@@ -309,6 +310,7 @@ class Runner:
         conn = self.models[model]
         prov = self.providers[conn]
         started, answered, raw, finish = now(), False, None, None
+        size = CX.measure(messages, tools, model) if kind == "turn" else {}   # what the reported prompt_tokens measure
         try:
             for ev in prov.stream(model, messages, tools, session_id=session_id):
                 answered = True
@@ -322,7 +324,9 @@ class Runner:
                 try:
                     self.store.record_usage({"session": sid, "turn": turn, "kind": kind, "model": model,
                                              "connection": conn, "started": started, "ended": now(),
-                                             "finish": finish, **U.normalize(raw)})
+                                             "finish": finish, **U.normalize(raw), **size})
+                    if kind == "turn":
+                        M.changed(self.store, sid)
                 except Exception:  # noqa: BLE001 - accounting must never break a turn
                     pass
 
@@ -332,9 +336,21 @@ class Runner:
         return T.Ctx(cwd=session["placement"]["path"], sandbox=SB.spec(session, self.jobs.root, self.sandbox_ro_paths),
                      **kw)
 
-    def supports_images(self, model_id: str) -> bool:
-        """Config `vision: true|false` wins; then what the provider's /models says; then media's table; else False."""
-        meta = next((m for m in self.model_list() if m["id"] == model_id), None) or {}
+    def context_limit(self, model_id: str) -> int | None:
+        """The model's context window, if the provider's /models (as last read) says: OpenCode Go and models.dev use
+        limit.context, OpenRouter context_length."""
+        info = getattr(self.providers.get(self.models.get(model_id)), "model_info", {}).get(model_id) or {}
+        lim = info.get("limit")
+        for v in (lim.get("context") if isinstance(lim, dict) else None, info.get("context_length")):
+            if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                return v
+        return None
+
+    def supports_images(self, model_id: str, refresh: bool = True) -> bool:
+        """Config `vision: true|false` wins; then what the provider's /models says; then media's table; else False.
+        refresh=False: go by the model list as last read (never wait for the provider, unless it was never read)."""
+        models = self.model_list() if refresh or not self._models_at else self.model_meta
+        meta = next((m for m in models if m["id"] == model_id), None) or {}
         if isinstance(meta.get("vision"), bool):
             return meta["vision"]
         prov = self.providers.get(self.models.get(model_id) or meta.get("provider"))
@@ -422,23 +438,25 @@ class Runner:
         self.store.spawn(run, name=f"title-{sid}")
 
     # ---- history -> provider messages -------------------------------------------------------
-    def system_message(self, session: dict) -> dict:
+    def system_message(self, session: dict, trace=CX.OFF) -> dict:
         """Base prompt + house rules + project instructions, as read at the start of the current/last turn."""
-        return {"role": "system", "content": self.project.assemble(session)}
+        return {"role": "system", "content": self.project.assemble(session, trace=trace)}
 
     def tool_schemas(self) -> list:
         return [s for s, _ in T.TOOLS.values()] + [s for s, _ in SESSION_TOOLS.values()] \
             + ([s for s, _ in WIKI_TOOLS.values()] if self.wiki else [])
 
-    ELIDE_MIN = ELIDE_MIN
+    ELIDE_MIN, KEEP_TURNS = ELIDE_MIN, KEEP_TURNS
 
     @staticmethod
-    def elision(items: list[dict], raw: list[dict]) -> tuple[int, int]:
+    def elision(items: list[dict], raw: list[dict], session: dict | None = None) -> tuple[int, int]:
         """(cut, offset): outputs up to absolute user turn `cut` are elided; `offset` = user turns already folded.
-        The cut moves in batches of ELIDE_BATCH so the prompt prefix stays stable."""
+        The cut moves in batches of ELIDE_BATCH so the prompt prefix stays stable; "Fold now" moves it at once
+        (session.memory.elide_to)."""
         all_users = sum(1 for it in items if it["type"] == "message" and it.get("role") == "user")
         raw_users = sum(1 for it in raw if it["type"] == "message" and it.get("role") == "user")
-        return max(0, (all_users - KEEP_TURNS) // ELIDE_BATCH * ELIDE_BATCH), all_users - raw_users
+        floor = ((session or {}).get("memory") or {}).get("elide_to") or 0
+        return max(floor, (all_users - KEEP_TURNS) // ELIDE_BATCH * ELIDE_BATCH), all_users - raw_users
 
     def image_parts(self, atts: list, images: bool | None, old: bool) -> tuple[list, str]:
         """(image_url parts, placeholder text) for attachments. images=None: stubs only (memory folding);
@@ -462,25 +480,30 @@ class Runner:
         return parts, " ".join(notes)
 
     def render(self, items: list[dict], cut: int | None, result_cap: int | None = None, offset: int = 0,
-               text_cap: int | None = None, images: bool | None = None) -> list:
+               text_cap: int | None = None, images: bool | None = None, trace=CX.OFF) -> list:
         """Items -> provider messages. Outputs from user turns <= `cut` (counted within `items`) are elided to a
         pointer; `result_cap` truncates every output instead. Each assistant message is followed directly by
         its tool results; calls without one are closed as interrupted. Image attachments become OpenAI-style
         image_url parts when `images` is True (view_image results as a user message after the tool results);
-        otherwise, and in turns <= `cut`, a text stub."""
+        otherwise, and in turns <= `cut`, a text stub. `trace` is told which section each piece belongs to."""
         msgs: list = []
         open_asst = None   # assistant message that tool calls of the current step attach to
         tool_msgs: dict[str, dict] = {}
         tool_imgs: dict[str, list] = {}   # call_id -> image parts to show after the step's tool results
+        tool_src: dict[str, tuple] = {}   # call_id -> (item, set aside or restored?, its parts, full size), for `trace`
         seen_user = offset   # user turns before `items` (already folded), so `cut` stays absolute
         for it in items:
             if it["type"] == "message" and it.get("role") == "user":
                 seen_user += 1
                 text = it["text"] if not text_cap or len(it["text"]) <= text_cap else \
                     it["text"][:text_cap] + f"\n[... {len(it['text']) - text_cap} more chars]"
+                trace.add("messages", text)
                 if it.get("hook_context"):   # SessionStart / UserPromptSubmit hook output, persisted at send time
+                    trace.add("other", "\n".join(it["hook_context"]))
                     text = "\n".join(it["hook_context"]) + "\n\n" + text
                 parts, stub = self.image_parts(it.get("attachments"), images, bool(cut and seen_user <= cut))
+                trace.add("images", stub)
+                trace.add("images", parts)
                 text = (text + "\n" + stub).strip() if stub else text
                 content = ([{"type": "text", "text": text}] if text else []) + parts if parts else text
                 if msgs and msgs[-1]["role"] == "user":   # several queued messages, or a turn that errored
@@ -490,12 +513,14 @@ class Runner:
                 open_asst = None
             elif _is_job_notice(it):   # a background job ended: the model sees it as a message from ligand
                 text = f"[ligand job notice] {it['text']}"
+                trace.add("other", text)
                 if msgs and msgs[-1]["role"] == "user":   # content may be image parts (a list): _join handles both
                     msgs[-1]["content"] = _join(msgs[-1]["content"], text)
                 else:
                     msgs.append({"role": "user", "content": text})
                 open_asst = None
             elif it["type"] == "message":
+                trace.add("messages", it["text"])
                 if msgs and msgs[-1]["role"] == "assistant" and not msgs[-1].get("tool_calls"):
                     msgs[-1]["content"] = ((msgs[-1]["content"] or "") + "\n\n" + it["text"]).strip()
                     open_asst = msgs[-1]
@@ -511,15 +536,26 @@ class Runner:
                      "function": {"name": it["tool"], "arguments": json.dumps(it["args"]) if not text_cap or
                                   len(json.dumps(it["args"])) <= text_cap else
                                   json.dumps({"_truncated": json.dumps(it["args"])[:text_cap]})}})
+                c = open_asst["tool_calls"][-1]
+                trace.add("messages", c["id"] + c["function"]["name"] + c["function"]["arguments"])
             elif it["type"] == "tool_result":
                 content = it.get("text") or it.get("summary") or ""
-                if cut and seen_user <= cut and len(content) > ELIDE_MIN:
-                    where = f"full output in {it['spill']} (read_file / grep it) or " if it.get("spill") else ""
+                past = bool(cut and seen_user <= cut)
+                old = past and not it.get("restored")   # a person may have asked for it in full again (context.py)
+                big = len(content) > ELIDE_MIN
+                full = len(content) + M._images(it)
+                if old and big:
+                    where = f"full output in {it['spill']} (read_file / grep it) or " \
+                        if it.get("spill") and not it.get("spill_missing") else ""
                     content = (f"[ligand: older output elided to save context: {it.get('summary') or 'output'}, "
                                f"{it.get('bytes') or len(content)} bytes. {where}session_recall(call_id={it['call_id']!r})]")
                 elif result_cap and len(content) > result_cap:
                     content = content[:result_cap] + f"\n[... {len(content) - result_cap} more chars]"
-                parts, stub = self.image_parts(it.get("attachments"), images, bool(cut and seen_user <= cut))
+                elif it.get("restored") and it.get("spill_missing") and it.get("body_ref"):
+                    content += (f"\n[ligand: the file {it['spill']} is gone; session_recall(call_id={it['call_id']!r}, "
+                                "offset=...) has the full output]")
+                parts, stub = self.image_parts(it.get("attachments"), images, old)
+                tool_src[it["call_id"]] = (it, past and (big or bool(it.get("attachments"))), content, stub, parts, full)
                 if stub:
                     content += " " + stub
                 if parts:
@@ -535,6 +571,13 @@ class Runner:
             for c in m.get("tool_calls") or []:
                 out.append(tool_msgs.get(c["id"]) or {"role": "tool", "tool_call_id": c["id"],
                            "content": "[ligand: this call was interrupted before it finished]"})
+                if c["id"] in tool_msgs:
+                    it, past, text, stub, parts, full = tool_src[c["id"]]
+                    trace.add("tool_results", text)
+                    trace.add("images", stub)
+                    trace.add("images", parts)
+                    if past:
+                        trace.aside(it, CX.content_size(text) + CX.content_size(stub) + CX.content_size(parts), full)
                 if c["id"] in tool_imgs:
                     shown.append({"type": "text", "text": f"[ligand: image from {c['function']['name']} "
                                                           f"(call_id={c['id']})]"})
@@ -544,6 +587,10 @@ class Runner:
         return out
 
     def messages(self, session: dict) -> list:
+        return self.build(session)
+
+    def build(self, session: dict, trace=CX.OFF) -> list:
+        """The messages of the session's next request. `trace` (context.Trace) is told what each piece is."""
         items = M.live(self.store.items(session["id"]))
         turn = self.active_turn.get(session["id"])
         if turn:   # a memory finished mid-turn waits for the next turn, so the prompt prefix stays stable
@@ -552,28 +599,34 @@ class Runner:
                 items = [it for it in items if not (it["type"] == "recall" and it["seq"] > first)]
         recalls, raw = M.split(items)
         tn = M.turn_numbers(items)
-        cut, folded_users = self.elision(items, raw)
-        out = [self.system_message(session)] + [m for r in recalls for m in M.exchange(r, items)]
+        cut, folded_users = self.elision(items, raw, session)
+        out = [self.system_message(session, trace)] + M.remembered(recalls, items, trace)
         if raw:
-            sizes = M.sent_sizes(raw, cut, folded_users, ELIDE_MIN)
-            h = M.hard_cut(raw, sizes)
+            sizes, pins = M.load(items, raw, cut, folded_users, ELIDE_MIN)
+            h = M.hard_cut(raw, sizes, pins)
             if h:   # folding fell behind: never send more than the hard cap (the cut moves in jumps)
                 skipped, raw = raw[:h], raw[h:]
                 folded_users += sum(1 for it in skipped if it["type"] == "message" and it.get("role") == "user")
                 out += [{"role": "user", "content": f"[ligand memory] (User turns {tn[skipped[0]['seq']]}-"
                                                     f"{tn[skipped[-1]['seq']]} aren't folded into memory yet. "
                                                     "session_recall can search them.)"},
-                        {"role": "assistant", "content": "(noted)"}]
+                        {"role": "assistant", "content": "(noted)"}] + M.pin_messages(M.pinned(skipped), tn, trace)
+                trace.stretch("cut", skipped, tn)
+            trace.stretch("raw", raw, tn)
             lead = M.continuing(items, raw[0], tn)
             if lead:   # raw starts mid-turn (assistant or tool call), so a user message goes first
                 out.append(lead)
-            out += self.render(raw, cut, offset=folded_users, images=self.supports_images(session["model"]))
+                trace.add("messages", lead["content"])
+            images = self.supports_images(session["model"], refresh=trace is CX.OFF)
+            out += self.render(raw, cut, offset=folded_users, images=images, trace=trace)
         notes = (session.get("notes") or "").strip()
         if notes:   # carried on the latest user message, so earlier history (and the provider's cache) is untouched
             for m in reversed(out):
                 if m["role"] == "user":
-                    m["content"] = _join(f"<session-notes>\n{notes}\n</session-notes>\n"
-                                         "(Your notes for this session, kept by you with notes_update.)", m["content"])
+                    said = (f"<session-notes>\n{notes}\n</session-notes>\n"
+                            "(Your notes for this session, kept by you with notes_update.)")
+                    trace.add("notes", said)
+                    m["content"] = _join(said, m["content"])
                     break
         return out
 
@@ -653,6 +706,7 @@ class Runner:
                     elif st.session(sid).get("state") != "rate_limited":
                         self.folder.kick(sid)   # idle: fold older history into memories, a few units at a time
                         self.project.state.kick(sid)   # and, if files changed, revise the project's AGENTS.md
+            M.changed(self.store, sid)
 
     def _step(self, session: dict, turn: dict, cancel: threading.Event) -> bool:
         st, sid, agent = self.store, session["id"], session["agent"]
