@@ -478,3 +478,8 @@ def risk_flags(name: str, args: dict) -> list[str]:
     if name in ("write_file", "edit_file"):
         flags.append("write")
     return flags
+
+
+from . import ctxfiles as _ctxfiles  # noqa: E402 - instruction-file internals (it imports ToolResult/Ctx from here)
+
+INTERNAL.update(_ctxfiles.INTERNAL)

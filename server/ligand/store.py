@@ -82,6 +82,9 @@ CREATE INDEX IF NOT EXISTS usage_started ON usage(started);
 CREATE INDEX IF NOT EXISTS usage_session ON usage(session, started);
 CREATE TABLE IF NOT EXISTS blob_uploads (
   blob_id TEXT NOT NULL, actor TEXT NOT NULL, name TEXT, at TEXT NOT NULL, PRIMARY KEY(blob_id, actor));
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS proposals (id TEXT PRIMARY KEY, session TEXT NOT NULL, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS proposals_session ON proposals(session);
 """
 
 
@@ -382,6 +385,67 @@ class Store:
                 self.update_session(s["id"], {"state": "idle"})
                 n += 1
         return n
+
+    def instance_owner(self, handle: str | None = None) -> dict | None:
+        """The human who owns this ligand: the configured handle if given, else the first human ever added
+        (ids are ULIDs, so they sort by creation time)."""
+        if handle:
+            p = self.participant(handle)
+            return p if p and p["kind"] == "human" else None
+        humans = [p for p in self.participants() if p["kind"] == "human" and not p.get("internal")]
+        return min(humans, key=lambda p: p["id"]) if humans else None
+
+    # ---- settings (small JSON values, e.g. the editable base prompt) -------------------------
+    def setting(self, key: str, default=None):
+        with self.lock:
+            r = self.db.execute("SELECT data FROM settings WHERE key=?", (key,)).fetchone()
+        return json.loads(r[0]) if r else default
+
+    def set_setting(self, key: str, value, actor: str | None = None, event: dict | None = None,
+                    event_type: str = "setting.updated") -> None:
+        """value None deletes the key. Emits `event_type` with `event` (default {key})."""
+        with self.lock:
+            with self._tx():
+                if value is None:
+                    self.db.execute("DELETE FROM settings WHERE key=?", (key,))
+                else:
+                    self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, canon(value)))
+                self._append(event_type, event or {"key": key}, actor=actor)
+            self.cv.notify_all()
+
+    # ---- project-state proposals --------------------------------------------------------------
+    def add_proposal(self, p: dict, actor: str | None = None) -> dict:
+        with self.lock:
+            with self._tx():
+                self.db.execute("INSERT INTO proposals VALUES(?,?,?)", (p["id"], p["session"], canon(p)))
+                self._append("project.proposal", p, session=p["session"], actor=actor)
+            self.cv.notify_all()
+        return p
+
+    def proposal(self, pid: str) -> dict | None:
+        with self.lock:
+            r = self.db.execute("SELECT data FROM proposals WHERE id=?", (pid,)).fetchone()
+        return json.loads(r[0]) if r else None
+
+    def proposals(self, session: str | None = None, state: str | None = None) -> list[dict]:
+        with self.lock:
+            rows = self.db.execute("SELECT data FROM proposals WHERE session=? ORDER BY id DESC", (session,)) \
+                if session else self.db.execute("SELECT data FROM proposals ORDER BY id DESC")
+            out = [json.loads(r[0]) for r in rows]
+        return [p for p in out if not state or p["state"] == state]
+
+    def update_proposal(self, pid: str, patch: dict, actor: str | None = None, expect_state: str | None = None) -> dict | None:
+        """Patch a proposal; with expect_state, only if it is still in that state (else None)."""
+        with self.lock:
+            p = self.proposal(pid)
+            if not p or (expect_state and p["state"] != expect_state):
+                return None
+            p.update(patch)
+            with self._tx():
+                self.db.execute("UPDATE proposals SET data=? WHERE id=?", (canon(p), pid))
+                self._append("project.proposal.updated", {"id": pid, "patch": patch}, session=p["session"], actor=actor)
+            self.cv.notify_all()
+        return p
 
     # ---- token usage (one row per model call; ligand/usage.py) --------------------------------
     def record_usage(self, rec: dict) -> dict:

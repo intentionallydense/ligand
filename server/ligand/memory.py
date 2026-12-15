@@ -287,16 +287,8 @@ class Folder:
             convo.append({"role": "assistant", "content": "(continuing)"})
         for attempt in range(2):
             ask = prompt if attempt == 0 else prompt + " Reply with the memory as plain text only."
-            out = ""
-            for kind, val in r.stream("fold", session["id"], None, session["model"],
-                                      convo + [{"role": "user", "content": ask}], [],
-                                      session_id=session["id"] + "-memory"):
-                if kind == "text":
-                    out += val
-            out = re.sub(r"<think>.*?</think>", "", out, flags=re.S)
-            if "</think>" in out:          # reasoning with only a closing tag (some served reasoning models)
-                out = out.rsplit("</think>", 1)[1]
-            out = re.sub(r"<think>.*\Z", "", out, flags=re.S).strip()   # unclosed: cut off mid-thought
+            out = complete(r, "fold", session, session["model"], convo + [{"role": "user", "content": ask}],
+                           session["id"] + "-memory")
             if out:
                 return out
         raise FoldError("the model returned an empty memory twice")
@@ -315,6 +307,19 @@ class Folder:
                     {"level": level, "from_seq": from_seq, "to_seq": to_seq, "from_turn": a, "to_turn": b,
                      "text": text, "model": st.session(sid)["model"]})
         return True
+
+
+def complete(runner, kind: str, session: dict, model: str, msgs: list, session_id: str) -> str:
+    """One tool-less model call through runner.stream (usage is recorded under `kind`); the reply text with
+    any <think> reasoning removed."""
+    out = ""
+    for ev, val in runner.stream(kind, session["id"], None, model, msgs, [], session_id=session_id):
+        if ev == "text":
+            out += val
+    out = re.sub(r"<think>.*?</think>", "", out, flags=re.S)
+    if "</think>" in out:          # reasoning with only a closing tag (some served reasoning models)
+        out = out.rsplit("</think>", 1)[1]
+    return re.sub(r"<think>.*\Z", "", out, flags=re.S).strip()   # unclosed: cut off mid-thought
 
 
 def live(items: list[dict]) -> list[dict]:

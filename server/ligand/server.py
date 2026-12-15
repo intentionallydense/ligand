@@ -19,6 +19,7 @@ from urllib.parse import unquote
 from . import media
 from .loop import Runner
 from .wiki import WikiError
+from .project import ProjectError
 from .loop import NOTES_MAX
 from .store import Store, new_id, now
 
@@ -59,7 +60,162 @@ class Api:
             ("PATCH", r"/api/wiki/pages/([^/]+)", self.wiki_patch),
             ("POST", r"/api/wiki/pages/([^/]+)/move", self.wiki_move),
             ("POST", r"/api/wiki/talk/([^/]+)", self.wiki_talk),
+            # system prompt: base text (DB), house rules + project instructions (real files, via the worker)
+            ("GET", r"/api/prompt/base", self.get_base_prompt),
+            ("PUT", r"/api/prompt/base", self.put_base_prompt),
+            ("GET", r"/api/prompt/house", self.get_house_rules),
+            ("PUT", r"/api/prompt/house", self.put_house_rules),
+            ("GET", r"/api/sessions/(ses_\w+)/prompt", self.get_assembled),
+            ("GET", r"/api/sessions/(ses_\w+)/project-files", self.get_project_files),
+            ("PUT", r"/api/sessions/(ses_\w+)/project-files", self.put_project_file),
+            ("GET", r"/api/sessions/(ses_\w+)/project-stale", self.get_stale),
+            ("GET", r"/api/sessions/(ses_\w+)/project-proposals", self.list_session_proposals),
+            ("POST", r"/api/sessions/(ses_\w+)/project-state", self.run_state_pass),
+            ("GET", r"/api/project-proposals", self.list_proposals),
+            ("GET", r"/api/project-proposals/(prp_\w+)", self.get_proposal),
+            ("POST", r"/api/project-proposals/(prp_\w+)/(accept|dismiss|revert)", self.decide_proposal),
         ]
+
+    # ---- prompt files & project state (docs/wire.md "System prompt") -----------------------------------------
+    @property
+    def project(self):
+        return self.runner.project
+
+    def _is_owner(self, me) -> bool:
+        o = self.project.owner()
+        return bool(o and me["kind"] == "human" and me["id"] == o["id"])
+
+    def _session_for(self, me, sid):
+        s = self.store.session(sid)
+        return s if s and self._visible(me, s) else None
+
+    def get_base_prompt(self, me, body, q):
+        return 200, {**self.project.base(), "editable_by_viewer": self._is_owner(me)}
+
+    def put_base_prompt(self, me, body, q):
+        """{text, base_sha}: text null resets to the default. Owner only; 409 if base_sha isn't current."""
+        if not self._is_owner(me):
+            return 403, {"error": "only the owner of this ligand can edit the base prompt"}
+        text = body.get("text")
+        if not (text is None or isinstance(text, str) and len(text) <= 100_000):
+            return 400, {"error": "text must be a string (at most 100000 chars) or null"}
+        from .project import BASE_KEY
+        with self.store.lock:   # read-compare-write as one step
+            cur = self.project.base()
+            if body.get("base_sha") != cur["sha"]:
+                return 409, {"error": "the base prompt changed; reload and retry", "current": cur}
+            self.store.set_setting(BASE_KEY, None if text is None else {"text": text}, actor=me["id"],
+                                   event={"kind": "base"}, event_type="prompt.updated")
+        return 200, {**self.project.base(), "editable_by_viewer": True}
+
+    def get_house_rules(self, me, body, q):
+        f = self.project.call("read_text", {"path": self.project.house_path})
+        return 200, {**f, "editable_by_viewer": self._is_owner(me)}
+
+    def _cas_write(self, path, body):
+        text = body.get("text")
+        if not isinstance(text, str) or len(text.encode()) > 1_000_000:
+            return None, (400, {"error": "text must be a string of at most 1 MB"})
+        r = self.project.call("write_text", {"path": path, "content": text, "base_sha": body.get("base_sha")})
+        if not r["ok"]:
+            return None, (409, {"error": "the file changed since you loaded it; reload and retry",
+                                "current": r["current"]})
+        return r["sha"], None
+
+    def put_house_rules(self, me, body, q):
+        """{text, base_sha (null = file must not exist yet)}. Owner only."""
+        if not self._is_owner(me):
+            return 403, {"error": "only the owner of this ligand can edit the house rules"}
+        sha, err = self._cas_write(self.project.house_path, body)
+        if err:
+            return err
+        self.store.emit("prompt.updated", {"kind": "house", "path": self.project.house_path, "sha": sha}, actor=me["id"])
+        return 200, {**self.project.call("read_text", {"path": self.project.house_path}), "editable_by_viewer": True}
+
+    def get_assembled(self, me, body, q, sid):
+        """Exactly what the model sees: during a turn, that turn's snapshot; between turns, a fresh read
+        (what the next turn will see)."""
+        s = self._session_for(me, sid)
+        if not s:
+            return 404, {"error": "no such session"}
+        live = self.runner.busy(sid)
+        snap = self.project.snapshot(s) if live else self.project.load(s)
+        msgs = self.runner.messages(s)
+        return 200, {"session": sid, "live_turn": live, "system": msgs[0]["content"], "messages": msgs,
+                     "tools": self.runner.tool_schemas(), "context": self.project.describe(snap)}
+
+    def get_project_files(self, me, body, q, sid):
+        s = self._session_for(me, sid)
+        if not s:
+            return 404, {"error": "no such session"}
+        files = self.project.call("context_files", {"path": s["placement"]["path"], "house": self.project.house_path})
+        tgt = self.project.target(files)
+        return 200, {"cwd": files["cwd"], "root": files["root"], "state_file": tgt["path"] if tgt else None,
+                     "editable_by_viewer": me["kind"] == "human",
+                     "files": [{**f, "in_prompt": bool(f["exists"] and not f.get("same_as") and f["text"].strip())}
+                               for f in files["project"]]}
+
+    def put_project_file(self, me, body, q, sid):
+        """{path, text, base_sha}: path must be one of the session's candidate files (AGENTS.md / CLAUDE.md
+        from the git root down to the session folder). Humans only."""
+        s = self._session_for(me, sid)
+        if not s:
+            return 404, {"error": "no such session"}
+        if me["kind"] != "human":
+            return 403, {"error": "humans only (agents edit project files from their sessions)"}
+        files = self.project.call("context_files", {"path": s["placement"]["path"], "house": self.project.house_path})
+        path = body.get("path")
+        if path not in {f["path"] for f in files["project"]}:
+            return 400, {"error": "path must be one of this session's instruction files (see project-files)"}
+        sha, err = self._cas_write(path, body)
+        if err:
+            return err
+        self.store.emit("prompt.updated", {"kind": "project", "path": path, "sha": sha}, session=sid, actor=me["id"])
+        self.project.restale(sid)
+        return 200, self.project.call("read_text", {"path": path})
+
+    def get_stale(self, me, body, q, sid):
+        s = self._session_for(me, sid)
+        if not s:
+            return 404, {"error": "no such session"}
+        return 200, self.project.stale(s, self._q(q, "path") or None)
+
+    def list_session_proposals(self, me, body, q, sid):
+        if not self._session_for(me, sid):
+            return 404, {"error": "no such session"}
+        return 200, {"proposals": self.store.proposals(sid, self._q(q, "state") or None)}
+
+    def list_proposals(self, me, body, q):
+        vis = {s["id"] for s in self.store.sessions() if self._visible(me, s)}
+        return 200, {"proposals": [p for p in self.store.proposals(state=self._q(q, "state") or None)
+                                   if p["session"] in vis]}
+
+    def get_proposal(self, me, body, q, pid):
+        p = self.store.proposal(pid)
+        if not p or not self._session_for(me, p["session"]):
+            return 404, {"error": "no such proposal"}
+        return 200, p
+
+    def decide_proposal(self, me, body, q, pid, action):
+        p = self.store.proposal(pid)
+        if not p or not self._session_for(me, p["session"]):
+            return 404, {"error": "no such proposal"}
+        if me["kind"] != "human":
+            return 403, {"error": "humans only"}
+        if action == "accept":
+            return self.project.apply(pid, me["id"])
+        return (self.project.dismiss if action == "dismiss" else self.project.revert)(pid, me["id"])
+
+    def run_state_pass(self, me, body, q, sid):
+        """Run the project-state pass now (even if no files changed). Humans only; 409 while a turn runs."""
+        s = self._session_for(me, sid)
+        if not s:
+            return 404, {"error": "no such session"}
+        if me["kind"] != "human":
+            return 403, {"error": "humans only"}
+        if self.runner.busy(sid):
+            return 409, {"error": "session is running; try when it's idle"}
+        return 200, {"proposal": self.project.state.run_once(sid, force=True)}
 
     def _internal(self, name, args):
         from .tools import Ctx
@@ -206,8 +362,13 @@ class Api:
     def _visible(self, me, s):
         return me["kind"] == "human" or me["id"] in s["participants"] or me["id"] == s["agent"]
 
+    @staticmethod
+    def _with_status(s):
+        s.setdefault("project_status", {"pending_proposals": 0, "stale_refs": None})
+        return s
+
     def list_sessions(self, me, body, q):
-        out = [s for s in self.store.sessions() if self._visible(me, s)]
+        out = [self._with_status(s) for s in self.store.sessions() if self._visible(me, s)]
         if "state" in q:
             out = [s for s in out if s["state"] == q["state"][0]]
         return 200, {"sessions": out}
@@ -245,7 +406,8 @@ class Api:
         if not s or not self._visible(me, s):
             return 404, {"error": "no such session"}
         # event_seq: the event-log head at this snapshot; connect SSE with ?after=event_seq to get exactly what follows
-        return 200, {"session": s, "items": self.store.items(sid)[-200:], "event_seq": self.store.last_seq}
+        return 200, {"session": self._with_status(s), "items": self.store.items(sid)[-200:],
+                     "event_seq": self.store.last_seq}
 
     def patch_session(self, me, body, q, sid):
         s = self.store.session(sid)
@@ -486,6 +648,8 @@ def make_handler(api: Api):
                         code, obj = fn(me, body, q, *mt.groups())
                     except WikiError as e:
                         code, obj = e.status, {"error": str(e)}
+                    except ProjectError as e:   # the worker couldn't read/write the file
+                        code, obj = 502, {"error": str(e)}
                     except (ValueError, TypeError) as e:
                         code, obj = 400, {"error": str(e)}
                     except Exception as e:  # noqa: BLE001 - never drop the connection without an answer
@@ -543,6 +707,9 @@ def make_handler(api: Api):
         def do_PATCH(self):
             self._dispatch("PATCH")
 
+        def do_PUT(self):
+            self._dispatch("PUT")
+
         def do_DELETE(self):
             self._dispatch("DELETE")
 
@@ -578,7 +745,7 @@ def make_handler(api: Api):
                                 visible[ses] = bool(s and api._visible(me, s))
                             if not visible[ses]:
                                 continue
-                        if not ses and typ not in ("participant.created", "wiki.edited"):
+                        if not ses and typ not in ("participant.created", "wiki.edited", "prompt.updated"):
                             continue
                         self.wfile.write(f"id: {seq}\nevent: {typ}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
                                          .encode())

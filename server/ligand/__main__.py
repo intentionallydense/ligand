@@ -87,7 +87,9 @@ def main(argv=None):
     from .wiki import Wiki
     wiki = Wiki(cfg.get("wiki_dir") or os.path.join(a.dir, "wiki"), store)
     runner = Runner(store, provs, {m["id"]: m["provider"] for m in cfg["models"]}, executor, wiki,
-                    model_meta=cfg["models"], auto_models=cfg.get("auto_models"))
+                    model_meta=cfg["models"], auto_models=cfg.get("auto_models"),
+                    house_rules=cfg.get("house_rules"), state_model=cfg.get("project_state_model"),
+                    owner=cfg.get("owner"))
     runner.connection_meta = cfg["providers"]
     from .hooks import Hooks   # Claude-Code-compatible hooks: ligand's "hooks" + the session user's ~/.claude/settings.json
     runner.hooks = Hooks(runner.executor, cfg.get("hooks"), cfg.get("claude_settings_hooks", True),
