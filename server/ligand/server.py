@@ -590,11 +590,9 @@ class Api:
         return None
 
     def get_diff(self, me, body, q, sid):
-        s, err = self._sandbox(me, sid)
+        s, err = self._sandbox(me, sid, human=True)   # snapshot content: humans only (it's for review)
         if err:
             return err
-        if (s.get("workspace_status") or {}).get("state") == "discarded":
-            return 409, {"error": "the sandbox was discarded", "reason": "discarded"}
         from .tools import Ctx
         from . import sandbox as SB
         r = self.runner.executor("ws_diff", {"placement": s["placement"]}, Ctx(cwd="/", timeout=300))
@@ -602,6 +600,8 @@ class Api:
             return 502, {"error": r.text}
         d = json.loads(r.text)
         st = SB.refresh(self.runner, sid, d.pop("status"))
+        if d.get("refused"):
+            return 409, {**d["refused"], "workspace_status": st}
         return 200, {"workspace": s["placement"]["workspace"], **d, "workspace_status": st}
 
     def post_merge(self, me, body, q, sid):
@@ -617,7 +617,8 @@ class Api:
         from .tools import Ctx
         from . import sandbox as SB
         r = self.runner.executor("ws_merge", {"placement": s["placement"], "handle": s.get("handle") or sid,
-                                              "session": sid, "title": s.get("title") or "", "expect": fp},
+                                              "session": sid, "title": s.get("title") or "", "expect": fp,
+                                              "force_truncated": body.get("force_truncated") is True},
                                  Ctx(cwd="/", timeout=600))
         if not r.ok:
             return 502, {"error": r.text}

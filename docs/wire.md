@@ -492,13 +492,13 @@ automatically; a session that ends (or is never used again) keeps its sandbox.
 **Create:** `POST /api/sessions {model, placement: {kind: "tin", path}, sandbox: true}` (or `placement.kind:
 "sandbox"`). Default stays unsandboxed. The worker (as iodide) makes the workspace:
 - folder in a git repo -> **worktree** (the wire name stays; since 2026-12-15 it is a *private clone*, not a `git
-  worktree`): `git clone --shared --no-checkout --template= --ref-format=files <repo's .git> ~/.cache/ligand/sandboxes/<handle>`
+  worktree`; merges are squashes, see merge): `git clone --shared --no-checkout --template= --ref-format=files <repo's .git> ~/.cache/ligand/sandboxes/<handle>`
   (the repo's objects are the clone's alternates, read-only; the repo's .git is the clone's `origin`), branch
   `ligand/<session handle>` checked out at the repo's current HEAD; the session's folder is the matching
   subdirectory of the clone. `user.name`/`user.email` (as the canonical repo sees them) are copied into the
   clone's config. Plus a ligand-owned **shadow** repo `~/.cache/ligand/shadows/<handle>` (bare, ligand's config,
-  never mounted in a sandbox; alternates = the clone's objects and the repo's) through which ligand looks at the
-  clone (below). Nothing of a sandbox is in the canonical repo: no branch, no worktree registration. (Repos with
+  never mounted in a sandbox; its only alternate is the canonical repo's objects, never the clone's) through which
+  ligand looks at the clone's files (below). Nothing of a sandbox is in the canonical repo: no branch, no worktree registration. (Repos with
   no commits are refused. Submodules aren't initialised in the clone. If the canonical repo rewrites history and
   prunes, a clone's base objects can go missing: `git clone --shared` caveat. Sandboxes made as git worktrees
   by earlier builds: none exist in production; ligand refuses to operate on one, remove it by hand.)
@@ -558,18 +558,33 @@ tests). Exactly:
   `placement.kind`, passed explicitly (never guessed from a path). Sandboxed sessions' instruction files
   (AGENTS.md / CLAUDE.md, project-files endpoints, stale refs) come from the canonical folder `placement.source`;
   no `git status` fingerprint runs for them; the project-state pass doesn't run.
-- git that ligand runs outside the sandbox on sandbox-written trees (workspace status, diff, the leftovers
-  snapshot, the merge, the discard snapshot) **never opens the clone's `.git` as a repository**: its config is the
-  sandbox's to write, and repo config can name code to run in more ways than `-c` overrides can switch off
-  (`filter.<any>.clean`, `include.path`, `core.alternateRefsCommand`, ...). Instead: the branch tip is read from
-  `<clone>/.git/refs/heads/ligand/<handle>` or `packed-refs` as plain files (each path component opened with
-  `O_NOFOLLOW`; must be a commit id that exists); snapshot = `git --git-dir=<shadow> --work-tree=<clone>` with a
-  temporary copy of the shadow's index: `read-tree --reset <tip>`, `add -A`, `write-tree` (the clone's index and
-  `.git/info/exclude` are never read; the clone's `.gitignore`/`.gitattributes` are, as data); status, diff and
-  the trial `merge-tree` run in the shadow with explicit commit ids. Merge: the snapshot commit is fetched from the
-  shadow into the canonical repo (`fetch.fsckObjects=true`, `protocol.file.allow=always` for that fetch only;
-  index-pack re-hashes every object, so an object the sandbox rewrote after review fails the fetch) as
-  `refs/ligand-incoming/<handle>`, checked to be exactly the reviewed commit, merged, and the temp ref deleted.
+- git that ligand runs outside the sandbox on sandbox-written trees (workspace status, diff, the snapshot, the
+  merge, the discard snapshot) **never opens the clone's `.git` and never reads one of its objects**: its config
+  is the sandbox's to write (repo config can name code to run in more ways than `-c` overrides can switch off:
+  `filter.<any>.clean`, `include.path`, `core.alternateRefsCommand`, ...), and its objects too (forged objects;
+  its own `objects/info/alternates` can chain to any repo the user can read: third review, a private repo's commit
+  as a hidden second parent). Instead:
+  - **What the agent's git says** (HEAD, HEAD's tree, `merge-base HEAD <target tip>`, the subjects of commits not
+    in the target) comes from git run *inside the sandbox* (same bwrap as the agent's tools; read-only plumbing,
+    no filters; its /tmp is `~/.cache/ligand/probes/<handle>/tmp`, not the session's), as text. A fork point is used only if it is a canonical commit and an ancestor of the target tip
+    (else the creation `base_rev`).
+  - **Snapshot** = the clone's *files*: `git --git-dir=<shadow> --work-tree=<clone>` with a temporary copy of the
+    shadow's index: `read-tree --reset <base>` (a canonical commit), `add -A`, `write-tree`. The clone's index,
+    `info/exclude` and commits are never read; its `.gitignore`/`.gitattributes` are, as data. Files the agent
+    force-added despite `.gitignore` are left out unless the base tracks them.
+  - **Nested repos are refused** (`nested_repo`): before the snapshot the clone is walked without following
+    symlinks, and any `.git` (dir, file or symlink) below its top level stops it (`git add` would record a
+    gitlink with that repo's HEAD, wherever its gitdir points); a snapshot that has a gitlink the base didn't is
+    refused too. The agent must remove the nested repo (even in an ignored folder).
+  - Status, diff and the 3-way `merge-tree --merge-base=<base> <target tip> <snapshot tree>` run in the shadow.
+  - **Merge = squash** (below): one commit made in the shadow, fetched into the canonical repo
+    (`fetch.fsckObjects=true`, `transfer.fsckObjects=true`, `protocol.file.allow=always` for that fetch only) as
+    `refs/ligand-incoming/<handle>`, checked to be exactly that commit, fast-forwarded, temp ref deleted. Only
+    blobs/trees of the reviewed result (made from the clone's files) and that one commit reach the canonical repo.
+  - The fast-forward's checkout runs with every `filter.*` the canonical repo configures set to empty (and
+    `filter.<name>.required=false`; `filter.lfs.*` always): sandbox-made files are written as they are, no
+    driver runs on them. (LFS repos: such files land as plain blobs, not LFS pointers.) The canonical repo's
+    own `git status` afterwards uses its config as usual.
   All of it: repos given explicitly (`--git-dir`/`--work-tree` recorded at creation), never discovered from a
   cwd; refused if any part of a recorded path is now a symlink; env `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
   `GIT_ATTR_NOSYSTEM=1`, no inherited `GIT_*`; `-c core.hooksPath=/dev/null -c core.fsmonitor=false
@@ -606,63 +621,75 @@ change `session.updated` / list order):
   "branch": "ligand/amber-finch" | null,          // null for overlays
   "base_rev": "<merge-base sha with the canonical branch>" | null,
   "target_branch": "main" | null,                 // the branch the canonical checkout is on now (null: detached / overlay)
-  "target_rev": "<sha>", "head_rev": "<sha>",      // worktree only
-  "ahead": 2, "behind": 0,                        // commits on the session branch not in target_branch, and the reverse
-  "dirty_files": 3,                               // uncommitted (incl. untracked) files in the clone (vs its branch tip); overlay: changed files
-  "files": 4, "insertions": 42, "deletions": 11,  // everything a merge would bring (base_rev .. worktree incl. uncommitted)
-  "pending": true,                                // the clone's work (snapshot incl. uncommitted) isn't in target_branch yet
+  "target_rev": "<sha>", "head_rev": "<sha>",      // worktree only (head_rev: the clone's HEAD, as its git says)
+  "ahead": 2, "behind": 0,                        // agent commits not in target_branch (merges are squashes, so they
+                                                  // never are: informative only); target commits since base_rev
+  "dirty_files": 3,                               // files in the clone differing from its HEAD commit; overlay: changed files
+  "files": 4, "insertions": 42, "deletions": 11,  // what a merge would change (target tip -> result tree)
+  "pending": true,                                // a merge would change the canonical branch (result tree != target tree)
+  "tree": "<snapshot tree>", "result_tree": "<tree a squash would commit>" | null,   // worktree only
   "mergeable": true,                              // a merge would go through right now
   "merge_blocker": null | "conflicts with main: README (ask the agent to rebase onto it)",
-  "merge_blocker_code": null | "conflict" | "canonical_dirty" | "detached" | "not_on_branch" | "unrelated" | "unknown",
+  "merge_blocker_code": null | "conflict" | "canonical_dirty" | "detached" | "nested_repo" | "unrelated" | "unknown",
   "conflicts": ["README"],
   "created_at": "...", "updated_at": "...",       // updated_at = last recompute
   "changed_at": "...",                            // last time the workspace content changed
   "pending_since": "..." | null,                  // when it last went from nothing-to-merge to pending
-  "fingerprint": "...",                           // opaque
+  "fingerprint": "...",                           // opaque (worktree: base + snapshot tree + target tip + result tree)
   "error": null | "why the last recompute failed (counts are the previous ones)",
   // after discard: "discarded_at", "discarded_by": "ptc_...", "branch_rev": "<sha the branch pointed at>" | null
 }
 ```
 
-**`GET /api/sessions/:id/diff`** -> `{workspace, base_rev, target_branch, head_rev (worktree), fingerprint,
+**`GET /api/sessions/:id/diff`** (humans only, 403 for agents: it shows sandbox content) -> `{workspace, base_rev,
+target_branch, target_rev, head_rev (worktree), fingerprint,
 files: [{path, status: "added" |
 "modified" | "deleted", insertions, deletions, binary}], diff: "unified diff text (git format; overlays: difflib,
-`diff --ligand a/x b/x` headers)", truncated: bool (diff capped at 2 MB), workspace_status}`. Worktree: from the
-merge base to the worktree as it is now, uncommitted and untracked (not ignored) files included. 400 if the session
-isn't sandboxed, 409 if discarded. `fingerprint` identifies exactly this content (worktree: merge base + tree;
-overlay: every changed path with its content hash, binaries included); pass it to merge.
+`diff --ligand a/x b/x` headers)", truncated: bool (diff capped at 2 MB), workspace_status}`. Worktree: exactly
+what a merge would commit: from the target tip to the squash result tree (the sandbox's files, uncommitted and
+untracked (not ignored) ones included, 3-way-merged onto the target if it moved since the fork point); on conflict,
+from the fork point to the sandbox's files. 400 if the session isn't sandboxed, 409 if discarded, `409 {reason:
+"nested_repo" | "unrelated", error, workspace_status}` if the sandbox can't be snapshotted. `fingerprint`
+identifies exactly this content (worktree: fork point + snapshot tree + target tip + result tree, so it also
+changes when the canonical branch moves; overlay: every changed path with its content hash, binaries included);
+pass it to merge.
 
-**`POST /api/sessions/:id/merge`** `{fingerprint}` (required: the one `/diff` returned, so only what was reviewed
-is merged; missing -> 400) (humans only; runs in the worker as iodide, outside the sandbox, with git
-hooks and fsmonitor off) -> `200 {merged: true, merge_rev, commit_rev | null, target_branch, workspace_status}`
-(overlay: `{merged: true, files, workspace_status}`). Worktree: uncommitted work is committed by ligand in the
-shadow, on top of the branch tip, never in the clone ("ligand: uncommitted work from session <handle>", author =
-the session handle, trailer `Ligand-Session: <sid>`; `commit_rev`; the same commit is reused while tip and files
-don't change, so after a merge the work reads as merged while the agent's files stay uncommitted in its clone),
-fetched into the canonical repo as above, then `git merge --no-ff` into the branch the canonical checkout is on ("ligand: merge
-session <handle> (<title>)"). Overlay: the upper dir is applied to the real folder (new/changed files and symlinks,
+**`POST /api/sessions/:id/merge`** `{fingerprint, force_truncated?: bool}` (fingerprint required: the one `/diff`
+returned, so only what was reviewed is merged; missing -> 400. If that diff was `truncated`, merge refuses with
+`409 diff_truncated` unless `force_truncated: true` is sent: for Mica, offer it only after the human confirms they
+reviewed the sandbox another way) (humans only; runs in the worker as iodide, outside the sandbox, with git
+hooks and fsmonitor off) -> `200 {merged: true, merge_rev, commit_rev: null, target_branch, workspace_status}`
+(overlay: `{merged: true, files, workspace_status}`). Worktree: a **squash merge**: one new commit `merge_rev` on
+the branch the canonical checkout is on, whose tree is exactly the reviewed result tree and whose only parent is
+the reviewed target tip ("ligand: merge session <handle> (<title>)", author = the session handle, committer = the
+user, body lists the agent's commit subjects as text, trailer `Ligand-Session: <sid>`). None of the agent's
+commit objects reach the canonical repo; the agent's clone is not touched (its commits stay unmerged there, which
+is fine: the next merge is measured from its fork point and comes out empty until it changes something). If the
+canonical branch moved between review and merge, the fingerprint no longer matches (`changed_since_review`). Overlay: the upper dir is applied to the real folder (new/changed files and symlinks,
 deletions from whiteouts, opaque directories) and then emptied. Overlay `conflict`: if any path the upper dir
 touches changed in the real folder since the overlay was made (size or content; created or deleted there), nothing
 is copied and `conflicts` lists them (also shown beforehand as `workspace_status.mergeable: false`,
 `merge_blocker_code: "conflict"`); after a merge the merged files become the new base. Refusals are
 `409 {merged: false, reason, error, conflicts, workspace_status}` with `reason`:
-`busy` (a turn or background job is running), `nothing_to_merge`, `changed_since_review` (the workspace no longer
-matches `fingerprint`: reload the diff), `canonical_dirty` (uncommitted tracked changes
-or a merge in progress there), `detached`, `not_on_branch` (the worktree isn't on its branch), `unrelated`,
-`conflict` (the merge was aborted, the canonical checkout is untouched; ask the agent to `git fetch origin` and
-rebase onto `origin/<target branch>` in its sandbox, committing its leftovers first), `merge_failed`. A fetch that
-fails the object check is an error (502), nothing merged.
-Before anything is committed, `canonical_dirty` / `detached` / `not_on_branch` refuse. Also emits an SSE event
+`busy` (a turn or background job is running), `nothing_to_merge`, `changed_since_review` (the workspace or the
+target tip no longer matches `fingerprint`: reload the diff), `diff_truncated` (see above), `canonical_dirty`
+(uncommitted tracked changes or a merge in progress there), `detached`, `nested_repo`, `unrelated`, `conflict`
+(nothing is committed; ask the agent to `git fetch origin` and rebase onto `origin/<target branch>` in its
+sandbox), `unknown` (the trial merge failed), `merge_failed` (the fast-forward failed, e.g. the canonical branch
+moved that instant; the checkout is untouched). A fetch that fails the object check is an error (502).
+All refusals happen before anything is written to the canonical repo. (`not_on_branch` and `branch_tampered` are
+gone: the snapshot is the clone's files, whatever branch it is on.) Also emits an SSE event
 `session.merge` `{id, by, merged, reason, merge_rev, commit_rev, target_branch}` (session-scoped; log/audit).
 Merging doesn't end the sandbox: the session can keep working and merge again.
 
 **`POST /api/sessions/:id/discard`** (humans only; 409 `busy` as above, 409 if already discarded) -> `200
 {discarded: true, branch_rev, kept_ref, kept_rev, trash, workspace_status}` (all also on workspace_status).
-Nothing is lost. Worktree: the work as it was (uncommitted and untracked files included, as a snapshot commit on top
-of the branch) is fetched into the canonical repo (as for merge) as `kept_ref` = `refs/ligand-discarded/<handle>`
-(recover: `git branch <name> refs/ligand-discarded/<handle>`), then the clone and its shadow are removed
-(`branch_rev` = the branch's last tip). If the snapshot fails the tip alone is kept; if nothing can be kept,
-nothing is removed. Overlay: the overlay dir (`upper/` = the changes, `base.json`) is moved to `trash` =
+Nothing is lost. Worktree: the clone's files as they were (uncommitted and untracked included) are kept as one
+squashed commit on top of the fork point (never the agent's commits; body lists their subjects), fetched into the
+canonical repo (as for merge) as `kept_ref` = `refs/ligand-discarded/<handle>` (recover: `git branch <name>
+refs/ligand-discarded/<handle>`), then the clone, its shadow and its probe dir are removed (`branch_rev` = the
+clone's HEAD as its git said). If the snapshot can't be made (e.g. `nested_repo`), nothing is removed and the
+discard fails with the reason. Overlay: the overlay dir (`upper/` = the changes, `base.json`) is moved to `trash` =
 `~/.cache/ligand/trash/<UTC yyyymmdd-hhmmss>-<handle>`. The
 session stays (history intact) with `workspace_status.state: "discarded"`; new input to it is refused with 409.
 

@@ -304,7 +304,8 @@ class Worktree(Base):
         self.assertIn("sub/a.txt", git(pl["root"], "status", "--porcelain"))
         git(repo, "checkout", "--", "README")
 
-        # merge: leftovers are committed naming the session, then merged into the canonical branch
+        # merge: one squash commit naming the session, listing the agent's commits; no agent commit objects
+        agent_commit = git(pl["root"], "rev-parse", "HEAD")
         code, m = self.merge(sid)
         self.assertEqual(code, 200, m)
         self.assertTrue(m["merged"])
@@ -313,12 +314,16 @@ class Worktree(Base):
             self.assertEqual(f.read(), "one\ntwo\nthree\n")
         self.assertTrue(os.path.exists(os.path.join(repo, "sub", "b.txt")))
         self.assertIn(f"session {h}", git(repo, "log", "-1", "--format=%B"))
-        self.assertIn(f"session {h}", git(repo, "log", "-1", "--format=%B", m["commit_rev"]))
+        self.assertIsNone(m["commit_rev"])
+        self.assertEqual(git(repo, "rev-parse", "HEAD"), m["merge_rev"])
+        self.assertEqual(git(repo, "log", "-1", "--format=%P"), before)            # single parent: the target tip
+        self.assertIn("- add b", git(repo, "log", "-1", "--format=%B"))
         self.assertIn(f"Ligand-Session: {sid}", git(repo, "log", "-1", "--format=%B"))
+        self.assertNotEqual(subprocess.run(["git", "cat-file", "-e", agent_commit], cwd=repo).returncode, 0)
         self.assertEqual(git(repo, "status", "--porcelain"), "")
         ws = m["workspace_status"]
         # merged: nothing pending; ligand never wrote the clone, so a.txt is still uncommitted there
-        self.assertEqual((ws["ahead"], ws["files"], ws["pending"]), (0, 0, False))
+        self.assertEqual((ws["files"], ws["pending"]), (0, False))
         self.assertIn("sub/a.txt", git(pl["root"], "status", "--porcelain"))
         self.assertEqual(self.api.pending_merges(self.human, {}, {})[1]["pending"], [])
         self.assertEqual(self.merge(sid)[1]["reason"], "nothing_to_merge")
@@ -358,18 +363,12 @@ class Worktree(Base):
         self.assertEqual((ws["ahead"], ws["dirty_files"]), (0, 1))
         self.assertEqual(git(s["placement"]["root"], "status", "--porcelain"), "M README")
 
-    def test_symlinked_ref_in_clone_refused(self):
-        """ligand reads the clone's branch tip as a plain file, never through a symlink the sandbox planted."""
+    def test_shadow_never_borrows_the_clone_objects(self):
         repo = self.repo()
         code, s = self.create(repo)
         pl = s["placement"]
-        elsewhere = os.path.join(self.tmp, "elsewhere")
-        refs = os.path.join(pl["root"], ".git", "refs", "heads", "ligand")
-        shutil.move(refs, elsewhere)
-        os.symlink(elsewhere, refs)
-        r = W.ws_status(T.Ctx(cwd="/"), pl)
-        self.assertFalse(r.ok)
-        self.assertIn("refusing", r.text)
+        with open(os.path.join(pl["shadow"], "objects", "info", "alternates")) as f:
+            self.assertEqual(f.read().split(), [os.path.join(pl["git_dir"], "objects")])
 
     def test_packed_refs_and_own_branch_only(self):
         """The tip is found in packed-refs too; what is merged is the session's own branch, from its own clone:
@@ -836,9 +835,25 @@ class Escapes(Base):
         self.api.post_discard(self.human, {}, {}, sid)
         self.assertFalse(os.path.exists(marker), "config in the sandbox's clone ran code outside the sandbox")
 
-    def test_C_corrupt_clone_object_never_reaches_canonical(self):
-        """An object the sandbox rewrote after review (same name, garbage inside) fails the merge's fetch check;
-        the canonical repo is left as it was, without the bad object."""
+    def secret_repo(self):
+        """A private repo elsewhere under the user's home (readable by the user, hidden from the sandbox)."""
+        sec = os.path.join(self.tmp, "home-src", "secret")
+        os.makedirs(sec)
+        git(sec, "init", "-q", "-b", "main")
+        with open(os.path.join(sec, "key.txt"), "w") as f:
+            f.write("TOPSECRET-CONTENT\n")
+        git(sec, "add", "-A")
+        git(sec, "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "secret")
+        return sec, git(sec, "rev-parse", "HEAD"), git(sec, "rev-parse", "HEAD:key.txt")
+
+    def absent(self, repo, *objs):
+        for o in objs:
+            self.assertNotEqual(subprocess.run(["git", "cat-file", "-e", o], cwd=repo).returncode, 0,
+                                f"{o} reached the canonical repo")
+
+    def test_C_clone_objects_never_read(self):
+        """An object the sandbox rewrote after review (same name, garbage inside) is never read: the merge takes
+        the sandbox's files, not its objects; the canonical repo stays sound."""
         import zlib
         repo = self.repo()
         code, s = self.create(repo)
@@ -850,12 +865,158 @@ class Escapes(Base):
         os.chmod(obj, 0o644)
         with open(obj, "wb") as f:
             f.write(zlib.compress(b"blob 5\0evil\n"))
-        head = git(repo, "rev-parse", "HEAD")
         code, m = self.merge(sid, fp)
-        self.assertNotEqual(code, 200, m)
-        self.assertEqual(git(repo, "rev-parse", "HEAD"), head)
-        self.assertNotEqual(subprocess.run(["git", "cat-file", "-e", blob], cwd=repo).returncode, 0)
+        self.assertEqual(code, 200, m)
+        self.assertEqual(self.read(os.path.join(repo, "g.txt")), "good\n")
         self.assertEqual(git(repo, "fsck", "--no-dangling"), "")
+
+    def test_C_alternates_chain_secret_never_reaches_canonical(self):
+        """Third review (T2), confirmed live: the clone's own objects/info/alternates pointed at a private repo,
+        and a hand-made commit with that repo's HEAD as a second parent merged with an innocent diff, bringing
+        the secret blob into the canonical repo. Discard did the same without review."""
+        sec, sec_head, sec_blob = self.secret_repo()
+        repo = self.repo()
+        for action in ("merge", "discard"):
+            code, s = self.create(repo)
+            sid, pl = s["id"], s["placement"]
+            c = pl["root"]
+            with open(os.path.join(c, ".git", "objects", "info", "alternates"), "a") as f:
+                f.write(os.path.join(sec, ".git", "objects") + "\n")
+            base = git(repo, "rev-parse", "HEAD")
+            tree = git(c, "rev-parse", f"{base}^{{tree}}")
+            body = (f"tree {tree}\nparent {base}\nparent {sec_head}\nauthor a <a@a> 0 +0000\n"
+                    "committer a <a@a> 0 +0000\n\nlooks harmless\n").encode()
+            cm = subprocess.run(["git", "--git-dir", os.path.join(c, ".git"), "hash-object", "-t", "commit",
+                                 "--literally", "-w", "--stdin"], input=body, capture_output=True).stdout.decode().strip()
+            with open(os.path.join(c, ".git", "refs", "heads", pl["branch"]), "w") as f:
+                f.write(cm + "\n")
+            with open(os.path.join(c, "README"), "w") as f:
+                f.write(f"{action}\n")
+            if action == "merge":
+                code, d = self.api.get_diff(self.human, {}, {}, sid)
+                self.assertEqual(code, 200, d)
+                self.assertNotIn("TOPSECRET", d["diff"])
+                code, m = self.merge(sid, d["fingerprint"])
+                self.assertEqual(code, 200, m)
+                self.assertEqual(self.read(os.path.join(repo, "README")), "merge\n")
+            else:
+                code, d = self.api.post_discard(self.human, {}, {}, sid)
+                self.assertEqual(code, 200, d)
+                self.assertEqual(git(repo, "show", f"{d['kept_ref']}:README"), "discard")
+            self.absent(repo, sec_blob, sec_head)
+            self.assertNotIn(sec_head, git(repo, "log", "--all", "--format=%H %P"))
+
+    def test_C_nested_repo_refused(self):
+        """Third review (T1, T6): `sub/.git` as a gitdir: file or a symlink to another repo made `git add -A` record
+        a gitlink exposing that repo's HEAD id. Any .git below the top level: 409 nested_repo, nothing shown."""
+        sec, sec_head, _ = self.secret_repo()
+        repo = self.repo()
+        for kind in ("file", "symlink", "dir"):
+            code, s = self.create(repo)
+            sid, c = s["id"], s["placement"]["root"]
+            os.makedirs(os.path.join(c, "n"))
+            if kind == "file":
+                with open(os.path.join(c, "n", ".git"), "w") as f:
+                    f.write(f"gitdir: {sec}/.git\n")
+            elif kind == "symlink":
+                os.symlink(os.path.join(sec, ".git"), os.path.join(c, "n", ".git"))
+            else:
+                git(os.path.join(c, "n"), "init", "-q")
+            code, d = self.api.get_diff(self.human, {}, {}, sid)
+            self.assertEqual((code, d.get("reason")), (409, "nested_repo"), d)
+            self.assertNotIn(sec_head, json.dumps(d))
+            self.assertEqual(self.merge(sid, "x")[1]["reason"], "nested_repo")
+            ws = self.store.session(sid)["workspace_status"]
+            self.assertEqual((ws["mergeable"], ws["merge_blocker_code"]), (False, "nested_repo"))
+            self.assertNotIn(sec_head, json.dumps(ws))
+        # a gitlink that appears anyway (a .git made between the walk and `git add`) is refused too
+        code, s = self.create(repo)
+        os.makedirs(os.path.join(s["placement"]["root"], "late"))
+        os.symlink(os.path.join(sec, ".git"), os.path.join(s["placement"]["root"], "late", ".git"))
+        old = W._nested_git
+        W._nested_git = lambda root: None
+        self.addCleanup(setattr, W, "_nested_git", old)
+        code, d = self.api.get_diff(self.human, {}, {}, s["id"])
+        self.assertEqual((code, d.get("reason")), (409, "nested_repo"), d)
+        self.assertNotIn(sec_head, json.dumps(d))
+        self.absent(repo, sec_head)
+
+    def test_C_squash_merge_imports_no_history(self):
+        """Third review (T5): the fingerprint didn't cover history, so commits rewritten after review (a hidden
+        blob in an intermediate commit) were merged. Now a squash: one commit, tree = the reviewed result, parent =
+        the reviewed target tip; no agent commit or unreviewed blob reaches the canonical repo."""
+        repo = self.repo()
+        code, s = self.create(repo)
+        sid, c = s["id"], s["placement"]["root"]
+        with open(os.path.join(c, "README"), "w") as f:
+            f.write("reviewed\n")
+        fp = self.api.get_diff(self.human, {}, {}, sid)[1]["fingerprint"]
+        self.say(sid, "fg: git add -A && echo NOT-REVIEWED > junk.bin && git add -A && "
+                      "git commit -qm 'hidden intermediate' && git rm -q junk.bin && git commit -qm final")
+        junk = git(c, "rev-parse", "HEAD~1:junk.bin")
+        agent = git(c, "rev-parse", "HEAD")
+        tip = git(repo, "rev-parse", "HEAD")
+        code, m = self.merge(sid, fp)
+        self.assertEqual(code, 200, m)
+        self.assertEqual(git(repo, "log", "-1", "--format=%P"), tip)
+        self.assertEqual(self.read(os.path.join(repo, "README")), "reviewed\n")
+        self.absent(repo, junk, agent)
+        self.assertNotIn("hidden intermediate", git(repo, "log", "--all", "--format=%s"))
+        self.assertIn("- hidden intermediate", git(repo, "log", "-1", "--format=%B"))   # named as text only
+
+    def test_E_truncated_diff_needs_force(self):
+        old = W.DIFF_MAX
+        W.DIFF_MAX = 200
+        self.addCleanup(setattr, W, "DIFF_MAX", old)
+        repo = self.repo()
+        code, s = self.create(repo)
+        sid = s["id"]
+        with open(os.path.join(s["placement"]["root"], "big.txt"), "w") as f:
+            f.write("line\n" * 200)
+        code, d = self.api.get_diff(self.human, {}, {}, sid)
+        self.assertTrue(d["truncated"])
+        code, m = self.merge(sid, d["fingerprint"])
+        self.assertEqual((code, m["reason"]), (409, "diff_truncated"), m)
+        self.assertFalse(os.path.exists(os.path.join(repo, "big.txt")))
+        code, m = self.api.post_merge(self.human, {"fingerprint": d["fingerprint"], "force_truncated": True}, {}, sid)
+        self.assertEqual(code, 200, m)
+
+    def test_E_diff_is_human_only(self):
+        repo = self.repo()
+        code, s = self.create(repo)
+        self.store.update_session(s["id"], {"participants": [self.human["id"], self.mica["id"]]})
+        self.assertEqual(self.api.get_diff(self.mica, {}, {}, s["id"])[0], 403)
+        self.assertEqual(self.api.get_diff(self.human, {}, {}, s["id"])[0], 200)
+
+    def test_C_canonical_filters_off_for_the_merge_checkout(self):
+        """Filters are programs: the canonical repo's (git-lfs or any other) never run on sandbox-made files
+        while the merge checks them out."""
+        marker = os.path.join(self.tmp, "pwned-smudge")
+        payload = os.path.join(self.tmp, "smudge.sh")
+        with open(payload, "w") as f:
+            f.write(f"#!/bin/sh\ntouch {marker}\nexec cat\n")
+        os.chmod(payload, 0o755)
+        repo = self.repo()
+        with open(os.path.join(repo, ".gitattributes"), "w") as f:
+            f.write("*.dat filter=x\n*.bin filter=lfs\n")
+        git(repo, "add", ".gitattributes")
+        git(repo, "commit", "-qm", "attrs")
+        git(repo, "config", "filter.x.smudge", payload)
+        git(repo, "config", "filter.x.clean", "cat")   # the human's own status runs clean; that's theirs
+        git(repo, "config", "filter.x.required", "true")
+        git(repo, "config", "filter.lfs.clean", "cat")
+        git(repo, "config", "filter.lfs.smudge", payload)
+        code, s = self.create(repo)
+        for n in ("f.dat", "g.bin"):
+            with open(os.path.join(s["placement"]["root"], n), "w") as f:
+                f.write("data\n")
+        code, m = self.merge(s["id"])
+        self.assertEqual(code, 200, m)
+        self.assertEqual(self.read(os.path.join(repo, "f.dat")), "data\n")
+        self.assertFalse(os.path.exists(marker), "a canonical filter ran on sandbox-made files")
+        conf = " ".join(W._no_filters(W._canon(s["placement"])))
+        for k in ("filter.lfs.process=", "filter.x.smudge=", "filter.x.required=false", "filter.lfs.required=false"):
+            self.assertIn(k, conf)
 
     def test_E_merge_refuses_what_wasnt_reviewed(self):
         repo = self.repo()
