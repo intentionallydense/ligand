@@ -3,6 +3,7 @@ import { escapeHtml, normalizeSlug, slugToTitle } from "./markdown.js";
 import { renderHarnessView, patchHarnessStream } from "./harness.js";
 import { renderWikiView } from "./wiki.js";
 import { renderCalendarView } from "./calendar.js";
+import { renderUsageView } from "./usage.js";
 
 const api = new LigandApi();
 const now = new Date();
@@ -348,6 +349,17 @@ export function parseHashRoute(hashStr) {
   if (pathPart.startsWith("/calendar")) {
     return { tab: "calendar" };
   }
+  if (pathPart.startsWith("/usage")) {
+    const rawGroup = params.get("group") || "day";
+    const group = ["day", "session", "model"].includes(rawGroup) ? rawGroup : "day";
+    return {
+      tab: "usage",
+      group,
+      since: params.get("since") || "",
+      until: params.get("until") || "",
+      session: params.get("session") || "",
+    };
+  }
   if (pathPart.startsWith("/wiki:index")) {
     return { tab: "wiki", subview: "index", query: params.get("q") || "" };
   }
@@ -500,6 +512,8 @@ async function renderCurrentRoute() {
     await renderWikiView(mainView, ctx, route);
   } else if (route.tab === "calendar") {
     await renderCalendarView(mainView, ctx);
+  } else if (route.tab === "usage") {
+    await renderUsageView(mainView, ctx, route);
   } else {
     renderHarnessView(mainView, ctx);
   }

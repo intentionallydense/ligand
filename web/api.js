@@ -140,6 +140,106 @@ export function insertItemBySeq(list, item, { floorSeq = 0 } = {}) {
 }
 
 // ============================================================================
+// Usage Aggregation Helpers (mirroring server/ligand/usage.py)
+// ============================================================================
+const USAGE_FIELDS = [
+  "prompt_tokens",
+  "completion_tokens",
+  "cached_tokens",
+  "reasoning_tokens",
+  "total_tokens",
+];
+const USAGE_TS_RE = /^\d{4}-\d{2}-\d{2}([T ][0-9:.]+Z?)?$/;
+
+function usageReported(rec) {
+  return USAGE_FIELDS.some((k) => rec && rec[k] !== null && rec[k] !== undefined);
+}
+
+function emptyUsageTotals() {
+  return {
+    calls: 0,
+    unreported: 0,
+    prompt_tokens: null,
+    completion_tokens: null,
+    cached_tokens: null,
+    reasoning_tokens: null,
+    total_tokens: null,
+  };
+}
+
+function addUsageRecord(tot, rec) {
+  tot.calls += 1;
+  if (!usageReported(rec)) {
+    tot.unreported += 1;
+  }
+  for (const k of USAGE_FIELDS) {
+    if (rec && rec[k] !== null && rec[k] !== undefined) {
+      tot[k] = (tot[k] || 0) + rec[k];
+    }
+  }
+  return tot;
+}
+
+function sessionUsageTotals(prev, rec) {
+  const out = { ...emptyUsageTotals() };
+  if (prev) {
+    for (const [k, v] of Object.entries(prev)) {
+      if (k !== "by_kind") out[k] = v;
+    }
+  }
+  out.by_kind = {};
+  if (prev && prev.by_kind) {
+    for (const [k, v] of Object.entries(prev.by_kind)) {
+      out.by_kind[k] = { ...v };
+    }
+  }
+  if (!Object.prototype.hasOwnProperty.call(out, "context_tokens")) {
+    out.context_tokens = null;
+  }
+  addUsageRecord(out, rec);
+  const kind = rec.kind || "turn";
+  if (!out.by_kind[kind]) out.by_kind[kind] = emptyUsageTotals();
+  addUsageRecord(out.by_kind[kind], rec);
+  if (kind === "turn" && rec.prompt_tokens !== null && rec.prompt_tokens !== undefined) {
+    out.context_tokens = rec.prompt_tokens;
+  }
+  return out;
+}
+
+function aggregateUsageRows(rows, group, sessionsById) {
+  const groups = new Map();
+  for (const r of rows) {
+    const key = group === "day" ? String(r.started || "").slice(0, 10) : group === "session" ? r.session : r.model;
+    let g = groups.get(key);
+    if (!g) {
+      g = { key, ...emptyUsageTotals(), first: r.started, last: r.started };
+      if (group === "model") {
+        g.connection = r.connection ?? null;
+      } else if (group === "session") {
+        const s = sessionsById.get(key);
+        g.title = s?.title ?? null;
+        g.handle = s?.handle ?? null;
+      }
+      groups.set(key, g);
+    }
+    addUsageRecord(g, r);
+    if (r.started < g.first) g.first = r.started;
+    if (r.started > g.last) g.last = r.started;
+  }
+  const out = Array.from(groups.values());
+  if (group === "day") {
+    out.sort((a, b) => String(a.key || "").localeCompare(String(b.key || "")));
+  } else {
+    out.sort((a, b) => {
+      const diff = (b.total_tokens || 0) - (a.total_tokens || 0);
+      if (diff !== 0) return diff;
+      return String(a.key || "").localeCompare(String(b.key || ""));
+    });
+  }
+  return out;
+}
+
+// ============================================================================
 // Demo Fixtures (used automatically when /api is unreachable or ?demo=1)
 // ============================================================================
 export function createDemoState() {
@@ -755,6 +855,161 @@ export function createDemoState() {
     },
   };
 
+  const usageCalls = [
+    {
+      id: "use_demo_01",
+      session: "ses_01JFMOVE001",
+      turn: "trn_00",
+      kind: "turn",
+      model: "deepseek-v4.1-flash",
+      connection: "go",
+      started: "2026-12-13T18:10:00.120Z",
+      ended: "2026-12-13T18:10:04.450Z",
+      finish: "tool_calls",
+      prompt_tokens: 24100,
+      completion_tokens: 980,
+      cached_tokens: 14200,
+      reasoning_tokens: 210,
+      total_tokens: 25080,
+    },
+    {
+      id: "use_demo_02",
+      session: "ses_01JFMOVE001",
+      turn: null,
+      kind: "title",
+      model: "deepseek-v4.1-flash",
+      connection: "go",
+      started: "2026-12-13T18:10:05.010Z",
+      ended: "2026-12-13T18:10:05.620Z",
+      finish: "stop",
+      prompt_tokens: 420,
+      completion_tokens: 18,
+      cached_tokens: 0,
+      reasoning_tokens: 0,
+      total_tokens: 438,
+    },
+    {
+      id: "use_demo_03",
+      session: "ses_01JFOODO002",
+      turn: "trn_10",
+      kind: "turn",
+      model: "gemini-4-carbon",
+      connection: "go",
+      started: "2026-12-14T16:30:12.000Z",
+      ended: "2026-12-14T16:30:19.200Z",
+      finish: "stop",
+      prompt_tokens: 18600,
+      completion_tokens: 890,
+      cached_tokens: 11200,
+      reasoning_tokens: null,
+      total_tokens: 19490,
+    },
+    {
+      id: "use_demo_04",
+      session: "ses_01JFMOVE001",
+      turn: "trn_01",
+      kind: "turn",
+      model: "deepseek-v4.1-flash",
+      connection: "go",
+      started: "2026-12-14T17:12:04.000Z",
+      ended: "2026-12-14T17:12:14.300Z",
+      finish: "tool_calls",
+      prompt_tokens: 41200,
+      completion_tokens: 1420,
+      cached_tokens: 31800,
+      reasoning_tokens: 340,
+      total_tokens: 42620,
+    },
+    {
+      id: "use_demo_05",
+      session: "ses_01JFMOVE001",
+      turn: null,
+      kind: "fold",
+      model: "deepseek-v4.1-flash",
+      connection: "go",
+      started: "2026-12-14T17:14:00.000Z",
+      ended: "2026-12-14T17:14:03.900Z",
+      finish: "stop",
+      prompt_tokens: 16400,
+      completion_tokens: 510,
+      cached_tokens: 8100,
+      reasoning_tokens: 0,
+      total_tokens: 16910,
+    },
+    {
+      id: "use_demo_06",
+      session: "ses_01JFMOVE001",
+      turn: "trn_02",
+      kind: "turn",
+      model: "deepseek-v4.1-flash",
+      connection: "go",
+      started: "2026-12-14T17:39:10.000Z",
+      ended: "2026-12-14T17:39:11.500Z",
+      finish: null,
+      prompt_tokens: null,
+      completion_tokens: null,
+      cached_tokens: null,
+      reasoning_tokens: null,
+      total_tokens: null,
+    },
+    {
+      id: "use_demo_07",
+      session: "ses_01JFMOVE001",
+      turn: "trn_03",
+      kind: "turn",
+      model: "deepseek-v4.1-flash",
+      connection: "go",
+      started: "2026-12-15T00:02:15.000Z",
+      ended: "2026-12-15T00:02:23.800Z",
+      finish: "stop",
+      prompt_tokens: 52400,
+      completion_tokens: 1180,
+      cached_tokens: 42100,
+      reasoning_tokens: 290,
+      total_tokens: 53580,
+    },
+    {
+      id: "use_demo_08",
+      session: "ses_01JFOODO002",
+      turn: "trn_11",
+      kind: "turn",
+      model: "gemini-4-carbon",
+      connection: "go",
+      started: "2026-12-15T00:04:40.000Z",
+      ended: "2026-12-15T00:04:49.100Z",
+      finish: "stop",
+      prompt_tokens: 29800,
+      completion_tokens: 1240,
+      cached_tokens: 21400,
+      reasoning_tokens: null,
+      total_tokens: 31040,
+    },
+    {
+      id: "use_demo_09",
+      session: "ses_01JFOODO002",
+      turn: null,
+      kind: "fold",
+      model: "gemini-4-carbon",
+      connection: "go",
+      started: "2026-12-15T00:05:10.000Z",
+      ended: "2026-12-15T00:05:13.200Z",
+      finish: "stop",
+      prompt_tokens: 9200,
+      completion_tokens: 340,
+      cached_tokens: null,
+      reasoning_tokens: null,
+      total_tokens: 9540,
+    },
+  ];
+
+  const sesById = new Map(sessions.map((s) => [s.id, s]));
+  for (const call of usageCalls) {
+    const s = sesById.get(call.session);
+    if (s) {
+      s.usage = sessionUsageTotals(s.usage, call);
+    }
+  }
+
   return {
     participants,
     connections,
@@ -767,6 +1022,7 @@ export function createDemoState() {
     calendar,
     sandboxDiff,
     dirs,
+    usageCalls,
     eventSeq: 12,
     seenClientIds: new Map(),
   };
@@ -1084,6 +1340,17 @@ export class LigandApi {
     return this.request("DELETE", `/api/calendar/events/${encodeURIComponent(id)}`);
   }
 
+  // --- Usage ---
+  getUsage({ group = "day", since = "", until = "", session = "" } = {}) {
+    const qs = new URLSearchParams();
+    if (group) qs.set("group", group);
+    if (since) qs.set("since", since);
+    if (until) qs.set("until", until);
+    if (session) qs.set("session", session);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.request("GET", `/api/usage${suffix}`);
+  }
+
   // --- SSE ---
   connectEvents(handlers = {}) {
     this.disconnectEvents();
@@ -1202,6 +1469,39 @@ export class LigandApi {
     if (method === "GET" && p === "/api/connections") return { connections: this.demo.connections || [] };
     if (method === "GET" && p === "/api/models") return this.demo.models;
     if (method === "GET" && p === "/api/sessions") return [...this.demo.sessions];
+
+    if (method === "GET" && p === "/api/usage") {
+      const group = u.searchParams.get("group") || "day";
+      if (!["day", "session", "model"].includes(group)) {
+        throw Object.assign(new Error("group must be day, session or model"), { status: 400 });
+      }
+      let since = u.searchParams.get("since") || null;
+      let until = u.searchParams.get("until") || null;
+      const sid = u.searchParams.get("session") || null;
+      for (const v of [since, until]) {
+        if (v && !USAGE_TS_RE.test(v)) {
+          throw Object.assign(
+            new Error(`bad timestamp ${JSON.stringify(v)} (use 2026-12-15 or 2026-12-15T10:00:00Z)`),
+            { status: 400 }
+          );
+        }
+      }
+      since = since ? since.replace(" ", "T").replace(/Z+$/, "") : null;
+      until = until ? until.replace(" ", "T").replace(/Z+$/, "") : null;
+      const sessionsById = new Map(this.demo.sessions.map((s) => [s.id, s]));
+      const rows = (this.demo.usageCalls || [])
+        .filter((r) => {
+          if (since && String(r.started || "") < since) return false;
+          if (until && String(r.started || "") >= until) return false;
+          if (sid && r.session !== sid) return false;
+          return true;
+        })
+        .sort((a, b) => String(a.started || "").localeCompare(String(b.started || "")));
+      const groups = aggregateUsageRows(rows, group, sessionsById);
+      const totals = emptyUsageTotals();
+      for (const r of rows) addUsageRecord(totals, r);
+      return { since, until, group, session: sid, totals, groups };
+    }
 
     if (method === "GET" && p === "/api/projects") {
       const gitSet = new Set();
@@ -1370,6 +1670,30 @@ export class LigandApi {
           };
           items.push(replyItem);
           ses.updated = replyItem.at;
+          const prevCtx = ses.usage?.context_tokens ?? 1200;
+          const promptTokens = prevCtx + Math.max(40, Math.ceil(String(body.text || "").length / 3));
+          const cachedTokens = ses.usage?.context_tokens ? Math.floor(ses.usage.context_tokens * 0.7) : 0;
+          const completionTokens = Math.max(30, Math.ceil(replyItem.text.length / 3));
+          const reasoningTokens = ses.model === "gemini-4-carbon" ? null : 64;
+          const modelMeta = (this.demo.models || []).find((m) => m.id === ses.model);
+          const usageRec = {
+            id: makeClientId("use"),
+            session: ses.id,
+            turn: userItem.turn,
+            kind: "turn",
+            model: ses.model || "deepseek-v4.1-flash",
+            connection: modelMeta?.connection || "go",
+            started: userItem.at,
+            ended: replyItem.at,
+            finish: "stop",
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+            cached_tokens: cachedTokens,
+            reasoning_tokens: reasoningTokens,
+            total_tokens: promptTokens + completionTokens,
+          };
+          (this.demo.usageCalls = this.demo.usageCalls || []).push(usageRec);
+          ses.usage = sessionUsageTotals(ses.usage, usageRec);
         } else {
           ses.updated = userItem.at;
         }
