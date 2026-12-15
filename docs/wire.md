@@ -31,8 +31,14 @@ auth credential, never trusted from request body).
   "taint": false,                         // sticky; set when the model may have seen outside content (see
                                           // "Taint" under System prompt & project state)
   "taint_reasons": ["bash:remote"],       // additive: why, oldest first (<= 10)
+  "archived": null | { "by": "ptc_...", "at": "..." },   // additive, may be absent (= null): put away by a human (PATCH)
   "created": "...", "updated": "..." }
 ```
+
+**Archived** only says where the UI lists a session. It can be set in any state (ended and discarded sessions too), stops
+and deletes nothing, and the session can still be opened, searched and written to. A human message in it un-archives it;
+an agent's message or a background job doesn't. `GET /api/sessions` keeps returning archived sessions, and `GET
+/api/pending-merges` keeps listing their unmerged work.
 
 ## Turn and items
 A turn = one human (or agent) input plus everything the agent does until it yields.
@@ -170,7 +176,7 @@ GET    /api/participants
 GET    /api/sessions                      list (filters: owner, state, participant)
 POST   /api/sessions                      create {title, agent, model, placement, mode, grants}
 GET    /api/sessions/:id                  session + last N items (plus any active pending approval)
-PATCH  /api/sessions/:id                  update {title?, model?, mode?} (between turns) and/or {notes} (any time; string <= 6000 chars). session.notes = the agent's own working notes (notes_update tool), sent to the model on the latest user message
+PATCH  /api/sessions/:id                  update {title?, model?, mode?} (between turns) and/or {notes} (any time; string <= 6000 chars) and/or {archived: bool} (any time, humans only). session.notes = the agent's own working notes (notes_update tool), sent to the model on the latest user message
 GET    /api/sessions/:id/items?after=seq&upto=seq   paging; `upto` (optional, inclusive): a memory's original turns are after=from_seq-1&upto=to_seq
 GET    /api/sessions/:id/context          what is in the model's context window; POST fold, recalls, pins, elided: see Context
 POST   /api/sessions/:id/input            {client_id, text, attachments[], context_view?} -> idempotent on client_id

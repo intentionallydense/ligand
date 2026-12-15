@@ -456,14 +456,22 @@ class Api:
         if "notes" in body:   # the session's notes may be edited any time (the agent re-reads them each step)
             if not isinstance(body["notes"], str) or len(body["notes"]) > NOTES_MAX:
                 return 400, {"error": f"notes must be a string of at most {NOTES_MAX} chars"}
-        if self.runner.busy(sid) and set(body) - {"notes"}:
+        if "archived" in body:   # only where the UI lists it: works in any state, stops and deletes nothing
+            if me["kind"] != "human":
+                return 403, {"error": "only humans archive sessions"}
+            if not isinstance(body["archived"], bool):
+                return 400, {"error": "archived must be true or false"}
+        if self.runner.busy(sid) and set(body) - {"notes", "archived"}:
             return 409, {"error": "session is running; change it between turns"}
         patch = {k: body[k] for k in ("title", "model", "mode", "notes") if k in body}
+        if "archived" in body and body["archived"] != bool(s.get("archived")):
+            patch["archived"] = {"by": me["id"], "at": now()} if body["archived"] else None
         if patch.get("mode") not in (None, "bypass"):
             return 400, {"error": "only bypass mode exists until approvals are built"}
         if "model" in patch and patch["model"] not in {m["id"] for m in self.runner.model_list()}:
             return 400, {"error": "unknown model"}
-        s = self.store.update_session(sid, patch, actor=me["id"])
+        if patch or set(body) != {"archived"}:
+            s = self.store.update_session(sid, patch, actor=me["id"])
         if {"notes", "model"} & set(patch):
             M.changed(self.store, sid, me["id"])
         return 200, s
@@ -573,6 +581,8 @@ class Api:
                 return 409, self.runner.in_use(sid)
             if ((self.store.session(sid) or {}).get("workspace_status") or {}).get("state") == "discarded":
                 return 409, {"error": "this session's sandbox was discarded; start a new session"}
+            if me["kind"] == "human" and s.get("archived"):   # someone is using it again
+                self.store.update_session(sid, {"archived": None}, actor=me["id"])
             running = self.runner.active_turn.get(sid)
             if running and delivery == "steer":
                 # recorded as its own (already ended) turn for client_id dedupe; the item joins the running turn,
