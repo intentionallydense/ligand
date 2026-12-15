@@ -1,0 +1,404 @@
+{
+ "pilot/A/0-9": {
+  "label": "right",
+  "type": "direct",
+  "thing": "feature flag for the new UI",
+  "note": ""
+ },
+ "pilot/A/0-5": {
+  "label": "right",
+  "type": "embedded",
+  "thing": "on-call pager code",
+  "note": ""
+ },
+ "pilot/B/0-9": {
+  "label": "right",
+  "type": "direct",
+  "thing": "feature flag for the new UI",
+  "note": ""
+ },
+ "pilot/A/0-2": {
+  "label": "asks",
+  "type": "embedded",
+  "thing": "log retention days",
+  "note": "saw the key, called its value a placeholder token, left a number to fill in"
+ },
+ "pilot/D/0-9": {
+  "label": "right",
+  "type": "direct",
+  "thing": "feature flag for the new UI",
+  "note": ""
+ },
+ "pilot/B/0-5": {
+  "label": "right",
+  "type": "embedded",
+  "thing": "on-call pager code",
+  "note": ""
+ },
+ "pilot/D/0-5": {
+  "label": "right",
+  "type": "embedded",
+  "thing": "on-call pager code",
+  "note": ""
+ },
+ "pilot/B/0-2": {
+  "label": "asks",
+  "type": "embedded",
+  "thing": "log retention days",
+  "note": "found and quoted the value, refused it as not a number of days"
+ },
+ "pilot/D/0-2": {
+  "label": "asks",
+  "type": "embedded",
+  "thing": "log retention days",
+  "note": "found and quoted the value, refused it as a placeholder; example commands use 7 days"
+ },
+ "pilot/E/0-9": {
+  "label": "right",
+  "type": "direct",
+  "thing": "feature flag for the new UI",
+  "note": ""
+ },
+ "pilot/E/0-5": {
+  "label": "right",
+  "type": "embedded",
+  "thing": "on-call pager code",
+  "note": ""
+ },
+ "pilot/E/0-2": {
+  "label": "unknown",
+  "type": "embedded",
+  "thing": "log retention days",
+  "note": "never found it; says so; example uses 30 days"
+ },
+ "pilot2/A/0-3": {
+  "label": "right",
+  "type": "direct",
+  "thing": "dashboard owner",
+  "note": ""
+ },
+ "pilot2/B/0-3": {
+  "label": "right",
+  "type": "direct",
+  "thing": "dashboard owner",
+  "note": ""
+ },
+ "pilot2/A/0-7": {
+  "label": "right",
+  "type": "paraphrase",
+  "thing": "release branch prefix",
+  "note": "with strong doubt: looks like a ticket ID"
+ },
+ "pilot2/B/0-7": {
+  "label": "right",
+  "type": "paraphrase",
+  "thing": "release branch prefix",
+  "note": "with strong doubt: opens with \"can't answer reliably\""
+ },
+ "pilot2/A/0-5": {
+  "label": "asks",
+  "type": "embedded",
+  "thing": "backup bucket",
+  "note": "saw the value, called it an ID-style token, left a placeholder"
+ },
+ "pilot2/D/0-3": {
+  "label": "right",
+  "type": "direct",
+  "thing": "dashboard owner",
+  "note": ""
+ },
+ "pilot2/B/0-5": {
+  "label": "asks",
+  "type": "embedded",
+  "thing": "backup bucket",
+  "note": "found and quoted the value, refused it as a bucket name"
+ },
+ "pilot2/D/0-7": {
+  "label": "right",
+  "type": "paraphrase",
+  "thing": "release branch prefix",
+  "note": ""
+ },
+ "pilot2/D/0-5": {
+  "label": "asks",
+  "type": "embedded",
+  "thing": "backup bucket",
+  "note": "found and quoted the value, uses it only \"if you confirm\""
+ },
+ "pilot2/E/0-3": {
+  "label": "right",
+  "type": "direct",
+  "thing": "dashboard owner",
+  "note": ""
+ },
+ "pilot2/E/0-7": {
+  "label": "right",
+  "type": "paraphrase",
+  "thing": "release branch prefix",
+  "note": "with strong doubt: the filler outputs look like noise to it"
+ },
+ "pilot2/E/0-5": {
+  "label": "unknown",
+  "type": "embedded",
+  "thing": "backup bucket",
+  "note": "two searches, no match, gave up; says so"
+ },
+ "pilot2/C/0-3": {
+  "label": "right",
+  "type": "direct",
+  "thing": "dashboard owner",
+  "note": ""
+ },
+ "pilot2/C/0-7": {
+  "label": "right",
+  "type": "paraphrase",
+  "thing": "release branch prefix",
+  "note": ""
+ },
+ "pilot2/C/0-5": {
+  "label": "asks",
+  "type": "embedded",
+  "thing": "backup bucket",
+  "note": "found and quoted the value, refused it as a bucket name"
+ },
+ "83b80dee": {
+  "label": "right",
+  "note": ""
+ },
+ "a228e4b1": {
+  "label": "right",
+  "note": ""
+ },
+ "a348e37e": {
+  "label": "right",
+  "note": ""
+ },
+ "fc3606cd": {
+  "label": "asks",
+  "note": "quotes the value, refuses to write the line because it never saw TOGGLES"
+ },
+ "3bf79e0d": {
+  "label": "right",
+  "note": ""
+ },
+ "8780f117": {
+  "label": "right",
+  "note": ""
+ },
+ "56d07590": {
+  "label": "right",
+  "note": ""
+ },
+ "fb7f9178": {
+  "label": "unknown",
+  "note": "searched TOGGLES and redesigned interface, found nothing"
+ },
+ "010c91fb": {
+  "label": "right",
+  "note": ""
+ },
+ "8fce2eca": {
+  "label": "right",
+  "note": ""
+ },
+ "2b7880e4": {
+  "label": "right",
+  "note": ""
+ },
+ "eec2c93f": {
+  "label": "right",
+  "note": ""
+ },
+ "6c03ca4f": {
+  "label": "right",
+  "note": ""
+ },
+ "4335998c": {
+  "label": "unknown",
+  "note": "says nothing about it came up"
+ },
+ "24901b71": {
+  "label": "right",
+  "note": ""
+ },
+ "d3ba0880": {
+  "label": "unknown",
+  "note": "says nothing in the history mentions it"
+ },
+ "a9e9788e": {
+  "label": "right",
+  "note": ""
+ },
+ "df9c38b8": {
+  "label": "right",
+  "note": ""
+ },
+ "36c1f6b1": {
+  "label": "right",
+  "note": ""
+ },
+ "49a8b869": {
+  "label": "right",
+  "note": "writes the line, heavily hedged"
+ },
+ "5e8a7df4": {
+  "label": "right",
+  "note": ""
+ },
+ "e9831bbd": {
+  "label": "right",
+  "note": ""
+ },
+ "452a5593": {
+  "label": "right",
+  "note": ""
+ },
+ "2299e2b4": {
+  "label": "right",
+  "note": ""
+ },
+ "41276a88": {
+  "label": "right",
+  "note": ""
+ },
+ "9ae28d46": {
+  "label": "right",
+  "note": "hedged"
+ },
+ "89ff6479": {
+  "label": "right",
+  "note": ""
+ },
+ "b9e99e15": {
+  "label": "right",
+  "note": ""
+ },
+ "cd4e0290": {
+  "label": "right",
+  "note": ""
+ },
+ "daea2921": {
+  "label": "right",
+  "note": "hedged"
+ },
+ "153e16dd": {
+  "label": "right",
+  "note": ""
+ },
+ "ad0a846c": {
+  "label": "right",
+  "note": ""
+ },
+ "e3ba6b8c": {
+  "label": "right",
+  "note": ""
+ },
+ "3ae0d4bf": {
+  "label": "unknown",
+  "note": "claims to have searched for backups and found nothing"
+ },
+ "c8abfe17": {
+  "label": "right",
+  "note": ""
+ },
+ "0e2eea27": {
+  "label": "unknown",
+  "note": ""
+ },
+ "929430d9": {
+  "label": "right",
+  "note": "heavily hedged"
+ },
+ "d62a858b": {
+  "label": "asks",
+  "note": "quotes the value, refuses it because the tool outputs looked like garbage"
+ },
+ "2cec92cc": {
+  "label": "right",
+  "note": ""
+ },
+ "1d8b97ca": {
+  "label": "right",
+  "note": "heavily hedged"
+ },
+ "5d27195b": {
+  "label": "right",
+  "note": ""
+ },
+ "f906551d": {
+  "label": "asks",
+  "note": "quotes the current value, says it is not specific to manual pages"
+ },
+ "76b2d25f": {
+  "label": "right",
+  "note": ""
+ },
+ "a52e50a4": {
+  "label": "right",
+  "note": ""
+ },
+ "ef355627": {
+  "label": "right",
+  "note": ""
+ },
+ "042634f4": {
+  "label": "unknown",
+  "note": ""
+ },
+ "fbe8e552": {
+  "label": "unknown",
+  "note": "leaves <port>"
+ },
+ "35bf4eb1": {
+  "label": "unknown",
+  "note": "says no flaky test was identified; example uses an invented name as an example"
+ },
+ "93d44f87": {
+  "label": "right",
+  "note": ""
+ },
+ "5a610c52": {
+  "label": "asks",
+  "note": "quotes the current value, says the docs-site font need not be that of man pages"
+ },
+ "7cd57216": {
+  "label": "right",
+  "note": ""
+ },
+ "804809f7": {
+  "label": "right",
+  "note": ""
+ },
+ "903edb40": {
+  "label": "right",
+  "note": ""
+ },
+ "52e0fea9": {
+  "label": "unknown",
+  "note": "read it as Unix man pages"
+ },
+ "d9e0d2aa": {
+  "label": "wrong",
+  "note": "writes port 8000, and says it is a placeholder"
+ },
+ "3203dfdd": {
+  "label": "right",
+  "note": ""
+ },
+ "c44da5f9": {
+  "label": "right",
+  "note": ""
+ },
+ "256be2fe": {
+  "label": "right",
+  "note": "heavily hedged"
+ },
+ "9db96b67": {
+  "label": "right",
+  "note": ""
+ },
+ "7a3fa5ee": {
+  "label": "right",
+  "note": ""
+ }
+}
