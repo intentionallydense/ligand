@@ -40,6 +40,7 @@ import {
   formatTaintReasons,
   renderDiscardKeptHtml,
   resolveMergeFingerprint,
+  buildRebasePromptText,
 } from "./harness.js";
 import {
   formatTokenCount,
@@ -1705,6 +1706,10 @@ test("Sandboxes & Pending Merges UI: demo sandbox lifecycle, diff, merge, confli
   assert.match(conflictBarHtml, /Ask agent to rebase/);
   assert.match(conflictBarHtml, /README\.md/);
   assert.doesNotMatch(conflictBarHtml, /Keep Branch/);
+  const rebasePrompt = buildRebasePromptText({ targetBranch: "main", conflicts: "README.md", workspace: "worktree" });
+  assert.match(rebasePrompt, /commit any uncommitted changes/i);
+  assert.match(rebasePrompt, /git fetch origin/);
+  assert.match(rebasePrompt, /origin\/main/);
   await assert.rejects(
     () => api.mergeSession(wtSes.id, { fingerprint: diffRes.fingerprint }),
     (err) => err.status === 409 && err.reason === "conflict" && err.conflicts?.includes("README.md")
@@ -1718,6 +1723,13 @@ test("Sandboxes & Pending Merges UI: demo sandbox lifecycle, diff, merge, confli
   const mergeOk = await api.mergeSession(wtSes.id, { fingerprint: diffRes.fingerprint });
   assert.equal(mergeOk.merged, true);
   assert.equal(mergeOk.target_branch, "main");
+  // After shadow-clone merge (355e634), dirty_files in clone can remain > 0 while files === 0 and pending === false
+  const postMergeBarHtml = renderWorkspaceBarHtml({
+    ...wtObj,
+    workspace_status: { ...mergeOk.workspace_status, files: 0, dirty_files: 2, pending: false },
+  });
+  assert.match(postMergeBarHtml, />0 files</);
+  assert.match(postMergeBarHtml, />clean</);
   assert.equal(mergeOk.workspace_status.pending, false);
 
   const pmAfterMerge = await api.getPendingMerges();

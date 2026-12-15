@@ -1806,15 +1806,20 @@ function wireItemSubtree(root, container, ctx, active) {
   });
 }
 
-function populateRebasePrompt(container, ctx, { targetBranch = "main", conflicts = "", workspace = "worktree" } = {}) {
+export function buildRebasePromptText({ targetBranch = "main", conflicts = "", workspace = "worktree" } = {}) {
+  if (workspace === "overlay") {
+    return `The canonical folder changed in${conflicts ? `: ${conflicts}` : " conflicting files"}. Please inspect those files and reconcile the sandbox overlay so we can merge cleanly.`;
+  }
+  const branch = targetBranch || "main";
+  return `Please commit any uncommitted changes in this sandbox, run \`git fetch origin\`, rebase onto \`origin/${branch}\`, and resolve the merge conflicts${
+    conflicts ? ` in: ${conflicts}` : ""
+  }.`;
+}
+
+function populateRebasePrompt(container, ctx, opts = {}) {
   const { state, closeModal } = ctx;
   closeModal?.();
-  const promptText =
-    workspace === "overlay"
-      ? `The canonical folder changed in${conflicts ? `: ${conflicts}` : " conflicting files"}. Please inspect those files and reconcile the sandbox overlay so we can merge cleanly.`
-      : `Please rebase this sandbox branch onto \`${targetBranch || "main"}\` and resolve the merge conflicts${
-          conflicts ? ` in: ${conflicts}` : ""
-        }.`;
+  const promptText = buildRebasePromptText(opts);
   state.composerDraft = promptText;
   state.pendingInputClientId = null;
   const ta = container?.querySelector("#composer-input");
