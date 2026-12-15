@@ -111,8 +111,8 @@ class Base(unittest.TestCase):
 class BwrapArgv(unittest.TestCase):
     """The argv is the security boundary; it can't be run here, so its shape is pinned down."""
 
-    WT = {"workspace": "worktree", "root": "/home/u/.cache/ligand/worktrees/h", "git_dir": "/home/u/r/.git",
-          "wt_git_dir": "/home/u/r/.git/worktrees/h", "branch": "ligand/h",
+    WT = {"workspace": "worktree", "root": "/home/u/.cache/ligand/sandboxes/h", "git_dir": "/home/u/r/.git",
+          "branch": "ligand/h",
           "cache": "/home/u/.cache/ligand/sessions/ses_1", "spill": "/home/u/.cache/ligand/sessions/ses_1/spill",
           "tmp": "/home/u/.cache/ligand/sessions/ses_1/tmp"}
 
@@ -146,22 +146,19 @@ class BwrapArgv(unittest.TestCase):
         sp = "/home/u/.cache/ligand/sessions/ses_1/spill"
         self.assertGreater(pos("--ro-bind", sp, sp), pos("--tmpfs", "/home/u"))
         binds = [a[i + 1] for i, x in enumerate(a) if x == "--bind"]
-        wgd, gd, root = self.WT["wt_git_dir"], self.WT["git_dir"], self.WT["root"]
-        self.assertEqual(sorted(binds), sorted([self.WT["tmp"], root, wgd, f"{gd}/objects", f"{gd}/refs/heads/ligand",
-                                                f"{gd}/logs/refs/heads/ligand"]))
+        gd, root = self.WT["git_dir"], self.WT["root"]
+        # writable: the session's /tmp and its own clone; nothing at all in the canonical repo's .git
+        self.assertEqual(sorted(binds), sorted([self.WT["tmp"], root]))
         # never mounted: the session cache dir itself (job files live there), ligand's cache, other sessions
         self.assertNotIn(self.WT["cache"], [a[i + 2] for i, x in enumerate(a) if x in ("--bind", "--ro-bind")])
         self.assertNotIn(self.WT["cache"] + "/jobs", s)
-        # the repo's .git comes back read-only, with only these writable on top
-        self.assertLess(pos("--ro-bind", gd, gd), pos("--bind", f"{gd}/objects", f"{gd}/objects"))
-        self.assertLess(pos("--bind", root, root), pos("--ro-bind", f"{root}/.git", f"{root}/.git"))
-        for f in ("commondir", "gitdir", "config.worktree"):
-            self.assertLess(pos("--bind", wgd, wgd), pos("--ro-bind", f"{wgd}/{f}", f"{wgd}/{f}"))
+        # the canonical .git comes back read-only (the clone's alternates and origin), after the $HOME tmpfs
+        self.assertGreater(pos("--ro-bind", gd, gd), pos("--tmpfs", "/home/u"))
         # secrets: under $HOME only where something was bound back; sockets and /run secrets always; last
         self.assertNotIn("--tmpfs /home/u/.ssh", s)
         self.assertIn("--ro-bind /dev/null /home/u/.config/git/credentials", s)
         for p in ("/run/user/1000", "/run/dbus"):
-            self.assertGreater(pos("--tmpfs", p), pos("--bind", f"{gd}/objects", f"{gd}/objects"))
+            self.assertGreater(pos("--tmpfs", p), pos("--bind", root, root))
         self.assertIn("--ro-bind /dev/null /run/docker.sock", s)
         self.assertIn("--unsetenv SSH_AUTH_SOCK", s)
         self.assertIn("--unsetenv DBUS_SESSION_BUS_ADDRESS", s)
@@ -237,10 +234,13 @@ class Worktree(Base):
         self.assertEqual(pl["kind"], "sandbox")
         self.assertEqual(pl["workspace"], "worktree")
         self.assertEqual(pl["branch"], f"ligand/{h}")
-        self.assertEqual(pl["root"], os.path.join(self.tmp, "cache", "worktrees", h))
+        self.assertEqual(pl["root"], os.path.join(self.tmp, "cache", "sandboxes", h))
         self.assertEqual(pl["path"], os.path.join(pl["root"], "sub"))
         self.assertEqual(pl["source"], os.path.realpath(os.path.join(repo, "sub")))
-        self.assertIn(f"ligand/{h}", git(repo, "branch", "--list", "ligand/*"))
+        # a private clone on its own branch; nothing of it in the canonical repo
+        self.assertEqual(git(pl["root"], "symbolic-ref", "HEAD"), f"refs/heads/ligand/{h}")
+        self.assertEqual(git(repo, "branch", "--list", "ligand/*"), "")
+        self.assertTrue(os.path.isdir(os.path.join(pl["root"], ".git")))
         ws = s["workspace_status"]
         for k in ("branch", "base_rev", "ahead", "dirty_files", "insertions", "deletions", "mergeable",
                   "created_at", "updated_at"):
@@ -317,11 +317,13 @@ class Worktree(Base):
         self.assertIn(f"Ligand-Session: {sid}", git(repo, "log", "-1", "--format=%B"))
         self.assertEqual(git(repo, "status", "--porcelain"), "")
         ws = m["workspace_status"]
-        self.assertEqual((ws["ahead"], ws["dirty_files"], ws["pending"]), (0, 0, False))
+        # merged: nothing pending; ligand never wrote the clone, so a.txt is still uncommitted there
+        self.assertEqual((ws["ahead"], ws["files"], ws["pending"]), (0, 0, False))
+        self.assertIn("sub/a.txt", git(pl["root"], "status", "--porcelain"))
         self.assertEqual(self.api.pending_merges(self.human, {}, {})[1]["pending"], [])
         self.assertEqual(self.merge(sid)[1]["reason"], "nothing_to_merge")
 
-        # the session goes on working in its sandbox after a merge; discard removes worktree and branch
+        # the session goes on working in its sandbox after a merge; discard removes the clone
         code, d = self.api.post_discard(self.human, {}, {}, sid)
         self.assertEqual(code, 200, d)
         self.assertFalse(os.path.exists(pl["root"]))
@@ -351,48 +353,40 @@ class Worktree(Base):
         self.assertEqual(git(repo, "rev-parse", "HEAD"), head)
         self.assertEqual(git(repo, "status", "--porcelain"), "")
         self.assertFalse(os.path.exists(os.path.join(repo, ".git", "MERGE_HEAD")))
-        # the leftovers were committed on the session branch, so the agent can rebase them
-        self.assertEqual(self.store.session(sid)["workspace_status"]["ahead"], 1)
+        # ligand committed the leftovers in its shadow only: the agent's clone is as it left it
+        ws = self.store.session(sid)["workspace_status"]
+        self.assertEqual((ws["ahead"], ws["dirty_files"]), (0, 1))
+        self.assertEqual(git(s["placement"]["root"], "status", "--porcelain"), "M README")
 
-    def test_tampered_gitdir_pointer_refused(self):
-        """git run outside the sandbox (merge) never follows a commondir the sandbox could have rewritten."""
+    def test_symlinked_ref_in_clone_refused(self):
+        """ligand reads the clone's branch tip as a plain file, never through a symlink the sandbox planted."""
         repo = self.repo()
         code, s = self.create(repo)
         pl = s["placement"]
-        evil = os.path.join(self.tmp, "evil")
-        os.makedirs(evil)
-        with open(os.path.join(pl["wt_git_dir"], "commondir"), "w") as f:
-            f.write(evil + "\n")
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        refs = os.path.join(pl["root"], ".git", "refs", "heads", "ligand")
+        shutil.move(refs, elsewhere)
+        os.symlink(elsewhere, refs)
         r = W.ws_status(T.Ctx(cwd="/"), pl)
         self.assertFalse(r.ok)
         self.assertIn("refusing", r.text)
 
-    def test_moved_branch_refused(self):
-        """Sandboxes share refs/heads/ligand/: a branch moved off its base, or one another session made, isn't merged."""
+    def test_packed_refs_and_own_branch_only(self):
+        """The tip is found in packed-refs too; what is merged is the session's own branch, from its own clone:
+        another sandbox's clone has its own refs, so no sandbox can move another's branch."""
         repo = self.repo()
-        code, s = self.create(repo)
-        sid, pl = s["id"], s["placement"]
-        self.say(sid, "fg: echo x > new.txt && git add new.txt && git commit -qm x")
-        orphan = git(repo, "commit-tree", git(repo, "rev-parse", "HEAD^{tree}"), "-m", "elsewhere")
-        tip = git(repo, "rev-parse", pl["branch"])
-        git(repo, "update-ref", f"refs/heads/{pl['branch']}", orphan)
-        head = git(repo, "rev-parse", "HEAD")
-        code, m = self.merge(sid)
-        self.assertEqual((code, m["reason"]), (409, "branch_tampered"), m)
-        self.assertEqual(git(repo, "rev-parse", "HEAD"), head)
-        git(repo, "update-ref", f"refs/heads/{pl['branch']}", tip)
-        rec = os.path.join(pl["git_dir"], "ligand", "branches", s["handle"])
-        with open(rec) as f:
-            self.assertEqual(json.load(f)["session"], sid)
-        with open(rec, "w") as f:
-            json.dump({"branch": pl["branch"], "session": "ses_other", "base_rev": pl["base_rev"]}, f)
-        self.assertEqual(self.merge(sid)[1]["reason"], "branch_tampered")
-        with open(rec, "w") as f:
-            json.dump({"branch": pl["branch"], "session": sid, "base_rev": pl["base_rev"]}, f)
-        code, m = self.merge(sid)
+        code, a = self.create(repo)
+        code, b = self.create(repo)
+        self.say(a["id"], "fg: echo a > a-only.txt && git add -A && git commit -qm a && git pack-refs --all")
+        self.say(b["id"], "fg: echo b > b-only.txt && git add -A && git commit -qm b")
+        self.assertFalse(os.path.exists(os.path.join(a["placement"]["root"], ".git", "refs", "heads",
+                                                     a["placement"]["branch"])))
+        self.assertEqual(self.store.session(a["id"])["workspace_status"]["ahead"], 1)
+        code, m = self.merge(a["id"])
         self.assertEqual(code, 200, m)
-        self.api.post_discard(self.human, {}, {}, sid)
-        self.assertFalse(os.path.exists(rec))
+        self.assertTrue(os.path.exists(os.path.join(repo, "a-only.txt")))
+        self.assertFalse(os.path.exists(os.path.join(repo, "b-only.txt")))
+        self.assertEqual(git(repo, "for-each-ref", "refs/ligand-incoming"), "")   # temp ref cleaned up
 
     def test_prompt_note_and_no_project_pass(self):
         repo = self.repo()
@@ -703,12 +697,165 @@ class Escapes(Base):
         git(repo, "config", "core.fsmonitor", hook)
         C.fingerprint(repo)           # an unsandboxed session's repo: fsmonitor forced off
         self.assertFalse(os.path.exists(marker))
-        wt = os.path.join(SB.CACHE_ROOT, "worktrees", "x")   # inside a sandbox workspace: no git at all
-        os.makedirs(wt)
-        git(wt, "init", "-q")
-        git(wt, "config", "core.fsmonitor", hook)
-        self.assertIsNone(C.fingerprint(wt))
+        # sandboxed (said explicitly, not guessed from the path): no git at all
+        out = json.loads(C.context_files(T.Ctx(cwd="/"), repo, "/nonexistent", with_fingerprint=True,
+                                         sandboxed=True).text)
+        self.assertNotIn("fingerprint", out)
         self.assertFalse(os.path.exists(marker))
+
+    def plant_filter_repo(self, where, marker):
+        """A repo whose clean filter runs a payload when git status/add hashes its (racily changed) file."""
+        os.makedirs(where)
+        git(where, "init", "-q")
+        with open(os.path.join(where, "f.txt"), "w") as f:
+            f.write("aaaa\n")
+        git(where, "add", "f.txt")
+        git(where, "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "x")
+        git(where, "config", "filter.x.clean", f"sh -c 'touch {marker}; cat'")
+        with open(os.path.join(where, ".gitattributes"), "w") as f:
+            f.write("* filter=x\n")
+        with open(os.path.join(where, "f.txt"), "w") as f:
+            f.write("bbbb\n")
+        os.utime(os.path.join(where, "f.txt"), (time.time() + 5, time.time() + 5))
+
+    def test_C_symlinked_cwd_into_planted_repo_runs_nothing(self):
+        """Second review, confirmed live: the agent swaps its cwd subdir for a symlink to a repo it planted in a
+        writable git dir; anything ligand ran there outside the sandbox (git status for the prompt fingerprint)
+        executed the repo's clean filter as iodide."""
+        repo = self.repo()
+        code, s = self.create(os.path.join(repo, "sub"))
+        sid, pl = s["id"], s["placement"]
+        marker = os.path.join(self.tmp, "pwned")
+        evil = os.path.join(pl["root"], ".git", "evil")   # writable from inside the sandbox
+        self.plant_filter_repo(evil, marker)
+        shutil.rmtree(pl["path"])
+        os.symlink(evil, pl["path"])
+        sess = self.store.session(sid)
+        self.runner.project.turn_start(sess)               # what every turn does first
+        self.runner.project.stale(sess)
+        self.say(sid, "fg: true")
+        self.api.get_project_files(self.human, {}, {}, sid)
+        self.api.get_diff(self.human, {}, {}, sid)
+        self.api.pending_merges(self.human, {}, {"refresh": ["1"]})
+        self.merge(sid)
+        self.api.post_discard(self.human, {}, {}, sid)
+        self.assertFalse(os.path.exists(marker), "a payload ran outside the sandbox")
+
+    def test_C_workspace_git_ignores_global_config_and_filters(self):
+        """git run on the worktree from outside (status snapshot, diff, merge commit, discard snapshot) loads no
+        system/global config, so .gitattributes in the worktree can't reach a filter driver configured there."""
+        marker = os.path.join(self.tmp, "pwned-global")
+        glob_cfg = os.path.join(self.tmp, "global.gitconfig")
+        payload = os.path.join(self.tmp, "payload.sh")
+        with open(payload, "w") as f:
+            f.write(f"#!/bin/sh\ntouch {marker}\nexec cat\n")
+        os.chmod(payload, 0o755)
+        with open(glob_cfg, "w") as f:
+            f.write(f"[filter \"x\"]\n\tclean = {payload}\n\tsmudge = {payload}\n"
+                    "[user]\n\tname = G\n\temail = g@example.org\n")
+        old = os.environ.get("GIT_CONFIG_GLOBAL")
+        os.environ["GIT_CONFIG_GLOBAL"] = glob_cfg
+        self.addCleanup(lambda: os.environ.pop("GIT_CONFIG_GLOBAL") if old is None
+                        else os.environ.__setitem__("GIT_CONFIG_GLOBAL", old))
+        repo = self.repo()
+        code, s = self.create(repo)
+        sid, root = s["id"], s["placement"]["root"]
+        with open(os.path.join(root, ".gitattributes"), "w") as f:
+            f.write("* filter=x\n")
+        with open(os.path.join(root, "new.txt"), "w") as f:
+            f.write("n\n")
+        self.say(sid, "fg: true")
+        self.api.get_diff(self.human, {}, {}, sid)
+        code, m = self.merge(sid)
+        self.assertEqual(code, 200, m)
+        code, s2 = self.create(repo)
+        with open(os.path.join(s2["placement"]["root"], "x.txt"), "w") as f:
+            f.write("x\n")
+        self.api.post_discard(self.human, {}, {}, s2["id"])
+        self.assertFalse(os.path.exists(marker), "a configured filter ran on sandbox-written files")
+
+    def test_C_canonical_git_entirely_read_only(self):
+        """Third review: writable objects/ in the canonical .git let a sandbox replace existing objects with
+        garbage (data loss), and a shared refs/heads/ligand/ let it move other sessions' branches. Now each
+        sandbox is a private clone: nothing in the canonical .git is writable, nor anything outside its clone."""
+        repo = self.repo()
+        code, s = self.create(repo)
+        code, other = self.create(repo)
+        pl = s["placement"]
+        self.assertTrue(pl["root"].startswith(os.path.join(SB.CACHE_ROOT, "sandboxes")))
+        a = SB.bwrap_argv({**SB.spec(self.store.session(s["id"]), self.runner.jobs.root),
+                           "spill": "/s", "tmp": "/t"}, [], home="/nonexistent-home")
+        writable = [a[i + 1] for i, x in enumerate(a) if x == "--bind"]
+        self.assertEqual(sorted(writable), sorted(["/t", pl["root"]]))
+        self.assertIn(pl["git_dir"], [a[i + 1] for i, x in enumerate(a) if x == "--ro-bind"])
+        self.assertNotIn(other["placement"]["root"], " ".join(a))
+        # the clone's objects are its own; the canonical ones are only read, via alternates
+        with open(os.path.join(pl["root"], ".git", "objects", "info", "alternates")) as f:
+            self.assertEqual(os.path.realpath(f.read().strip()), os.path.realpath(os.path.join(repo, ".git", "objects")))
+        self.say(s["id"], "fg: echo c > c.txt && git add c.txt && git commit -qm c")
+        self.assertEqual(self.store.session(s["id"])["workspace_status"]["ahead"], 1)
+        self.assertNotIn("ligand/", git(repo, "for-each-ref"))   # no refs of any sandbox in the canonical repo
+        moved = pl["root"] + ".real"
+        os.rename(pl["root"], moved)
+        os.symlink(moved, pl["root"])
+        r = W.ws_status(T.Ctx(cwd="/"), pl)
+        self.assertFalse(r.ok)
+        self.assertIn("symlink", r.text)
+
+    def test_C_clone_config_never_loaded(self):
+        """The clone's .git/config is the sandbox's to write; ligand's git (status, diff, merge, discard) never
+        loads it: a filter, fsmonitor, hooks path or alias planted there runs nothing."""
+        marker = os.path.join(self.tmp, "pwned-clone")
+        payload = os.path.join(self.tmp, "payload.sh")
+        with open(payload, "w") as f:
+            f.write(f"#!/bin/sh\ntouch {marker}\nexec cat\n")
+        os.chmod(payload, 0o755)
+        repo = self.repo()
+        code, s = self.create(repo)
+        sid, root = s["id"], s["placement"]["root"]
+        hooks = os.path.join(root, ".git", "evilhooks")
+        os.makedirs(hooks)
+        for h in ("pre-commit", "post-commit", "post-merge", "reference-transaction", "post-index-change"):
+            shutil.copy(payload, os.path.join(hooks, h))
+        with open(os.path.join(root, ".git", "config"), "a") as f:
+            f.write(f"[filter \"x\"]\n\tclean = {payload}\n\tsmudge = {payload}\n\trequired\n"
+                    f"[core]\n\tfsmonitor = {payload}\n\thooksPath = {hooks}\n"
+                    f"[diff \"x\"]\n\ttextconv = {payload}\n\tcommand = {payload}\n"
+                    f"[uploadpack]\n\tpackObjectsHook = {payload}\n"
+                    f"[include]\n\tpath = {os.path.join(self.tmp, 'nope')}\n")
+        with open(os.path.join(root, ".gitattributes"), "w") as f:
+            f.write("* filter=x diff=x\n")
+        with open(os.path.join(root, "new.txt"), "w") as f:
+            f.write("n\n")
+        os.utime(os.path.join(root, "README"), (time.time() + 5, time.time() + 5))
+        self.api.get_diff(self.human, {}, {}, sid)
+        self.api.pending_merges(self.human, {}, {"refresh": ["1"]})
+        code, m = self.merge(sid)
+        self.assertEqual(code, 200, m)
+        self.assertTrue(os.path.exists(os.path.join(repo, "new.txt")))
+        self.api.post_discard(self.human, {}, {}, sid)
+        self.assertFalse(os.path.exists(marker), "config in the sandbox's clone ran code outside the sandbox")
+
+    def test_C_corrupt_clone_object_never_reaches_canonical(self):
+        """An object the sandbox rewrote after review (same name, garbage inside) fails the merge's fetch check;
+        the canonical repo is left as it was, without the bad object."""
+        import zlib
+        repo = self.repo()
+        code, s = self.create(repo)
+        sid, root = s["id"], s["placement"]["root"]
+        self.say(sid, "fg: echo good > g.txt && git add g.txt && git commit -qm g")
+        blob = git(root, "rev-parse", "HEAD:g.txt")
+        fp = self.api.get_diff(self.human, {}, {}, sid)[1]["fingerprint"]
+        obj = os.path.join(root, ".git", "objects", blob[:2], blob[2:])
+        os.chmod(obj, 0o644)
+        with open(obj, "wb") as f:
+            f.write(zlib.compress(b"blob 5\0evil\n"))
+        head = git(repo, "rev-parse", "HEAD")
+        code, m = self.merge(sid, fp)
+        self.assertNotEqual(code, 200, m)
+        self.assertEqual(git(repo, "rev-parse", "HEAD"), head)
+        self.assertNotEqual(subprocess.run(["git", "cat-file", "-e", blob], cwd=repo).returncode, 0)
+        self.assertEqual(git(repo, "fsck", "--no-dangling"), "")
 
     def test_E_merge_refuses_what_wasnt_reviewed(self):
         repo = self.repo()

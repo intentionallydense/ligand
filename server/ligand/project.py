@@ -64,6 +64,20 @@ Reply with the complete revised file and nothing else: no code fences, no commen
 nothing the file should say, reply with exactly NO_CHANGE."""
 
 
+def sandboxed(session: dict) -> bool:
+    return (session.get("placement") or {}).get("kind") == "sandbox"
+
+
+def files_args(session: dict, house: str, fingerprint: bool = False) -> dict:
+    """context_files arguments for a session. Sandboxed sessions (decided by placement.kind, never by a path):
+    instruction files come from the canonical folder (placement.source), which the sandbox can't write, and no
+    fingerprint (no git) runs. Nothing outside the sandbox reads the agent-writable workspace for the prompt."""
+    pl = session["placement"]
+    if sandboxed(session):
+        return {"path": pl.get("source") or pl["path"], "house": house, "sandboxed": True}
+    return {"path": pl["path"], "house": house, "with_fingerprint": fingerprint}
+
+
 class ProjectError(Exception):
     pass
 
@@ -108,10 +122,12 @@ def sandbox_note(pl: dict) -> str | None:
     if pl.get("kind") != "sandbox":
         return None
     if pl.get("workspace") == "worktree":
-        where = (f"a git worktree of {pl.get('repo')} on branch {pl.get('branch')}"
-                 + (f" (made from {pl['target_branch']})" if pl.get("target_branch") else "")
-                 + ". Commit your work on that branch; if a merge conflicts you may be asked to rebase onto "
-                   f"{pl.get('target_branch') or 'the canonical branch'}.")
+        tb = pl.get("target_branch")
+        where = (f"a private git clone of {pl.get('repo')} on branch {pl.get('branch')}"
+                 + (f" (made from {tb})" if tb else "")
+                 + ". Commit your work on that branch; the canonical repo is the clone's `origin` (read-only), so "
+                   "if a merge conflicts you may be asked to `git fetch origin` and rebase onto "
+                   f"{'origin/' + tb if tb else 'the canonical branch'}.")
     else:
         where = (f"an overlay of {pl.get('source')}: you see the real folder, but your changes are kept apart "
                  "until merged.")
@@ -185,8 +201,7 @@ class Project:
         sid = session["id"]
         snap = {"base": self.base(), "loaded": now(), "files": None, "error": None}
         try:
-            snap["files"] = self.call("context_files", {"path": session["placement"]["path"], "house": self.house_path,
-                                                        "with_fingerprint": fingerprint})
+            snap["files"] = self.call("context_files", files_args(session, self.house_path, fingerprint))
         except (ProjectError, ValueError) as e:
             snap["error"] = str(e)[:300]
             prev = self.snap.get(sid)
@@ -276,7 +291,7 @@ class Project:
 
     def stale(self, session: dict, path: str | None = None, files: dict | None = None) -> dict:
         """Missing path refs in the project-state file (or another of the session's instruction files)."""
-        files = files or self.call("context_files", {"path": session["placement"]["path"], "house": self.house_path})
+        files = files or self.call("context_files", files_args(session, self.house_path))
         t = self.target(files)
         if not path:
             if not t:
@@ -379,15 +394,14 @@ class StatePass:
         """One pass. Returns the proposal made (already applied unless the session is tainted), or None."""
         p, st = self.p, self.p.store
         session = st.session(sid)
-        if (session.get("placement") or {}).get("kind") == "sandbox":
+        if sandboxed(session):
             return None   # sandboxed: its files reach the project only through a human merge, so no pass here
         items = M.live(st.items(sid))
         since = session.get("project_state_seq") or 0
         new = [it for it in items if it["seq"] > since]
         if not new:
             return None
-        files = p.call("context_files", {"path": session["placement"]["path"], "house": p.house_path,
-                                         "with_fingerprint": True})
+        files = p.call("context_files", files_args(session, p.house_path, True))
         fp = files.get("fingerprint")
         with self.lock:
             start = self.start_fp.get(sid, "?")
