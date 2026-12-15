@@ -88,6 +88,15 @@ import {
   invalidateSessionContext,
   openRecallReaderModal,
 } from "./context.js";
+import {
+  renderSearchSnippetHtml,
+  buildWikiHitHash,
+  normalizeSearchResponse,
+  groupSearchResultsBySession,
+  resolveSearchHitTarget,
+  renderSearchResultsBodyHtml,
+  jumpToSearchHit,
+} from "./search.js";
 
 test("XSS-safe markdown + WikiLinks + redlinks + Talk links", () => {
   const knownSlugs = new Set(["Move_Checklist", "Mica_Notes"]);
@@ -4044,4 +4053,437 @@ test("switchActiveSessionSandbox: chains 409 processes and 409 canonical_dirty p
     allowDirty: true,
   });
   assert.equal(r3.session.placement.kind, "sandbox");
+});
+
+test("renderSearchSnippetHtml: XSS safety, UTF-16 astral/emoji offsets, and overlapping/out-of-bounds spans", () => {
+  // 1. XSS safety both inside and outside highlighted spans
+  const xss = `<script>alert("x")</script> & <img onerror=1>`;
+  const xssHtml = renderSearchSnippetHtml(xss, [[0, 8], [14, 17]]);
+  assert.doesNotMatch(xssHtml, /<script>/);
+  assert.doesNotMatch(xssHtml, /<img/);
+  assert.match(xssHtml, /<mark class="search-hit-mark">&lt;script&gt;<\/mark>/);
+  assert.match(xssHtml, /<mark class="search-hit-mark">&quot;x&quot;<\/mark>/);
+
+  // 2. Astral Unicode / emoji UTF-16 code-unit offsets (each emoji is 2 UTF-16 code units!)
+  // "🧪 🚀 meter" -> '🧪'(0..2) ' '(2..3) '🚀'(3..5) ' '(5..6) 'meter'(6..11)
+  const emojiText = "🧪 🚀 meter";
+  const emojiHtml = renderSearchSnippetHtml(emojiText, [[6, 11]]);
+  assert.equal(emojiHtml, `🧪 🚀 <mark class="search-hit-mark">meter</mark>`);
+
+  // Highlighting an emoji itself via UTF-16 span [3, 5]
+  assert.equal(
+    renderSearchSnippetHtml(emojiText, [[3, 5]]),
+    `🧪 <mark class="search-hit-mark">🚀</mark> meter`
+  );
+
+  // 3. Unsorted, overlapping, touching, negative, and out-of-bounds spans merge cleanly
+  const mergedHtml = renderSearchSnippetHtml("alpha beta gamma", [
+    [10, 99],
+    [6, 10],
+    [-5, 5],
+    [3, 7],
+    [8, 8],
+  ]);
+  assert.equal(mergedHtml, `<mark class="search-hit-mark">alpha beta gamma</mark>`);
+});
+
+test("Demo api.search: phrases, role filter, titles[], wiki[] main+talk, 3-hit cap + session= lift, before paging, AbortSignal", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  // Add extra items to ses_01JFMOVE001 (>3 matching hits) + a cancelled message + astral text
+  const moveItems = api.demo.itemsBySession.ses_01JFMOVE001;
+  moveItems.push(
+    {
+      id: "itm_s_cancel",
+      turn: "trn_03",
+      seq: 20,
+      at: "2026-12-14T18:00:00Z",
+      type: "message",
+      role: "user",
+      text: "zebra_cancelled_secret should never appear",
+      cancelled: true,
+    },
+    {
+      id: "itm_s_1",
+      turn: "trn_03",
+      seq: 21,
+      at: "2026-12-14T18:01:00Z",
+      type: "message",
+      role: "user",
+      text: "Check quartz calibration #1 in 🧪 lab",
+    },
+    {
+      id: "itm_s_2",
+      turn: "trn_03",
+      seq: 22,
+      at: "2026-12-14T18:02:00Z",
+      type: "message",
+      role: "assistant",
+      text: "Running quartz calibration #2 now",
+    },
+    {
+      id: "itm_s_3",
+      turn: "trn_03",
+      seq: 23,
+      at: "2026-12-14T18:03:00Z",
+      type: "tool_call",
+      call_id: "call_q_3",
+      tool: "bash",
+      args: { command: "echo quartz calibration #3" },
+    },
+    {
+      id: "itm_s_4",
+      turn: "trn_03",
+      seq: 24,
+      at: "2026-12-14T18:04:00Z",
+      type: "tool_result",
+      call_id: "call_q_3",
+      ok: true,
+      text: "quartz calibration #4 ok",
+    },
+    {
+      id: "itm_s_5",
+      turn: "trn_03",
+      seq: 25,
+      at: "2026-12-14T18:05:00Z",
+      type: "message",
+      role: "user",
+      text: "Verify quartz calibration #5 final",
+    }
+  );
+
+  // 1. Excluded item types: thinking, recall, notice, cancelled messages
+  const cancelledRes = await api.search({ q: "zebra_cancelled_secret" });
+  assert.equal(cancelledRes.results.length, 0);
+  const noticeRes = await api.search({ q: "snap_20261214_1735" });
+  assert.equal(noticeRes.results.length, 0);
+
+  // 2. Quoted phrase matching + 3-hit cap per session + more_in_session count
+  const phraseRes = await api.search({ q: '"quartz calibration"' });
+  assert.equal(phraseRes.results.length, 3, "capped at 3 hits per session without session=");
+  assert.equal(phraseRes.results[0].item_id, "itm_s_5", "newest first");
+  assert.equal(phraseRes.results[0].more_in_session, 2, "5 total - 3 shown = 2 more");
+  // tool_result carries paired tool name ("bash")
+  const toolOutHit = phraseRes.results.find((r) => r.item_id === "itm_s_4");
+  assert.equal(toolOutHit?.type, "tool_result");
+  assert.equal(toolOutHit?.role, "tool");
+  assert.equal(toolOutHit?.tool, "bash");
+  assert.ok(toolOutHit?.spans.length >= 1);
+  assert.match(renderSearchSnippetHtml(toolOutHit.snippet, toolOutHit.spans), /<mark class="search-hit-mark">quartz calibration<\/mark>/);
+
+  // 3. Lifting cap with session= + before cursor paging
+  const page1 = await api.search({ q: '"quartz calibration"', session: "ses_01JFMOVE001", limit: 2 });
+  assert.equal(page1.results.length, 2);
+  assert.equal(page1.results[0].more_in_session, 0);
+  assert.ok(page1.next, "expected cursor for older hits");
+  assert.equal(page1.wiki, undefined, "wiki omitted when session= is set");
+  assert.equal(page1.titles, undefined, "titles omitted when session= is set");
+
+  const page2 = await api.search({ q: '"quartz calibration"', session: "ses_01JFMOVE001", before: page1.next, limit: 2 });
+  assert.equal(page2.results.length, 2);
+  assert.ok(page2.next);
+  const page3 = await api.search({ q: '"quartz calibration"', session: "ses_01JFMOVE001", before: page2.next, limit: 2 });
+  assert.equal(page3.results.length, 1);
+  assert.equal(page3.next, null);
+  const allPagedIds = [...page1.results, ...page2.results, ...page3.results].map((r) => r.item_id);
+  assert.deepEqual(allPagedIds, ["itm_s_5", "itm_s_4", "itm_s_3", "itm_s_2", "itm_s_1"]);
+
+  // 4. Role filters (user / assistant / tool) omit titles & wiki
+  const toolOnly = await api.search({ q: '"quartz calibration"', role: "tool" });
+  assert.equal(toolOnly.results.length, 2);
+  assert.ok(toolOnly.results.every((r) => r.role === "tool"));
+  assert.equal(toolOnly.wiki, undefined);
+  assert.equal(toolOnly.titles, undefined);
+
+  // 5. titles[] matches session handle & title; wiki[] matches both main & talk namespaces
+  const titleRes = await api.search({ q: "amber-finch" });
+  assert.ok(Array.isArray(titleRes.titles) && titleRes.titles.length === 1);
+  assert.equal(titleRes.titles[0].session, "ses_01JFMOVE001");
+
+  const wikiRes = await api.search({ q: "meter" });
+  assert.ok(Array.isArray(wikiRes.wiki));
+  const namespaces = new Set(wikiRes.wiki.map((w) => w.namespace));
+  assert.ok(namespaces.has("main"), "expected main wiki match");
+  assert.ok(namespaces.has("talk"), "expected talk wiki match");
+
+  // 6. AbortSignal rejection + 400/404 validation
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(() => api.search({ q: "meter" }, { signal: ac.signal }), (err) => err.name === "AbortError");
+  await assert.rejects(() => api.search({ q: "x".repeat(1001) }), (err) => err.status === 400);
+  await assert.rejects(() => api.search({ q: "x", role: "system" }), (err) => err.status === 400);
+  await assert.rejects(() => api.search({ q: "x", session: "ses_missing" }), (err) => err.status === 404);
+});
+
+test("Search modal rendering: partial & wiki_error banners, titles[] + legacy type:'title' dedup, Talk hash, & tool_result jump", async () => {
+  const sessions = [
+    { id: "ses_1", title: "Alpha Session", handle: "amber-finch", state: "idle", archived: null, updated: "2026-12-15T10:00:00Z" },
+    { id: "ses_2", title: "Old Archived", handle: "slate-wren", state: "idle", archived: { by: "ptc_sylvia", at: "2026-12-10T00:00:00Z" }, updated: "2026-12-10T00:00:00Z" },
+  ];
+
+  // 1. Empty query renders Recent Sessions with unarchived first, then archived with chip
+  const recentView = renderSearchResultsBodyHtml({ q: "", sessions });
+  assert.match(recentView.html, /Recent Sessions/);
+  assert.ok(recentView.html.indexOf("Alpha Session") < recentView.html.indexOf("Old Archived"));
+  assert.match(recentView.html, /archived/);
+
+  // 2. titles[] + legacy results[type="title"] deduplication + partial + wiki_error + Talk link + more_in_session + next
+  const combinedData = {
+    partial: true,
+    wiki_error: true,
+    next: "2026-12-14T17:00:00Z~42",
+    titles: [
+      { session: "ses_1", handle: "amber-finch", title: "Alpha Session", state: "idle", archived: null, at: "2026-12-15T10:00:00Z", snippet: "Alpha Session", spans: [[0, 5]] },
+    ],
+    wiki: [
+      { namespace: "main", slug: "Move_Checklist", title: "Move Checklist", updated_at: "2026-12-14T17:12:10Z", snippet: "Alpha note", spans: [[0, 5]] },
+      { namespace: "talk", slug: "Move_Checklist", title: "Talk:Move Checklist", updated_at: "2026-12-14T17:20:00Z", snippet: "Alpha talk", spans: [[0, 5]] },
+    ],
+    results: [
+      // Duplicate of ses_1 title from legacy 364ed75 + a second legacy title for ses_2
+      { session: "ses_1", handle: "amber-finch", title: "Alpha Session", state: "idle", item_id: null, seq: null, type: "title", role: null, tool: null, at: "2026-12-15T10:00:00Z", snippet: "Alpha Session", spans: [[0, 5]], more_in_session: 0 },
+      { session: "ses_2", handle: "slate-wren", title: "Old Archived", state: "idle", item_id: null, seq: null, type: "title", role: null, tool: null, at: "2026-12-10T00:00:00Z", snippet: "Old Archived", spans: [[0, 3]], more_in_session: 0 },
+      { session: "ses_1", handle: "amber-finch", title: "Alpha Session", state: "idle", item_id: "itm_10", seq: 10, type: "tool_result", role: "tool", tool: "bash", at: "2026-12-15T09:50:00Z", snippet: "Alpha output", spans: [[0, 5]], more_in_session: 4 },
+    ],
+  };
+
+  const norm = normalizeSearchResponse(combinedData, sessions);
+  assert.deepEqual(norm.titles.map((t) => t.session), ["ses_1", "ses_2"], "ses_1 deduplicated, ses_2 extracted from legacy type:'title'");
+  assert.ok(norm.titles[1].archived, "archived enriched from state.sessions");
+  assert.equal(norm.results.length, 1, "title items excluded from conversation hits");
+  assert.equal(buildWikiHitHash({ namespace: "main", slug: "Move_Checklist" }), "#/wiki/Move_Checklist");
+  assert.equal(buildWikiHitHash({ namespace: "talk", slug: "Move_Checklist" }), "#/wiki/Move_Checklist/talk");
+  assert.equal(parseHashRoute(buildWikiHitHash({ namespace: "talk", slug: "Move_Checklist" })).subview, "talk");
+
+  const view = renderSearchResultsBodyHtml({ q: "Alpha", data: combinedData, sessions });
+  assert.match(view.html, /Still indexing older history/);
+  assert.match(view.html, /Wiki pages couldn't be searched right now/);
+  assert.match(view.html, /<span class="chip accent search-talk-badge">Talk:<\/span> Move Checklist/);
+  assert.doesNotMatch(view.html, /Talk:<\/span> Talk:/);
+  assert.match(view.html, /data-wiki-hash="#\/wiki\/Move_Checklist\/talk"/);
+  assert.match(view.html, /output: bash/);
+  assert.match(view.html, /Show 4 more in this session →/);
+  assert.match(view.html, /Load older matches/);
+
+  // 3. tool_result -> paired tool_call target resolution + historical window fetch in jumpToSearchHit
+  const loadedTail = [
+    { id: "itm_250", seq: 250, type: "message", role: "user", text: "Recent message" },
+  ];
+  const resolvedMissing = resolveSearchHitTarget(loadedTail, { item_id: "itm_15", seq: 15, type: "tool_result" });
+  assert.equal(resolvedMissing.needsFetch, true);
+
+  const historicalItems = [
+    { id: "itm_14", seq: 14, type: "tool_call", call_id: "call_old_1", tool: "bash", args: { command: "ls" } },
+    { id: "itm_15", seq: 15, type: "tool_result", call_id: "call_old_1", ok: true, text: "found target output" },
+  ];
+  const resolvedPaired = resolveSearchHitTarget(historicalItems, { item_id: "itm_15", seq: 15, type: "tool_result" });
+  assert.equal(resolvedPaired.needsFetch, false);
+  assert.equal(resolvedPaired.targetItemId, "itm_14");
+  assert.equal(resolvedPaired.callId, "call_old_1");
+  assert.equal(resolvedPaired.expandDetails, true);
+
+  // Simulate jumpToSearchHit fetching historical window around seq=15, expanding <details>, unpinning, & flashing
+  let fetchedRange = null;
+  let renderedHarness = false;
+  let scrolledIntoView = false;
+  const fakeClasses = new Set();
+  const fakeDetailsEl = {
+    tagName: "DETAILS",
+    open: false,
+    parentElement: null,
+    getAttribute: (k) => (k === "data-detail-key" ? "tool:itm_14" : null),
+    scrollIntoView: () => { scrolledIntoView = true; },
+    classList: {
+      add: (c) => fakeClasses.add(c),
+      remove: (c) => fakeClasses.delete(c),
+    },
+  };
+  const fakeContainer = {
+    querySelector: (sel) => {
+      if (sel === "#turn-stream") {
+        return {
+          querySelector: (inner) => (inner.includes("itm_14") ? fakeDetailsEl : null),
+        };
+      }
+      if (sel === "#jump-bottom-btn") {
+        return { classList: { remove: () => {} } };
+      }
+      return null;
+    },
+  };
+  const jumpState = {
+    sessions,
+    activeSessionId: "ses_1",
+    itemsBySession: new Map([["ses_1", [...loadedTail]]]),
+    windowFloorBySession: new Map([["ses_1", 250]]),
+    streamPinnedToBottom: true,
+    openDetails: new Set(),
+  };
+  const jumpCtx = {
+    state: jumpState,
+    api: {
+      getItems: async (sid, after, upto) => {
+        fetchedRange = { sid, after, upto };
+        return { items: historicalItems };
+      },
+    },
+    closeModal: () => {},
+    selectSession: async () => {},
+    renderHarness: () => { renderedHarness = true; },
+  };
+  const jumpRes = await jumpToSearchHit(
+    jumpCtx,
+    { session: "ses_1", item_id: "itm_15", seq: 15, type: "tool_result" },
+    { container: fakeContainer }
+  );
+  assert.deepEqual(fetchedRange, { sid: "ses_1", after: 0, upto: 40 });
+  assert.equal(renderedHarness, true);
+  assert.equal(jumpRes.fetchedOlder, true);
+  assert.equal(jumpRes.jumped, true);
+  assert.equal(jumpRes.target.targetItemId, "itm_14");
+  assert.equal(jumpState.streamPinnedToBottom, false, "unpinned auto-scroll before scrolling to hit");
+  assert.equal(fakeDetailsEl.open, true, "collapsed tool_call <details> expanded");
+  assert.ok(jumpState.openDetails.has("tool:itm_14"), "recorded open detail key");
+  assert.equal(scrolledIntoView, true);
+  assert.ok(fakeClasses.has("search-hit-target-flash"));
+  if (fakeDetailsEl._searchFlashTimer) clearTimeout(fakeDetailsEl._searchFlashTimer);
+});
+
+test("Live server: GET /api/search E2E (word, quoted phrase, role=user|tool, more_in_session + session=, wiki main & talk, before paging)", async () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const serverDir = join(here, "..", "server");
+  const dataDir = mkdtempSync(join(tmpdir(), "ligand-search-e2e-"));
+  const port = 19800 + Math.floor(Math.random() * 500);
+
+  try {
+    execFileSync("python3", ["-m", "ligand", "init", dataDir], { cwd: serverDir });
+    const cfgPath = join(dataDir, "config.json");
+    const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+    cfg.port = port;
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+
+    const outHuman = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "sylvia", "--kind", "human", "--display", "Sylvia"],
+      { cwd: serverDir, encoding: "utf8" }
+    );
+    const humanKey = outHuman.match(/key \(shown once\): (lgk_\S+)/)[1];
+
+    const outAgent = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "harness", "--kind", "agent", "--display", "Harness", "--home", "ligand"],
+      { cwd: serverDir, encoding: "utf8" }
+    );
+    const agentObj = JSON.parse(outAgent.split("\n")[0]);
+
+    const proc = spawn("python3", ["-m", "ligand", "serve", dataDir], {
+      cwd: serverDir,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const waitIdle = async (api, sid, minItems = 0) => {
+      const deadline = Date.now() + 8000;
+      let snap = null;
+      while (Date.now() < deadline) {
+        snap = await api.getSession(sid);
+        if (snap.session.state === "idle" && (snap.items || []).length >= minItems) return snap;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      return snap;
+    };
+
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("server start timeout")), 5000);
+        proc.stdout.on("data", (chunk) => {
+          if (String(chunk).includes("ligand on http://")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      const baseUrl = `http://127.0.0.1:${port}`;
+      const api = new LigandApi(baseUrl);
+      await api.setToken(humanKey);
+
+      // Seed a session with >3 matching items (user messages + bash tool calls & outputs)
+      const ses = await api.createSession({
+        title: "Search Nebula Telemetry",
+        model: "stub",
+        agent: agentObj.id,
+        placement: { kind: "tin", path: dataDir },
+      });
+
+      let expectedMin = 0;
+      for (let i = 1; i <= 3; i++) {
+        await api.sendInput(ses.id, {
+          client_id: `cli_srch_${i}`,
+          text: `run: echo "cobalt lantern ${i}"`,
+        });
+        expectedMin += 4; // user + tool_call + tool_result + assistant
+        await waitIdle(api, ses.id, expectedMin);
+      }
+
+      // Seed both main and talk wiki pages matching "cobalt lantern"
+      await api.createWikiPage({
+        slug: "Lantern_Guide",
+        title: "Lantern Guide",
+        frontmatter: { summary: "Calibration for cobalt lantern sensors", tags: ["search"] },
+        body_md: "Main wiki body mentioning cobalt lantern calibration.",
+        summary: "Seed Lantern_Guide",
+      });
+      await api.postWikiTalk("Lantern_Guide", {
+        client_id: "talk_srch_1",
+        heading: "Notes",
+        text: "Talk discussion about cobalt lantern alignment.",
+      });
+
+      // 1. Phrase search across everything: 3-hit cap + more_in_session > 0 + main & talk wiki hits
+      const globalRes = await api.search({ q: '"cobalt lantern"' });
+      assert.equal(globalRes.partial, false);
+      assert.equal(globalRes.results.length, 3, "server caps per-session hits at 3 without session=");
+      assert.ok(globalRes.results[0].more_in_session > 0, "expected more_in_session > 0");
+      assert.ok(Array.isArray(globalRes.wiki) && globalRes.wiki.length >= 2);
+      const wikiNs = new Set(globalRes.wiki.map((w) => w.namespace));
+      assert.ok(wikiNs.has("main"), "expected main wiki hit from live server");
+      assert.ok(wikiNs.has("talk"), "expected talk wiki hit from live server");
+      for (const w of globalRes.wiki) {
+        const html = renderSearchSnippetHtml(w.snippet, w.spans);
+        assert.match(html, /<mark class="search-hit-mark">cobalt lantern<\/mark>/i);
+      }
+
+      // 2. Title match normalizes cleanly whether server uses legacy type:"title" (364ed75) or titles[] (#291)
+      const titleRes = await api.search({ q: "Nebula Telemetry" });
+      const normTitles = normalizeSearchResponse(titleRes, [ses]);
+      assert.ok(normTitles.titles.some((t) => t.session === ses.id), "expected session title hit in normalized titles[]");
+
+      // 3. role=user vs role=tool filters
+      const userRes = await api.search({ q: '"cobalt lantern"', role: "user", session: ses.id });
+      assert.equal(userRes.results.length, 3);
+      assert.ok(userRes.results.every((r) => r.role === "user" && r.type === "message"));
+
+      const toolRes = await api.search({ q: '"cobalt lantern"', role: "tool", session: ses.id });
+      assert.ok(toolRes.results.length >= 6, "expected both tool_call and tool_result matches");
+      assert.ok(toolRes.results.every((r) => r.role === "tool"));
+      assert.ok(toolRes.results.some((r) => r.type === "tool_call" && r.tool === "bash"));
+      assert.ok(toolRes.results.some((r) => r.type === "tool_result" && r.tool === "bash"));
+
+      // 4. session= lifts 3-hit cap & supports before cursor paging
+      const scoped1 = await api.search({ q: '"cobalt lantern"', session: ses.id, limit: 4 });
+      assert.equal(scoped1.results.length, 4);
+      assert.equal(scoped1.results[0].more_in_session, 0);
+      assert.ok(scoped1.next, "expected next cursor");
+
+      const scoped2 = await api.search({ q: '"cobalt lantern"', session: ses.id, before: scoped1.next, limit: 20 });
+      assert.ok(scoped2.results.length >= 4);
+      const ids1 = new Set(scoped1.results.map((r) => r.item_id));
+      assert.ok(scoped2.results.every((r) => !ids1.has(r.item_id)), "cursor pages must not overlap");
+    } finally {
+      proc.kill("SIGTERM");
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });

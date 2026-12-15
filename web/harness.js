@@ -30,6 +30,7 @@ import {
   summarizeLostCategories,
   renderSandboxNoticeHtml,
 } from "./context.js";
+import { openSearchModal } from "./search.js";
 
 export { renderUnifiedDiffHtml, summarizeLostCategories, renderSandboxNoticeHtml };
 
@@ -3742,6 +3743,12 @@ export function renderHarnessView(container, ctx) {
   container.innerHTML = `
     <div class="harness-layout ${state.inspectorOpen ? "" : "inspector-collapsed"}" data-session="${escapeHtml(active?.id || "")}">
       <aside class="session-sidebar ${state.mobileSidebarOpen ? "mobile-open" : ""}" id="session-sidebar">
+        <div class="sidebar-search-wrap">
+          <button type="button" class="sidebar-search-btn" id="btn-sidebar-search" title="Search all sessions, messages, tools, and wiki (⌘K / Ctrl+K)" aria-label="Search all">
+            <span class="sidebar-search-left"><span aria-hidden="true">🔍</span><span>Search all…</span></span>
+            <kbd class="kbd-hint">⌘K</kbd>
+          </button>
+        </div>
         <div class="sidebar-head">
           <span class="sidebar-title">Projects</span>
           <div class="sidebar-actions">
@@ -3878,6 +3885,12 @@ export function renderHarnessView(container, ctx) {
   });
 
   wireSidebarEvents(container, ctx);
+
+  container.querySelector("#btn-sidebar-search")?.addEventListener("click", () => {
+    state.mobileSidebarOpen = false;
+    container.querySelector("#session-sidebar")?.classList.remove("mobile-open");
+    openSearchModal(ctx);
+  });
 
   container.querySelector("#chk-prefer-sandbox")?.addEventListener("change", (e) => {
     ctx.setPreferSandbox?.(Boolean(e.target.checked));

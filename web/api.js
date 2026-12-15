@@ -377,6 +377,116 @@ function aggregateUsageRows(rows, group, sessionsById) {
   return out;
 }
 
+const SEARCH_Q_MAX = 1000;
+const SEARCH_PER_SESSION = 3;
+const SEARCH_WIKI_MAX = 10;
+const SEARCH_TITLES_MAX = 10;
+const SEARCH_SNIPPET_LEN = 240;
+const SEARCH_SNIPPET_LEAD = 60;
+const SEARCH_ROLES = ["user", "assistant", "tool"];
+
+function foldDemoSearchText(s) {
+  const str = String(s ?? "");
+  let out = "";
+  for (const ch of str) {
+    if (/\s/u.test(ch)) {
+      out += " ";
+    } else {
+      const lo = ch.toLowerCase();
+      out += lo.length === ch.length ? lo : ch;
+    }
+  }
+  return out;
+}
+
+function parseDemoSearchTerms(q) {
+  const folded = foldDemoSearchText(String(q ?? "").normalize("NFC")).trim();
+  if (!folded) return [];
+  const raw = [];
+  const seen = new Set();
+  const re = /["“”](.*?)(?:["“”](?= |$)|$)|([^ ]+)/g;
+  let m;
+  while ((m = re.exec(folded)) !== null) {
+    const t = m[1] !== undefined ? m[1] : m[2];
+    if (t && t.trim() && !seen.has(t)) {
+      seen.add(t);
+      raw.push(t);
+    }
+  }
+  return raw.filter((t) => !raw.some((o) => o !== t && o.includes(t)));
+}
+
+function extractDemoSearchStrings(v, out = []) {
+  if (v && typeof v === "object") {
+    if (Array.isArray(v)) {
+      for (const x of v) extractDemoSearchStrings(x, out);
+    } else {
+      for (const x of Object.values(v)) extractDemoSearchStrings(x, out);
+    }
+  } else if (v !== null && v !== undefined) {
+    out.push(typeof v === "string" ? v : JSON.stringify(v));
+  }
+  return out;
+}
+
+function buildDemoSearchSnippet(text, terms) {
+  const str = String(text ?? "");
+  if (!str || !terms.length) return { snippet: str.slice(0, SEARCH_SNIPPET_LEN), spans: [] };
+  const f = foldDemoSearchText(str);
+  let main = terms[0];
+  for (const t of terms) {
+    if (t.length > main.length) main = t;
+  }
+  let best = 0;
+  let score = 0;
+  let p = f.indexOf(main);
+  for (let iter = 0; iter < 50 && p >= 0 && score < terms.length; iter++) {
+    const winStart = Math.max(0, p - SEARCH_SNIPPET_LEAD);
+    const winEnd = p + Math.max(main.length, SEARCH_SNIPPET_LEN - SEARCH_SNIPPET_LEAD);
+    const near = f.slice(winStart, winEnd);
+    let n = 0;
+    for (const t of terms) {
+      if (near.includes(t)) n += 1;
+    }
+    if (n > score) {
+      best = p;
+      score = n;
+    }
+    p = f.indexOf(main, p + main.length);
+  }
+  let a = Math.max(0, best - SEARCH_SNIPPET_LEAD);
+  let b = Math.min(str.length, Math.max(a + SEARCH_SNIPPET_LEN, best + main.length));
+  // Never split a UTF-16 surrogate pair at snippet boundaries
+  if (a > 0 && str.charCodeAt(a) >= 0xdc00 && str.charCodeAt(a) <= 0xdfff) a -= 1;
+  if (b < str.length && str.charCodeAt(b) >= 0xdc00 && str.charCodeAt(b) <= 0xdfff) b += 1;
+  const part = str.slice(a, b);
+  const fpart = f.slice(a, b);
+  const marks = [];
+  for (const t of terms) {
+    let idx = fpart.indexOf(t);
+    while (idx >= 0) {
+      marks.push([idx, idx + t.length]);
+      idx = fpart.indexOf(t, idx + t.length);
+    }
+  }
+  marks.sort((x, y) => (x[0] !== y[0] ? x[0] - y[0] : x[1] - y[1]));
+  const merged = [];
+  for (const [s, e] of marks) {
+    if (merged.length && s <= merged[merged.length - 1][1]) {
+      merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], e);
+    } else {
+      merged.push([s, e]);
+    }
+  }
+  const pre = a > 0 ? "…" : "";
+  const suf = b < str.length ? "…" : "";
+  const off = pre.length;
+  return {
+    snippet: pre + part + suf,
+    spans: merged.map(([s, e]) => [off + s, off + e]),
+  };
+}
+
 function formatDemoAge(secs) {
   const s = Math.max(0, Math.floor(Number(secs) || 0));
   const d = Math.floor(s / 86400);
@@ -1639,7 +1749,14 @@ export class LigandApi {
     }
   }
 
-  async request(method, path, body = undefined) {
+  async request(method, path, body = undefined, { signal } = {}) {
+    if (signal?.aborted) {
+      const err =
+        typeof DOMException !== "undefined"
+          ? new DOMException("The operation was aborted.", "AbortError")
+          : Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
+      throw err;
+    }
     if (this.demoMode) {
       return this._demoRequest(method, path, body);
     }
@@ -1669,7 +1786,9 @@ export class LigandApi {
         payload = JSON.stringify(body);
       }
     }
-    const res = await fetch(this.baseUrl + path, { method, headers, body: payload, credentials: "same-origin" });
+    const fetchOpts = { method, headers, body: payload, credentials: "same-origin" };
+    if (signal) fetchOpts.signal = signal;
+    const res = await fetch(this.baseUrl + path, fetchOpts);
     if (!res.ok) {
       let detail = `${res.status} ${res.statusText}`;
       let errJson = null;
@@ -2093,6 +2212,23 @@ export class LigandApi {
     return this.request("GET", `/api/usage${suffix}`);
   }
 
+  // --- Search (docs/wire.md: Search 12-15) ---
+  search(
+    { q = "", role = "", session = "", since = "", until = "", before = "", limit = 30 } = {},
+    { signal } = {}
+  ) {
+    const qs = new URLSearchParams();
+    if (q !== "" && q !== null && q !== undefined) qs.set("q", String(q));
+    if (role) qs.set("role", String(role));
+    if (session) qs.set("session", String(session));
+    if (since) qs.set("since", String(since));
+    if (until) qs.set("until", String(until));
+    if (before) qs.set("before", String(before));
+    if (limit !== "" && limit !== null && limit !== undefined) qs.set("limit", String(limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.request("GET", `/api/search${suffix}`, undefined, { signal });
+  }
+
   // --- System Prompt & Project State (docs/wire.md:376-446) ---
   getBasePrompt() {
     return this.request("GET", "/api/prompt/base");
@@ -2289,6 +2425,272 @@ export class LigandApi {
     if (method === "GET" && p === "/api/connections") return { connections: this.demo.connections || [] };
     if (method === "GET" && p === "/api/models") return this.demo.models;
     if (method === "GET" && p === "/api/sessions") return [...this.demo.sessions];
+
+    if (method === "GET" && p === "/api/search") {
+      const qRaw = u.searchParams.get("q") || "";
+      if (qRaw.length > SEARCH_Q_MAX) {
+        throw Object.assign(new Error(`q is too long (at most ${SEARCH_Q_MAX} characters)`), { status: 400 });
+      }
+      const role = u.searchParams.get("role") || null;
+      if (role && !SEARCH_ROLES.includes(role)) {
+        throw Object.assign(new Error(`role must be one of ${SEARCH_ROLES.join(", ")}`), { status: 400 });
+      }
+      const sid = u.searchParams.get("session") || null;
+      let since = u.searchParams.get("since") || null;
+      let until = u.searchParams.get("until") || null;
+      for (const v of [since, until]) {
+        if (v && !USAGE_TS_RE.test(v)) {
+          throw Object.assign(
+            new Error(`bad timestamp ${JSON.stringify(v)} (use 2026-12-15 or 2026-12-15T10:00:00Z)`),
+            { status: 400 }
+          );
+        }
+      }
+      const normTs = (ts) => (ts ? String(ts).replace(" ", "T").replace(/Z+$/, "") : "");
+      since = since ? normTs(since) : null;
+      until = until ? normTs(until) : null;
+
+      const limitStr = u.searchParams.get("limit") || "30";
+      if (!/^[0-9]{1,9}$/.test(limitStr)) {
+        throw Object.assign(new Error("limit must be a number"), { status: 400 });
+      }
+      const limit = Math.min(Math.max(Number(limitStr), 1), 100);
+
+      const beforeRaw = u.searchParams.get("before") || "";
+      let beforeCur = null;
+      if (beforeRaw) {
+        const curM = beforeRaw.match(/^([0-9TZ:.-]{1,40})~([0-9]{1,18})$/);
+        if (!curM) {
+          throw Object.assign(new Error("bad cursor: pass back `next` as it was given"), { status: 400 });
+        }
+        beforeCur = [curM[1], Number(curM[2])];
+      }
+
+      const isHuman = this._demoIsHuman();
+      const visibleSessions = (this.demo.sessions || []).filter((s) => {
+        const canSee =
+          isHuman ||
+          s.owner === this.demoActor ||
+          s.agent === this.demoActor ||
+          (Array.isArray(s.participants) && s.participants.includes(this.demoActor));
+        return canSee && (!sid || s.id === sid);
+      });
+      if (sid && !visibleSessions.length) {
+        throw Object.assign(new Error("no such session"), { status: 404 });
+      }
+
+      const terms = parseDemoSearchTerms(qRaw);
+      const partial = Boolean(this.demo.searchPartial);
+      if (!terms.length) {
+        const emptyOut = { results: [], next: null, partial };
+        if (!role && !sid && !beforeCur) {
+          emptyOut.titles = [];
+          emptyOut.wiki = [];
+          if (this.demo.searchWikiError) emptyOut.wiki_error = true;
+        }
+        return emptyOut;
+      }
+
+      const inPeriod = (iso) => {
+        const n = normTs(iso);
+        if (since && n < since) return false;
+        if (until && n >= until) return false;
+        return true;
+      };
+
+      // 1. Matching session titles/handles (`titles[]` on page 1 when role & session are absent)
+      let titles = null;
+      if (!role && !sid && !beforeCur) {
+        const matchedTitles = [];
+        for (const s of visibleSessions) {
+          const text = [s.title || "", s.handle || ""].filter(Boolean).join("\n").trim();
+          if (!text) continue;
+          const at = s.updated || s.created || "";
+          if (!inPeriod(at)) continue;
+          const folded = foldDemoSearchText(text);
+          if (terms.every((t) => folded.includes(t))) {
+            const { snippet, spans } = buildDemoSearchSnippet(text, terms);
+            matchedTitles.push({
+              session: s.id,
+              handle: s.handle || null,
+              title: s.title || null,
+              state: s.state || "idle",
+              archived: s.archived || null,
+              at,
+              snippet,
+              spans,
+            });
+          }
+        }
+        matchedTitles.sort((a, b) => {
+          const c = String(b.at || "").localeCompare(String(a.at || ""));
+          return c !== 0 ? c : String(b.session).localeCompare(String(a.session));
+        });
+        titles = matchedTitles.slice(0, SEARCH_TITLES_MAX);
+      }
+
+      // 2. Matching conversation & tool items (excluding thinking, recall, notice, steps, approval, cancelled)
+      const candidates = [];
+      for (let sIdx = 0; sIdx < visibleSessions.length; sIdx++) {
+        const s = visibleSessions[sIdx];
+        const items = this.demo.itemsBySession?.[s.id] || [];
+        for (let iIdx = 0; iIdx < items.length; iIdx++) {
+          const it = items[iIdx];
+          if (!it) continue;
+          let itemRole = null;
+          let rawText = "";
+          let tool = null;
+          let head = 150000;
+          let tail = 50000;
+          if (it.type === "message" && !it.cancelled) {
+            itemRole = it.role || null;
+            rawText = String(it.text || "");
+          } else if (it.type === "tool_call") {
+            itemRole = "tool";
+            rawText = extractDemoSearchStrings([it.args, it.hook_args]).join("\n");
+            tool = it.tool || null;
+          } else if (it.type === "tool_result") {
+            itemRole = "tool";
+            rawText = String(it.text || "");
+            head = 24000;
+            tail = 8000;
+            if (it.call_id) {
+              for (let j = iIdx - 1; j >= 0; j--) {
+                const prev = items[j];
+                if (prev?.type === "tool_call" && prev.call_id === it.call_id) {
+                  tool = prev.tool || null;
+                  break;
+                }
+              }
+            }
+          } else {
+            continue;
+          }
+          if (!rawText) continue;
+          if (rawText.length > head + tail) {
+            rawText = rawText.slice(0, head) + "\n…\n" + rawText.slice(-tail);
+          }
+          if (role && itemRole !== role) continue;
+          const at = it.at || s.updated || s.created || "";
+          if (!inPeriod(at)) continue;
+          const folded = foldDemoSearchText(rawText);
+          if (!terms.every((t) => folded.includes(t))) continue;
+          const seqNum = typeof it.seq === "number" && Number.isFinite(it.seq) ? it.seq : iIdx + 1;
+          const docId = (sIdx + 1) * 100000 + seqNum;
+          candidates.push({
+            docId,
+            session: s,
+            item: it,
+            role: itemRole,
+            tool,
+            at,
+            text: rawText,
+          });
+        }
+      }
+
+      candidates.sort((a, b) => {
+        if (a.at !== b.at) return a.at < b.at ? 1 : -1;
+        return b.docId - a.docId;
+      });
+
+      const beforeOk = (c) => {
+        if (!beforeCur) return true;
+        const [bAt, bId] = beforeCur;
+        return c.at < bAt || (c.at === bAt && c.docId < bId);
+      };
+
+      const selected = [];
+      const totalBySession = new Map();
+      if (sid) {
+        for (const c of candidates) {
+          if (!beforeOk(c)) continue;
+          selected.push(c);
+          if (selected.length >= limit + 1) break;
+        }
+      } else {
+        for (const c of candidates) {
+          const prevCnt = totalBySession.get(c.session.id) || 0;
+          const cnt = prevCnt + 1;
+          totalBySession.set(c.session.id, cnt);
+          if (cnt <= SEARCH_PER_SESSION && selected.length < limit + 1 && beforeOk(c)) {
+            selected.push(c);
+          }
+        }
+      }
+
+      const hasMore = selected.length > limit;
+      const pageRows = selected.slice(0, limit);
+      const next = hasMore ? `${pageRows[limit - 1].at}~${pageRows[limit - 1].docId}` : null;
+      const results = pageRows.map((c) => {
+        const { snippet, spans } = buildDemoSearchSnippet(c.text, terms);
+        const more = sid ? 0 : Math.max((totalBySession.get(c.session.id) || 0) - SEARCH_PER_SESSION, 0);
+        return {
+          session: c.session.id,
+          handle: c.session.handle || null,
+          title: c.session.title || null,
+          state: c.session.state || "idle",
+          item_id: c.item.id || null,
+          seq: typeof c.item.seq === "number" ? c.item.seq : null,
+          turn: c.item.turn || null,
+          type: c.item.type,
+          role: c.role,
+          tool: c.tool,
+          at: c.at,
+          snippet,
+          spans,
+          more_in_session: more,
+        };
+      });
+
+      const out = { results, next, partial };
+      if (titles !== null) out.titles = titles;
+
+      // 3. Wiki hits across main + talk (only when role, session, and before are absent)
+      if (!role && !sid && !beforeCur) {
+        if (this.demo.searchWikiError) {
+          out.wiki = [];
+          out.wiki_error = true;
+        } else {
+          const wikiFound = [];
+          const sources = [
+            ["main", this.demo.wikiPages || {}],
+            ["talk", this.demo.talkPages || {}],
+          ];
+          for (const [ns, map] of sources) {
+            for (const pg of Object.values(map)) {
+              if (!pg || !pg.slug) continue;
+              const updatedAt = pg.updated_at || "";
+              if (!inPeriod(updatedAt)) continue;
+              const title = String(pg.title || pg.slug.replace(/_/g, " "));
+              const summary = String(pg.frontmatter?.summary || "");
+              const head = `${title}\n${pg.slug}\n${summary}`.trim();
+              const bodyText = String(pg.body_md || "");
+              const fhead = foldDemoSearchText(head);
+              const fbody = foldDemoSearchText(bodyText);
+              if (terms.every((t) => fbody.includes(t) || fhead.includes(t))) {
+                const inside = terms.filter((t) => fbody.includes(t));
+                const srcText = inside.length ? bodyText : head;
+                const srcTerms = inside.length ? inside : terms;
+                const { snippet, spans } = buildDemoSearchSnippet(srcText, srcTerms);
+                wikiFound.push({
+                  namespace: ns,
+                  slug: pg.slug,
+                  title,
+                  updated_at: updatedAt,
+                  snippet,
+                  spans,
+                });
+              }
+            }
+          }
+          wikiFound.sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
+          out.wiki = wikiFound.slice(0, SEARCH_WIKI_MAX);
+        }
+      }
+
+      return out;
+    }
 
     if (method === "GET" && p === "/api/usage") {
       const group = u.searchParams.get("group") || "day";

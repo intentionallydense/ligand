@@ -3,6 +3,7 @@ import { escapeHtml, normalizeSlug, slugToTitle } from "./markdown.js";
 import { renderHarnessView, patchHarnessStream } from "./harness.js";
 import { openPromptsModal, notifyPromptUpdated, upsertSessionProposal, patchSessionProposal } from "./prompts.js";
 import { ensureSessionContext, invalidateSessionContext } from "./context.js";
+import { openSearchModal, toggleSearchModal } from "./search.js";
 import { renderWikiView } from "./wiki.js";
 import { renderCalendarView } from "./calendar.js";
 import { renderUsageView } from "./usage.js";
@@ -179,19 +180,43 @@ function initTheme() {
 }
 
 // --- Modal helpers ---
+let modalCloseCallback = null;
+
+function runModalCloseCallback() {
+  if (typeof modalCloseCallback === "function") {
+    const fn = modalCloseCallback;
+    modalCloseCallback = null;
+    try {
+      fn();
+    } catch (_) {}
+  }
+}
+
+function onModalClose(fn) {
+  modalCloseCallback = typeof fn === "function" ? fn : null;
+}
+
 function openModal(title, html) {
+  runModalCloseCallback();
   modalTitle.textContent = title;
   modalBody.innerHTML = html;
+  const isSearch = Boolean(modalBody.querySelector(".search-palette-root"));
   const card = modalBackdrop?.querySelector(".modal-card");
   if (card) {
     card.classList.toggle("modal-card-wide", Boolean(modalBody.querySelector(".recall-reader-root")));
+    card.classList.toggle("modal-card-search", isSearch);
   }
+  modalBackdrop.classList.toggle("modal-backdrop-search", isSearch);
   modalBackdrop.classList.remove("hidden");
 }
 
 function closeModal() {
+  runModalCloseCallback();
   modalBackdrop.classList.add("hidden");
-  modalBackdrop?.querySelector(".modal-card")?.classList.remove("modal-card-wide");
+  modalBackdrop.classList.remove("modal-backdrop-search");
+  const card = modalBackdrop?.querySelector(".modal-card");
+  card?.classList.remove("modal-card-wide");
+  card?.classList.remove("modal-card-search");
   modalBody.innerHTML = "";
 }
 
@@ -253,7 +278,15 @@ if (hasDom) {
   modalBackdrop?.addEventListener("click", (e) => {
     if (e.target === modalBackdrop) closeModal();
   });
+  document.getElementById("btn-topbar-search")?.addEventListener("click", () => {
+    openSearchModal(buildCtx());
+  });
   window.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && String(e.key || "").toLowerCase() === "k") {
+      e.preventDefault();
+      toggleSearchModal(buildCtx());
+      return;
+    }
     if (e.key === "Escape" && !modalBackdrop.classList.contains("hidden")) closeModal();
   });
 }
@@ -652,15 +685,36 @@ async function fullSync() {
   updateMergeBadges();
 }
 
+async function selectSession(sessionId, { pinToBottom = true } = {}) {
+  if (!sessionId) return;
+  state.activeSessionId = sessionId;
+  state.mobileSidebarOpen = false;
+  state.streamPinnedToBottom = Boolean(pinToBottom);
+  if (typeof window !== "undefined" && parseHashRoute(window.location.hash).tab !== "harness") {
+    window.location.hash = "#/harness";
+    document.querySelectorAll("[data-nav]").forEach((el) => {
+      el.classList.toggle("active", el.getAttribute("data-nav") === "harness");
+    });
+    document.getElementById("app")?.classList.add("route-harness");
+  }
+  await refreshSession(sessionId);
+}
+
 function buildCtx() {
   return {
     state,
     api,
     openModal,
     closeModal,
+    onModalClose,
     showToast,
     navigate,
     refreshSession,
+    selectSession,
+    renderHarness: () => {
+      if (mainView) renderHarnessView(mainView, buildCtx());
+    },
+    openSearchModal: (opts) => openSearchModal(buildCtx(), opts),
     setContextPill,
     setPreferredModel,
     setPreferSandbox,
