@@ -482,6 +482,19 @@ class Budget(TC.Context):
                 ("request_too_large: Request exceeds the maximum size", ("body", None, None))):
             self.assertEqual(M.too_long(f"HTTP 400: {text}"), want, text)
 
+    def test_errors_captured_from_opencode_go(self):      # 2026-12-15, sent by the real provider (bodies shortened)
+        for text, want in (
+            ("Your request resulted in more tokens than this model's maximum context length allows. Please reduce the length "
+             "of the messages or run compaction.\",\"code\":\"context_length_exceeded", ("context", None, None)),       # DeepSeek, Qwen
+            ("[context_length_exceeded] This model's maximum context length is 1048576 tokens; the prompt has 1280013 tokens "
+             "(max_model_len)", ("context", 1048576, 1280013)),                                                        # GLM
+            ("[400] This model's maximum context length is 1048576 tokens. However, your messages resulted in 1280035 "
+             "tokens. Please reduce the length of the messages.", ("context", 1048576, 1280035)),                      # Kimi
+            ("[bad_request_error] invalid params, context window exceeds limit (2013)", ("context", None, None)),      # MiniMax
+            ("Request is missing x-opencode-session and cannot be routed efficiently.", (None, None, None)),
+            ("Model does not support this protocol.", (None, None, None))):
+            self.assertEqual(M.too_long(f"HTTP 400: {text}"), want, text)
+
     # ---- sessions from before the budget
     def test_session_folded_at_the_old_thresholds(self):
         for i in range(30):

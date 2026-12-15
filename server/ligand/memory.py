@@ -82,7 +82,7 @@ _RATE = re.compile(r"http 429|\bper[ -](?:second|minute|hour|day|month)|\b[tr]p[
 _CONTEXT = re.compile(
     r"context_length_exceeded|(?:maximum|max|model'?s?) context (?:length|window|size)|maximum (?:prompt|input) length"
     r"|(?:prompt|input|conversation|messages?) (?:is|are) too long|too many (?:input |prompt )?tokens"
-    r"|exceed\w* .{0,40}(?:context|token limit)|token count.{0,40}exceed|input length should be|inputs\W{0,2} tokens \+")
+    r"|context (?:window|length|size) exceed|exceed\w* .{0,40}(?:context|token limit)|token count.{0,40}exceed|input length should be|inputs\W{0,2} tokens \+")
 _BODY = re.compile(r"http 413|(?:entity|payload|body|request)(?: is)?[ _]too[ _]large|maximum (?:allowed )?(?:request |body |payload )?size"
                    r"|images? (?:exceeds?|is too large|are too large)|too many images")
 _N = r"\(?(\d[\d,]*)"
@@ -90,7 +90,7 @@ _LIMIT = [re.compile(p.replace("N", _N)) for p in (
     r"maximum (?:context|prompt|input) length (?:is|of) N", r"tokens allowed(?: is)? N", r"\d[^>]{0,30}> N", r"\[\d+, ?N\]",
     r"<= ?N", r"token limit\D{0,10}N", r"context (?:length|window|size|limit)\D{0,30}N")]
 _SENT = [re.compile(p.replace("N", _N)) for p in (
-    r"N in the messages", r"requested:? N", r"(?:resulted in|contains|too long:|context limit:|token count(?: of)?) N")]
+    r"N in the messages", r"requested:? N", r"(?:resulted in|contains|(?:prompt|input) has|too long:|context limit:|token count(?: of)?) N")]
 
 
 def too_long(error: str) -> tuple[str | None, int | None, int | None]:
@@ -101,6 +101,8 @@ def too_long(error: str) -> tuple[str | None, int | None, int | None]:
         return None, None, None
     if not _CONTEXT.search(text):
         return ("body" if _BODY.search(text) else None), None, None
+
+    text = re.sub(r"exceeds limit \(\d+\)", "", text)      # MiniMax's error code, not a size
 
     def first(patterns):
         found = next((m for m in (p.search(text) for p in patterns) if m), None)
