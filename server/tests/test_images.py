@@ -62,14 +62,18 @@ class Media(unittest.TestCase):
         try:
             stub = Stub()
             stub.model_info = {"says-yes": {"id": "says-yes", "modalities": {"input": ["text", "image"]}},
-                               "gpt-5-but-text": {"id": "gpt-5-but-text", "modalities": {"input": ["text"]}}}
+                               "gpt-5-but-text": {"id": "gpt-5-but-text", "modalities": {"input": ["text"]}},
+                               "go-mimes": {"id": "go-mimes", "modalities": {"input": ["text", "image/png"]}},   # Go's shape
+                               "go-video": {"id": "go-video", "modalities": {"input": ["text", "video/mp4"]}}}
             r = Runner(Store(tmp), {"s": stub}, {}, model_meta=[
                 {"id": "says-yes", "provider": "s"}, {"id": "gpt-5-but-text", "provider": "s"},
+                {"id": "go-mimes", "provider": "s"}, {"id": "go-video", "provider": "s"},
                 {"id": "kimi-k2.5", "provider": "s"}, {"id": "deepseek-v4.1-flash", "provider": "s"},
                 {"id": "deepseek-v4.1-flash-override", "provider": "s", "vision": True},
                 {"id": "claude-x", "provider": "s", "vision": False}], house_rules=os.path.join(tmp, "no-house-rules.md"))
             got = {m["id"]: r.supports_images(m["id"]) for m in r.model_list()}
-            self.assertEqual(got, {"says-yes": True, "gpt-5-but-text": False, "kimi-k2.5": True,
+            self.assertEqual(got, {"says-yes": True, "gpt-5-but-text": False, "go-mimes": True,
+                                   "go-video": False, "kimi-k2.5": True,
                                    "deepseek-v4.1-flash": False, "deepseek-v4.1-flash-override": True,
                                    "claude-x": False})
         finally:

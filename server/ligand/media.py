@@ -101,7 +101,7 @@ def provider_says(info: dict | None) -> bool | None:
         for k in path:
             v = v.get(k) if isinstance(v, dict) else None
         if isinstance(v, list):
-            return "image" in v
+            return any(isinstance(x, str) and (x == "image" or x.startswith("image/")) for x in v)  # Go lists mimes
     caps = info.get("capabilities")
     if isinstance(caps, dict) and isinstance(caps.get("vision"), bool):
         return caps["vision"]
