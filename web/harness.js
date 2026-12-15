@@ -27,9 +27,11 @@ import {
   isPinnableMessage,
   isGrowingReply,
   syncStreamContextBadges,
+  summarizeLostCategories,
+  renderSandboxNoticeHtml,
 } from "./context.js";
 
-export { renderUnifiedDiffHtml };
+export { renderUnifiedDiffHtml, summarizeLostCategories, renderSandboxNoticeHtml };
 
 function formatClock(iso) {
   if (!iso) return "";
@@ -81,7 +83,12 @@ function getRunningJobs(session) {
   return (session?.jobs || []).filter((j) => j && j.state === "running");
 }
 
-function isSessionDiscarded(session) {
+export function isSessionSwitchingSandbox(session) {
+  return Boolean(session?.sandbox_switch);
+}
+
+export function isSessionDiscarded(session) {
+  if (session?.sandbox_switch) return false;
   return Boolean(session?.workspace_status?.state === "discarded");
 }
 
@@ -165,7 +172,7 @@ function projectDisplayName(path) {
   return norm.split("/").pop() || norm;
 }
 
-function buildProjectGroups(state) {
+export function buildProjectGroups(state) {
   const groups = new Map();
   const ensureGroup = (rawPath, meta = {}) => {
     const path = normalizeProjectPath(rawPath);
@@ -192,6 +199,7 @@ function buildProjectGroups(state) {
     if (p?.path) ensureGroup(p.path, p);
   }
   for (const s of state.sessions || []) {
+    if (s?.archived) continue;
     const g = ensureGroup(sessionSourcePath(s));
     g.sessions.push(s);
   }
@@ -417,36 +425,46 @@ export function renderSessionRowBadgesHtml(s) {
   return badges.join("");
 }
 
-function renderSidebarGroupsHtml(state, active) {
+function renderSidebarSessionRowHtml(s, active, isHuman, { archivedRow = false } = {}) {
+  const isAct = active && s.id === active.id;
+  const placeTag = s.placement?.kind === "tin" ? "on tin" : s.placement?.workspace || "sandbox";
+  const badgesHtml = renderSessionRowBadgesHtml(s);
+  const isArch = archivedRow || Boolean(s.archived);
+  const archiveBtnHtml = isHuman
+    ? isArch
+      ? `<button type="button" class="session-archive-btn is-unarchive" data-toggle-archive="${escapeHtml(s.id)}" data-archived="1" title="Unarchive session" aria-label="Unarchive session">Unarchive</button>`
+      : `<button type="button" class="session-archive-btn" data-toggle-archive="${escapeHtml(s.id)}" data-archived="0" title="Archive session" aria-label="Archive session"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="3" rx="0.8" stroke="currentColor" stroke-width="1.4"/><path d="M3 5.5v7a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-7" stroke="currentColor" stroke-width="1.4"/><path d="M6.2 8.8h3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>`
+    : "";
+  return `
+    <div class="session-item-wrap ${isAct ? "active" : ""}${isArch ? " is-archived" : ""}" data-session-row="${escapeHtml(s.id)}">
+      <button type="button" class="session-item ${isAct ? "active" : ""}" data-select-session="${escapeHtml(s.id)}">
+        <div class="session-item-title">
+          <span class="session-item-name">${escapeHtml(s.title || s.id)}</span>
+          <span class="session-item-badge">${badgesHtml}</span>
+        </div>
+        <div class="session-item-meta">
+          ${s.handle ? `<code class="session-item-handle">${escapeHtml(s.handle)}</code><span>·</span>` : ""}
+          <span>${escapeHtml(placeTag)}</span>
+          <span>·</span>
+          <span class="session-item-model">${escapeHtml(s.model || "")}</span>
+        </div>
+      </button>
+      ${archiveBtnHtml}
+    </div>
+  `;
+}
+
+export function renderSidebarGroupsHtml(state, active) {
+  const isHuman = state?.me?.kind === "human";
   const projectGroups = buildProjectGroups(state);
-  return projectGroups
+  const groupsHtml = projectGroups
     .map((proj) => {
       const collapsed = state.collapsedProjects?.has(proj.path);
       const chevron = collapsed ? "▸" : "▾";
       const gitBadge = proj.is_git ? `<span class="project-git-badge">git</span>` : "";
       const countBadge = collapsed && proj.sessions.length ? `<span class="project-count">${proj.sessions.length}</span>` : "";
       const sesHtml = !collapsed
-        ? proj.sessions
-            .map((s) => {
-              const isAct = active && s.id === active.id;
-              const placeTag = s.placement?.kind === "tin" ? "on tin" : s.placement?.workspace || "sandbox";
-              const badgesHtml = renderSessionRowBadgesHtml(s);
-              return `
-                <button type="button" class="session-item ${isAct ? "active" : ""}" data-select-session="${escapeHtml(s.id)}">
-                  <div class="session-item-title">
-                    <span class="session-item-name">${escapeHtml(s.title || s.id)}</span>
-                    <span class="session-item-badge">${badgesHtml}</span>
-                  </div>
-                  <div class="session-item-meta">
-                    ${s.handle ? `<code class="session-item-handle">${escapeHtml(s.handle)}</code><span>·</span>` : ""}
-                    <span>${escapeHtml(placeTag)}</span>
-                    <span>·</span>
-                    <span class="session-item-model">${escapeHtml(s.model || "")}</span>
-                  </div>
-                </button>
-              `;
-            })
-            .join("")
+        ? proj.sessions.map((s) => renderSidebarSessionRowHtml(s, active, isHuman)).join("")
         : "";
 
       return `
@@ -465,6 +483,32 @@ function renderSidebarGroupsHtml(state, active) {
       `;
     })
     .join("");
+
+  const archivedSessions = (state.sessions || [])
+    .filter((s) => Boolean(s?.archived))
+    .slice()
+    .sort((a, b) =>
+      String(b.updated || b.archived?.at || "").localeCompare(String(a.updated || a.archived?.at || ""))
+    );
+
+  if (!archivedSessions.length) return groupsHtml;
+
+  const isExpanded = Boolean(state.archivedExpanded) || Boolean(active?.archived);
+  const archivedRowsHtml = isExpanded
+    ? archivedSessions.map((s) => renderSidebarSessionRowHtml(s, active, isHuman, { archivedRow: true })).join("")
+    : "";
+
+  const archivedHtml = `
+    <div class="sidebar-archived-section" id="sidebar-archived-section">
+      <button type="button" class="archived-section-toggle" id="btn-toggle-archived" data-toggle-archived="1" aria-expanded="${isExpanded ? "true" : "false"}">
+        <span class="project-chevron" aria-hidden="true">${isExpanded ? "▾" : "▸"}</span>
+        <span class="archived-section-label">Archived (${archivedSessions.length})</span>
+      </button>
+      ${isExpanded ? `<div class="archived-sessions-list">${archivedRowsHtml}</div>` : ""}
+    </div>
+  `;
+
+  return `${groupsHtml}${archivedHtml}`;
 }
 
 export function isImageAttachment(a) {
@@ -892,6 +936,13 @@ export function renderSingleItemHtml(
   }
 
   if (it.type === "notice") {
+    if (it.kind === "sandbox") {
+      return renderSandboxNoticeHtml(it, {
+        openDetails,
+        seqAttr,
+        timeLabel: formatClock(it.at),
+      });
+    }
     if (it.kind === "hook") {
       const isHookWarn = /\b(error|failed|blocked|timeout|timed out|stopped|ending)\b/i.test(String(it.text || ""));
       const evLabel = it.event ? ` (${escapeHtml(it.event)})` : "";
@@ -1163,34 +1214,6 @@ export function renderSessionDynamicChipsHtml(active) {
 // Discard is non-destructive (wire.md "POST /api/sessions/:id/discard"): a worktree's files are squashed to `kept_ref`
 // (snapshot commit `kept_rev`) — or if the snapshot was refused/failed, the clone itself moves to `trash` with `kept_error` —
 // and an overlay's upper dir moves to `trash`. Say where, so it can be recovered.
-function summarizeLostCategories(lostObj, { maxNames = 5 } = {}) {
-  if (!lostObj || typeof lostObj !== "object") return [];
-  const defs = [
-    ["ignored", "ignored"],
-    ["submodules", "edited submodule"],
-    ["stashes", "stash"],
-  ];
-  const parts = [];
-  for (const [key, label] of defs) {
-    const entry = lostObj[key];
-    const count = Number(entry?.count || 0);
-    if (count > 0) {
-      const names = Array.isArray(entry?.names) ? entry.names.map((n) => String(n)).filter(Boolean) : [];
-      const plural = label === "stash" ? (count === 1 ? "stash" : "stashes") : label === "ignored" ? (count === 1 ? "ignored item" : "ignored items") : count === 1 ? label : `${label}s`;
-      const sample = names.slice(0, maxNames).join(", ");
-      const more = names.length > maxNames || count > maxNames ? ` (+${Math.max(count, names.length) - maxNames} more)` : "";
-      parts.push(`${count} ${plural}${sample ? `: ${sample}${more}` : ""}`);
-    }
-    const unknown = Array.isArray(entry?.unknown) ? entry.unknown.map((n) => String(n)).filter(Boolean) : [];
-    if (unknown.length > 0) {
-      const uSample = unknown.slice(0, maxNames).join(", ");
-      const uMore = unknown.length > maxNames ? ` (+${unknown.length - maxNames} more)` : "";
-      parts.push(`${unknown.length} unchecked submodule${unknown.length === 1 ? "" : "s"}: ${uSample}${uMore}`);
-    }
-  }
-  return parts;
-}
-
 export function renderDiscardKeptHtml(ws) {
   const keptRef = ws?.kept_ref ? String(ws.kept_ref) : "";
   const keptRev = ws?.kept_rev ? String(ws.kept_rev).slice(0, 8) : "";
@@ -1249,19 +1272,32 @@ export async function resolveMergeFingerprint(api, session) {
 export function renderWorkspaceBarHtml(active, state) {
   const ws = active?.workspace_status;
   if (!ws || typeof ws !== "object") return "";
-  if (ws.state === "discarded") {
+  const isHuman = state?.me?.kind === "human";
+  const isLive = active?.state !== "ended";
+  const isSwitching = isSessionSwitchingSandbox(active);
+
+  if (ws.state === "discarded" && !isSwitching) {
+    const canRevive = isHuman && isLive;
     return `
       <div class="workspace-bar workspace-bar-discarded">
-        <div class="workspace-stats">
-          <span class="chip muted-chip">discarded</span>
-          <span>${renderDiscardKeptHtml(ws)} History is read-only.</span>
+        <div class="workspace-bar-main">
+          <div class="workspace-stats">
+            <span class="chip muted-chip">discarded</span>
+            <span>${renderDiscardKeptHtml(ws)} ${canRevive ? "Continue in the real folder to resume." : "History is read-only."}</span>
+          </div>
+          ${
+            canRevive
+              ? `<div class="session-controls"><button type="button" class="primary-btn compact-btn" id="btn-revive-in-folder" title="Switch this session back to working directly in the real folder">Continue in real folder</button></div>`
+              : ""
+          }
         </div>
+        <div id="ws-action-error" class="workspace-blocker-row hidden"></div>
       </div>
     `;
   }
 
   const runningJobs = getRunningJobs(active);
-  const isBusy = active.state === "running" || runningJobs.length > 0;
+  const isBusy = active.state === "running" || runningJobs.length > 0 || isSwitching;
   const sbOff = !areSandboxesEnabled(state);
   const isWorktree = (ws.workspace || active.placement?.workspace) !== "overlay";
   const branchLabel = ws.branch
@@ -1274,20 +1310,29 @@ export function renderWorkspaceBarHtml(active, state) {
   const behindHtml = Number(ws.behind || 0) > 0 ? `<span>·</span><span>${Number(ws.behind)} behind</span>` : "";
   const fileCount = Number(ws.files ?? ws.dirty_files ?? 0);
   const ageStr = ws.pending && ws.pending_since ? formatAge(ws.pending_since) : "";
-  const pendingChip = ws.pending
+  const switchingChip = isSwitching
+    ? `<span class="chip" id="ws-switching-chip">Switching workspace…</span>`
+    : "";
+  const pendingChip = isSwitching
+    ? ""
+    : ws.pending
     ? `<span class="chip warn" title="Unmerged since ${escapeHtml(ws.pending_since || "")}">unmerged${ageStr ? ` · ${escapeHtml(ageStr)}` : ""}</span>`
     : `<span class="chip good">clean</span>`;
-  const staleChip = ws.stale
+  const staleChip = ws.stale && !isSwitching
     ? `<span class="chip" title="Last known status while turn or background job runs">stale</span>`
     : "";
 
-  const reviewTitle = isBusy
+  const reviewTitle = isSwitching
+    ? "Switching workspace…"
+    : isBusy
     ? "Wait for running turns and background jobs to finish before reviewing diff"
     : "Review exact files and unified diff before merging";
   const inProgressOp = ws.in_progress ? String(ws.in_progress) : "";
   const mergeDisabled = sbOff || !ws.pending || isBusy || ws.mergeable === false || Boolean(inProgressOp);
-  const mergeTitle = sbOff
-    ? "Sandboxes are turned off on this server; existing sandboxes can be viewed and discarded, not merged"
+  const mergeTitle = isSwitching
+    ? "Switching workspace…"
+    : sbOff
+    ? "Sandboxes are turned off on this server; existing sandboxes can be viewed, discarded, or switched to the real folder, not merged"
     : isBusy
     ? "Wait for running turns and background jobs to finish before merging"
     : inProgressOp
@@ -1300,11 +1345,28 @@ export function renderWorkspaceBarHtml(active, state) {
     ? `Squash-merge reviewed files into ${ws.target_branch || "target branch"}`
     : "Apply reviewed overlay changes into canonical folder";
   const lostPartsForTip = summarizeLostCategories(ws.lost_on_discard, { maxNames: 3 });
-  const discardTitle = isBusy
+  const discardTitle = isSwitching
+    ? "Switching workspace…"
+    : isBusy
     ? "Wait for running turns and background jobs to finish before discarding"
     : lostPartsForTip.length
     ? `Discard sandbox (permanently deletes ${lostPartsForTip.join("; ")})`
+    : isLive
+    ? "Throw away unmerged sandbox changes and either start a fresh copy or work in the real folder"
     : "Discard this sandbox (tracked & untracked files are kept as a ref / moved to trash)";
+  const switchOffTitle = isSwitching
+    ? "Switching workspace…"
+    : isBusy
+    ? "Wait for running turns and background jobs to finish before switching"
+    : "Switch this live session back to editing the real folder directly";
+  const switchOffBtnHtml =
+    isHuman && isLive
+      ? `<button type="button" class="secondary-btn compact-btn" id="btn-switch-to-folder" ${isBusy ? "disabled" : ""} title="${escapeHtml(switchOffTitle)}">${sbOff ? "Switch to real folder" : "Work in real folder"}</button>`
+      : "";
+  const sbOffBannerHtml =
+    sbOff && !isSwitching
+      ? `<div class="workspace-blocker-row"><span class="workspace-blocker-text">⚠ Sandboxes are turned off on this server — existing sandboxes can be viewed, discarded, or switched back to the real folder.</span></div>`
+      : "";
 
   const skippedFiles = Array.isArray(ws.skipped_files) ? ws.skipped_files : [];
   const skippedHtml = skippedFiles.length
@@ -1362,15 +1424,18 @@ export function renderWorkspaceBarHtml(active, state) {
           <span>${fileCount} file${fileCount === 1 ? "" : "s"}</span>
           <span class="diff-ins">+${Number(ws.insertions || 0)}</span>
           <span class="diff-del">-${Number(ws.deletions || 0)}</span>
+          ${switchingChip}
           ${pendingChip}
           ${staleChip}
         </div>
         <div class="session-controls">
           <button type="button" class="secondary-btn compact-btn" id="btn-review-diff" ${isBusy ? "disabled" : ""} title="${escapeHtml(reviewTitle)}">Review Diff</button>
           <button type="button" class="good-btn compact-btn" id="btn-merge-ws" ${mergeDisabled ? "disabled" : ""} title="${escapeHtml(mergeTitle)}">Merge</button>
+          ${switchOffBtnHtml}
           <button type="button" class="danger-btn compact-btn" id="btn-discard-ws" ${isBusy ? "disabled" : ""} title="${escapeHtml(discardTitle)}">Discard</button>
         </div>
       </div>
+      ${sbOffBannerHtml}
       ${blockerHtml}
       ${cleanupHtml}
       ${noteHtml}
@@ -1650,7 +1715,10 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
     <div class="inspector-section">
       <div class="inspector-heading">
         <span>Session</span>
-        <span class="chip ${stateChipCls}">${escapeHtml(active.state || "idle")}</span>
+        <span style="display:inline-flex;align-items:center;gap:6px;">
+          ${active.archived ? `<span class="chip muted-chip">archived</span>` : ""}
+          <span class="chip ${stateChipCls}">${escapeHtml(active.state || "idle")}</span>
+        </span>
       </div>
       <dl class="inspector-kv">
         ${
@@ -1679,7 +1747,14 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
         }
         <div class="inspector-kv-row">
           <dt>Placement</dt>
-          <dd><span class="chip ${isTin ? "warn" : ""}" title="${escapeHtml(sourcePath)}">${escapeHtml(formatPlacementLabel(active))}</span></dd>
+          <dd class="inspector-placement-dd">
+            <span class="chip ${isTin ? "warn" : ""}" title="${escapeHtml(sourcePath)}">${escapeHtml(formatPlacementLabel(active))}</span>
+            ${
+              isTin && areSandboxesEnabled(state) && state?.me?.kind === "human" && active.state !== "ended"
+                ? `<button type="button" class="secondary-btn compact-btn inspector-inline-btn" id="btn-switch-to-sandbox" ${active.state === "running" || getRunningJobs(active).length > 0 || isSessionSwitchingSandbox(active) ? "disabled" : ""} title="Switch this live session into an isolated sandbox copy">Work in a copy</button>`
+                : ""
+            }
+          </dd>
         </div>
         <div class="inspector-kv-row">
           <dt>Model</dt>
@@ -1712,6 +1787,17 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
           <dd>${items.length}</dd>
         </div>
       </dl>
+      ${
+        state?.me?.kind === "human"
+          ? `
+            <div class="inspector-session-actions">
+              <button type="button" class="secondary-btn compact-btn" id="btn-inspector-toggle-archive" data-toggle-archive="${escapeHtml(active.id)}" data-archived="${active.archived ? "1" : "0"}">
+                ${active.archived ? "Unarchive session" : "Archive session"}
+              </button>
+            </div>
+          `
+          : ""
+      }
       ${queuedHtml}
     </div>
   `;
@@ -1732,6 +1818,9 @@ function renderInspectorHtml(active, items, latestSteps, toolResultsByCallId, st
 }
 
 function renderComposerActionsHtml(active, state) {
+  if (isSessionSwitchingSandbox(active)) {
+    return `<button type="submit" class="primary-btn" id="btn-send" data-delivery="queue" disabled>Switching workspace…</button>`;
+  }
   if (isSessionDiscarded(active) || isSessionSandboxOffLocked(active, state)) {
     return `<button type="submit" class="primary-btn" id="btn-send" data-delivery="queue" disabled>Send ↵</button>`;
   }
@@ -1746,10 +1835,19 @@ function renderComposerActionsHtml(active, state) {
 }
 
 function composerPlaceholder(active, participantById, state) {
+  if (isSessionSwitchingSandbox(active)) {
+    return "Switching workspace…";
+  }
   if (isSessionDiscarded(active)) {
+    if (state?.me?.kind === "human" && active?.state !== "ended") {
+      return "Sandbox discarded — click Continue in real folder to resume";
+    }
     return "Sandbox discarded — create a new session to continue";
   }
   if (isSessionSandboxOffLocked(active, state)) {
+    if (state?.me?.kind === "human" && active?.state !== "ended") {
+      return "Sandboxes are turned off on this server — switch to real folder to continue";
+    }
     return "Sandboxes are turned off on this server — view diff/history or discard this sandbox";
   }
   if (active?.state === "running") {
@@ -2062,10 +2160,475 @@ function populateAvoidOverwritePrompt(container, ctx, pathsStr = "") {
   }
 }
 
+export function formatArchiveToastMessage(session) {
+  const title = session?.title || session?.id || "session";
+  const hasUnmerged = Boolean(
+    session?.workspace_status?.pending && session?.workspace_status?.state !== "discarded"
+  );
+  if (hasUnmerged) {
+    return `Archived '${title}' — unmerged changes remain in Pending Merges.`;
+  }
+  return `Archived '${title}'.`;
+}
+
+function applySessionUpdateToState(state, updated) {
+  if (!state || !updated?.id) return updated;
+  const idx = (state.sessions || []).findIndex((s) => s.id === updated.id);
+  if (idx >= 0) {
+    Object.assign(state.sessions[idx], updated);
+    if (Object.prototype.hasOwnProperty.call(updated, "workspace_status")) {
+      state.sessions[idx].workspace_status = updated.workspace_status;
+    }
+    if (Object.prototype.hasOwnProperty.call(updated, "sandbox_switch")) {
+      state.sessions[idx].sandbox_switch = updated.sandbox_switch;
+    }
+    if (Object.prototype.hasOwnProperty.call(updated, "archived")) {
+      state.sessions[idx].archived = updated.archived;
+    }
+    return state.sessions[idx];
+  }
+  return updated;
+}
+
+export async function toggleSessionArchive(container, ctx, sessionId, archived) {
+  const { state, api } = ctx;
+  const target = (state.sessions || []).find((s) => s.id === sessionId);
+  if (!target) return null;
+  const updated = await api.updateSession(sessionId, { archived: Boolean(archived) });
+  const merged = applySessionUpdateToState(state, updated || { id: sessionId, archived: archived ? { by: state.me?.id, at: new Date().toISOString() } : null });
+  const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
+  const groupsSlot = container?.querySelector("#project-groups-slot");
+  if (groupsSlot) {
+    groupsSlot.innerHTML =
+      renderSidebarGroupsHtml(state, active) ||
+      `<div style="padding:16px 10px;color:var(--muted);font-size:13px;">No projects yet. Click <strong>+ Folder…</strong> to pick one.</div>`;
+    wireSidebarEvents(container, ctx);
+  }
+  if (active && active.id === sessionId && container) {
+    updateInspectorDom(container, ctx, active, state.itemsBySession?.get(active.id) || []);
+  }
+  if (archived) {
+    ctx.showToast?.({
+      message: formatArchiveToastMessage(merged),
+      actionLabel: "Undo",
+      onAction: async () => {
+        try {
+          await toggleSessionArchive(container, ctx, sessionId, false);
+        } catch (err) {
+          if (typeof window !== "undefined") window.alert(`Unarchive failed: ${err.message}`);
+        }
+      },
+    });
+  }
+  return merged;
+}
+
+function openCanonicalDirtyModal(
+  container,
+  ctx,
+  session,
+  err,
+  { afterOff = false, allowProcesses = false } = {}
+) {
+  const { openModal, closeModal } = ctx;
+  const files = Array.isArray(err?.details?.files)
+    ? err.details.files
+    : Array.isArray(err?.files)
+    ? err.files
+    : [];
+  const count = Number(err?.details?.count ?? err?.count ?? files.length ?? 0);
+  const previewFiles = files.slice(0, 20);
+  const moreCount = Math.max(0, count - previewFiles.length);
+  const filesListHtml = previewFiles.length
+    ? `
+      <ul class="switch-dirty-list">
+        ${previewFiles.map((f) => `<li><code>${escapeHtml(String(f))}</code></li>`).join("")}
+        ${moreCount > 0 ? `<li class="muted">…and ${moreCount} more file${moreCount === 1 ? "" : "s"}</li>` : ""}
+      </ul>
+    `
+    : "";
+  const title = afterOff
+    ? "Now in Real Folder — Uncommitted Changes"
+    : "Uncommitted Changes in Real Folder";
+  const introHtml = afterOff
+    ? `
+      <div class="notice-row warn">
+        <span>⚠ The previous sandbox was discarded — this session is now working in the <strong>real folder</strong>.</span>
+      </div>
+      <p class="switch-modal-copy">
+        The real repo has <strong>${count || "uncommitted"}</strong> uncommitted change${count === 1 ? "" : "s"}. A new sandbox copy starts from the last commit (<code>HEAD</code>) and will not include them.
+      </p>
+    `
+    : `
+      <p class="switch-modal-copy">
+        The real repo has <strong>${count || "uncommitted"}</strong> uncommitted change${count === 1 ? "" : "s"}. Starting a sandbox copy clones from the last commit and will not include them (they stay untouched in the real folder).
+      </p>
+    `;
+  const confirmLabel = afterOff ? "Start copy from HEAD anyway" : "Start copy from last commit anyway";
+  const cancelLabel = afterOff ? "Stay in real folder" : "Cancel";
+
+  openModal?.(
+    title,
+    `
+      <div class="switch-modal-body">
+        ${introHtml}
+        ${filesListHtml}
+        <div id="switch-dirty-err" class="notice-row warn hidden"></div>
+        <div class="switch-modal-actions">
+          <button type="button" class="secondary-btn" id="switch-dirty-cancel">${escapeHtml(cancelLabel)}</button>
+          <button type="button" class="primary-btn" id="switch-dirty-confirm">${escapeHtml(confirmLabel)}</button>
+        </div>
+      </div>
+    `
+  );
+  if (typeof document === "undefined") return;
+  document.querySelector("#switch-dirty-cancel")?.addEventListener("click", () => closeModal?.());
+  document.querySelector("#switch-dirty-confirm")?.addEventListener("click", async () => {
+    const btn = document.querySelector("#switch-dirty-confirm");
+    if (btn) btn.disabled = true;
+    try {
+      const next = await switchActiveSessionSandbox(container, ctx, session, {
+        on: true,
+        allowDirty: true,
+        allowProcesses,
+        afterOff,
+      });
+      if (!next?.cancelled) closeModal?.();
+    } catch (e) {
+      const errEl = document.querySelector("#switch-dirty-err");
+      if (errEl) {
+        errEl.textContent = e?.message || "Failed to start sandbox copy";
+        errEl.classList.remove("hidden");
+      }
+      if (btn) btn.disabled = false;
+    }
+  });
+}
+
+function openRunningProcessesModal(
+  container,
+  ctx,
+  session,
+  err,
+  { afterOff = false, allowDirty = false } = {}
+) {
+  const { openModal, closeModal } = ctx;
+  const procs = Array.isArray(err?.details?.processes)
+    ? err.details.processes
+    : Array.isArray(err?.processes)
+    ? err.processes
+    : [];
+  const previewProcs = procs.slice(0, 20);
+  const moreCount = Math.max(0, procs.length - previewProcs.length);
+  const procListHtml = previewProcs.length
+    ? `
+      <ul class="switch-dirty-list">
+        ${previewProcs
+          .map((p) => {
+            const pid = p?.pid != null ? `PID ${escapeHtml(String(p.pid))}: ` : "";
+            const cmd = escapeHtml(String(p?.cmd || p || "process"));
+            return `<li><code>${pid}${cmd}</code></li>`;
+          })
+          .join("")}
+        ${moreCount > 0 ? `<li class="muted">…and ${moreCount} more process${moreCount === 1 ? "" : "es"}</li>` : ""}
+      </ul>
+    `
+    : "";
+  const title = afterOff
+    ? "Now in Real Folder — Processes Still Running"
+    : "Processes Still Running Outside Sandbox";
+  const introHtml = afterOff
+    ? `
+      <div class="notice-row warn">
+        <span>⚠ The previous sandbox was discarded — this session is now working in the <strong>real folder</strong>.</span>
+      </div>
+      <p class="switch-modal-copy">
+        Process${procs.length === 1 ? "" : "es"} started earlier outside the sandbox ${procs.length === 1 ? "is" : "are"} still running and could keep modifying the real folder while you work in a copy.
+      </p>
+    `
+    : `
+      <p class="switch-modal-copy">
+        Process${procs.length === 1 ? "" : "es"} started earlier outside the sandbox ${procs.length === 1 ? "is" : "are"} still running (for example a dev server or watcher) and could keep changing the real folder.
+      </p>
+    `;
+  const cancelLabel = afterOff ? "Stay in real folder" : "Cancel";
+
+  openModal?.(
+    title,
+    `
+      <div class="switch-modal-body">
+        ${introHtml}
+        ${procListHtml}
+        <div id="switch-procs-err" class="notice-row warn hidden"></div>
+        <div class="switch-modal-actions">
+          <button type="button" class="secondary-btn" id="switch-procs-cancel">${escapeHtml(cancelLabel)}</button>
+          <button type="button" class="primary-btn" id="switch-procs-confirm">Start sandbox copy anyway</button>
+        </div>
+      </div>
+    `
+  );
+  if (typeof document === "undefined") return;
+  document.querySelector("#switch-procs-cancel")?.addEventListener("click", () => closeModal?.());
+  document.querySelector("#switch-procs-confirm")?.addEventListener("click", async () => {
+    const btn = document.querySelector("#switch-procs-confirm");
+    if (btn) btn.disabled = true;
+    try {
+      const next = await switchActiveSessionSandbox(container, ctx, session, {
+        on: true,
+        allowDirty,
+        allowProcesses: true,
+        afterOff,
+      });
+      if (!next?.cancelled) closeModal?.();
+    } catch (e) {
+      const errEl = document.querySelector("#switch-procs-err");
+      if (errEl) {
+        errEl.textContent = e?.message || "Failed to start sandbox copy";
+        errEl.classList.remove("hidden");
+      }
+      if (btn) btn.disabled = false;
+    }
+  });
+}
+
+export function openLiveSandboxDiscardModal(container, ctx, session, { reasonText = "" } = {}) {
+  const { state, openModal, closeModal } = ctx;
+  const ws = session?.workspace_status || {};
+  const sbEnabled = areSandboxesEnabled(state);
+  const lostParts = summarizeLostCategories(ws?.lost_on_discard, { maxNames: 6 });
+  const confirmText = buildDiscardConfirmText(ws);
+  const hasPending = Boolean(ws?.pending);
+  const lostHtml = lostParts.length
+    ? `
+      <div class="notice-row warn">
+        <div>
+          <strong>⚠ Permanently deleted if you throw away this sandbox:</strong>
+          <ul class="switch-dirty-list" style="margin-top:6px;">
+            ${lostParts.map((p) => `<li>${escapeHtml(p)}</li>`).join("")}
+          </ul>
+        </div>
+      </div>
+    `
+    : "";
+
+  openModal?.(
+    "Unmerged Sandbox Changes",
+    `
+      <div class="switch-modal-body">
+        ${reasonText ? `<div class="notice-row warn"><span>⚠ ${escapeHtml(reasonText)}</span></div>` : ""}
+        <p class="switch-modal-copy">
+          This live session has unmerged work in its sandbox. Tracked, uncommitted, and untracked files are kept safely under <code>refs/ligand-discarded/</code> (or moved to trash for overlays), while ignored files, edited submodules, stashes, and unmerged branch commits are deleted.
+        </p>
+        ${lostHtml}
+        <details class="sandbox-notice-model-details">
+          <summary>Full discard details</summary>
+          <div class="sandbox-notice-model-text">${escapeHtml(confirmText)}</div>
+        </details>
+        <div id="live-discard-err" class="notice-row warn hidden"></div>
+        <div class="switch-modal-actions switch-modal-actions-stack">
+          ${hasPending ? `<button type="button" class="secondary-btn" id="live-discard-review">Review &amp; merge first…</button>` : ""}
+          ${sbEnabled ? `<button type="button" class="primary-btn" id="live-discard-fresh">Throw away &amp; start a fresh copy</button>` : ""}
+          <button type="button" class="danger-btn" id="live-discard-real">Throw away &amp; work in real folder</button>
+          <button type="button" class="ghost-btn" id="live-discard-cancel">Cancel</button>
+        </div>
+      </div>
+    `
+  );
+  if (typeof document === "undefined") return;
+  const setAllDisabled = (disabled) => {
+    ["#live-discard-review", "#live-discard-fresh", "#live-discard-real", "#live-discard-cancel"].forEach((sel) => {
+      const el = document.querySelector(sel);
+      if (el) el.disabled = disabled;
+    });
+  };
+  const showModalErr = (msg) => {
+    const errEl = document.querySelector("#live-discard-err");
+    if (errEl) {
+      errEl.textContent = msg;
+      errEl.classList.remove("hidden");
+    }
+  };
+  document.querySelector("#live-discard-cancel")?.addEventListener("click", () => closeModal?.());
+  document.querySelector("#live-discard-review")?.addEventListener("click", () => {
+    closeModal?.();
+    openDiffReviewModal(ctx, container, session);
+  });
+  document.querySelector("#live-discard-fresh")?.addEventListener("click", async () => {
+    setAllDisabled(true);
+    try {
+      await switchActiveSessionSandbox(container, ctx, session, { freshCopy: true });
+    } catch (e) {
+      showModalErr(e?.message || "Failed to start a fresh copy");
+      setAllDisabled(false);
+    }
+  });
+  document.querySelector("#live-discard-real")?.addEventListener("click", async () => {
+    setAllDisabled(true);
+    try {
+      await switchActiveSessionSandbox(container, ctx, session, { on: false, discard: true });
+      closeModal?.();
+    } catch (e) {
+      showModalErr(e?.message || "Failed to switch to real folder");
+      setAllDisabled(false);
+    }
+  });
+}
+
+export async function switchActiveSessionSandbox(
+  container,
+  ctx,
+  session,
+  { on, allowDirty = false, allowProcesses = false, afterOff = false, discard = false, freshCopy = false } = {}
+) {
+  const { state, api, refreshSession, syncPendingMerges, closeModal, openModal } = ctx;
+  if (!session?.id) return null;
+
+  if (freshCopy) {
+    const offRes = await api.switchSessionSandbox(session.id, { on: false, discard: true });
+    if (offRes?.session) {
+      applySessionUpdateToState(state, offRes.session);
+      Object.assign(session, offRes.session);
+    }
+    await syncPendingMerges?.();
+    try {
+      const onPayload = { on: true };
+      if (allowDirty) onPayload.allow_dirty = true;
+      if (allowProcesses) onPayload.allow_processes = true;
+      const onRes = await api.switchSessionSandbox(session.id, onPayload);
+      if (onRes?.session) {
+        applySessionUpdateToState(state, onRes.session);
+        Object.assign(session, onRes.session);
+      }
+      closeModal?.();
+      await syncPendingMerges?.();
+      await refreshSession?.(session.id);
+      ctx.showToast?.({ message: "Discarded previous sandbox and started a fresh copy." });
+      return onRes;
+    } catch (onErr) {
+      await refreshSession?.(session.id);
+      if (onErr?.status === 409 && onErr?.reason === "canonical_dirty") {
+        openCanonicalDirtyModal(container, ctx, session, onErr, { afterOff: true, allowProcesses });
+        return { switchedOff: true, pendingCanonicalDirty: true, cancelled: true, reason: "canonical_dirty" };
+      }
+      if (onErr?.status === 409 && onErr?.reason === "processes") {
+        openRunningProcessesModal(container, ctx, session, onErr, { afterOff: true, allowDirty });
+        return { switchedOff: true, pendingProcesses: true, cancelled: true, reason: "processes" };
+      }
+      if (openModal) {
+        openModal(
+          "Now in Real Folder",
+          `
+            <div class="switch-modal-body">
+              <div class="notice-row warn">
+                <span>⚠ The previous sandbox was discarded and this session is now working in the <strong>real folder</strong>, but starting a fresh copy failed: ${escapeHtml(onErr?.message || "unknown error")}</span>
+              </div>
+              <div class="switch-modal-actions">
+                <button type="button" class="primary-btn" id="switch-after-off-ok">OK</button>
+              </div>
+            </div>
+          `
+        );
+        if (typeof document !== "undefined") {
+          document.querySelector("#switch-after-off-ok")?.addEventListener("click", () => closeModal?.());
+        }
+      }
+      return { switchedOff: true, error: onErr };
+    }
+  }
+
+  if (on === true) {
+    try {
+      const payload = { on: true };
+      if (allowDirty) payload.allow_dirty = true;
+      if (allowProcesses) payload.allow_processes = true;
+      const res = await api.switchSessionSandbox(session.id, payload);
+      if (res?.session) {
+        applySessionUpdateToState(state, res.session);
+        Object.assign(session, res.session);
+      }
+      await syncPendingMerges?.();
+      await refreshSession?.(session.id);
+      return res;
+    } catch (err) {
+      if (err?.status === 409 && err?.reason === "canonical_dirty") {
+        openCanonicalDirtyModal(container, ctx, session, err, { afterOff, allowProcesses });
+        return { cancelled: true, reason: "canonical_dirty" };
+      }
+      if (err?.status === 409 && err?.reason === "processes") {
+        openRunningProcessesModal(container, ctx, session, err, { afterOff, allowDirty });
+        return { cancelled: true, reason: "processes" };
+      }
+      throw err;
+    }
+  }
+
+  // on === false
+  try {
+    const payload = discard ? { on: false, discard: true } : { on: false };
+    const res = await api.switchSessionSandbox(session.id, payload);
+    if (res?.session) {
+      applySessionUpdateToState(state, res.session);
+      Object.assign(session, res.session);
+    }
+    await syncPendingMerges?.();
+    await refreshSession?.(session.id);
+    return res;
+  } catch (err) {
+    if (err?.status === 409 && err?.reason === "unmerged") {
+      const ws = err.workspace_status || err.details?.workspace_status;
+      if (ws) {
+        session.workspace_status = ws;
+        applySessionUpdateToState(state, { id: session.id, workspace_status: ws });
+      }
+      openLiveSandboxDiscardModal(container, ctx, session, { reasonText: err.message });
+      return { cancelled: true, reason: "unmerged" };
+    }
+    throw err;
+  }
+}
+
 function wireWorkspaceBar(container, ctx, active) {
   const slot = container?.querySelector("#workspace-bar-slot");
   if (!slot || !active) return;
   const { api, refreshSession, syncPendingMerges } = ctx;
+
+  slot.querySelector("#btn-revive-in-folder")?.addEventListener("click", async () => {
+    const btn = slot.querySelector("#btn-revive-in-folder");
+    const errEl = slot.querySelector("#ws-action-error");
+    if (btn) btn.disabled = true;
+    errEl?.classList.add("hidden");
+    try {
+      await switchActiveSessionSandbox(container, ctx, active, { on: false });
+    } catch (err) {
+      if (errEl) {
+        errEl.innerHTML = `<span class="workspace-blocker-text">⚠ Could not continue in real folder: ${escapeHtml(err.message)}</span>`;
+        errEl.classList.remove("hidden");
+      } else if (typeof window !== "undefined") {
+        window.alert(`Could not continue in real folder: ${err.message}`);
+      }
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  slot.querySelector("#btn-switch-to-folder")?.addEventListener("click", async () => {
+    const btn = slot.querySelector("#btn-switch-to-folder");
+    const errEl = slot.querySelector("#ws-action-error");
+    if (btn) btn.disabled = true;
+    errEl?.classList.add("hidden");
+    try {
+      await switchActiveSessionSandbox(container, ctx, active, { on: false });
+    } catch (err) {
+      if (errEl) {
+        errEl.innerHTML = `<span class="workspace-blocker-text">⚠ Could not switch to real folder: ${escapeHtml(err.message)}</span>`;
+        errEl.classList.remove("hidden");
+      } else if (typeof window !== "undefined") {
+        window.alert(`Switch failed: ${err.message}`);
+      }
+    } finally {
+      const curBtn = slot.querySelector("#btn-switch-to-folder");
+      if (curBtn) curBtn.disabled = false;
+    }
+  });
 
   slot.querySelector("#btn-review-diff")?.addEventListener("click", () => {
     openDiffReviewModal(ctx, container, active);
@@ -2179,6 +2742,10 @@ function wireWorkspaceBar(container, ctx, active) {
   });
 
   slot.querySelector("#btn-discard-ws")?.addEventListener("click", async () => {
+    if (active.state !== "ended" && ctx.state?.me?.kind === "human") {
+      openLiveSandboxDiscardModal(container, ctx, active);
+      return;
+    }
     if (!window.confirm(buildDiscardConfirmText(active.workspace_status))) {
       return;
     }
@@ -2194,6 +2761,41 @@ function wireWorkspaceBar(container, ctx, active) {
       if (btn) btn.disabled = false;
     }
   });
+}
+
+function wireInspectorSessionActions(root, container, ctx, active) {
+  if (!root || !active) return;
+  const switchToSbBtn = root.querySelector("#btn-switch-to-sandbox");
+  if (switchToSbBtn && !switchToSbBtn._ligandWired) {
+    switchToSbBtn._ligandWired = true;
+    switchToSbBtn.addEventListener("click", async () => {
+      switchToSbBtn.disabled = true;
+      try {
+        await switchActiveSessionSandbox(container, ctx, active, { on: true });
+      } catch (err) {
+        if (typeof window !== "undefined") window.alert(`Could not switch to sandbox copy: ${err.message}`);
+      } finally {
+        const cur = root.querySelector("#btn-switch-to-sandbox");
+        if (cur) cur.disabled = false;
+      }
+    });
+  }
+  const archBtn = root.querySelector("#btn-inspector-toggle-archive");
+  if (archBtn && !archBtn._ligandWired) {
+    archBtn._ligandWired = true;
+    archBtn.addEventListener("click", async () => {
+      const sid = archBtn.getAttribute("data-toggle-archive");
+      const currentlyArchived = archBtn.getAttribute("data-archived") === "1";
+      if (!sid) return;
+      archBtn.disabled = true;
+      try {
+        await toggleSessionArchive(container, ctx, sid, !currentlyArchived);
+      } catch (err) {
+        if (typeof window !== "undefined") window.alert(`Archive update failed: ${err.message}`);
+        archBtn.disabled = false;
+      }
+    });
+  }
 }
 
 function wireSidebarEvents(container, ctx) {
@@ -2282,6 +2884,41 @@ function wireSidebarEvents(container, ctx) {
       await refreshSession(sid);
     });
   });
+
+  const archToggle = container.querySelector("[data-toggle-archived]");
+  if (archToggle && !archToggle._ligandWired) {
+    archToggle._ligandWired = true;
+    archToggle.addEventListener("click", () => {
+      const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
+      const currentlyOpen = Boolean(state.archivedExpanded) || Boolean(active?.archived);
+      state.archivedExpanded = !currentlyOpen;
+      const groupsSlot = container.querySelector("#project-groups-slot");
+      if (groupsSlot) {
+        groupsSlot.innerHTML =
+          renderSidebarGroupsHtml(state, active) ||
+          `<div style="padding:16px 10px;color:var(--muted);font-size:13px;">No projects yet. Click <strong>+ Folder…</strong> to pick one.</div>`;
+        wireSidebarEvents(container, ctx);
+      }
+    });
+  }
+
+  container.querySelectorAll("#project-groups-slot [data-toggle-archive]").forEach((btn) => {
+    if (btn._ligandWired) return;
+    btn._ligandWired = true;
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const sid = btn.getAttribute("data-toggle-archive");
+      const currentlyArchived = btn.getAttribute("data-archived") === "1";
+      if (!sid) return;
+      btn.disabled = true;
+      try {
+        await toggleSessionArchive(container, ctx, sid, !currentlyArchived);
+      } catch (err) {
+        if (typeof window !== "undefined") window.alert(`Archive update failed: ${err.message}`);
+        btn.disabled = false;
+      }
+    });
+  });
 }
 
 function wireComposerActions(container, ctx, active, submitComposer) {
@@ -2344,7 +2981,7 @@ function createSubmitComposer(container, ctx) {
   return async function submitComposer(deliveryOverride) {
     const { state, api, refreshSession } = ctx;
     const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || null;
-    if (!active || isSessionDiscarded(active)) return;
+    if (!active || isSessionDiscarded(active) || isSessionSandboxOffLocked(active, state) || isSessionSwitchingSandbox(active)) return;
     const ta = container.querySelector("#composer-input");
     const text = (ta?.value || "").trim();
     const pending = state.pendingAttachments || [];
@@ -2540,6 +3177,7 @@ function updateInspectorDom(container, ctx, active, items) {
     if (liveSlot && notesSlot) {
       liveSlot.innerHTML = renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId, ctx.state);
       wireItemSubtree(liveSlot, container, ctx, active);
+      wireInspectorSessionActions(liveSlot, container, ctx, active);
       wireInspectorContext(liveSlot.querySelector("#inspector-context-slot"), container, ctx, active);
       wireInspectorProjectState(liveSlot, container, ctx, active, {
         onUpdate: () => updateInspectorDom(container, ctx, active, ctx.state.itemsBySession.get(active.id) || []),
@@ -2558,6 +3196,7 @@ function updateInspectorDom(container, ctx, active, items) {
       inspectorEl.innerHTML = renderInspectorHtml(active, items, latestSteps, toolResultsByCallId, ctx.state);
       wireInspectorNotes(container, ctx, active);
       wireItemSubtree(inspectorEl, container, ctx, active);
+      wireInspectorSessionActions(inspectorEl, container, ctx, active);
       wireInspectorContext(inspectorEl.querySelector("#inspector-context-slot"), container, ctx, active);
       wireInspectorProjectState(inspectorEl, container, ctx, active, {
         onUpdate: () => updateInspectorDom(container, ctx, active, ctx.state.itemsBySession.get(active.id) || []),
@@ -2648,6 +3287,7 @@ export function patchHarnessStream(container, ctx, evt) {
       groupsSlot.innerHTML =
         renderSidebarGroupsHtml(state, active) ||
         `<div style="padding:16px 10px;color:var(--muted);font-size:13px;">No projects yet. Click <strong>+ Folder…</strong> to pick one.</div>`;
+      wireSidebarEvents(container, ctx);
     }
     updatePendingMergesDom(container, ctx, active);
     return true;
@@ -2673,32 +3313,50 @@ export function patchHarnessStream(container, ctx, evt) {
   if (evt.kind === "session.updated") {
     const ses = evt.session;
     if (!ses) return true;
-    // Update sidebar row in place (including running background jobs + unmerged/discarded badges)
-    const row = container.querySelector(`.session-item[data-select-session="${cssEsc(ses.id)}"]`);
-    if (row) {
-      const nameEl = row.querySelector(".session-item-name");
-      if (nameEl) nameEl.textContent = ses.title || ses.id;
-      const badgeEl = row.querySelector(".session-item-badge");
-      if (badgeEl) {
-        badgeEl.innerHTML = renderSessionRowBadgesHtml(ses);
+    const needsSidebarRebuild = !evt.patch || "archived" in evt.patch || "placement" in evt.patch;
+    if (needsSidebarRebuild) {
+      const groupsSlot = container.querySelector("#project-groups-slot");
+      if (groupsSlot) {
+        groupsSlot.innerHTML =
+          renderSidebarGroupsHtml(state, active) ||
+          `<div style="padding:16px 10px;color:var(--muted);font-size:13px;">No projects yet. Click <strong>+ Folder…</strong> to pick one.</div>`;
+        wireSidebarEvents(container, ctx);
       }
-      const modelEl = row.querySelector(".session-item-model");
-      if (modelEl) modelEl.textContent = ses.model || "";
+    } else {
+      // Update sidebar row in place (including running background jobs + unmerged/discarded badges)
+      const row = container.querySelector(`.session-item[data-select-session="${cssEsc(ses.id)}"]`);
+      if (row) {
+        const nameEl = row.querySelector(".session-item-name");
+        if (nameEl) nameEl.textContent = ses.title || ses.id;
+        const badgeEl = row.querySelector(".session-item-badge");
+        if (badgeEl) {
+          badgeEl.innerHTML = renderSessionRowBadgesHtml(ses);
+        }
+        const modelEl = row.querySelector(".session-item-model");
+        if (modelEl) modelEl.textContent = ses.model || "";
+      }
     }
-    if (!evt.patch || "workspace_status" in evt.patch || "state" in evt.patch || "title" in evt.patch) {
+    if (!evt.patch || "workspace_status" in evt.patch || "state" in evt.patch || "title" in evt.patch || "placement" in evt.patch) {
       updatePendingMergesDom(container, ctx, active);
     }
 
     if (ses.id === active.id) {
+      if (evt.patch && "placement" in evt.patch) {
+        // Placement switched (tin <-> sandbox): fall back to full harness render so banners, placement chip,
+        // workspace bar, composer, and inspector all refresh in sync while preserving scroll/caret.
+        return false;
+      }
       const titleEl = container.querySelector("#session-title-text");
       if (titleEl && !container.querySelector("#rename-inline-form")) {
         titleEl.textContent = active.title || active.id;
       }
+      const switching = isSessionSwitchingSandbox(active);
       const discarded = isSessionDiscarded(active) || isSessionSandboxOffLocked(active, state);
+      const composerLocked = discarded || switching;
       const modeSel = container.querySelector("#sel-session-mode");
       if (modeSel) {
         modeSel.value = active.mode || "default";
-        modeSel.disabled = active.state === "running" || discarded;
+        modeSel.disabled = active.state === "running" || composerLocked;
       }
       const modelSel = container.querySelector("#composer-model-select");
       if (modelSel) {
@@ -2709,7 +3367,7 @@ export function patchHarnessStream(container, ctx, evt) {
           modelSel.insertBefore(opt, modelSel.firstChild);
         }
         if (active.model) modelSel.value = active.model;
-        modelSel.disabled = active.state === "running" || discarded;
+        modelSel.disabled = active.state === "running" || composerLocked;
       }
       const chipsSlot = container.querySelector("#session-dynamic-chips");
       if (chipsSlot) {
@@ -2721,14 +3379,17 @@ export function patchHarnessStream(container, ctx, evt) {
         promptsBadgeSlot.innerHTML = renderPromptButtonBadgeHtml(active);
       }
       const wsSlot = container.querySelector("#workspace-bar-slot");
-      if (wsSlot && (!evt.patch || "workspace_status" in evt.patch || "state" in evt.patch || "jobs" in evt.patch)) {
+      if (
+        wsSlot &&
+        (!evt.patch || "workspace_status" in evt.patch || "sandbox_switch" in evt.patch || "state" in evt.patch || "jobs" in evt.patch)
+      ) {
         wsSlot.innerHTML = renderWorkspaceBarHtml(active, state);
         wireWorkspaceBar(container, ctx, active);
       }
 
       // Update composer actions & placeholder without touching #composer-input value/focus!
       const actionsEl = container.querySelector("#composer-actions");
-      const actionsMode = discarded ? "discarded" : active.state === "running" ? "running" : "idle";
+      const actionsMode = switching ? "switching" : discarded ? "discarded" : active.state === "running" ? "running" : "idle";
       if (actionsEl && actionsEl.dataset.mode !== actionsMode) {
         actionsEl.dataset.mode = actionsMode;
         actionsEl.innerHTML = renderComposerActionsHtml(active, state);
@@ -2738,14 +3399,14 @@ export function patchHarnessStream(container, ctx, evt) {
       const ta = container.querySelector("#composer-input");
       if (ta) {
         ta.placeholder = composerPlaceholder(active, participantById, state);
-        ta.disabled = discarded;
+        ta.disabled = composerLocked;
       }
       const fileInp = container.querySelector("#file-attach-input");
-      if (fileInp) fileInp.disabled = discarded;
+      if (fileInp) fileInp.disabled = composerLocked;
       updateComposerTray(container, ctx, active);
       updateInspectorDom(container, ctx, active, items);
       // Pin buttons depend on the state too: a finished turn's reply can be pinned, an ended session's can't.
-      if (!evt.patch || "state" in evt.patch || "workspace_status" in evt.patch) {
+      if (!evt.patch || "state" in evt.patch || "workspace_status" in evt.patch || "sandbox_switch" in evt.patch) {
         syncStreamContextBadges(container, ctx, active);
       }
     }
@@ -2939,7 +3600,9 @@ export function renderHarnessView(container, ctx) {
     const place = active.placement || { kind: "tin", path: "" };
     const isTin = place.kind === "tin";
     const isBypass = active.mode === "bypass";
+    const switching = isSessionSwitchingSandbox(active);
     const discarded = isSessionDiscarded(active) || isSessionSandboxOffLocked(active, state);
+    const composerLocked = discarded || switching;
     const sourcePath = place.source || place.path || "/home/iodide";
 
     // Safety / rate-limit banners
@@ -3012,7 +3675,7 @@ export function renderHarnessView(container, ctx) {
             </span>
           </div>
           <div class="session-controls">
-            <select id="sel-session-mode" class="inline-select" aria-label="Permissions mode" ${active.state === "running" || discarded ? "disabled" : ""}>
+            <select id="sel-session-mode" class="inline-select" aria-label="Permissions mode" ${active.state === "running" || composerLocked ? "disabled" : ""}>
               <option value="default" ${active.mode === "default" ? "selected" : ""}>mode: default (ask)</option>
               <option value="bypass" ${active.mode === "bypass" ? "selected" : ""}>mode: bypass</option>
             </select>
@@ -3035,23 +3698,23 @@ export function renderHarnessView(container, ctx) {
         <button type="button" class="jump-bottom-btn ${state.streamPinnedToBottom ? "hidden" : ""}" id="jump-bottom-btn">↓ Jump to latest</button>
       </div>
 
-      <form class="composer-wrap composer-form ${discarded ? "composer-discarded" : ""}" id="composer-form">
+      <form class="composer-wrap composer-form ${composerLocked ? "composer-discarded" : ""}" id="composer-form">
         <div class="composer-inner">
           <div class="composer-tray" id="composer-tray">${composerTrayHtml}</div>
           <div class="composer-row">
             <label class="secondary-btn icon-btn" title="Attach images (PNG, JPEG, GIF, WebP — max 8, 15 MB each)" style="cursor:pointer;">
               📎
-              <input type="file" id="file-attach-input" accept="image/png,image/jpeg,image/gif,image/webp" multiple class="hidden" ${discarded ? "disabled" : ""}>
+              <input type="file" id="file-attach-input" accept="image/png,image/jpeg,image/gif,image/webp" multiple class="hidden" ${composerLocked ? "disabled" : ""}>
             </label>
-            <textarea id="composer-input" class="composer-textarea" rows="1" ${discarded ? "disabled" : ""} placeholder="${escapeHtml(
+            <textarea id="composer-input" class="composer-textarea" rows="1" ${composerLocked ? "disabled" : ""} placeholder="${escapeHtml(
               composerPlaceholder(active, participantById, state)
             )}">${escapeHtml(state.composerDraft || "")}</textarea>
-            <div class="composer-actions" id="composer-actions" data-mode="${discarded ? "discarded" : active.state === "running" ? "running" : "idle"}">
+            <div class="composer-actions" id="composer-actions" data-mode="${switching ? "switching" : discarded ? "discarded" : active.state === "running" ? "running" : "idle"}">
               ${renderComposerActionsHtml(active, state)}
             </div>
           </div>
           <div class="composer-toolbar">
-            <select id="composer-model-select" class="inline-select composer-model-select" aria-label="Model" ${active.state === "running" || discarded ? "disabled" : ""}>
+            <select id="composer-model-select" class="inline-select composer-model-select" aria-label="Model" ${active.state === "running" || composerLocked ? "disabled" : ""}>
               ${modelOpts}
             </select>
             <span class="composer-path-hint" title="${escapeHtml(placeTooltip)}">${escapeHtml(projectDisplayName(sourcePath))}</span>
@@ -3175,6 +3838,7 @@ export function renderHarnessView(container, ctx) {
   wireInspectorNotes(container, ctx, active);
   wireItemSubtree(container, container, ctx, active);
   if (active) {
+    wireInspectorSessionActions(container.querySelector("#harness-inspector"), container, ctx, active);
     wireInspectorContext(container.querySelector("#inspector-context-slot"), container, ctx, active);
     wireInspectorProjectState(container.querySelector("#harness-inspector"), container, ctx, active, {
       onUpdate: () => updateInspectorDom(container, ctx, active, state.itemsBySession.get(active.id) || []),
@@ -3803,6 +4467,10 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
         }
       });
       document.querySelector("#diff-modal-discard")?.addEventListener("click", async () => {
+        if (session.state !== "ended" && ctx.state?.me?.kind === "human") {
+          openLiveSandboxDiscardModal(container, ctx, session);
+          return;
+        }
         if (!window.confirm(buildDiscardConfirmText(session.workspace_status))) {
           return;
         }

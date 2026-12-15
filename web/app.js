@@ -71,6 +71,7 @@ const state = {
   preferredModel: loadPreferredModel(),
   pinnedProjects: loadPinnedProjects(),
   collapsedProjects: new Set(),
+  archivedExpanded: false,
   sessions: [],
   activeSessionId: null,
   itemsBySession: new Map(),
@@ -192,6 +193,59 @@ function closeModal() {
   modalBackdrop.classList.add("hidden");
   modalBackdrop?.querySelector(".modal-card")?.classList.remove("modal-card-wide");
   modalBody.innerHTML = "";
+}
+
+// --- Interactive Toast Notifications (e.g. Archive Undo) ---
+function showToast({ message = "", actionLabel = "", onAction = null, durationMs = 7000, tone = "" } = {}) {
+  if (!hasDom || !message) return null;
+  let stack = document.getElementById("toast-stack");
+  if (!stack && document.body) {
+    stack = document.createElement("div");
+    stack.id = "toast-stack";
+    stack.className = "toast-stack";
+    stack.setAttribute("role", "status");
+    stack.setAttribute("aria-live", "polite");
+    document.body.appendChild(stack);
+  }
+  if (!stack) return null;
+
+  const toast = document.createElement("div");
+  toast.className = `toast-item${tone ? ` toast-${tone}` : ""}`;
+  toast.innerHTML = `
+    <span class="toast-msg">${escapeHtml(message)}</span>
+    <span class="toast-actions">
+      ${actionLabel ? `<button type="button" class="toast-action-btn">${escapeHtml(actionLabel)}</button>` : ""}
+      <button type="button" class="toast-dismiss-btn" aria-label="Dismiss" title="Dismiss">✕</button>
+    </span>
+  `;
+
+  let timer = null;
+  const dismiss = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    toast.remove();
+  };
+
+  if (actionLabel && typeof onAction === "function") {
+    const actionBtn = toast.querySelector(".toast-action-btn");
+    actionBtn?.addEventListener("click", async () => {
+      actionBtn.disabled = true;
+      try {
+        await onAction();
+      } finally {
+        dismiss();
+      }
+    });
+  }
+  toast.querySelector(".toast-dismiss-btn")?.addEventListener("click", dismiss);
+
+  stack.appendChild(toast);
+  if (durationMs > 0) {
+    timer = setTimeout(dismiss, durationMs);
+  }
+  return { element: toast, dismiss };
 }
 
 if (hasDom) {
@@ -588,7 +642,8 @@ async function fullSync() {
     if (pg.slug && summary) state.wikiSummaryCache.set(pg.slug, summary);
   }
   if (!state.activeSessionId && state.sessions[0]) {
-    state.activeSessionId = state.sessions[0].id;
+    const firstNonArchived = state.sessions.find((s) => !s.archived) || state.sessions[0];
+    state.activeSessionId = firstNonArchived.id;
   }
   if (state.activeSessionId) {
     await refreshSession(state.activeSessionId).catch(() => {});
@@ -603,6 +658,7 @@ function buildCtx() {
     api,
     openModal,
     closeModal,
+    showToast,
     navigate,
     refreshSession,
     setContextPill,

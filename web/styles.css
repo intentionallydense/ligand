@@ -4947,3 +4947,360 @@ button:disabled {
     max-height: none;
   }
 }
+
+/* ============================================================================
+   Session Archiving, Interactive Undo Toast & Mid-Session Sandbox Notices
+   ============================================================================ */
+
+.session-item-wrap {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  min-width: 0;
+}
+
+.session-item-wrap:hover {
+  background: var(--surface-2);
+}
+
+.session-item-wrap.active {
+  background: var(--accent-soft);
+  border-color: rgba(36, 87, 166, 0.25);
+}
+
+.session-item-wrap .session-item {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  background: transparent;
+}
+
+.session-item-wrap .session-item:hover,
+.session-item-wrap .session-item.active {
+  background: transparent;
+  border-color: transparent;
+}
+
+.session-item-wrap.is-archived .session-item-name {
+  color: var(--text-secondary);
+}
+
+.session-archive-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 6px;
+  margin-right: 4px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.45;
+  transition: opacity 0.14s ease, color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+
+.session-item-wrap:hover .session-archive-btn,
+.session-item-wrap:focus-within .session-archive-btn,
+.session-archive-btn:focus-visible,
+.session-archive-btn.is-unarchive {
+  opacity: 1;
+}
+
+.session-archive-btn:hover {
+  color: var(--text-primary);
+  background: var(--surface-1);
+  border-color: var(--line);
+}
+
+.session-archive-btn.is-unarchive {
+  padding: 3px 7px;
+  font-weight: 500;
+  color: var(--accent);
+  border-color: var(--line);
+  background: var(--surface-1);
+}
+
+.session-archive-btn.is-unarchive:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.sidebar-archived-section {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.archived-section-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.archived-section-toggle:hover {
+  background: var(--surface-2);
+  color: var(--text-primary);
+}
+
+.archived-sessions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 6px;
+}
+
+/* Interactive Toast Stack (Archive Undo, etc.) */
+.toast-stack {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(440px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.toast-item {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--card);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-md);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.toast-msg {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.toast-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.toast-action-btn {
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.toast-action-btn:hover {
+  background: var(--accent);
+  color: #fff;
+}
+
+.toast-dismiss-btn {
+  padding: 2px 5px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.toast-dismiss-btn:hover {
+  color: var(--text-primary);
+  background: var(--surface-2);
+}
+
+/* Stream & Memory Reader Sandbox Switch Notices */
+.notice-row.sandbox-notice {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 9px 12px;
+}
+
+.notice-row.sandbox-notice.is-on {
+  border-left-color: var(--accent);
+}
+
+.notice-row.sandbox-notice.is-off {
+  border-left-color: var(--good);
+}
+
+.sandbox-notice-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sandbox-notice-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.sandbox-notice-badge.is-on {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: rgba(36, 87, 166, 0.25);
+  font-weight: 600;
+}
+
+.sandbox-notice-badge.is-off {
+  background: var(--good-soft);
+  color: var(--good);
+  border-color: rgba(31, 118, 69, 0.25);
+  font-weight: 600;
+}
+
+.sandbox-notice-text {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.sandbox-notice-meta,
+.sandbox-notice-receipt {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.sandbox-notice-meta.warn {
+  color: var(--warn);
+}
+
+.sandbox-notice-model-details {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.sandbox-notice-model-details > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 11.5px;
+  user-select: none;
+}
+
+.sandbox-notice-model-details > summary:hover {
+  color: var(--text-primary);
+}
+
+.sandbox-notice-model-text {
+  margin-top: 5px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-1);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}
+
+/* Inspector inline placement/archive actions & switch modals */
+.inspector-placement-dd {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.inspector-inline-btn {
+  font-size: 11.5px;
+  padding: 2px 7px;
+}
+
+.inspector-session-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.switch-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.switch-modal-copy {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+
+.switch-dirty-list {
+  margin: 0;
+  padding-left: 18px;
+  max-height: 180px;
+  overflow-y: auto;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.switch-dirty-list li {
+  margin: 2px 0;
+}
+
+.switch-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.switch-modal-actions-stack {
+  justify-content: flex-end;
+}
+
+@media (max-width: 760px) {
+  .toast-stack {
+    left: 12px;
+    right: 12px;
+    bottom: 66px;
+    max-width: none;
+  }
+
+  .session-archive-btn {
+    opacity: 0.85;
+  }
+}

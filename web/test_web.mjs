@@ -47,6 +47,15 @@ import {
   buildInProgressPromptText,
   areSandboxesEnabled,
   renderSidebarSandboxToggleHtml,
+  summarizeLostCategories,
+  renderSandboxNoticeHtml,
+  isSessionDiscarded,
+  isSessionSwitchingSandbox,
+  buildProjectGroups,
+  renderSidebarGroupsHtml,
+  formatArchiveToastMessage,
+  toggleSessionArchive,
+  switchActiveSessionSandbox,
 } from "./harness.js";
 import {
   formatTokenCount,
@@ -3456,4 +3465,583 @@ test("Memory reader: closing it while the original turns load does not bring it 
   } finally {
     globalThis.document = prevDoc;
   }
+});
+
+test("Session Archiving: demo PATCH {archived}, auto-unarchive on human input, Archived (n) sidebar grouping, Pending Merges, Undo toast, and non-nested buttons", async () => {
+  const api = new LigandApi("http://127.0.0.1:0");
+  api.demoMode = true;
+  const demoEvents = [];
+  api.connectEvents({ onEvent: (type, data) => demoEvents.push({ type, data }) });
+
+  const s1 = await api.createSession({
+    title: "Normal Session",
+    model: "deepseek-v4.1-flash",
+    placement: { kind: "tin", path: "/home/iodide/proj" },
+  });
+  const s2 = await api.createSession({
+    title: "Pending Sandbox",
+    model: "deepseek-v4.1-flash",
+    placement: { kind: "tin", path: "/home/iodide/proj" },
+    sandbox: true,
+  });
+  s2.workspace_status = {
+    ...(s2.workspace_status || {}),
+    state: "active",
+    workspace: "worktree",
+    pending: true,
+    files: 2,
+    insertions: 10,
+    deletions: 1,
+    branch: "ligand/pending-box",
+    target_branch: "main",
+    pending_since: new Date().toISOString(),
+  };
+
+  // Non-human cannot archive
+  api.demoActor = "ptc_mica";
+  await assert.rejects(() => api.updateSession(s1.id, { archived: true }), (err) => err.status === 403);
+  api.demoActor = "ptc_sylvia";
+
+  // Non-boolean rejected with 400
+  await assert.rejects(() => api.updateSession(s1.id, { archived: "yes" }), (err) => err.status === 400);
+
+  // Archiving works in running, ended, and discarded states (no 409 running!)
+  s1.state = "running";
+  await assert.rejects(() => api.updateSession(s1.id, { model: "claude-opus-5-5" }), (err) => err.status === 409);
+  const archRunning = await api.updateSession(s1.id, { archived: true });
+  assert.ok(archRunning.archived && archRunning.archived.by === "ptc_sylvia" && typeof archRunning.archived.at === "string");
+  assert.ok(demoEvents.some((e) => e.type === "session.updated" && e.data?.id === s1.id && e.data?.patch?.archived));
+
+  s1.state = "ended";
+  const unarchEnded = await api.updateSession(s1.id, { archived: false });
+  assert.equal(unarchEnded.archived, null);
+
+  s1.state = "idle";
+  s1.workspace_status = { state: "discarded" };
+  const archDiscarded = await api.updateSession(s1.id, { archived: true });
+  assert.ok(archDiscarded.archived);
+  s1.workspace_status = null;
+
+  // Agent message does NOT auto-unarchive; human message DOES auto-unarchive
+  api.demoActor = "ptc_mica";
+  await api.sendInput(s1.id, { client_id: "cli_arch_agent", text: "agent ping" });
+  assert.ok(s1.archived, "agent message must not un-archive");
+
+  api.demoActor = "ptc_sylvia";
+  await api.sendInput(s1.id, { client_id: "cli_arch_human", text: "human resuming" });
+  assert.equal(s1.archived, null, "human message must auto-unarchive");
+
+  // Archive s2 (which has pending sandbox changes)
+  await api.updateSession(s2.id, { archived: true });
+  assert.ok(s2.archived);
+
+  // Sidebar grouping filters archived out of buildProjectGroups, shows Archived (1), keeps Pending Merges
+  const uiState = {
+    me: { id: "ptc_sylvia", kind: "human" },
+    features: { sandboxes: true },
+    projects: [{ path: "/home/iodide/proj", name: "proj", is_git: true }],
+    pinnedProjects: [],
+    collapsedProjects: new Set(),
+    archivedExpanded: false,
+    sessions: [s1, s2],
+    pendingMerges: [
+      {
+        session: s2.id,
+        handle: s2.handle,
+        title: s2.title,
+        state: s2.state,
+        workspace: "worktree",
+        source: "/home/iodide/proj",
+        branch: "ligand/pending-box",
+        workspace_status: s2.workspace_status,
+      },
+    ],
+  };
+
+  const groups = buildProjectGroups(uiState);
+  assert.equal(groups.length, 1);
+  assert.deepEqual(groups[0].sessions.map((x) => x.id), [s1.id]);
+
+  // Pending Merges STILL shows archived session with unmerged sandbox work
+  const pendingHtml = renderPendingMergesHtml(uiState, s1);
+  assert.match(pendingHtml, new RegExp(s2.id));
+  assert.match(pendingHtml, /ligand\/pending-box/);
+
+  // Collapsed archived section shows Archived (1) without listing row yet
+  const collapsedHtml = renderSidebarGroupsHtml(uiState, s1);
+  assert.match(collapsedHtml, /id="sidebar-archived-section"/);
+  assert.match(collapsedHtml, /Archived \(1\)/);
+  assert.doesNotMatch(collapsedHtml, /Pending Sandbox/);
+
+  // Expanded when archivedExpanded === true OR when active?.archived === true
+  const activeArchivedHtml = renderSidebarGroupsHtml(uiState, s2);
+  assert.match(activeArchivedHtml, /Pending Sandbox/);
+  assert.match(activeArchivedHtml, /data-toggle-archive="/);
+  assert.match(activeArchivedHtml, /Unarchive/);
+
+  // Valid HTML: NEVER nest <button> inside <button> anywhere in sidebar rows!
+  const expandedHtml = renderSidebarGroupsHtml({ ...uiState, archivedExpanded: true }, s1);
+  const buttonTokens = expandedHtml.match(/<\/?button\b/gi) || [];
+  let depth = 0;
+  for (const tok of buttonTokens) {
+    if (tok.toLowerCase() === "<button") {
+      depth += 1;
+      assert.ok(depth <= 1, `Nested <button> detected in sidebar HTML! depth=${depth}`);
+    } else {
+      depth -= 1;
+      assert.ok(depth >= 0, "Unbalanced </button> tag");
+    }
+  }
+  assert.equal(depth, 0);
+
+  // Toast messages & Undo action
+  assert.equal(formatArchiveToastMessage(s1), "Archived 'Normal Session'.");
+  assert.equal(
+    formatArchiveToastMessage(s2),
+    "Archived 'Pending Sandbox' — unmerged changes remain in Pending Merges."
+  );
+
+  let capturedToast = null;
+  await toggleSessionArchive(
+    null,
+    {
+      state: uiState,
+      api,
+      showToast: (t) => {
+        capturedToast = t;
+      },
+    },
+    s1.id,
+    true
+  );
+  assert.ok(s1.archived);
+  assert.equal(capturedToast?.message, "Archived 'Normal Session'.");
+  assert.equal(capturedToast?.actionLabel, "Undo");
+  await capturedToast.onAction();
+  assert.equal(s1.archived, null);
+});
+
+test("summarizeLostCategories includes lost_on_discard.commits alongside ignored, submodules, stashes, and unknown", () => {
+  const parts = summarizeLostCategories({
+    ignored: { count: 2, names: [".env", "dist/"] },
+    submodules: { count: 1, names: ["vendor/lib"], unknown: ["vendor/slow"] },
+    stashes: { count: 2, names: ["WIP on main", "WIP 2"] },
+    commits: { count: 3, names: ["a1b2c3d feat: x", "d4e5f6a fix: y", "9999999 wip"] },
+  });
+  assert.ok(parts.some((p) => p.includes("2 ignored items: .env, dist/")));
+  assert.ok(parts.some((p) => p.includes("1 edited submodule: vendor/lib")));
+  assert.ok(parts.some((p) => p.includes("1 unchecked submodule: vendor/slow")));
+  assert.ok(parts.some((p) => p.includes("2 stashes: WIP on main, WIP 2")));
+  assert.ok(parts.some((p) => p.includes("3 unmerged branch commits: a1b2c3d feat: x")));
+
+  const singleCommit = summarizeLostCategories({
+    commits: { count: 1, names: ["abc1234 lonely commit"] },
+  });
+  assert.deepEqual(singleCommit, ["1 unmerged branch commit: abc1234 lonely commit"]);
+});
+
+test("Transient session.sandbox_switch guard prevents discarded read-only flash & renders Switching workspace state", () => {
+  const transient = {
+    id: "ses_switching",
+    state: "idle",
+    placement: { kind: "sandbox", workspace: "worktree", source: "/repo" },
+    sandbox_switch: { to: "off", by: "ptc_sylvia", at: "2026-12-15T14:00:00Z", unmerged: false },
+    workspace_status: { state: "discarded", workspace: "worktree", branch: "ligand/test", target_branch: "main" },
+  };
+  const humanState = { me: { id: "ptc_sylvia", kind: "human" }, features: { sandboxes: true } };
+
+  // Must NOT be treated as discarded while sandbox_switch is in flight
+  assert.equal(isSessionSwitchingSandbox(transient), true);
+  assert.equal(isSessionDiscarded(transient), false);
+  assert.equal(canWriteSessionContext(transient, humanState), false); // still busy/locked while switching
+
+  const barHtml = renderWorkspaceBarHtml(transient, humanState);
+  assert.doesNotMatch(barHtml, /workspace-bar-discarded/);
+  assert.match(barHtml, /Switching workspace…/);
+  assert.match(barHtml, /id="btn-switch-to-folder"[^>]*disabled/);
+
+  // Once sandbox_switch is cleared on a truly discarded legacy session, isSessionDiscarded is true and revival button appears
+  const legacyDiscarded = {
+    ...transient,
+    sandbox_switch: null,
+    workspace_status: { state: "discarded", workspace: "worktree", kept_ref: "refs/ligand-discarded/test" },
+  };
+  assert.equal(isSessionDiscarded(legacyDiscarded), true);
+  const discardedBarHtml = renderWorkspaceBarHtml(legacyDiscarded, humanState);
+  assert.match(discardedBarHtml, /workspace-bar-discarded/);
+  assert.match(discardedBarHtml, /id="btn-revive-in-folder"/);
+  assert.match(discardedBarHtml, /Continue in real folder/);
+
+  // Sandbox-off locked live session still exposes Switch to real folder button
+  const sbOffState = { me: { id: "ptc_sylvia", kind: "human" }, features: { sandboxes: false } };
+  const activeSandbox = {
+    id: "ses_sboff",
+    state: "idle",
+    placement: { kind: "sandbox", workspace: "worktree", source: "/repo" },
+    workspace_status: { state: "active", workspace: "worktree", pending: true, files: 1, branch: "ligand/off", target_branch: "main" },
+  };
+  const sbOffBarHtml = renderWorkspaceBarHtml(activeSandbox, sbOffState);
+  assert.match(sbOffBarHtml, /id="btn-switch-to-folder"/);
+  assert.match(sbOffBarHtml, /Switch to real folder/);
+  assert.match(sbOffBarHtml, /id="btn-merge-ws"[^>]*disabled/);
+});
+
+test("Stream notice kind='sandbox' renders badges, uncommitted count, receipt kept_ref, and collapsible model_text", () => {
+  const baseOpts = {
+    participantById: new Map(),
+    knownSlugs: new Set(),
+    toolResultsByCallId: new Map(),
+    openDetails: new Set(),
+  };
+
+  const onNotice = {
+    id: "itm_sbx_on",
+    seq: 4,
+    at: "2026-12-15T14:10:00Z",
+    type: "notice",
+    kind: "sandbox",
+    on: true,
+    text: "Switched into an isolated sandbox copy.",
+    model_text: "[ligand sandbox notice] Now running in an isolated copy.",
+    workspace: "worktree",
+    branch: "ligand/demo",
+    uncommitted: { count: 2, files: ["README.md", "src/a.js"] },
+  };
+  const onHtml = renderSingleItemHtml(onNotice, baseOpts);
+  assert.match(onHtml, /⑂ Sandbox copy/);
+  assert.match(onHtml, /Switched into an isolated sandbox copy\./);
+  assert.match(onHtml, /2 uncommitted changes/);
+  assert.match(onHtml, /README\.md/);
+  assert.match(onHtml, /class="sandbox-notice-model-details" data-detail-key="sbx-model:itm_sbx_on"/);
+  assert.match(onHtml, /What the model was told/);
+  assert.match(onHtml, /Now running in an isolated copy\./);
+
+  const offNotice = {
+    id: "itm_sbx_off",
+    seq: 8,
+    at: "2026-12-15T14:15:00Z",
+    type: "notice",
+    kind: "sandbox",
+    on: false,
+    text: "Switched back to editing /repo directly.",
+    model_text: "[ligand sandbox notice] Now running directly in /repo.",
+    receipt: {
+      branch_rev: "deadbeef",
+      kept_ref: "refs/ligand-discarded/demo",
+      kept_rev: "843f0b88",
+      trash: null,
+      kept_error: null,
+      cleanup_error: null,
+      lost: { commits: { count: 1, names: ["1234567 extra"] } },
+    },
+  };
+  const offHtml = renderSingleItemHtml(offNotice, baseOpts);
+  assert.match(offHtml, /● Real folder/);
+  assert.match(offHtml, /Switched back to editing \/repo directly\./);
+  assert.match(offHtml, /refs\/ligand-discarded\/demo/);
+  assert.match(offHtml, /843f0b88/);
+  assert.match(offHtml, /1 unmerged branch commit/);
+  assert.match(offHtml, /data-detail-key="sbx-model:itm_sbx_off"/);
+
+  // Side-by-side reader rendering also supports kind='sandbox'
+  const readerHtml = renderSandboxNoticeHtml(offNotice, { inReader: true, seqAttr: "#8", timeLabel: "14:15" });
+  assert.match(readerHtml, /rr-item-notice sandbox-notice/);
+  assert.match(readerHtml, /refs\/ligand-discarded\/demo/);
+  assert.match(readerHtml, /What the model was told/);
+});
+
+test("Demo POST /api/sessions/:id/sandbox & switchActiveSessionSandbox controller (canonical_dirty, unmerged, discard revival, sandboxes=false off, freshCopy)", async () => {
+  const api = new LigandApi("http://127.0.0.1:0");
+  api.demoMode = true;
+
+  const ses = await api.createSession({
+    title: "Live Switch Demo",
+    model: "deepseek-v4.1-flash",
+    placement: { kind: "tin", path: "/home/iodide/repo" },
+  });
+
+  // Non-human 403 & invalid on 400
+  api.demoActor = "ptc_mica";
+  await assert.rejects(() => api.switchSessionSandbox(ses.id, { on: true }), (err) => err.status === 403);
+  api.demoActor = "ptc_sylvia";
+  await assert.rejects(() => api.switchSessionSandbox(ses.id, { on: "yes" }), (err) => err.status === 400);
+
+  // Running / ended 409
+  ses.state = "running";
+  await assert.rejects(() => api.switchSessionSandbox(ses.id, { on: true }), (err) => err.status === 409 && err.reason === "running");
+  ses.state = "ended";
+  await assert.rejects(() => api.switchSessionSandbox(ses.id, { on: true }), (err) => err.status === 409 && err.reason === "ended");
+  ses.state = "idle";
+
+  // Switch off when not sandboxed -> 409 already
+  await assert.rejects(() => api.switchSessionSandbox(ses.id, { on: false }), (err) => err.status === 409 && err.reason === "already");
+
+  // 503 when features.sandboxes === false on {on: true}
+  api._demoFeatures = { sandboxes: false };
+  await assert.rejects(() => api.switchSessionSandbox(ses.id, { on: true }), (err) => err.status === 503 && err.reason === "sandboxes_disabled");
+  api._demoFeatures = { sandboxes: true };
+
+  // Canonical dirty -> 409 canonical_dirty, then allow_dirty: true succeeds
+  ses._demoCanonicalDirty = ["dirty.txt", "src/app.js"];
+  await assert.rejects(
+    () => api.switchSessionSandbox(ses.id, { on: true }),
+    (err) => err.status === 409 && err.reason === "canonical_dirty" && err.details?.count === 2 && err.details?.files?.includes("dirty.txt")
+  );
+  const onRes = await api.switchSessionSandbox(ses.id, { on: true, allow_dirty: true });
+  assert.equal(onRes.session.placement.kind, "sandbox");
+  assert.equal(onRes.session.taint, true);
+  assert.ok(onRes.session.taint_reasons.includes("sandbox"));
+  const snapOn = await api.getSession(ses.id);
+  const onNotice = snapOn.items.find((i) => i.type === "notice" && i.kind === "sandbox" && i.on === true);
+  assert.ok(onNotice && onNotice.uncommitted?.count === 2 && onNotice.model_text);
+
+  // Switch on when already sandboxed -> 409 already
+  await assert.rejects(() => api.switchSessionSandbox(ses.id, { on: true }), (err) => err.status === 409 && err.reason === "already");
+
+  // Unmerged work -> 409 unmerged, then discard: true succeeds & sets workspace_status = null (NEVER discarded)
+  ses.workspace_status.pending = true;
+  ses.workspace_status.files = 1;
+  await assert.rejects(
+    () => api.switchSessionSandbox(ses.id, { on: false }),
+    (err) => err.status === 409 && err.reason === "unmerged" && err.workspace_status?.pending === true
+  );
+
+  // Allowed even when sandboxes are disabled on server!
+  api._demoFeatures = { sandboxes: false };
+  const offRes = await api.switchSessionSandbox(ses.id, { on: false, discard: true });
+  assert.equal(offRes.session.placement.kind, "tin");
+  assert.equal(offRes.session.workspace_status, null);
+  assert.match(offRes.receipt.kept_ref, /^refs\/ligand-discarded\//);
+  const snapOff = await api.getSession(ses.id);
+  const offNotice = snapOff.items.find((i) => i.type === "notice" && i.kind === "sandbox" && i.on === false);
+  assert.ok(offNotice && offNotice.receipt?.kept_ref && offNotice.model_text);
+
+  // Re-enable sandboxes, turn on, POST /discard (legacy discarded), verify {on: true} -> 409 already and {on: false} revives it!
+  api._demoFeatures = { sandboxes: true };
+  ses._demoCanonicalDirty = null;
+  await api.switchSessionSandbox(ses.id, { on: true });
+  await api.discardSession(ses.id);
+  assert.equal(ses.workspace_status.state, "discarded");
+  await assert.rejects(() => api.switchSessionSandbox(ses.id, { on: true }), (err) => err.status === 409 && err.reason === "already");
+  const revived = await api.switchSessionSandbox(ses.id, { on: false });
+  assert.equal(revived.session.placement.kind, "tin");
+  assert.equal(revived.session.workspace_status, null);
+
+  // Controller freshCopy: when second call hits canonical_dirty, clearly reports user is now in real folder
+  await api.switchSessionSandbox(ses.id, { on: true });
+  ses.workspace_status.pending = true;
+  ses._demoCanonicalDirty = ["uncommitted.md"];
+  let modalTitle = "";
+  let modalHtml = "";
+  const ctx = {
+    api,
+    state: { me: { id: "ptc_sylvia", kind: "human" }, features: { sandboxes: true }, sessions: [ses] },
+    openModal: (t, h) => {
+      modalTitle = t;
+      modalHtml = h;
+    },
+    closeModal: () => {},
+    syncPendingMerges: async () => {},
+    refreshSession: async () => {},
+    showToast: () => {},
+  };
+  const freshRes = await switchActiveSessionSandbox(null, ctx, ses, { freshCopy: true });
+  assert.equal(freshRes.switchedOff, true);
+  assert.equal(freshRes.pendingCanonicalDirty, true);
+  assert.equal(ses.placement.kind, "tin");
+  assert.equal(ses.workspace_status, null);
+  assert.match(modalTitle, /Real Folder/);
+  assert.match(modalHtml, /Start copy from HEAD anyway/);
+  assert.match(modalHtml, /uncommitted\.md/);
+});
+
+test("Live server: Session Archiving (7551aa9) & Mid-Session Sandbox Switch + Revival (aa60e86) E2E", async () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const serverDir = join(here, "..", "server");
+  const dataDir = mkdtempSync(join(tmpdir(), "ligand-sw-e2e-"));
+  const repoDir = mkdtempSync(join(tmpdir(), "ligand-sw-repo-"));
+  const port = 18990 + Math.floor(Math.random() * 800);
+
+  try {
+    // Prepare a real canonical git repo
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.email", "test@ligand.local"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.name", "Ligand Test"], { cwd: repoDir });
+    writeFileSync(join(repoDir, "README.md"), "# Switch E2E\n");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+
+    execFileSync("python3", ["-m", "ligand", "init", dataDir], { cwd: serverDir });
+    const cfgPath = join(dataDir, "config.json");
+    const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+    cfg.port = port;
+    cfg.sandboxes = true;
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+
+    const outHuman = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "sylvia", "--kind", "human", "--display", "Sylvia"],
+      { cwd: serverDir, encoding: "utf8" }
+    );
+    const humanKey = outHuman.match(/key \(shown once\): (lgk_\S+)/)[1];
+
+    const outAgent = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "mica", "--kind", "agent", "--display", "Mica", "--home", "ligand"],
+      { cwd: serverDir, encoding: "utf8" }
+    );
+    const agentKey = outAgent.match(/key \(shown once\): (lgk_\S+)/)[1];
+
+    const proc = spawn("python3", ["-m", "ligand", "serve", dataDir], {
+      cwd: serverDir,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const waitIdle = async (api, sid, minItems = 0) => {
+      const deadline = Date.now() + 8000;
+      let snap = null;
+      while (Date.now() < deadline) {
+        snap = await api.getSession(sid);
+        if (snap.session.state === "idle" && (snap.items || []).length >= minItems) return snap;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      return snap;
+    };
+
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("server start timeout")), 5000);
+        proc.stdout.on("data", (chunk) => {
+          if (String(chunk).includes("ligand on http://")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      const baseUrl = `http://127.0.0.1:${port}`;
+      const api = new LigandApi(baseUrl);
+      await api.setToken(humanKey);
+      const agentApi = new LigandApi(baseUrl);
+      await agentApi.setToken(agentKey);
+
+      const agentMe = await agentApi.request("GET", "/api/me");
+      const ses = await api.createSession({
+        title: "Switch Live Test",
+        model: "stub",
+        agent: agentMe.participant.id,
+        placement: { kind: "tin", path: repoDir },
+      });
+      assert.equal(ses.placement.kind, "tin");
+
+      // 1. Archiving & sandbox switch on live server: agent gets 403 on visible session, human archives, human sendInput auto-unarchives
+      await assert.rejects(() => agentApi.updateSession(ses.id, { archived: true }), (err) => err.status === 403);
+      await assert.rejects(() => agentApi.switchSessionSandbox(ses.id, { on: true }), (err) => err.status === 403);
+      const archived = await api.updateSession(ses.id, { archived: true });
+      assert.ok(archived.archived && archived.archived.by);
+      await api.sendInput(ses.id, { client_id: "cli_live_unarch", text: "run: echo wake-up" });
+      const afterMsg = await waitIdle(api, ses.id, 3);
+      assert.equal(afterMsg.session.archived, null);
+
+      // 2. Make canonical repo dirty -> POST /sandbox {on:true} returns 409 canonical_dirty, then allow_dirty:true succeeds
+      writeFileSync(join(repoDir, "untracked.txt"), "dirty\n");
+      await assert.rejects(
+        () => api.switchSessionSandbox(ses.id, { on: true }),
+        (err) => err.status === 409 && err.reason === "canonical_dirty" && err.details?.count >= 1
+      );
+      const onRes = await api.switchSessionSandbox(ses.id, { on: true, allow_dirty: true });
+      assert.equal(onRes.session.placement.kind, "sandbox");
+      assert.equal(onRes.session.taint, true);
+
+      // Verify notice item {kind:"sandbox", on:true, model_text}
+      const snapOn = await api.getSession(ses.id);
+      const onNotice = snapOn.items.find((i) => i.type === "notice" && i.kind === "sandbox" && i.on === true);
+      assert.ok(onNotice && onNotice.model_text && onNotice.uncommitted?.count >= 1);
+
+      // 3. Create unmerged change in sandbox -> {on:false} returns 409 unmerged -> {on:false, discard:true} clears workspace_status to null
+      const prevCount = snapOn.items.length;
+      await api.sendInput(ses.id, { client_id: "cli_live_edit", text: "run: echo hello > sandbox_only.txt" });
+      await waitIdle(api, ses.id, prevCount + 3);
+
+      await assert.rejects(
+        () => api.switchSessionSandbox(ses.id, { on: false }),
+        (err) => err.status === 409 && err.reason === "unmerged" && err.workspace_status?.pending === true
+      );
+      const offRes = await api.switchSessionSandbox(ses.id, { on: false, discard: true });
+      assert.equal(offRes.session.placement.kind, "tin");
+      assert.equal(offRes.session.workspace_status, null);
+      assert.ok(offRes.receipt && (offRes.receipt.kept_ref || offRes.receipt.trash));
+
+      const snapOff = await api.getSession(ses.id);
+      const offNotice = snapOff.items.find((i) => i.type === "notice" && i.kind === "sandbox" && i.on === false);
+      assert.ok(offNotice && offNotice.receipt && offNotice.model_text);
+
+      // 4. Revive a previously POST /discard-ed session via POST /sandbox {on: false}
+      await api.switchSessionSandbox(ses.id, { on: true, allow_dirty: true });
+      const discRes = await api.discardSession(ses.id);
+      assert.equal(discRes.workspace_status.state, "discarded");
+      await assert.rejects(
+        () => api.sendInput(ses.id, { client_id: "cli_while_disc", text: "run: echo nope" }),
+        (err) => err.status === 409 && err.reason === "discarded"
+      );
+
+      const revived = await api.switchSessionSandbox(ses.id, { on: false });
+      assert.equal(revived.session.placement.kind, "tin");
+      assert.equal(revived.session.workspace_status, null);
+
+      const beforeReviveCount = (await api.getSession(ses.id)).items.length;
+      await api.sendInput(ses.id, { client_id: "cli_after_revive", text: "run: echo back-alive" });
+      const afterRevive = await waitIdle(api, ses.id, beforeReviveCount + 3);
+      assert.ok(afterRevive.items.some((i) => i.type === "message" && i.role === "assistant" && String(i.text).includes("back-alive")));
+    } finally {
+      proc.kill("SIGTERM");
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("switchActiveSessionSandbox: chains 409 processes and 409 canonical_dirty preserving both allow_processes and allow_dirty (#291)", async () => {
+  const api = new LigandApi("http://127.0.0.1:0");
+  api.demoMode = true;
+  const demoSes = await api.createSession({
+    title: "Chained Switch Safeguards",
+    placement: { kind: "tin", path: "/home/iodide/projects/demo" },
+  });
+  demoSes._demoRunningProcesses = [{ pid: 4120, cmd: "npm run dev" }];
+  demoSes._demoCanonicalDirty = ["web/app.js", "README.md"];
+
+  const modals = [];
+  const state = { sessions: [demoSes], pendingMerges: [] };
+  const ctx = {
+    state,
+    api,
+    openModal: (title, html) => modals.push({ title, html }),
+    closeModal: () => {},
+    refreshSession: async () => {},
+    syncPendingMerges: async () => {},
+  };
+
+  // Step 1: {on: true} hits 409 processes first
+  const r1 = await switchActiveSessionSandbox(null, ctx, demoSes, { on: true });
+  assert.deepEqual(r1, { cancelled: true, reason: "processes" });
+  assert.equal(modals.length, 1);
+  assert.match(modals[0].title, /Processes Still Running/);
+  assert.match(modals[0].html, /PID 4120: npm run dev/);
+
+  // Step 2: retry with allowProcesses: true hits 409 canonical_dirty next
+  const r2 = await switchActiveSessionSandbox(null, ctx, demoSes, { on: true, allowProcesses: true });
+  assert.deepEqual(r2, { cancelled: true, reason: "canonical_dirty" });
+  assert.equal(modals.length, 2);
+  assert.match(modals[1].title, /Uncommitted Changes/);
+  assert.match(modals[1].html, /web\/app\.js/);
+
+  // Step 3: retry keeping BOTH allowProcesses: true AND allowDirty: true succeeds!
+  const r3 = await switchActiveSessionSandbox(null, ctx, demoSes, {
+    on: true,
+    allowProcesses: true,
+    allowDirty: true,
+  });
+  assert.equal(r3.session.placement.kind, "sandbox");
 });
