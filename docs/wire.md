@@ -514,8 +514,11 @@ read, diffed and discarded, and their background jobs killed.
   sandbox's user namespace); every write lands in `~/.cache/ligand/overlays/<handle>/upper`. Chosen over
   fuse-overlayfs because it needs no setuid fusermount and no long-lived mount to keep alive across worker
   restarts and reboots: the upper dir is the whole state. A folder that contains `~/.cache/ligand` is refused.
-  At creation the worker records size, mtime and sha256 of every file in the real folder
-  (`overlays/<handle>/base.json`) for the merge-time conflict check.
+  At creation the worker reads every file in the real folder once and records size, mtime and sha256
+  (`overlays/<handle>/base.json`) for the merge-time conflict check. Limits, with a `400` that says which: 100000 files
+  and folders, 5 GiB (both counted before anything is read; `LIGAND_OVERLAY_MAX_FILES` / `_BYTES` in the worker's
+  environment), 120 s. Whole home folders (anyone's, whatever `$HOME` says), what contains one (`/`, `/home`), and
+  the system's top folders (`/etc`, `/usr`, `/var`, ...) are refused before that.
 Errors: `503 {error}` when bubblewrap is missing (sandboxes are never silently created without it; the worker's
 path needs `pkgs.bubblewrap`), `400 {error}` for anything else. That includes a folder, or a git repo's top folder or
 `.git`, that is, is inside, or contains a place sandboxes hide: `$HOME` itself, `~/.ssh`, `~/.config` (it contains
@@ -578,6 +581,16 @@ tests). Exactly:
     in the target) comes from git run *inside the sandbox* (same bwrap as the agent's tools; read-only plumbing,
     no filters; its /tmp is `~/.cache/ligand/probes/<handle>/tmp`, not the session's), as text. A fork point is used only if it is a canonical commit and an ancestor of the target tip
     (else the creation `base_rev`).
+  - **Merge base.** The sandbox's changes are measured from the files it had at its last merge (ligand keeps that tree in
+    the shadow, with the merge commit it became), so going on after a merge shows only what is new: merged lines can be
+    edited again, merged work can be undone, and what the human changed or deleted since stays. The fork point counts
+    if nothing was merged yet, if the clone has since moved onto the merge commit or later (fetch + rebase), or if the
+    merge commit is no longer in the target's history (the human undid it: the work shows as new again; after an
+    amend or rebase of it the human may see conflicts with their own copy of it).
+  - **Converted files**: where `.gitattributes` makes the checkout differ from the commit (`eol=crlf`, `ident`,
+    `working-tree-encoding`), ligand notes both versions at creation; a file that still has the checked-out bytes counts
+    as unchanged. Limit: once the agent edits such a file, or checks out a newer version of one, it is taken byte for
+    byte: with `eol=crlf` the whole file shows as changed, and the merge commits it with CRLF.
   - **Snapshot** = the clone's *files*, read by ligand's own walk; **git never opens a path in the clone**. The walk
     goes down from a directory fd with `openat(O_NOFOLLOW)` per component, reads regular files through the fd it
     `fstat`ed (`O_NONBLOCK`), records symlinks as their target text, and writes the blobs into the shadow itself;
@@ -603,7 +616,7 @@ tests). Exactly:
     `would_overwrite` (listed in `workspace_status.would_overwrite`, first 200, and in the 409 body). git itself is
     told the same (`merge --ff-only --no-overwrite-ignore`), should one appear after the check.
   - **The shadow doesn't grow**: each snapshot first deletes every loose object that isn't in the previous snapshot's
-    tree (old file versions, trial merges, old commits). Unchanged files aren't read again (stat cache in the
+    or the last 5 merged trees (old file versions, trial merges, old commits). Unchanged files aren't read again (stat cache in the
     shadow: size, mtime, inode, ctime, mode). One operation per sandbox at a time (a lock file in the shadow).
   - Every git command ligand runs has a timeout (120 s; fetch and fast-forward 600 s).
   - Status, diff and the 3-way `merge-tree --merge-base=<base> <target tip> <snapshot tree>` run in the shadow.
@@ -648,6 +661,11 @@ tests). Exactly:
     folder that contains a repo is an ordinary deletion and shows in the diff.
   - FIFOs, sockets and devices: `skipped_files`. Same refusals as for clones: `too_big` (same limits, over what the
     sandbox changed), `unstable`, `bad_path` (folders nested over 256 deep).
+  - **The human may be working in the folder during a merge.** Right before each step the file there must still be the
+    version the diff was made from, and not open for writing in any program; it is swapped atomically and the version
+    that comes out is checked again, and put back if it was saved in between. A deleted folder loses exactly the files
+    that were reviewed, and is only removed once that emptied it. Otherwise the merge stops there (`merge_failed`). (On
+    a file system without `renameat2` exchange, e.g. NFS, a save in the microseconds between check and write can be lost.)
   - If a merge stops part-way, the steps before it stay applied (the error says how many), the sandbox keeps
     everything, and the next diff shows what is left. A new empty folder isn't listed
     in the diff and doesn't count as pending by itself; it is applied along with other changes.
@@ -677,7 +695,8 @@ change `session.updated` / list order):
 { "state": "active" | "discarded",
   "workspace": "worktree" | "overlay",
   "branch": "ligand/amber-finch" | null,          // null for overlays
-  "base_rev": "<merge-base sha with the canonical branch>" | null,
+  "base_rev": "<merge-base sha with the canonical branch, or the last merge's commit>" | null,
+  "base_tree": "<what the changes are measured from>",   // worktree only: base_rev, or the sandbox's tree at its last merge
   "target_branch": "main" | null,                 // the branch the canonical checkout is on now (null: detached / overlay)
   "target_rev": "<sha>", "head_rev": "<sha>",      // worktree only (head_rev: the clone's HEAD, as its git says)
   "ahead": 2, "behind": 0,                        // agent commits not in target_branch (merges are squashes, so they
@@ -688,10 +707,17 @@ change `session.updated` / list order):
   "tree": "<snapshot tree>", "result_tree": "<tree a squash would commit>" | null,   // worktree only
   "mergeable": true,                              // a merge would go through right now
   "merge_blocker": null | "conflicts with main: README (ask the agent to rebase onto it)",
-  "merge_blocker_code": null | "conflict" | "would_overwrite" | "canonical_dirty" | "detached" | "nested_repo" | "bad_path" | "too_big" | "unstable" | "unrelated" | "unknown",
+  "merge_blocker_code": null | "conflict" | "in_progress" | "would_overwrite" | "canonical_dirty" | "detached" | "nested_repo" | "bad_path" | "too_big" | "unstable" | "unrelated" | "unknown",
   "conflicts": ["README"],
   "would_overwrite": [".env"],                    // worktree only: uncommitted (untracked or ignored) files in the canonical
                                                   // checkout that a merge would replace or delete
+  "in_progress": null | "rebase" | "merge" | "cherry-pick" | "revert" | "bisect",   // worktree only: the agent's git is in the
+                                                  // middle of it; merging is refused until it is finished or aborted
+  "lost_on_discard": null | {                     // worktree only: neither merged nor kept by a discard: warn beforehand.
+    "ignored": {"count": 2, "names": [".env", "node_modules/"]},     // a folder counts once; first 20 names
+    "submodules": {"count": 1, "names": ["vendor/x"]},               // with commits or edits of their own
+    "stashes": {"count": 1, "names": ["On ligand/amber-finch: half an idea"]} },   // null: unknown (no snapshot could be made:
+                                                  // a discard keeps the whole clone in the trash then)
   "skipped_files": ["pipe"],                      // FIFOs, sockets, devices left out of the snapshot (first 50)
   "stale": false,                                 // true: not recomputed because a turn or background job is running;
                                                   // the other fields are the last ones computed
@@ -710,12 +736,12 @@ files: [{path, status: "added" |
 "modified" | "deleted", insertions, deletions, binary}], diff: "unified diff text (git format; overlays: difflib,
 `diff --ligand a/x b/x` headers)", truncated: bool (diff capped at 2 MB), workspace_status}`. Worktree: exactly
 what a merge would commit: from the target tip to the squash result tree (the sandbox's files, uncommitted and
-untracked (not ignored) ones included, 3-way-merged onto the target if it moved since the fork point); on conflict,
-from the fork point to the sandbox's files. 400 if the session isn't sandboxed, 409 if discarded, `409 {reason:
+untracked (not ignored) ones included, 3-way-merged onto the target; see Merge base above); on conflict,
+from the merge base to the sandbox's files. 400 if the session isn't sandboxed, 409 if discarded, `409 {reason:
 "nested_repo" | "bad_path" | "too_big" | "unstable" | "unrelated", error, workspace_status}` if the sandbox can't
 be snapshotted, `409 {reason: "busy", error, workspace_status: {..., stale: true}}` while a turn or a background
 job runs. `fingerprint`
-identifies exactly this content (worktree: fork point + snapshot tree + target tip + result tree, so it also
+identifies exactly this content (worktree: merge base + snapshot tree + target tip + result tree + target branch name, so it also
 changes when the canonical branch moves; overlay: every changed path with its content hash, binaries included);
 pass it to merge.
 
@@ -730,14 +756,14 @@ the reviewed target tip ("ligand: merge session <handle> (<title>)", author = th
 user, body lists the agent's commit subjects as text; title and subjects have control characters replaced and are
 cut at 200 characters, trailer `Ligand-Session: <sid>`). None of the agent's
 commit objects reach the canonical repo; the agent's clone is not touched (its commits stay unmerged there, which
-is fine: the next merge is measured from its fork point and comes out empty until it changes something). If the
+is fine: the next merge is measured from the files this one merged). If the
 canonical branch moved between review and merge, the fingerprint no longer matches (`changed_since_review`). Overlay: the upper dir is applied to the real folder (new/changed files and symlinks,
 deletions from whiteouts, opaque directories) and then emptied. Overlay `conflict`: if any path the upper dir
-touches changed in the real folder since the overlay was made (size or content; created or deleted there), nothing
+touches changed in the real folder since the overlay was made (its content, always read; created or deleted there), nothing
 is copied and `conflicts` lists them (also shown beforehand as `workspace_status.mergeable: false`,
 `merge_blocker_code: "conflict"`); after a merge the merged files become the new base. Refusals are
 `409 {merged: false, reason, error, conflicts, workspace_status}` with `reason`:
-`busy` (a turn, a background job, or another merge or discard is running), `would_overwrite` (+ `would_overwrite:
+`busy` (a turn, a background job, or another merge or discard is running), `in_progress` (the agent's git is in the middle of a rebase, merge, ...: ask it to finish or abort), `would_overwrite` (+ `would_overwrite:
 [paths]`: it would cost the human uncommitted files; they move them, or ask the agent not to touch those paths), `nothing_to_merge`, `changed_since_review` (the workspace or the
 target tip no longer matches `fingerprint`: reload the diff), `diff_truncated` (see above), `canonical_dirty`
 (uncommitted tracked changes or a merge in progress there), `detached`, `nested_repo`, `bad_path`, `too_big`, `unstable`,
@@ -755,10 +781,10 @@ The status recompute at the end of a turn gives up after 60 s (`workspace_status
 counts); the session goes idle regardless.
 
 **`POST /api/sessions/:id/discard`** (humans only; 409 `busy` as above, 409 if already discarded) -> `200
-{discarded: true, branch_rev, kept_ref, kept_rev, trash, kept_error, cleanup_error, workspace_status}` (all also on
+{discarded: true, branch_rev, kept_ref, kept_rev, trash, kept_error, cleanup_error, lost, workspace_status}` (all also on
 workspace_status). **Worktree: files ignored by the clone's `.gitignore` (build output, `node_modules`, an `.env` the
 agent made) and special files are deleted for good**, as is the agent's own commit history; say so in the confirm
-dialog. The rest is kept. Worktree: the clone's files as they were (uncommitted and untracked included) are kept as one
+dialog (`lost_on_discard` has the names beforehand, stashes and edited submodules too; `lost` in the answer, what it was). The rest is kept. Worktree: the clone's files as they were (uncommitted and untracked included) are kept as one
 squashed commit on top of the fork point (never the agent's commits; body lists their subjects), fetched into the
 canonical repo (as for merge) as `kept_ref` = `refs/ligand-discarded/<handle>` (recover: `git branch <name>
 refs/ligand-discarded/<handle>`), then the clone, its shadow and its probe dir are removed (`branch_rev` = the

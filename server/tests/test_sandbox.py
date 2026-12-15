@@ -751,7 +751,9 @@ class Overlay(Base):
             d = os.path.join(lower, "d")
             os.rename(d, d + ".real")
             os.symlink(outside, d)
-            err = W._overlay_apply(s["placement"], [(op, rel, detail)], [{"path": rel, "status": "modified"}])
+            with W._Root(lower) as L:
+                seen = {"d/key": W._fstate(L, "d.real/key")}
+            err = W._overlay_apply(s["placement"], [(op, rel, detail)], seen)
             self.assertIn("stopped at " + rel, err)
             self.outside_untouched(outside)
             os.unlink(d)
@@ -760,10 +762,10 @@ class Overlay(Base):
             # the same op on the real folder goes through
             if op != "rm":
                 with W._Root(s["placement"]["upper"]) as U, W._Root(lower) as L:
-                    W._apply_op(U, L, op, rel, detail)
+                    state = W._apply_op(U, L, op, rel, detail, seen)
                     if rel != "d/key":
                         self.assertIsNotNone(L.lstat(rel))
-                        W._apply_op(U, L, "rm", rel, None)
+                        W._apply_op(U, L, "rm", rel, [[], [rel]] if op == "dir" else None, {rel: state})
 
     def test_race_in_the_real_folder(self):
         """d/ flipped to a symlink out of the real folder while merges write below it: nothing lands outside."""
@@ -2185,3 +2187,409 @@ class FifthReview(Base):
         self.assertFalse(os.path.exists(s["placement"]["root"]))
         ws = self.store.session(s["id"])["workspace_status"]
         self.assertEqual((ws["state"], ws["cleanup_error"]), ("discarded", d["cleanup_error"]))
+
+
+class SixthReview(FifthReview):
+    """Regression tests for the sixth review (of 27f26a0)."""
+
+    def clone(self, files=None):
+        r = self.repo()
+        if files:
+            for p, t in files.items():
+                self.put(r, p, text=t)
+            git(r, "add", "-A")
+            git(r, "commit", "-q", "-m", "files")
+        code, s = self.create(r)
+        self.assertEqual(code, 201, s)
+        return r, s["placement"]["root"], s["id"]
+
+    def paths(self, d):
+        return {f["path"]: f["status"] for f in d["files"]}
+
+    def ok_merge(self, sid):
+        code, m = self.merge(sid)
+        self.assertEqual(code, 200, m)
+        return m
+
+    # ---- 1: going on after a merge
+    def test_s1_editing_merged_lines_again(self):
+        r, c, sid = self.clone({"f": "a\nb\nc\n"})
+        self.put(c, "f", text="a\nB1\nc\n")
+        self.ok_merge(sid)
+        self.assertFalse(self.diff(sid)[1]["workspace_status"]["pending"])
+        self.put(c, "f", text="a\nB2\nc\n")
+        code, d = self.diff(sid)
+        self.assertEqual((code, d["workspace_status"]["conflicts"]), (200, []), d)
+        self.assertIn("-B1\n+B2\n", d["diff"])
+        self.ok_merge(sid)
+        self.assertEqual(self.read(r, "f"), "a\nB2\nc\n")
+
+    def test_s1_undoing_merged_work(self):
+        r, c, sid = self.clone({"f": "a\nb\nc\n"})
+        self.put(c, "f", text="a\nB1\nc\n")
+        self.put(c, "new.txt")
+        self.ok_merge(sid)
+        self.put(c, "f", text="a\nb\nc\n")   # back to what it was at the fork point
+        os.unlink(os.path.join(c, "new.txt"))
+        code, d = self.diff(sid)
+        self.assertEqual((code, self.paths(d)), (200, {"f": "modified", "new.txt": "deleted"}), d)
+        self.ok_merge(sid)
+        self.assertEqual(self.read(r, "f"), "a\nb\nc\n")
+        self.assertFalse(os.path.exists(os.path.join(r, "new.txt")))
+
+    def test_s1_the_humans_changes_after_a_merge_stand(self):
+        r, c, sid = self.clone()
+        self.put(c, "n1.txt")
+        self.put(c, "n2.txt", text="1\n2\n3\n4\n5\n")
+        self.ok_merge(sid)
+        git(r, "rm", "-q", "n1.txt")
+        self.put(r, "n2.txt", text="HUMAN\n2\n3\n4\n5\n")
+        git(r, "commit", "-q", "-a", "-m", "human")
+        self.assertEqual(self.paths(self.diff(sid)[1]), {})   # nothing of the agent's is new
+        self.put(c, "n2.txt", text="1\n2\n3\n4\nAGENT\n")
+        self.ok_merge(sid)
+        self.assertFalse(os.path.exists(os.path.join(r, "n1.txt")), "a file the human deleted came back")
+        self.assertEqual(self.read(r, "n2.txt"), "HUMAN\n2\n3\n4\nAGENT\n")
+        git(r, "rm", "-q", "n2.txt")   # now both changed it: a real conflict, not a silent one
+        git(r, "commit", "-q", "-m", "human 2")
+        self.put(c, "n2.txt", text="more\n")
+        self.assertEqual(self.merge(sid)[1]["reason"], "conflict")
+
+    def test_s1_merge_made_on_a_moved_branch(self):
+        """The merged tree isn't the sandbox's then (it has the human's changes too)."""
+        r, c, sid = self.clone({"f": "a\nb\nc\nd\ne\n"})
+        self.put(r, "f", text="HUMAN\nb\nc\nd\ne\n")
+        git(r, "commit", "-q", "-a", "-m", "human")
+        self.put(c, "f", text="a\nb\nc\nd\nE\n")
+        self.ok_merge(sid)
+        self.assertEqual(self.paths(self.diff(sid)[1]), {})
+        self.put(c, "f", text="a\nb\nc\nd\nE2\n")
+        self.ok_merge(sid)
+        self.assertEqual(self.read(r, "f"), "HUMAN\nb\nc\nd\nE2\n")
+
+    def test_s1_rebased_after_a_merge(self):
+        """The clone moved onto the merge commit (or later): its fork point counts again."""
+        r, c, sid = self.clone({"f": "a\nb\nc\n"})
+        self.put(c, "f", text="a\nB\nc\n")
+        git(c, "commit", "-q", "-a", "-m", "first work")
+        self.ok_merge(sid)
+        self.put(r, "human.txt")
+        git(r, "add", "-A")
+        git(r, "commit", "-q", "-m", "human")
+        git(c, "fetch", "-q", "origin")
+        git(c, "reset", "-q", "--hard", "origin/main")
+        self.assertEqual(self.paths(self.diff(sid)[1]), {})
+        os.unlink(os.path.join(c, "human.txt"))
+        self.put(c, "f", text="a\nB2\nc\n")
+        code, d = self.diff(sid)
+        self.assertEqual(self.paths(d), {"f": "modified", "human.txt": "deleted"})
+        self.assertEqual(d["workspace_status"]["behind"], 0)
+
+    def test_s1_a_merge_the_human_undid(self):
+        r, c, sid = self.clone()
+        self.put(c, "n.txt")
+        self.ok_merge(sid)
+        git(r, "reset", "-q", "--hard", "HEAD^")
+        self.assertEqual(self.paths(self.diff(sid)[1]), {"n.txt": "added"})   # to merge again
+        self.ok_merge(sid)
+        self.assertTrue(os.path.exists(os.path.join(r, "n.txt")))
+
+    def test_s1_commits_listed_once(self):
+        r, c, sid = self.clone()
+        for k in ("one", "two"):
+            self.put(c, k)
+            git(c, "add", "-A")
+            git(c, "commit", "-q", "-m", f"agent {k}")
+            self.assertEqual(self.diff(sid)[1]["workspace_status"]["ahead"], 1)
+            self.ok_merge(sid)
+        body = git(r, "log", "-1", "--format=%B")
+        self.assertIn("agent two", body)
+        self.assertNotIn("agent one", body)
+
+    def test_s1_a_failed_merge_is_not_remembered(self):
+        r, c, sid = self.clone()
+        self.put(c, "n.txt")
+        fp = self.diff(sid)[1]["fingerprint"]
+        real = W._git
+
+        def failing(args, *a, **kw):
+            if args[0] == "merge":
+                return subprocess.CompletedProcess(args, 1, "", "no")
+            return real(args, *a, **kw)
+        W._git = failing
+        try:
+            self.assertEqual(self.merge(sid, fp)[1]["reason"], "merge_failed")
+        finally:
+            W._git = real
+        self.assertEqual(self.paths(self.diff(sid)[1]), {"n.txt": "added"})
+        self.ok_merge(sid)
+
+    # ---- 2, 4: the human edits while an overlay merges
+    def meanwhile(self, sid, at, edit):
+        """Merge, with `edit` happening right before the op on path `at`."""
+        real, done = W._apply_op, []
+
+        def late(U, L, op, rel, *a):
+            if rel == at and not done:
+                done.append(1)
+                edit()
+            return real(U, L, op, rel, *a)
+        W._apply_op = late
+        try:
+            got = self.merge(sid)
+        finally:
+            W._apply_op = real
+        self.assertTrue(done)
+        return got
+
+    def test_s2_edits_during_a_merge_are_never_lost(self):
+        files = {"a.txt": "1\n", "mod.txt": "1\n", "gone.txt": "1\n", "d/x": "1\n", "d/sub/y": "1\n", "tofolder": "1\n"}
+        for at, human, text in (
+                ("mod.txt", "mod.txt", "HUMAN\n"), ("mod.txt", "mod.txt", "9\n"), ("new.txt", "new.txt", "HUMAN\n"),
+                ("newlink", "newlink", "HUMAN\n"), ("gone.txt", "gone.txt", "HUMAN\n"), ("d", "d/sub/y", "HUMAN\n"),
+                ("d", "d/sub/fresh", "HUMAN\n"), ("d", "d/sub/more/deep", "HUMAN\n"), ("tofolder", "tofolder", "HUMAN\n")):
+            with self.subTest(f"{human} {text!r}"):
+                shutil.rmtree(os.path.join(self.tmp, "plain"), True)
+                lower, up, sid = self.plain(**files)
+                self.put(up, "a.txt", text="2\n")
+                self.put(up, "mod.txt", text="2\n")
+                self.put(up, "new.txt")
+                os.symlink("a.txt", os.path.join(up, "newlink"))
+                self.whiteout(os.path.join(up, "gone.txt"))
+                self.whiteout(os.path.join(up, "d"))
+                self.put(up, "tofolder", "inner")
+                code, m = self.meanwhile(sid, at, lambda: self.put(lower, human, text=text))
+                self.assertEqual((code, m["reason"]), (409, "merge_failed"), m)
+                self.assertIn("since the diff was made", m["error"])
+                self.assertEqual(self.read(lower, human), text)
+                self.assertFalse([n for _, _, fs in os.walk(lower) for n in fs if n.startswith(".ligand-merge")])
+                code, m = self.merge(sid)   # and it isn't taken for the known version the next time
+                self.assertEqual((code, m["reason"]), (409, "conflict"), m)
+                self.assertEqual(self.read(lower, human), text)
+
+    def test_s2_a_file_that_appears_in_a_folder_being_deleted(self):
+        lower, up, sid = self.plain(**{"d/x": "1\n", "d/sub/y": "1\n"})
+        self.whiteout(os.path.join(up, "d"))
+        real = os.rmdir
+
+        def rmdir(p, *a, **kw):
+            if p == "sub":   # its files are gone, the last look at it is over
+                self.put(lower, "d", "sub", "late", text="HUMAN\n")
+            return real(p, *a, **kw)
+        W.os.rmdir = rmdir
+        try:
+            code, m = self.merge(sid)
+        finally:
+            W.os.rmdir = real
+        self.assertEqual((code, m["reason"]), (409, "merge_failed"), m)
+        self.assertEqual(self.read(lower, "d/sub/late"), "HUMAN\n")
+
+    def test_s2_no_save_is_lost_in_a_race(self):
+        """A program keeps saving over the file (by rename and in place) while ligand applies an op reviewed against
+        BASE: a save may stop the op, never the op a save."""
+        lower, up, sid = self.plain(f="BASE\n", g="1\n")
+        self.put(up, "f", text="AGENT\n")
+        with W._Root(lower) as L:
+            seen = {"f": W._fstate(L, "f")}
+            import hashlib
+            op = ("file", "f", [hashlib.sha256(b"AGENT\n").hexdigest(), 0o644])
+            human = subprocess.Popen([sys.executable, "-c", (
+                "import os,sys,time,random\np=sys.argv[1]; lost=0; end=time.time()+6; n=0\n"
+                "def save(t, inplace):\n"
+                "    if inplace:\n        with open(p,'w') as f: f.write(t); f.truncate()\n"
+                "    else:\n        open(p+'.save','w').write(t); os.rename(p+'.save',p)\n"
+                "while time.time()<end:\n"
+                "    n+=1; save('BASE\\n',False); time.sleep(random.random()*0.0004)\n"
+                "    t=f'HUMAN {n}\\n'; save(t,n%2); time.sleep(0.002)\n"
+                "    lost+=open(p).read()!=t\n"
+                "print(n,lost)"), os.path.join(lower, "f")], stdout=subprocess.PIPE, text=True)
+            done = 0
+            with W._Root(up) as U:
+                while human.poll() is None:
+                    for real_op in (op, ("rm", "f", None)):
+                        try:
+                            W._apply_op(U, L, *real_op, seen)
+                            done += real_op is op
+                        except OSError:
+                            pass
+        n, lost = human.communicate()[0].split()
+        self.assertGreater(done, 10)
+        self.assertEqual(lost, "0", f"of {n} saves")
+        self.assertEqual([x for x in os.listdir(lower) if x.startswith(".ligand")], [])
+
+    def test_s2_an_open_file_stops_the_merge(self):
+        """A program that has it open for writing would go on writing into the replaced version."""
+        lower, up, sid = self.plain(f="1\n")
+        self.put(up, "f", text="2\n")
+        with open(os.path.join(lower, "f"), "a") as editor:
+            code, m = self.merge(sid)
+            self.assertEqual((code, m["reason"]), (409, "merge_failed"), m)
+            self.assertIn("open for writing", m["error"])
+            editor.write("HUMAN\n")
+        self.assertEqual(self.read(lower, "f"), "1\nHUMAN\n")
+        self.put(lower, "f", text="1\n")
+        with open(os.path.join(lower, "f")):   # open for reading is fine
+            self.assertEqual(self.merge(sid)[0], 200)
+
+    def test_s2_an_edit_right_after_the_write_is_a_conflict_next_time(self):
+        lower, up, sid = self.plain(**{"f": "1\n", "g": "1\n"})
+        self.put(up, "f", text="2\n")
+        self.put(up, "g", text="2\n")
+        code, m = self.meanwhile(sid, "g", lambda: self.put(lower, "f", text="HUMAN\n"))   # f is already written
+        self.assertEqual(code, 200, m)
+        self.put(up, "f", text="3\n")
+        code, m = self.merge(sid)
+        self.assertEqual((code, m["reason"], m["conflicts"]), (409, "conflict", ["f"]), m)
+        self.assertEqual(self.read(lower, "f"), "HUMAN\n")
+
+    def test_s4_same_size_and_time_isnt_the_same_content(self):
+        lower, up, sid = self.plain(f="one\n")
+        p = os.path.join(lower, "f")
+        st = os.stat(p)
+        self.put(p, text="two\n")
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.put(up, "f", text="agent\n")
+        code, m = self.merge(sid)
+        self.assertEqual((code, m["reason"]), (409, "conflict"), m)
+        self.assertEqual(self.read(p), "two\n")
+
+    # ---- 3: the branch is part of what was reviewed
+    def test_s3_branch_switched_between_review_and_merge(self):
+        r, c, sid = self.clone()
+        self.put(c, "n.txt")
+        fp = self.diff(sid)[1]["fingerprint"]
+        git(r, "checkout", "-q", "-b", "other")
+        code, m = self.merge(sid, fp)
+        self.assertEqual((code, m["reason"]), (409, "changed_since_review"), m)
+        # and between ligand's own look and the fast-forward
+        real, n = W._fetch, git(r, "rev-parse", "HEAD")
+        W._fetch = lambda *a: (real(*a), git(r, "checkout", "-q", "main"))
+        try:
+            code, m = self.merge(sid)
+        finally:
+            W._fetch = real
+        self.assertEqual((code, m["reason"]), (409, "changed_since_review"), m)
+        self.assertEqual({git(r, "rev-parse", b) for b in ("main", "other")}, {n})
+        self.ok_merge(sid)
+
+    # ---- 5: what may be overlaid (names only: nothing outside the test's folder is opened)
+    def test_s5_broad_roots(self):
+        me = os.path.realpath(os.path.expanduser("~"))
+        old = os.environ.get("HOME")
+        os.environ["HOME"] = os.path.join(self.tmp, "home")   # as in the reviewer's test: the real ones still count
+        self.addCleanup(lambda: os.environ.__setitem__("HOME", old) if old else os.environ.pop("HOME"))
+        for p in ("/", "/home", me, os.path.dirname(me), os.environ["HOME"], self.tmp, "/etc", "/usr", "/var", "/nix"):
+            with self.assertRaises(W.WsError, msg=p):
+                W._not_broad(p, overlay=True)
+        for p in (os.path.join(me, "notes"), os.path.join(os.environ["HOME"], "notes"), "/srv/x", "/etc/nixos"):
+            W._not_broad(p, overlay=True)
+        W._not_broad("/etc", overlay=False)   # a repo there is cloned, not read whole
+        real, W._manifest = W._manifest, lambda src: self.fail("read " + src)   # refused before anything is read
+        self.addCleanup(setattr, W, "_manifest", real)
+        os.makedirs(os.path.join(os.environ["HOME"]))
+        self.assertEqual(self.create(os.environ["HOME"])[0], 400)
+
+    def test_s5_creation_limits(self):
+        lower = os.path.join(self.tmp, "big")
+        for k in range(8):
+            self.put(lower, f"d{k}", "f", text="x" * 100)
+        read = []
+        real = W._fstate
+        W._fstate = lambda L, rel: read.append(rel) or real(L, rel)
+        self.addCleanup(setattr, W, "_fstate", real)
+        for name, v, says in (("OVERLAY_MAX_FILES", 10, "over 10 files"), ("OVERLAY_MAX_BYTES", 500, "GiB"),
+                              ("OVERLAY_MAX_SECONDS", -1, "too much to read")):
+            old = getattr(W, name, None)
+            setattr(W, name, v)
+            code, e = self.create(lower)
+            setattr(W, name, old)
+            self.assertEqual(code, 400, e)
+            self.assertIn(says, e["error"])
+            self.assertIn("narrower", e["error"])
+        self.assertEqual(read, [])   # names and sizes were enough
+        self.assertEqual(os.listdir(SB.CACHE_ROOT) if os.path.isdir(SB.CACHE_ROOT) else [], [])
+        self.assertEqual(self.create(lower)[0], 201)
+
+    # ---- 6: what isn't kept
+    def test_s6_what_a_discard_would_lose(self):
+        r = self.repo()
+        self.put(r, ".gitignore", text="junk/\n.env\n")
+        sub = os.path.join(self.tmp, "subrepo")
+        os.makedirs(sub)
+        git(sub, "init", "-q")
+        git(sub, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "s")
+        for p in ("vendor/clean", "vendor/edited", "vendor/moved", "vendor/empty"):
+            git(r, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, p)
+        git(r, "add", "-A")
+        git(r, "commit", "-q", "-m", "subs")
+        s = self.create(r)[1]
+        c, sid = s["placement"]["root"], s["id"]
+        none = {"count": 0, "names": []}
+        self.assertEqual(s["workspace_status"]["lost_on_discard"], {"ignored": none, "submodules": none, "stashes": none})
+        for p in ("clean", "edited", "moved"):
+            git(c, "clone", "-q", sub, f"vendor/{p}")
+        self.put(c, "vendor/edited/work.txt")
+        git(os.path.join(c, "vendor/moved"), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+        self.put(c, "README", text="stashed\n")
+        git(c, "stash", "-q", "-m", "half an idea")
+        self.put(c, ".env")
+        for k in range(30):
+            self.put(c, "junk", f"f{k}")
+        want = {"ignored": {"count": 2, "names": [".env", "junk/"]},
+                "submodules": {"count": 2, "names": ["vendor/edited", "vendor/moved"]},
+                "stashes": {"count": 1, "names": ["On ligand/" + s["handle"] + ": half an idea"]}}
+        self.assertEqual(self.diff(sid)[1]["workspace_status"]["lost_on_discard"], want)
+        code, d = self.discard(sid)
+        self.assertEqual((code, d["lost"], d["trash"]), (200, want, None), d)
+        self.assertEqual(self.store.session(sid)["workspace_status"]["lost"], want)
+
+    # ---- 7: files whose checkout isn't their blob
+    def test_s7_converted_files_nobody_changed(self):
+        r = self.repo()
+        self.put(r, ".gitattributes", text="*.bat eol=crlf\n*.id ident\n")
+        self.put(r, "run.bat", text="one\ntwo\n")
+        self.put(r, "v.id", text="$Id$\n")
+        self.put(r, "e.bat", text="one\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-q", "-m", "attrs")
+        s = self.create(r)[1]
+        c, sid = s["placement"]["root"], s["id"]
+        with open(os.path.join(c, "run.bat"), "rb") as f:
+            self.assertEqual(f.read(), b"one\r\ntwo\r\n")   # it was converted
+        ws = self.diff(sid)[1]["workspace_status"]
+        self.assertEqual((ws["pending"], ws["files"], ws["dirty_files"]), (False, 0, 0), ws)
+        self.put(c, "n.txt")
+        self.put(c, "e.bat", text="two\n")
+        os.utime(os.path.join(c, "run.bat"))   # touched, not changed
+        self.assertEqual(self.paths(self.diff(sid)[1]), {"n.txt": "added", "e.bat": "modified"})
+        self.ok_merge(sid)
+        self.assertEqual(git(r, "show", "HEAD:run.bat"), "one\ntwo")
+        self.assertEqual(git(r, "status", "--porcelain"), "")
+
+    # ---- 8: in the middle of something
+    def test_s8_unfinished_rebase_or_merge(self):
+        r, c, sid = self.clone({"f": "a\n"})
+        self.put(c, "f", text="agent\n")
+        git(c, "commit", "-q", "-a", "-m", "agent")
+        self.put(r, "f", text="human\n")
+        git(r, "commit", "-q", "-a", "-m", "human")
+        git(c, "fetch", "-q", "origin")
+        for what, start, stop in (("rebase", ["rebase", "origin/main"], ["rebase", "--abort"]),
+                                  ("merge", ["merge", "origin/main"], ["merge", "--abort"]),
+                                  ("cherry-pick", ["cherry-pick", "origin/main"], ["cherry-pick", "--abort"])):
+            subprocess.run(["git", *start], cwd=c, capture_output=True)
+            code, d = self.diff(sid)
+            ws = d["workspace_status"]
+            self.assertEqual((code, ws["in_progress"], ws["merge_blocker_code"], ws["mergeable"]),
+                             (200, what, "in_progress", False), ws)
+            self.put(c, "f", text="resolved, but not finished\n")
+            code, m = self.merge(sid)
+            self.assertEqual((code, m["reason"]), (409, "in_progress"), m)
+            self.assertIn(f"git {what} --abort", m["error"])
+            git(c, *stop)
+            self.assertIsNone(self.diff(sid)[1]["workspace_status"]["in_progress"])
+        self.assertEqual(self.read(r, "f"), "human\n")
+
+
+for _n in [n for n in dir(FifthReview) if n.startswith("test_")]:
+    setattr(SixthReview, _n, None)   # its helpers, not its tests again

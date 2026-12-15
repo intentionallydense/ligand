@@ -25,12 +25,16 @@ Nothing here deletes anything except ws_discard, which only a human can trigger.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
+import fcntl
 import hashlib
 import json
 import os
+import pwd
 import re
 import secrets
+import signal
 import stat
 import subprocess
 import sys
@@ -178,6 +182,23 @@ def _not_hidden(path: str, cache: str) -> None:
                       "pick a narrower or different folder")
 
 
+SYSTEM_DIRS = ("/", "/bin", "/boot", "/etc", "/home", "/lib", "/media", "/mnt", "/nix", "/nix/store", "/opt", "/root",
+               "/run", "/sbin", "/tmp", "/usr", "/var", "/var/tmp")
+
+
+def _not_broad(path: str, overlay: bool) -> None:
+    """Refuse whole home folders (anybody's, whatever $HOME says) and what contains one; for an overlay, which reads
+    everything in the folder once, the system's top folders too."""
+    homes = {os.path.realpath(os.path.expanduser("~"))}
+    homes.update(os.path.realpath(u.pw_dir) for u in pwd.getpwall()
+                 if u.pw_dir.startswith("/") and (u.pw_uid in (0, os.getuid()) or 1000 <= u.pw_uid < 60000))
+    for h in sorted(homes - {"/", "/var/empty", "/nonexistent"}):
+        if SB._under(h, path):
+            raise WsError(f"{path} {'is' if h == path else 'contains'} a home folder ({h}); pick a folder inside it")
+    if path == "/" or (overlay and path in SYSTEM_DIRS):
+        raise WsError(f"{path} is a whole system folder; pick a narrower one")
+
+
 def _create_worktree(src: str, top: str, handle: str, cache: str, session: str = "") -> dict:
     prefix = _out(["rev-parse", "--show-prefix"], cwd=src)
     head = _git(["rev-parse", "--verify", "-q", "HEAD^{commit}"], cwd=top, check=False).stdout.strip()
@@ -187,6 +208,7 @@ def _create_worktree(src: str, top: str, handle: str, cache: str, session: str =
     repo_gd = os.path.realpath(_out(["rev-parse", "--absolute-git-dir"], cwd=top))
     for p in (os.path.realpath(top), common, repo_gd):
         _not_hidden(p, cache)
+    _not_broad(os.path.realpath(top), overlay=False)
     if _out(["rev-parse", "--show-object-format"], cwd=top) != "sha1":
         raise WsError("sha256 repos aren't supported yet")   # ligand writes blob objects itself
     clone = os.path.join(SB.private_dir(os.path.join(cache, "sandboxes")), handle)
@@ -221,18 +243,42 @@ def _create_worktree(src: str, top: str, handle: str, cache: str, session: str =
         _rmtree(shadow)
         raise
     target = _git(["symbolic-ref", "--short", "-q", "HEAD"], cwd=top, check=False).stdout.strip() or None
+    _note_conversions(shadow, clone, head)
     return {"kind": "sandbox", "workspace": "worktree", "path": cwd, "source": src, "repo": top, "root": clone,
             "repo_git_dir": repo_gd, "git_dir": common, "shadow": shadow, "branch": branch, "base_rev": head,
             "target_branch": target, "session": session}
 
 
+def _note_conversions(shadow: str, clone: str, head: str) -> None:
+    """Files whose checked-out bytes aren't the committed blob (`eol=crlf`, `ident`, `working-tree-encoding` in
+    .gitattributes): {path: [id of the bytes on disk, the blob]}, right after the checkout, so that a snapshot takes
+    a file nobody changed for what it is. Without it every such file would show as changed."""
+    with contextlib.suppress(Refused, WsError):   # too big to snapshot: the status says so
+        S = {"gd": shadow, "wt": clone}
+        was, now_ = _tree_entries(shadow, head), _tree_entries(shadow, _snapshot({}, S, head)[0])
+        conv = {p: [v[2], was[p][2]] for p, v in now_.items()
+                if v[1] == "blob" and p in was and was[p][1] == "blob" and v[2] != was[p][2]}
+        with open(os.path.join(shadow, "ligand-checkout.json"), "w") as f:
+            json.dump(conv, f)
+
+
+def _load(gd: str, name: str, default):
+    try:
+        with open(os.path.join(gd, name)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
 def _create_overlay(src: str, handle: str, cache: str) -> dict:
+    _not_broad(src, overlay=True)
     ov = os.path.join(cache, "overlays", handle)
     if os.path.lexists(ov):
         raise WsError(f"{ov} already exists")
+    base = _manifest(src)   # the real folder as it is, for the merge-time conflict check; nothing is made if refused
     os.makedirs(os.path.join(ov, "upper"), mode=0o700)
     os.makedirs(os.path.join(ov, "work"), mode=0o700)
-    _write_manifest(ov, _manifest(src))   # the real folder as it was, for the merge-time conflict check
+    _write_manifest(ov, base)
     return {"kind": "sandbox", "workspace": "overlay", "path": src, "source": src, "root": src,
             "upper": os.path.join(ov, "upper"), "work": os.path.join(ov, "work")}
 
@@ -312,19 +358,53 @@ def _in_canon(gd: str, rev: str | None, tgt: str) -> bool:
     return bool(rev) and _git(["merge-base", "--is-ancestor", rev, tgt], gd=gd, check=False).returncode == 0
 
 
+MERGED_KEEP = 5           # merges remembered per sandbox (the newest that is in the target counts)
+
+
+def _add_merged(gd: str, rec: dict) -> None:
+    """Remember a merge: {rev: the commit on the canonical branch, tree: the sandbox's files in it, head: the clone's
+    HEAD then}. Written before the branch moves; a record counts only while rev is in the target's history, so a merge
+    that fails, or that the human undoes, changes nothing."""
+    p = os.path.join(gd, "ligand-merged.json")
+    with open(p + ".tmp", "w") as f:
+        json.dump([*_load(gd, "ligand-merged.json", []), rec][-MERGED_KEEP:], f)
+    os.replace(p + ".tmp", p)
+
+
+def _drop_merged(gd: str, rev: str, CN: dict) -> None:
+    """Forget a merge that didn't happen (unless the branch did move, whatever the command said)."""
+    if _git(["merge-base", "--is-ancestor", rev, "HEAD"], **CN, check=False).returncode:
+        recs = [x for x in _load(gd, "ligand-merged.json", []) if x["rev"] != rev]
+        with open(os.path.join(gd, "ligand-merged.json"), "w") as f:
+            json.dump(recs, f)
+
+
+def _last_merged(gd: str, tgt: str, fork: str | None) -> dict | None:
+    """The sandbox's last merge that is in tgt, unless the clone has since moved onto it (the fork point has it too)."""
+    for rec in reversed(_load(gd, "ligand-merged.json", [])):
+        if _in_canon(gd, rec["rev"], tgt):
+            return None if fork and _in_canon(gd, rec["rev"], fork) else rec
+    return None
+
+
 def _clone_facts(pl: dict, S: dict, tgt: str) -> dict:
     """What the agent's git says (from inside the sandbox): HEAD, where it forked from the canonical branch, the
-    commit subjects since. base is only ever a canonical commit that is an ancestor of tgt."""
+    commit subjects since. fork is only ever a canonical commit that is an ancestor of tgt.
+    from: what the sandbox's changes are measured from (the 3-way merge base): the files it had at its last merge, or
+    the fork point if it never merged or has moved onto newer canonical commits since. base: the commit of that."""
     lines = (_probe(pl, ["rev-parse", "HEAD", "HEAD^{tree}"]) or "").split("\n")
     head, head_tree = _sha(lines[0] if lines else None), _sha(lines[1] if len(lines) > 1 else None)
     base = _sha(_probe(pl, ["merge-base", "HEAD", tgt])) if head else None
     if not _in_canon(S["gd"], base, tgt):
         base = pl["base_rev"] if _in_canon(S["gd"], pl["base_rev"], tgt) else None
+    last = _last_merged(S["gd"], tgt, base)
     subjects = []
     if head:
-        out = _probe(pl, ["log", "--no-decorate", "--format=%s", "-n", "10000", "HEAD", "--not", tgt]) or ""
-        subjects = [ln for ln in out.split("\n") if ln]
-    return {"head": head, "head_tree": head_tree, "base": base, "subjects": subjects}
+        log = ["log", "--no-decorate", "--format=%s", "-n", "10000", "HEAD", "--not", tgt]
+        out = _probe(pl, [*log, last["head"]]) if last and last["head"] else None   # those of the last merge are in it
+        subjects = [ln for ln in (out if out is not None else _probe(pl, log) or "").split("\n") if ln]
+    return {"head": head, "head_tree": head_tree, "fork": base, "subjects": subjects,
+            "base": last["rev"] if last else base, "from": last["tree"] if last else base}
 
 
 # ---- snapshot: ligand's own walk of the clone ------------------------------------------------------------
@@ -412,13 +492,14 @@ def _tree_entries(gd: str, tree: str) -> dict:
 
 
 def _gc(gd: str) -> None:
-    """Delete the shadow's loose objects except those of the last snapshot tree (refs/ligand/snapshot):
+    """Delete the shadow's loose objects except those of the last snapshot tree (refs/ligand/snapshot) and of the
+    merged ones (they are merge bases):
     status refreshes leave no garbage (old file versions, trial-merge trees, old commits)."""
     keep = set()
     cur = _git(["rev-parse", "-q", "--verify", "refs/ligand/snapshot"], gd=gd, check=False).stdout.strip()
-    if cur:
-        keep.add(cur)
-        keep.update(v[2] for v in _tree_entries(gd, cur).values())
+    for tree in {cur, *(rec["tree"] for rec in _load(gd, "ligand-merged.json", []))} - {""}:
+        keep.add(tree)
+        keep.update(v[2] for v in _tree_entries(gd, tree).values())
     objs = os.path.join(gd, "objects")
     for d in os.listdir(objs):
         if d.startswith("tmp_obj_"):
@@ -445,7 +526,6 @@ class _Lock:
 
     def __enter__(self):
         if self.path and os.path.isdir(os.path.dirname(self.path)):
-            import fcntl
             self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
             end = time.monotonic() + LOCK_SECONDS
             while True:
@@ -467,7 +547,7 @@ class _Lock:
             os.close(self.fd)   # releases the flock
 
 
-def _snapshot(pl: dict, S: dict, base: str) -> tuple[str, list]:
+def _snapshot(pl: dict, S: dict, base: str, left_out: dict | None = None) -> tuple[str, list]:
     """(tree, skipped) of the clone's files as they are now, on top of `base` (a canonical commit): regular files
     (content and executable bit), symlinks (their target), directories; untracked files ignored by the clone's
     .gitignore files are left out unless `base` tracks them (`git check-ignore --no-index` on the walked paths,
@@ -475,7 +555,10 @@ def _snapshot(pl: dict, S: dict, base: str) -> tuple[str, list]:
     else (FIFOs, sockets, devices) is skipped and listed. Refused: a nested `.git` (nested_repo), names git treats
     as .git (bad_path), more than SNAP_MAX_FILES files or SNAP_MAX_BYTES bytes (too_big), a walk that takes
     longer than SNAP_MAX_SECONDS or files that change under it (unstable). Not one path in the clone is opened by
-    git, and no object of the clone's is read."""
+    git, and no object of the clone's is read. left_out collects what isn't in the tree: "ignored" names (a folder
+    once, with a /), and "submodules" with files in them ({path: the commit the base has})."""
+    left_out = {} if left_out is None else left_out
+    left_out.update(ignored=[], submodules={})
     import time as _time
     gd, root = S["gd"], S["wt"]
     t0 = _time.time()
@@ -491,6 +574,7 @@ def _snapshot(pl: dict, S: dict, base: str) -> tuple[str, list]:
     except (OSError, ValueError):
         cache = {"t": 0, "e": {}}
     new_cache = {}
+    converted = _load(gd, "ligand-checkout.json", {})
     objdir = os.path.join(gd, "objects")
     entries, skipped = [], []   # entries: (mode, id, path)
     nfiles, nbytes = 0, 0
@@ -558,10 +642,17 @@ def _snapshot(pl: dict, S: dict, base: str) -> tuple[str, list]:
                 by_dir: dict = {}
                 for rel, kind, st in items:
                     if rel in ignored:
+                        left_out["ignored"].append(f"{rel}/" if kind == "dir" else rel)
                         continue
                     if rel in gitlinks:   # an uninitialised submodule: keep the base's entry, don't look inside
                         if kind == "dir":
                             entries.append((gitlinks[rel][0], gitlinks[rel][2], rel))
+                            sfd = _open_dir(rootfd, rel)
+                            try:
+                                if os.listdir(sfd):
+                                    left_out["submodules"][rel] = gitlinks[rel][2]
+                            finally:
+                                os.close(sfd)
                         continue
                     if kind == "dir":
                         level.append(rel)
@@ -609,6 +700,8 @@ def _snapshot(pl: dict, S: dict, base: str) -> tuple[str, list]:
                                 finally:
                                     os.close(fd)
                             new_cache[rel] = key + [sha]
+                            if sha == converted.get(rel, [None])[0]:
+                                sha = converted[rel][1]   # as it was checked out: the committed blob
                             entries.append((mode, sha, rel))
                     finally:
                         os.close(dfd)
@@ -694,8 +787,8 @@ def _diff_pair(st: dict) -> tuple[str, str] | None:
     sandbox's files)."""
     if st.get("result_tree"):
         return st["target_rev"], st["result_tree"]
-    if st.get("base_rev") and st.get("tree"):
-        return st["base_rev"], st["tree"]
+    if st.get("base_tree") and st.get("tree"):
+        return st["base_tree"], st["tree"]
     return None
 
 
@@ -789,6 +882,37 @@ def _would_overwrite(L: _Root, old: dict, new: dict) -> list[str]:
     return sorted(out)
 
 
+IN_PROGRESS = (("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge"),
+               ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"), ("BISECT_LOG", "bisect"))
+NAMES_MAX = 20            # names listed per kind in lost_on_discard
+SUBMODULES_MAX = 20       # submodules looked into (two git calls in the sandbox each)
+
+
+def _unfinished(clone: str) -> str | None:
+    """What the agent's git is in the middle of ("rebase", "merge", ...): the files are then half of something. Only
+    the names of git's own marker files are looked at."""
+    with _Root(clone) as R:
+        return next((what for name, what in IN_PROGRESS if R.lstat(f".git/{name}") is not None), None)
+
+
+def _lost(pl: dict, left_out: dict) -> dict:
+    """What neither a merge nor a discard keeps: {"ignored" | "submodules" | "stashes": {"count", "names"}}. A folder
+    counts once. Submodules: those with commits or edits of their own (or that the agent's git can't tell about)."""
+    subs = []
+    for i, (p, oid) in enumerate(sorted(left_out["submodules"].items())):
+        if i >= SUBMODULES_MAX or _sha(_probe(pl, ["-C", p, "rev-parse", "HEAD"])) != oid or \
+                _probe(pl, ["-C", p, "status", "--porcelain"]) != "":
+            subs.append(p)
+    stashes = []
+    with _Root(pl["root"]) as R:
+        has = R.lstat(".git/refs/stash") is not None or R.lstat(".git/logs/refs/stash") is not None
+    if has:
+        out = _probe(pl, ["stash", "list", "--format=%gs"])
+        stashes = [ln[:200] for ln in out.split("\n") if ln] if out is not None else ["(couldn't be listed)"]
+    return {k: {"count": len(v), "names": v[:NAMES_MAX]} for k, v in (
+        ("ignored", sorted(left_out["ignored"])), ("submodules", subs), ("stashes", stashes))}
+
+
 def _worktree_status(pl: dict) -> dict:
     S = _shadow(pl)
     gd, branch = S["gd"], pl["branch"]
@@ -796,33 +920,35 @@ def _worktree_status(pl: dict) -> dict:
     tgt_branch = _git(["symbolic-ref", "--short", "-q", "HEAD"], **CN, check=False).stdout.strip() or None
     tgt = _out(["rev-parse", "HEAD"], **CN)
     facts = _clone_facts(pl, S, tgt)
-    base = facts["base"]
+    base, since = facts["base"], facts["from"]
     st = {"state": "active", "workspace": "worktree", "branch": branch, "base_rev": base, "target_branch": tgt_branch,
           "target_rev": tgt, "head_rev": facts["head"], "ahead": len(facts["subjects"]), "behind": 0,
           "dirty_files": 0, "files": 0, "insertions": 0, "deletions": 0, "pending": False, "mergeable": False,
           "merge_blocker": None, "merge_blocker_code": None, "conflicts": [], "tree": None, "result_tree": None,
-          "fingerprint": None, "would_overwrite": []}
+          "fingerprint": None, "would_overwrite": [], "base_tree": since, "in_progress": _unfinished(pl["root"]),
+          "lost_on_discard": None}
     if base is None:
         return {**st, "pending": True, "merge_blocker_code": "unrelated",
                 "merge_blocker": f"the sandbox shares no history with {tgt_branch or 'the canonical checkout'}"}
     try:
-        tree, skipped = _snapshot(pl, S, base)
+        left_out: dict = {}
+        tree, skipped = _snapshot(pl, S, since, left_out)
     except Refused as e:
         return {**st, "pending": True, "merge_blocker_code": e.code, "merge_blocker": str(e)}
-    refused, st = st, {**st, "skipped_files": skipped}
+    refused, st = st, {**st, "skipped_files": skipped, "lost_on_discard": _lost(pl, left_out)}
     st.update(tree=tree, behind=int(_out(["rev-list", "--count", f"{base}..{tgt}"], gd=gd)),
               dirty_files=_dirty(pl, S, facts, tree))
-    if tgt == base:
+    if tgt == since:
         result, conflicts, mt_err = tree, [], None
     else:   # 3-way in the shadow's object store only: nothing checked out changes
-        r = _git(["merge-tree", "--write-tree", "--name-only", "--no-messages", f"--merge-base={base}", tgt, tree],
+        r = _git(["merge-tree", "--write-tree", "--name-only", "--no-messages", f"--merge-base={since}", tgt, tree],
                  gd=gd, check=False)
         result = _sha(r.stdout.split("\n", 1)[0]) if r.returncode == 0 else None
         conflicts = [ln for ln in r.stdout.split("\n")[1:] if ln][:200] if r.returncode == 1 else []
         mt_err = None if r.returncode in (0, 1) else r.stderr.strip()[:300]
     st["result_tree"] = result
     with _Root(os.path.realpath(pl["repo"])) as L:
-        old, new = _tree_entries(gd, tgt if result else base), _tree_entries(gd, result or tree)
+        old, new = _tree_entries(gd, tgt if result else since), _tree_entries(gd, result or tree)
         try:
             _refuse_new_bare(L, old, new)
         except Refused as e:
@@ -832,7 +958,12 @@ def _worktree_status(pl: dict) -> dict:
     pending = result != _out(["rev-parse", f"{tgt}^{{tree}}"], gd=gd) if result else True
     files = _numstat(gd, *_diff_pair(st)) if pending else []
     blocker, code = None, None
-    if not tgt_branch:
+    if st["in_progress"]:
+        what = st["in_progress"]
+        code, blocker = "in_progress", (f"the agent's git is in the middle of a {what}, so its files may be half done; ask "
+                                        f"the agent to finish it or to undo it (`git {what} "
+                                        f"{'reset' if what == 'bisect' else '--abort'}`)")
+    elif not tgt_branch:
         code, blocker = "detached", "the canonical checkout isn't on a branch (detached HEAD)"
     elif _git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], **CN, check=False).returncode == 0:
         code, blocker = "canonical_dirty", "the canonical checkout has a merge in progress"
@@ -854,8 +985,8 @@ def _worktree_status(pl: dict) -> dict:
             "deletions": sum(f["deletions"] for f in files), "pending": pending, "conflicts": conflicts,
             "mergeable": pending and blocker is None, "merge_blocker": blocker, "merge_blocker_code": code,
             # what a review saw: the sandbox's files, where they were measured from, and the exact tree a merge
-            # would commit on top of exactly this target tip
-            "fingerprint": hashlib.sha1(f"{base}:{tree}:{tgt}:{result}".encode()).hexdigest()}
+            # would commit on top of exactly this target tip, on this branch
+            "fingerprint": hashlib.sha1(f"{since}:{tree}:{tgt}:{result}:{tgt_branch}".encode()).hexdigest()}
 
 
 # ---- overlay: every path from a root fd ---------------------------------------------------------------------
@@ -954,21 +1085,20 @@ class _Root:
         finally:
             os.close(fd)
 
-    def files(self, rel: str, skip_unreadable: bool = False) -> list[str]:
-        """Everything below folder `rel` that isn't a folder (symlinks included, never followed)."""
-        out, todo = [], [rel]
+    def tree(self, rel: str) -> tuple[list[str], list[str]]:
+        """(everything below folder `rel` that isn't a folder, the folders, parents first, `rel` included); symlinks
+        are never followed."""
+        out, dirs, todo = [], [], [rel]
         while todo:
             d = todo.pop()
-            try:
-                listing = self.list(d)
-            except PermissionError:
-                if not skip_unreadable:
-                    raise
-                continue
-            for n, st in listing:
+            dirs.append(d)
+            for n, st in self.list(d):
                 p = f"{d}/{n}" if d else n
                 (todo if stat.S_ISDIR(st.st_mode) else out).append(p)
-        return sorted(out)
+        return sorted(out), dirs
+
+    def files(self, rel: str) -> list[str]:
+        return self.tree(rel)[0]
 
 
 def _rm_at(dirfd: int, name: str, force: bool = False, depth: int = 0) -> None:
@@ -1006,23 +1136,82 @@ def _empty(path: str) -> None:
 
 
 # ---- overlay base record (conflict check) ------------------------------------------------------------------
-def _fstate(R: _Root, rel: str, with_sha: bool = True) -> list | None:
-    """[size, mtime_ns, sha256 | link target] of a file or symlink; None if missing (or behind a symlinked
-    folder), or not a file."""
-    st = R.lstat(rel)
-    if st is None:
+def _state_at(d: int, n: str) -> list | None:
+    """[size, mtime_ns, sha256 | link target] of the file or symlink n in folder d; None if missing or a folder."""
+    try:
+        st = os.stat(n, dir_fd=d, follow_symlinks=False)
+        if stat.S_ISDIR(st.st_mode):
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            return [0, 0, "link:" + os.readlink(n, dir_fd=d)]
+        if not stat.S_ISREG(st.st_mode):
+            return [0, 0, f"special:{stat.S_IFMT(st.st_mode):o}"]
+        h, fd = hashlib.sha256(), os.open(n, FILE_FLAGS, dir_fd=d)
+    except FileNotFoundError:
         return None
-    if stat.S_ISLNK(st.st_mode):
-        return [0, 0, "link:" + R.readlink(rel)]
-    if not stat.S_ISREG(st.st_mode):
-        return None
-    return [st.st_size, st.st_mtime_ns, R.sha(rel)[0] if with_sha else None]
+    with os.fdopen(fd, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+        st = os.fstat(fd)
+    return [st.st_size, st.st_mtime_ns, h.hexdigest()]
+
+
+def _fstate(R: _Root, rel: str) -> list | None:
+    """_state_at by path; None too if it's behind a symlinked folder."""
+    try:
+        with R.at(rel) as (d, n):
+            return _state_at(d, n)
+    except OSError as e:
+        if e.errno in GONE:
+            return None
+        raise
+
+
+def _same(a: list | None, b: list | None) -> bool:
+    """The same content (the time of change doesn't matter, and proves nothing)."""
+    return a is b if a is None or b is None else (a[0], a[2]) == (b[0], b[2])
+
+
+OVERLAY_MAX_FILES = int(os.environ.get("LIGAND_OVERLAY_MAX_FILES", "100000"))     # in a folder to overlay: entries
+OVERLAY_MAX_BYTES = int(os.environ.get("LIGAND_OVERLAY_MAX_BYTES", str(5 << 30)))   # their total size
+OVERLAY_MAX_SECONDS = 120                                                           # and the time to read them all
 
 
 def _manifest(src: str) -> dict:
-    """{rel path: [size, mtime_ns, sha]} of every file and symlink under the real folder (symlinks not followed)."""
+    """{rel path: [size, mtime_ns, sha]} of every file and symlink under the real folder (symlinks not followed).
+    WsError if it's too big: every file is read once, and a wrong pick (a whole home folder) must not read on and on."""
+    end, out, files, count, size = time.monotonic() + OVERLAY_MAX_SECONDS, {}, [], 0, 0
+
+    def check():
+        what = (f"over {OVERLAY_MAX_FILES} files and folders" if count > OVERLAY_MAX_FILES else
+                f"over {OVERLAY_MAX_BYTES / (1 << 30):.1f} GiB of files" if size > OVERLAY_MAX_BYTES else
+                f"too much to read in {OVERLAY_MAX_SECONDS} s" if time.monotonic() > end else None)
+        if what:
+            raise WsError(f"{src} has {what}; a sandbox of a folder outside git reads all of it once. Pick a narrower "
+                          "folder, or put it in git (LIGAND_OVERLAY_MAX_FILES / _BYTES raise the limits)")
     with _Root(src) as L:
-        return {p: st for p in L.files("", skip_unreadable=True) if (st := _fstate(L, p)) is not None}
+        todo = [""]
+        while todo:   # names and sizes first: too much is refused before anything is read
+            d = todo.pop()
+            try:
+                listing = L.list(d)
+            except PermissionError:
+                continue
+            count += len(listing)
+            for n, st in listing:
+                p = f"{d}/{n}" if d else n
+                if stat.S_ISDIR(st.st_mode):
+                    todo.append(p)
+                else:
+                    files.append(p)
+                    size += st.st_size if stat.S_ISREG(st.st_mode) else 0
+            check()
+        for p in files:
+            check()
+            st = _fstate(L, p)
+            if st is not None:
+                out[p] = st
+    return out
 
 
 def _manifest_path(pl: dict) -> str:
@@ -1044,23 +1233,17 @@ def _read_manifest(pl: dict) -> dict:
         return {}   # no record: every touched file that exists now counts as changed (fail closed)
 
 
-def _overlay_conflicts(pl: dict, L: _Root, files: list[dict]) -> list[str]:
-    """Touched paths whose real-folder version differs from the one recorded when the overlay was made."""
-    base, out = _read_manifest(pl), []
+def _overlay_conflicts(pl: dict, L: _Root, files: list[dict]) -> tuple[list[str], dict]:
+    """(touched paths whose real-folder version isn't the one recorded when the overlay was made, {path: what is there
+    now}). Every one of them is read: a size and a time can stay the same over an edit."""
+    base, out, seen = _read_manifest(pl), [], {}
     for f in files:
         rel = f["path"]
-        then, now_ = base.get(rel), _fstate(L, rel, with_sha=False)
-        if f.pop("replaced", False) and then is None:
-            out.append(rel)   # a file or link was there that the record doesn't know (e.g. a folder turned symlink)
-            continue
-        if then is None and now_ is None:
-            continue
-        if then is None or now_ is None or then[0] != now_[0]:
+        then, seen[rel] = base.get(rel), _fstate(L, rel)
+        # "replaced": a file or link was there that the record may not know (e.g. a folder turned symlink)
+        if (f.pop("replaced", False) and then is None) or not _same(then, seen[rel]):
             out.append(rel)
-        elif then[1] != now_[1] or str(then[2]).startswith("link:"):   # same size: the content decides
-            if (_fstate(L, rel) or [None] * 3)[2] != then[2]:
-                out.append(rel)
-    return out
+    return out, seen
 
 
 # ---- overlay internals ----------------------------------------------------------------------------------
@@ -1085,7 +1268,8 @@ def _opaque(fd) -> bool:
 
 
 def _overlay_plan(U: _Root, L: _Root) -> tuple[list[tuple], list[dict], list[str]]:
-    """What applying the upper dir to the real folder does: ops in order, (op, rel path, detail), with op "rm" |
+    """What applying the upper dir to the real folder does: ops in order, (op, rel path, detail), with op "rm" (a
+    folder: [the files below it, the folders, deepest first]) |
     "dir" (a new folder: [mode, replaces a file or link]) | "file" ([sha256, mode]) | "link" (target); the per-file change list [{path, status}];
     and the special files skipped. Only names listed from an fd make paths, so none can leave the folder."""
     ops: list[tuple] = []
@@ -1096,10 +1280,13 @@ def _overlay_plan(U: _Root, L: _Root) -> tuple[list[tuple], list[dict], list[str
 
     def deleted(rel):
         st = L.lstat(rel)
-        if st is not None:
-            ops.append(("rm", rel, None))
-            below = L.files(rel) if stat.S_ISDIR(st.st_mode) else []
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            below, dirs = L.tree(rel)
+            ops.append(("rm", rel, [below, dirs[::-1]]))
             files.extend({"path": f, "status": "deleted"} for f in below or [rel])
+        elif st is not None:
+            ops.append(("rm", rel, None))
+            files.append({"path": rel, "status": "deleted"})
 
     todo = [("", False)]
     while todo:
@@ -1297,8 +1484,8 @@ def _overlay_diff(U: _Root, L: _Root, files: list[dict]) -> str:
     return "".join(chunks)
 
 
-def _overlay_look(pl: dict) -> tuple[dict, list[dict], str, list[tuple]]:
-    """(status, files, diff, ops): one reading of the overlay. The fingerprint covers the ops, contents and modes
+def _overlay_look(pl: dict) -> tuple[dict, list[dict], str, list[tuple], dict]:
+    """(status, files, diff, ops, {path: the real folder's version it was compared with}): one reading of the overlay. The fingerprint covers the ops, contents and modes
     included, so a merge that applies these ops applies what was reviewed."""
     if not os.path.isdir(pl["upper"]):
         raise WsError(f"the overlay {pl['upper']} is gone")
@@ -1311,12 +1498,12 @@ def _overlay_look(pl: dict) -> tuple[dict, list[dict], str, list[tuple]]:
             ops, files, skipped = _overlay_plan(U, L)
             _refuse_git(U, L, ops)
             diff = _overlay_diff(U, L, files)
-            conflicts = _overlay_conflicts(pl, L, files)
+            conflicts, seen_real = _overlay_conflicts(pl, L, files)
         except (Refused, OSError) as e:
             code = e.code if isinstance(e, Refused) else "unstable"
             why = str(e) if isinstance(e, Refused) else \
                 f"files changed or couldn't be read while ligand looked at them ({e}); try again"
-            return {**st, "merge_blocker_code": code, "merge_blocker": why, "refused": True}, [], "", []
+            return {**st, "merge_blocker_code": code, "merge_blocker": why, "refused": True}, [], "", [], {}
     blocker = None
     if conflicts:
         blocker = "changed in the real folder since the sandbox was made: " + ", ".join(conflicts[:10]) + \
@@ -1326,38 +1513,155 @@ def _overlay_look(pl: dict) -> tuple[dict, list[dict], str, list[tuple]]:
               deletions=sum(f["deletions"] for f in files), pending=bool(files), mergeable=not conflicts,
               merge_blocker=blocker, merge_blocker_code="conflict" if conflicts else None, conflicts=conflicts[:200],
               skipped_files=skipped[:50], fingerprint=hashlib.sha1(seen.encode()).hexdigest() if files else None)
-    return st, files, diff, ops
+    return st, files, diff, ops, seen_real
 
 
 def _overlay_status(pl: dict) -> dict:
     return _overlay_look(pl)[0]
 
 
-def _apply_op(U: _Root, L: _Root, op: str, rel: str, detail) -> None:
+# The human can save a file at any moment, also between a check and the write after it. So a version is checked after
+# it has been moved aside (atomically: renameat2), when no one can open it by its name any more, and put back if it
+# isn't the reviewed one.
+CHANGED = "it changed in the real folder since the diff was made"
+NOREPLACE, EXCHANGE = 1, 2
+_libc = ctypes.CDLL(None, use_errno=True)
+
+
+def _renameat2(d: int, a: str, b: str, flag: int) -> bool:
+    """Rename within folder d; False if this system or file system can't do it with that flag."""
+    if not hasattr(_libc, "renameat2"):
+        return False
+    if _libc.renameat2(d, os.fsencode(a), d, os.fsencode(b), ctypes.c_uint(flag)) == 0:
+        return True
+    e = ctypes.get_errno()
+    if e in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+        return False
+    raise OSError(e, os.strerror(e))
+
+
+def _written_to(d: int, n: str) -> bool:
+    """Some program has the file open for writing (a read lease is refused then). False if that can't be told."""
+    try:
+        fd = os.open(n, FILE_FLAGS, dir_fd=d)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)   # ignored by default; the usual SIGIO would end the process
+        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+        return False
+    except OSError as e:
+        return e.errno == errno.EAGAIN
+    finally:
+        os.close(fd)
+
+
+def _check(d: int, n: str, want: list | None) -> None:
+    """OSError unless d/n is what the diff was made from, and nobody is writing to it."""
+    if want is not None and _written_to(d, n):
+        raise OSError(errno.ETXTBSY, "another program has it open for writing")
+    if not _same(_state_at(d, n), want):
+        raise OSError(errno.ESTALE, CHANGED)
+
+
+def _unlink(d: int, n: str, want: list | None) -> None:
+    """Delete the reviewed version of d/n, and no other."""
+    _check(d, n, want)
+    aside = f".ligand-merge-{secrets.token_hex(8)}"
+    try:
+        if not _renameat2(d, n, aside, NOREPLACE):
+            return os.unlink(n, dir_fd=d)
+    except FileNotFoundError:
+        raise OSError(errno.ESTALE, CHANGED)
+    try:
+        _check(d, aside, want)
+    except OSError:
+        with contextlib.suppress(FileExistsError):   # saved again meanwhile: then that is the human's latest
+            _renameat2(d, aside, n, NOREPLACE)
+            raise
+        os.unlink(aside, dir_fd=d)
+        raise
+    os.unlink(aside, dir_fd=d)
+
+
+def _remove(L: _Root, rel: str, detail, seen: dict) -> None:
+    """Delete exactly what was reviewed: each file as it was then, each folder only once that has emptied it."""
+    if detail is None:
+        with L.at(rel) as (d, n):
+            return _unlink(d, n, seen.get(rel))
+    files, dirs = detail
+    now_, now_dirs = L.tree(rel)
+    if set(now_) != set(files) or set(now_dirs) != set(dirs):   # nothing is touched then
+        raise OSError(errno.ESTALE, "files were added to it or removed from it in the real folder since the diff was made")
+    for f in files:
+        with L.at(f) as (d, n):
+            _unlink(d, n, seen.get(f))
+    for p in dirs:
+        with L.at(p) as (d, n):
+            os.rmdir(n, dir_fd=d)   # never more: a file that appeared meanwhile stops it
+
+
+def _put(d: int, tmp: str, n: str, want: list | None) -> None:
+    """Move the finished tmp to its name, over the reviewed version only."""
+    if want is None:
+        try:   # atomic: fails if anything is there, whenever it came
+            os.link(tmp, n, src_dir_fd=d, dst_dir_fd=d, follow_symlinks=False)
+            return os.unlink(tmp, dir_fd=d)
+        except FileExistsError:
+            raise OSError(errno.ESTALE, CHANGED)
+        except OSError as e:
+            if e.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK):   # no hard links here
+                raise
+    _check(d, n, want)
+    ours = os.stat(tmp, dir_fd=d, follow_symlinks=False).st_ino
+    try:
+        if want is None or not _renameat2(d, tmp, n, EXCHANGE):
+            return os.rename(tmp, n, src_dir_fd=d, dst_dir_fd=d)   # replaces a symlink at n, never follows it
+    except FileNotFoundError:
+        raise OSError(errno.ESTALE, CHANGED)
+    try:
+        _check(d, tmp, want)   # what was at n
+    except OSError:
+        try:
+            _renameat2(d, tmp, n, EXCHANGE)
+            if os.stat(tmp, dir_fd=d, follow_symlinks=False).st_ino != ours:   # saved again meanwhile: that one stays
+                _renameat2(d, tmp, n, EXCHANGE)
+        except FileNotFoundError:   # n was deleted meanwhile
+            _renameat2(d, tmp, n, NOREPLACE)
+        raise
+    os.unlink(tmp, dir_fd=d)
+
+
+def _apply_op(U: _Root, L: _Root, op: str, rel: str, detail, seen: dict) -> list | None:
     """One op on the real folder, relative to the fd of the destination's parent. OSError if any folder on the way
-    is (now) a symlink or missing, or the sandbox's file isn't the reviewed one; nothing is written then."""
+    is (now) a symlink or missing, the sandbox's file isn't the reviewed one, or the real folder's isn't the one it was
+    compared with (`seen`), checked right before the write. Returns the state written (None: no file there)."""
+    if op == "rm":
+        return _remove(L, rel, detail, seen)
     with L.at(rel) as (d, n):
-        if op == "rm":
-            return _rm_at(d, n)
         if op == "dir":
             with contextlib.suppress(FileNotFoundError):
                 st = os.stat(n, dir_fd=d, follow_symlinks=False)
                 if stat.S_ISDIR(st.st_mode):
-                    return   # made there meanwhile: it isn't ours to change
+                    return None   # made there meanwhile: it isn't ours to change
                 if not detail[1]:
                     raise OSError(errno.ENOTDIR, "it wasn't there when the diff was made")
-                os.unlink(n, dir_fd=d)   # a file or symlink replaced by a folder: never written through
+                _unlink(d, n, seen.get(rel))   # a file or symlink replaced by a folder: never written through
             os.mkdir(n, 0o700, dir_fd=d)
             fd = os.open(n, DIR_FLAGS, dir_fd=d)
             try:
                 os.fchmod(fd, (os.fstat(fd).st_mode & 0o7000) | detail[0])
             finally:
                 os.close(fd)
-            return
+            return None
         tmp = f".ligand-merge-{secrets.token_hex(8)}"
         try:
             if op == "link":
                 os.symlink(detail, tmp, dir_fd=d)
+                state = [0, 0, "link:" + detail]
             else:
                 h = hashlib.sha256()
                 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=d)
@@ -1371,40 +1675,32 @@ def _apply_op(U: _Root, L: _Root, op: str, rel: str, detail) -> None:
                     st = os.fstat(f.fileno())
                     os.fchmod(out.fileno(), detail[1])
                     os.utime(out.fileno(), ns=(st.st_atime_ns, st.st_mtime_ns))
-            os.rename(tmp, n, src_dir_fd=d, dst_dir_fd=d)   # replaces a symlink at n rather than following it
+                    state = [os.fstat(out.fileno()).st_size, st.st_mtime_ns, detail[0]]
+            _put(d, tmp, n, seen.get(rel))
+            return state
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(tmp, dir_fd=d)
             raise
 
 
-def _overlay_apply(pl: dict, ops: list[tuple], files: list[dict]) -> str | None:
+def _overlay_apply(pl: dict, ops: list[tuple], seen: dict) -> str | None:
     """Apply the reviewed ops to the real folder, then empty the upper dir. If one fails, stop there and say so:
     the sandbox keeps everything, and what was already applied no longer shows as a change."""
-    err, done = None, []
+    err, done, base = None, 0, _read_manifest(pl)
     with _Root(pl["upper"]) as U, _Root(pl["root"]) as L:
         for op, rel, detail in ops:
             try:
-                _apply_op(U, L, op, rel, detail)
-                done.append(rel)
+                state = _apply_op(U, L, op, rel, detail, seen)
             except OSError as e:
-                err = f"stopped at {rel}: {e.strerror or e} ({len(done)} of {len(ops)} steps were applied)"
+                err = f"stopped at {rel}: {e.strerror or e} ({done} of {len(ops)} steps were applied)"
                 break
-        base, applied = _read_manifest(pl), set(done)   # the real folder holds these versions now: the new base
-        for f in files:
-            parts = f["path"].split("/")
-            if not any("/".join(parts[:i]) in applied for i in range(1, len(parts) + 1)):
-                continue
-            if err and f["path"] not in applied and f["status"] != "deleted":
-                continue
-            try:
-                st = _fstate(L, f["path"])
-            except OSError:
-                st = None   # no record: a later change there counts as a conflict (fail closed)
-            if st is None:
-                base.pop(f["path"], None)
-            else:
-                base[f["path"]] = st
+            done += 1
+            # the new base is what was written, not what is there by now: that may be an edit of the human's already
+            for p in [rel, *(detail[0] if op == "rm" and detail else ())]:
+                base.pop(p, None)
+            if state is not None:
+                base[rel] = state
     _write_manifest(os.path.dirname(pl["upper"]), base)
     if not err:
         _empty(pl["upper"])
@@ -1543,7 +1839,7 @@ def _ws_diff(ctx: T.Ctx, placement: dict) -> T.ToolResult:
             files = _numstat(gd, *pair) if pair else []
             diff = _diff_text(gd, pair)
         else:
-            st, files, diff, _ = _overlay_look(pl)
+            st, files, diff, *_ = _overlay_look(pl)
             if st["refused"]:
                 return _ok({"refused": {"reason": st["merge_blocker_code"], "error": st["merge_blocker"]},
                             "status": st})
@@ -1580,7 +1876,7 @@ def _ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str
     pl = placement
     try:
         if pl["workspace"] == "overlay":
-            st, files, diff, ops = _overlay_look(pl)
+            st, files, diff, ops, seen = _overlay_look(pl)
             if st["refused"]:
                 return _ok({"merged": False, "reason": st["merge_blocker_code"], "error": st["merge_blocker"],
                             "conflicts": [], "status": st})
@@ -1595,7 +1891,7 @@ def _ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str
                 return _ok({"merged": False, "reason": "conflict", "conflicts": st["conflicts"], "status": st,
                             "error": st["merge_blocker"] + ". Nothing was copied; reconcile those files (or ask "
                                      "the agent to redo them on top of the new versions), then merge again."})
-            err = _overlay_apply(pl, ops, files)
+            err = _overlay_apply(pl, ops, seen)
             if err:
                 return _ok({"merged": False, "reason": "merge_failed", "conflicts": [], "status": _overlay_status(pl),
                             "error": f"the merge {err}; the sandbox still has all its changes. Look at the real "
@@ -1621,10 +1917,19 @@ def _ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str
         commit = _squash(pl, S, st, title, facts["subjects"], "ligand: merge session")
         incoming = f"refs/ligand-incoming/{handle}"
         _fetch(pl, S, commit, incoming)
-        try:   # a fast-forward of the reviewed tip only; filters off for the checkout of sandbox-made files
+        _add_merged(S["gd"], {"rev": commit, "tree": st["tree"], "head": facts["head"]})
+        r = None
+        try:
+            at = _git(["symbolic-ref", "--short", "-q", "HEAD"], **CN, check=False).stdout.strip()
+            if at != st["target_branch"]:   # switched since the look above: a fast-forward would move the wrong branch
+                return _ok(_moved(_worktree_status(pl), "another branch"))
+            # a fast-forward of the reviewed tip only; filters off for the checkout of sandbox-made files
             # --no-overwrite-ignore: git's own refusal, should an ignored file appear after the check above
-            r = _git(["merge", "--ff-only", "--no-overwrite-ignore", "-q", commit], **CN, conf=_no_filters(CN), check=False, timeout=600)
+            r = _git(["merge", "--ff-only", "--no-overwrite-ignore", "-q", commit], **CN, conf=_no_filters(CN),
+                     check=False, timeout=600)
         finally:
+            if r is None or r.returncode:
+                _drop_merged(S["gd"], commit, CN)
             _git(["update-ref", "-d", incoming], **CN, check=False)
         if r.returncode:
             return _ok({"merged": False, "reason": "merge_failed", "conflicts": [],
@@ -1681,13 +1986,15 @@ def _ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
                         "cleanup_error": "; ".join(problems) or None})
         handle = handle or pl["branch"].split("/", 1)[1]
         kept_ref, head, keep, why, trash = f"refs/ligand-discarded/{handle}", None, None, None, None
+        lost = None
         if os.path.lexists(pl["root"]):
             try:
                 S = _shadow(pl)
                 tgt = _out(["rev-parse", "HEAD"], **_canon(pl))
                 facts = _clone_facts(pl, S, tgt)
-                head, base = facts["head"], facts["base"] or pl["base_rev"]
-                tree, _ = _snapshot(pl, S, base)
+                head, base, left_out = facts["head"], facts["fork"] or pl["base_rev"], {}
+                tree, _ = _snapshot(pl, S, facts["from"] or base, left_out)
+                lost = _lost(pl, left_out)
                 keep = _squash(pl, S, {"result_tree": tree, "target_rev": base}, "", facts["subjects"],
                                "ligand: discarded work of session")
                 _fetch(pl, S, keep, kept_ref)
@@ -1716,7 +2023,8 @@ def _ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
             except (WsError, OSError) as e:
                 problems.append(f"{p} couldn't be deleted ({getattr(e, 'strerror', None) or e})")
         return _ok({"discarded": True, "branch_rev": head, "kept_ref": kept_ref if keep else None,
-                    "kept_rev": keep, "trash": trash, "kept_error": why, "cleanup_error": "; ".join(problems) or None})
+                    "kept_rev": keep, "trash": trash, "kept_error": why, "cleanup_error": "; ".join(problems) or None,
+                    "lost": None if why else lost})
     except (WsError, OSError, ValueError, KeyError) as e:
         return T.ToolResult(False, str(e), "error")
 

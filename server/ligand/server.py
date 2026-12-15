@@ -665,10 +665,11 @@ class Api:
               "discarded_at": now(), "discarded_by": me["id"], "branch_rev": d.get("branch_rev"),
               "kept_ref": d.get("kept_ref"), "kept_rev": d.get("kept_rev"), "trash": d.get("trash"),
               "kept_error": d.get("kept_error"), "cleanup_error": d.get("cleanup_error"),
+              "lost": d.get("lost"),
               "pending_since": None, "updated_at": now()}
         self.store.set_workspace_status(sid, st)
         return 200, {"discarded": True, **{k: d.get(k) for k in ("branch_rev", "kept_ref", "kept_rev", "trash", "kept_error",
-                                                        "cleanup_error")},
+                                                        "cleanup_error", "lost")},
                      "workspace_status": st}
 
     def pending_merges(self, me, body, q):
