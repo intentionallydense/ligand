@@ -946,10 +946,10 @@ all of them. Errors are `{error, reason}`. Nothing needs migrating: every stored
 - `estimated: false`: the request is the one the provider last counted, give or take the model's reply to it, so
   `used_tokens` = its `prompt_tokens` = `session.usage.context_tokens` (that reply isn't counted yet). Otherwise `true`:
   the current size at the session's last observed tokens-per-char, on the high side: text added since, and everything if nothing
-  was reported yet or another model was asked, counts at least one token per 3 chars. Folding goes by the same estimate.
+  was reported yet or another model was asked, counts at least one token per 3 chars (of UTF-8 bytes, so about one a char for Chinese). Folding goes by the same estimate.
 - `limit`: the provider's `/models` (`limit.context`, as OpenCode Go has it, or `context_length`), else null.
 - **When ligand folds** (12-15, draft — pending Mica's confirmation): `budget` = the smaller of config `fold_budget_tokens` (default
-  400000) and the model's window (its `limit`; if unknown, the one last known for this session, else 128000. Config
+  400000) and the model's window (its `limit`; if unknown, the one last known for that model, else 128000. Config
   `models[].limit: {context, output}` overrides the provider's). `fold_at_tokens` = 80% of it: below that nothing is folded or set
   aside automatically, so the prompt only grows at its end. A turn that ends at or above it starts a **pass**, which folds in
   the background until `fold_to_tokens` = 65%. If a turn cuts in, the pass carries on after it, even below 80%. The memories
@@ -962,6 +962,20 @@ all of them. Errors are `{error, reason}`. Nothing needs migrating: every stored
   memories, then the oldest raw turns (`cut`), and last shortens the newest step's outputs. It stays that way until the next
   pass is over, or the budget changes; nothing is lost, and what fits again is sent again. `used_tokens` is what is sent, so it
   can then be below `fold_at_tokens` while folding is due.
+- Known limit: windows of 8k to 32k fold often, because the fixed parts and the memories fill much of them (simulated coding session:
+  after about half the turns at 8k, a quarter at 32k, 1 in 9 at 64k). Folding further down each time doesn't help below 32k.
+- If the parts that can't be left out (prompt, tools, pins, notes) are over the rail by themselves, nothing is sent: the turn ends with an
+  `info` notice ("not sent: ...") that lists them by size and says what to do.
+- **A request the provider refuses as too long** is sent once more in the same turn, with less. If that works, what it taught is kept
+  for this session and model (`session.memory.learned`, internal): a smaller window (the one stated in the error, or else 80% of
+  the failed request's estimate), or, if the window is known and fits the error, a higher token estimate. For "body too large"
+  (413): a lower limit for images. An `info` notice says which, and `budget` can be lower than `limit` for it. It is dropped when
+  the model, or what is known of its window, changes. If the second try fails, the turn ends with the provider's error and
+  nothing is learned. Rate limits that mention tokens aren't taken for it.
+- **Images** also have a limit in bytes: over 24 MB of base64 in one request, the oldest are replaced by a note (what it was, and the
+  `view_image` call that shows it again, if it came from a file) until 12 MB is left; the newest always stays. That cut moves only
+  when there are too many again. Those from tools are in `elided[]` and can be restored if there's room (else `no_room`), until
+  the cut moves again; those people attached aren't listed, as with "Fold now".
 - `recalls`: all of them, oldest first. `active` = in the request now; the rest are `pending`, or were merged
   into an active one, or (rarely) are left out by the rail (their `tokens` = what they would take).
 - `timeline`: oldest first. `cut` = left out by the rail: the model gets a one-line stub for it.
@@ -1003,7 +1017,7 @@ matter (`path_missing: true`, and the model is no longer pointed at it). 404 unk
 
 **Live**: `context.updated` `{session_id}` after each model call and turn, on every change made here, when notes or the model
 change, and when a fold starts, makes a memory, or ends. Stored on the session: `session.memory` = `{elide_to?,
-last_fold_error?, pass?, rail?}` (the last two are the state of an unfinished pass and of the rail; internal). Each control may cost one provider cache miss; none moves the prompt prefix from step to step.
+last_fold_error?, pass?, rail?, images_to?, learned?}` (the last four are internal). Each control may cost one provider cache miss; none moves the prompt prefix from step to step.
 
 ## Search (12-15) — draft, pending Mica's confirmation
 **`GET /api/search?q=&role=user|assistant|tool&session=&since=&until=&before=<cursor>&limit=`**: every session the caller can see

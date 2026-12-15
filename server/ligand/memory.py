@@ -19,6 +19,7 @@ The rail: no request may be larger than Limits.rail, whatever folding has got to
 to a smaller model). Runner.fit() then condenses in steps, the gentlest first: staged memories, old tool outputs set
 aside, less of the memories, the oldest raw turns left out with a note. This is the only automatic setting-aside.
 What it did is kept in session.memory.rail until the next pass is over, so it too moves in jumps.
+Images have a limit in bytes as well (IMAGES_MAX), whatever their tokens: session.memory.images_to.
 
 Each recall is written by the session's own model, in its own voice (after Connectome's context-manager:
 a different model writing as the agent would corrupt the record). If that model is unavailable, folding
@@ -38,8 +39,10 @@ import threading
 FOLD_BUDGET_TOKENS = 400_000   # default of config fold_budget_tokens
 HIGH, LOW = 0.80, 0.65     # a turn that ends at HIGH * budget starts a pass, which folds until LOW * budget
 UNKNOWN_LIMIT = 128_000    # tokens: a model's window if its provider doesn't say
+LEARN_MIN = 2_000          # tokens: an error that states a smaller window than this is taken to mean something else
 RESERVE_TOKENS = 32_000    # most room kept free in the window for the model's reply (see Limits)
 CHARS_PER_TOKEN = 3        # assumed for text the provider hasn't counted yet. Prose has ~4, code and tool output ~3
+MAX_CHARS_PER_TOKEN = 8    # a count that comes to more is wrong (some providers leave out what they had cached)
 RAIL_GOAL, RAIL_CUT = 0.90, 0.75   # over the rail, a step that gets down to RAIL_GOAL of it is enough; leaving turns
                            # out goes down to RAIL_CUT. The room this makes keeps the prefix still for a while
 RAIL_MEMORIES = 0.40       # ... and memories may take this much of it
@@ -52,6 +55,8 @@ LEDGER_ITEM = 1_500
 RESULT_CAP = 4_000         # a tool output counts (and is shown to the folding model) at most this long
 RECALL_WORDS = {1: 350, 2: 500, 3: 600}
 IMAGE_CHARS = 4_000        # an image shown to the model counts as this many chars (~1k tokens), never its base64
+IMAGES_MAX = 24_000_000    # bytes of images (base64) in one request: providers refuse bodies over ~32 MB
+IMAGES_KEEP = 12_000_000   # ... over that, the oldest become a note until this is left, so it happens rarely
 IMAGE_STUB_CHARS = 40      # ... and as "[image: name]" once elided
 PIN_MAX_CHARS = 40_000     # all pinned messages of a session together (a tenth of the budget if that is less)
 CHANGES_MAX = 1_200        # what people changed in a recall is spelled out to the model up to this many chars
@@ -72,6 +77,43 @@ LN_PROMPT = (
     "was superseded or finished without consequence. Don't use tools. Under {w} words.")
 
 
+# Errors of providers whose window or body limit a request went over. Their rate limits can mention tokens, too.
+_RATE = re.compile(r"http 429|\bper[ -](?:second|minute|hour|day|month)|\b[tr]p[mhd]\b|rate.?limit|quota|daily|too many requests")
+_CONTEXT = re.compile(
+    r"context_length_exceeded|(?:maximum|max|model'?s?) context (?:length|window|size)|maximum (?:prompt|input) length"
+    r"|(?:prompt|input|conversation|messages?) (?:is|are) too long|too many (?:input |prompt )?tokens"
+    r"|exceed\w* .{0,40}(?:context|token limit)|token count.{0,40}exceed|input length should be|inputs\W{0,2} tokens \+")
+_BODY = re.compile(r"http 413|(?:entity|payload|body|request)(?: is)?[ _]too[ _]large|maximum (?:allowed )?(?:request |body |payload )?size"
+                   r"|images? (?:exceeds?|is too large|are too large)|too many images")
+_N = r"\(?(\d[\d,]*)"
+_LIMIT = [re.compile(p.replace("N", _N)) for p in (
+    r"maximum (?:context|prompt|input) length (?:is|of) N", r"tokens allowed(?: is)? N", r"\d[^>]{0,30}> N", r"\[\d+, ?N\]",
+    r"<= ?N", r"token limit\D{0,10}N", r"context (?:length|window|size|limit)\D{0,30}N")]
+_SENT = [re.compile(p.replace("N", _N)) for p in (
+    r"N in the messages", r"requested:? N", r"(?:resulted in|contains|too long:|context limit:|token count(?: of)?) N")]
+
+
+def too_long(error: str) -> tuple[str | None, int | None, int | None]:
+    """What a provider's error says about the size of the request: ("context", the model's window, the tokens of the
+    request), each number only if it's stated; ("body", None, None) if its bytes were too many; else (None, None, None)."""
+    text = error.lower()
+    if _RATE.search(text):
+        return None, None, None
+    if not _CONTEXT.search(text):
+        return ("body" if _BODY.search(text) else None), None, None
+
+    def first(patterns):
+        found = next((m for m in (p.search(text) for p in patterns) if m), None)
+        return int(found.group(1).replace(",", "")) if found else None
+    return "context", first(_LIMIT), first(_SENT)
+
+
+def text_size(s: str) -> int:
+    """How long a text is for every estimate here ("chars"): its UTF-8 bytes, so plain English counts as its length. Other
+    scripts take more tokens a char (Chinese about one), and more bytes too (Chinese three)."""
+    return len(s) if s.isascii() else len(s.encode("utf-8", "replace"))
+
+
 class Limits:
     """The sizes that decide about folding, in tokens, for one session and its model; and the one estimate of what a
     request takes, used by the trigger, the rail and GET /context alike.
@@ -84,12 +126,14 @@ class Limits:
     def __init__(self, budget: int, context: int | None, output: int | None, last: dict | None, model: str):
         context = context or UNKNOWN_LIMIT
         self.budget = min(budget, context)
+        self.images = IMAGES_MAX   # bytes
         self.high, self.low = int(self.budget * HIGH), int(self.budget * LOW)
         # room for the reply, and at least 5% for what the estimate gets wrong; but the rail stays clear of HIGH
         reserve = max(context // 20, min(output or RESERVE_TOKENS, RESERVE_TOKENS, context // 8))
         self.rail = min(self.budget, context - reserve)
         last = last or {}
-        self.counted, self.counted_chars = last.get("prompt_tokens") or 0, last.get("prompt_chars") or 0
+        self.counted, self.counted_chars = last.get("prompt_tokens") or 0, last.get("prompt_bytes") or 0
+        self.counted = max(self.counted, round(self.counted_chars / MAX_CHARS_PER_TOKEN))
         if not self.counted or not self.counted_chars or last.get("model") != model:
             rate = self.counted / self.counted_chars if self.counted and self.counted_chars else 0
             self.counted = self.counted_chars = 0
@@ -128,12 +172,12 @@ def _images(it: dict, old: bool = False) -> int:
 
 def _size(it: dict) -> int:
     if it["type"] == "message":
-        return len(it.get("text") or "") + _images(it)
+        return text_size(it.get("text") or "") + _images(it)
     if it["type"] == "tool_call":
-        return len(json.dumps(it.get("args"), ensure_ascii=False)) + 40
+        return text_size(json.dumps(it.get("args"), ensure_ascii=False)) + 40
     if it["type"] == "tool_result":
-        return min(len(it.get("text") or ""), RESULT_CAP) + 40 + _images(it)
-    return len(notice_text(it) or "")
+        return text_size((it.get("text") or "")[:RESULT_CAP]) + 40 + _images(it)
+    return text_size(notice_text(it) or "")
 
 
 STUB_CHARS = 300          # an elided tool output is sent as a pointer of about this size
@@ -149,10 +193,10 @@ def sent_sizes(raw: list[dict], cut: int, offset: int, elide_min: int) -> list[i
             seen += 1
         old = bool(cut and seen <= cut) and not it.get("restored")
         if it["type"] == "tool_result":
-            n = len(it.get("text") or it.get("summary") or "")
-            out.append((STUB_CHARS if old and n > elide_min else n) + 40 + _images(it, old))
+            text = it.get("text") or it.get("summary") or ""
+            out.append((STUB_CHARS if old and len(text) > elide_min else text_size(text)) + 40 + _images(it, old))
         elif it["type"] == "message":
-            out.append(len(it.get("text") or "") + _images(it, old))
+            out.append(text_size(it.get("text") or "") + _images(it, old))
         else:
             out.append(_size(it))
     return out
@@ -161,7 +205,7 @@ def sent_sizes(raw: list[dict], cut: int, offset: int, elide_min: int) -> list[i
 def load(items: list[dict], raw: list[dict], cut: int, offset: int, elide_min: int) -> tuple[list[int], int]:
     """(size of each raw item as sent, size of every pinned message). Pinned messages are sent wherever the raw tail
     starts, so their text counts in the second number only."""
-    sizes = [max(0, n - len(it["text"])) if it.get("pinned") and it["type"] == "message" else n
+    sizes = [max(0, n - text_size(it["text"])) if it.get("pinned") and it["type"] == "message" else n
              for it, n in zip(raw, sent_sizes(raw, cut, offset, elide_min))]
     return sizes, sum(map(pin_size, pinned(items)))
 
@@ -267,9 +311,9 @@ def remembered(recalls: list[dict], items: list[dict], trace=None, words: bool =
 
 def trim(recalls: list[dict], items: list[dict], room: int) -> tuple[bool, int]:
     """(words, since) for remembered(), so that the recalls take at most `room` chars (pinned messages aside)."""
-    if sum(len(m["content"]) for r in recalls for m in exchange(r, items)) <= room:
+    if sum(text_size(m["content"]) for r in recalls for m in exchange(r, items)) <= room:
         return True, 0
-    sizes = [sum(len(m["content"]) for m in exchange(r)) for r in recalls]
+    sizes = [sum(text_size(m["content"]) for m in exchange(r)) for r in recalls]
     n = 0
     while n < len(recalls) and sum(sizes[n:]) > room:
         n += 1
@@ -506,6 +550,8 @@ class Folder:
                                     or (mem.get("rail") or {}).get("budget") == lim.budget)
         if not (auto or manual):
             return None
+        if self._room(s) < 2 * min(NOW_MIN_CHARS, CHUNK_CHARS):
+            return None   # what every request carries leaves no room for a fold call either (Runner._too_heavy)
         sel, raw = split(items)
         unit = {"items": items, "sel": sel, "auto": auto}
         group = self._mergeable(sel, FANOUT)
@@ -554,7 +600,7 @@ class Folder:
     def fold_once(self, sid: str, manual: bool = False) -> bool:
         """One unit of the pass, opening it if need be. False: nothing (more) to do, and the pass is over."""
         st = self.runner.store
-        self.runner.system_message(st.session(sid))   # reads the prompt files if nothing has yet, so not under the lock
+        self.runner.warm(st.session(sid))
         with self.lock:   # picked and marked in one step: no memory is edited while it is being merged
             unit = self.plan(sid, manual)
             if unit:

@@ -273,6 +273,10 @@ SESSION_TOOLS.update(J.tools())
 SYSTEM = P.BASE_DEFAULT   # the default base prompt; the live one is editable (project.Project.base)
 
 
+class TooHeavy(Exception):
+    """What can't be left out of a request is over the rail already."""
+
+
 class Runner:
     def __init__(self, store: Store, providers: dict, models: dict, executor=None, wiki=None,
                  model_meta: list | None = None, auto_models: dict | None = None, house_rules: str | None = None,
@@ -287,6 +291,8 @@ class Runner:
         self.fold_budget = M.FOLD_BUDGET_TOKENS if fold_budget_tokens is None else fold_budget_tokens   # see memory.py
         if not isinstance(self.fold_budget, int) or isinstance(self.fold_budget, bool) or self.fold_budget <= 0:
             raise ValueError("config fold_budget_tokens must be a positive whole number")
+        self.windows: dict[str, int | None] = {}      # model id -> its context window, as last known
+        self.trying: dict[str, dict] = {}             # session -> what a refused request taught, while it's sent again (learn)
         self.folder = M.Folder(self)
         self.project = P.Project(self, house_rules, state_model, owner)   # system prompt files + AGENTS.md pass
         self.connection_meta: dict = {}
@@ -345,7 +351,7 @@ class Runner:
         conn = self.models[model]
         prov = self.providers[conn]
         started, answered, raw, finish = now(), False, None, None
-        # what the reported prompt_tokens measure; and the window, for when the provider's model list can't be read
+        # what the reported prompt_tokens measure; and the window, for when the provider's model list can't be read (known)
         size = {**CX.measure(messages, tools, model), "context_limit": self.context_limit(model)} if kind == "turn" else {}
         try:
             for ev in prov.stream(model, messages, tools, session_id=session_id):
@@ -390,11 +396,71 @@ class Runner:
 
     def limits(self, session: dict) -> M.Limits:
         """When this session folds, and how large its requests may be (memory.Limits)."""
-        model, last = session["model"], self.store.last_prompt(session["id"])
-        context, output = self._window(model)
-        if not context and last and last.get("model") == model:
-            context = last.get("context_limit")   # known when that request was sent: don't fold for a lost model list
-        return M.Limits(self.fold_budget, context, output, last, model)
+        model = session["model"]
+        window, last = self.known_window(model), self.store.last_prompt(session["id"])
+        learned = self.trying.get(session["id"]) or (session.get("memory") or {}).get("learned") or {}
+        if (learned.get("model"), learned.get("window")) != (model, window):
+            learned = {}      # another model's, or what's known of this one has changed since (the config, the provider)
+        if learned.get("counted_after", "") == (last or {}).get("id"):      # nothing was counted since
+            last = learned["count"]
+        lim = M.Limits(self.fold_budget, learned.get("context") or window, self._window(model)[1], last, model)
+        lim.images = learned.get("images") or lim.images
+        return lim
+
+    def learn(self, session: dict, error: Exception, msgs: list, tools: list) -> dict | None:
+        """What a provider's error teaches about requests that are too long, for session.memory.learned: {model, window:
+        what was known of it, context?: its real window, count? + counted_after?: what the request took, images?: most
+        bytes of them}. None if it isn't about that, or nothing can be done."""
+        kind, limit, sent = M.too_long(str(error))
+        sid, model = session["id"], session["model"]
+        lim, window = self.limits(session), self.known_window(model)
+        old = (self.store.session(sid).get("memory") or {}).get("learned") or {}
+        new = {**(old if (old.get("model"), old.get("window")) == (model, window) else {}), "model": model, "window": window}
+        if kind == "body":
+            pics = [len(p["image_url"]["url"]) for m in msgs if isinstance(m["content"], list)
+                    for p in m["content"] if p.get("type") == "image_url"]
+            return {**new, "images": sum(pics) * 3 // 4} if len(pics) > 1 else None
+        if kind != "context":
+            return None
+        chars = self.chars(msgs) + CX.tools_size(tools)
+        guess = lim.tokens(chars)
+        if limit and (limit < M.LEARN_MIN or sent and sent <= limit):
+            limit = sent = None      # misread
+        known = new.get("context") or window
+        own = next((m for m in self.model_meta if m["id"] == model), {}).get("limit")
+        fixed = isinstance(own, dict) and own.get("context")      # configured: not to be learned otherwise
+        if limit and not fixed and (not known or limit < known):
+            new["context"] = known = limit
+        elif not limit and not fixed and (not known or known > 2 * guess):      # too far off for a wrong estimate
+            new["context"], known = int(guess * 0.8), None
+        took = sent or int((limit or known or 0) * 1.05)      # the window is right, so it took more than that
+        if sent or took > guess:
+            new["count"] = {"prompt_tokens": took, "prompt_bytes": chars, "model": model}
+            new["counted_after"] = (self.store.last_prompt(sid) or {}).get("id")
+        return new
+
+    def _learned(self, sid: str, turn: dict) -> None:
+        """The request that was made shorter went through: keep what that took, and say so."""
+        new = self.trying.pop(sid)
+        was = (self.store.session(sid).get("memory") or {}).get("learned") or {}
+        self.store.update_memory(sid, {"learned": new})
+        if new.get("context") != was.get("context"):
+            what = f"its context window counts as {new['context']} tokens in this session from now on"
+        elif new.get("images") != was.get("images"):
+            what = f"requests carry at most {new['images'] / 1e6:.1f} MB of images from now on"
+        else:
+            what = "its tokens had been underestimated"
+        self.store.add_item(sid, turn["id"], self.store.session(sid)["agent"], "notice", {
+            "kind": "info", "text": f"{new['model']} refused a request as too large, so it was sent again with less of the "
+                                    f"history; {what}"})
+
+    def known_window(self, model: str) -> int | None:
+        """context_limit(), or if it isn't known now, what it last was, in any session: a model list that can't be read
+        must not make ligand fold for a small window."""
+        now_ = self.context_limit(model)
+        if now_ or model not in self.windows:
+            self.windows[model] = now_ or self.store.last_context_limit(model)
+        return self.windows[model]
 
     def supports_images(self, model_id: str, refresh: bool = True) -> bool:
         """Config `vision: true|false` wins; then what the provider's /models says; then media's table; else False.
@@ -495,6 +561,12 @@ class Runner:
         """Base prompt + house rules + project instructions, as read at the start of the current/last turn."""
         return {"role": "system", "content": self.project.assemble(session, trace=trace)}
 
+    def warm(self, session: dict) -> None:
+        """Read what building a request needs from outside (prompt files, the model list), if nothing has yet. Call it
+        before taking a lock to build one under: these reads can be slow."""
+        self.system_message(session)
+        self.supports_images(session["model"], refresh=False)
+
     def tool_schemas(self) -> list:
         return [s for s, _ in T.TOOLS.values()] + [s for s, _ in SESSION_TOOLS.values()] \
             + ([s for s, _ in WIKI_TOOLS.values()] if self.wiki else [])
@@ -507,14 +579,24 @@ class Runner:
         `to` is where "Fold now" put the cut (session.memory.elide_to), or the rail (fit); nothing else moves it."""
         return to or 0, sum(map(M.is_user, items)) - sum(map(M.is_user, raw))
 
-    def image_parts(self, atts: list, images: bool | None, old: bool) -> tuple[list, str]:
-        """(image_url parts, placeholder text) for attachments. images=None: stubs only (memory folding);
-        False: the model can't see images; old: elided like old tool outputs, so they aren't resent forever."""
+    def image_parts(self, it: dict, images: bool | None, old: bool, images_to: list | None = None,
+                    pics: list | None = None) -> tuple[list, str]:
+        """(image_url parts, placeholder text) for an item's attachments. images=None: stubs only (memory folding);
+        False: the model can't see images; old: elided like old tool outputs, so they aren't resent forever.
+        images_to: [seq, n], the newest image dropped for the size of the request (fit), unless it was restored since.
+        Each image sent is added to `pics` as ([seq, n], its size in bytes)."""
         parts, notes = [], []
-        for a in atts or []:
+        gone = images_to if images_to and ((it.get("restored") or {}).get("images_to") or [0, 0]) < images_to else [0, 0]
+        for i, a in enumerate(it.get("attachments") or []):
             name = a.get("name") or a.get("blob_id")
             if images is None or old:
                 notes.append(f"[image: {name}]")
+            elif images and [it["seq"], i] <= gone:
+                what = "".join([f", {a['width']}x{a['height']} px" if a.get("width") else "",
+                                f", {max(1, round(a['size'] / 1000))} KB" if a.get("size") else ""])
+                again = f"view_image(path={json.dumps(a['path'], ensure_ascii=False)}) shows it again" if a.get("path") \
+                    else "If you need it, ask for it again"
+                notes.append(f"[image: {name}{what}: no longer sent, to keep requests small. {again}]")
             elif not images:
                 notes.append(f"[image: {name} — this model can't see images]")
             elif media.too_big((a.get("width"), a.get("height")) if a.get("width") else None):
@@ -526,15 +608,18 @@ class Runner:
                     notes.append(f"[image: {name} — missing from storage]")
                 else:
                     parts.append({"type": "image_url", "image_url": {"url": media.data_url(data, mime)}})
+                    if pics is not None:
+                        pics.append(([it["seq"], i], len(parts[-1]["image_url"]["url"])))
         return parts, " ".join(notes)
 
     def render(self, items: list[dict], cut: int | None, result_cap: int | None = None, offset: int = 0,
-               text_cap: int | None = None, images: bool | None = None, trace=CX.OFF, more: str = "") -> list:
+               text_cap: int | None = None, images: bool | None = None, trace=CX.OFF, more: str = "",
+               images_to: list | None = None, pics: list | None = None) -> list:
         """Items -> provider messages. Outputs from user turns <= `cut` (counted within `items`) are elided to a
         pointer; `result_cap` truncates every output instead, saying how much is missing (and `more`). Each assistant
         message is followed directly by its tool results; calls without one are closed as interrupted. Image attachments become OpenAI-style
         image_url parts when `images` is True (view_image results as a user message after the tool results);
-        otherwise, and in turns <= `cut`, a text stub. `trace` is told which section each piece belongs to."""
+        otherwise, and in turns <= `cut`, a text stub (`images_to`, `pics`: see image_parts). `trace` is told which section each piece belongs to."""
         msgs: list = []
         open_asst = None   # assistant message that tool calls of the current step attach to
         tool_msgs: dict[str, dict] = {}
@@ -550,7 +635,7 @@ class Runner:
                 if it.get("hook_context"):   # SessionStart / UserPromptSubmit hook output, persisted at send time
                     trace.add("other", "\n".join(it["hook_context"]))
                     text = "\n".join(it["hook_context"]) + "\n\n" + text
-                parts, stub = self.image_parts(it.get("attachments"), images, bool(cut and seen_user <= cut))
+                parts, stub = self.image_parts(it, images, bool(cut and seen_user <= cut), images_to, pics)
                 trace.add("images", stub)
                 trace.add("images", parts)
                 text = (text + "\n" + stub).strip() if stub else text
@@ -592,7 +677,7 @@ class Runner:
                 past = bool(cut and seen_user <= cut)
                 old = past and not it.get("restored")   # a person may have asked for it in full again (context.py)
                 big = len(content) > ELIDE_MIN
-                full = len(content) + M._images(it)
+                full = M.text_size(content) + M._images(it)
                 if old and big:
                     where = f"full output in {it['spill']} (read_file / grep it) or " \
                         if it.get("spill") and not it.get("spill_missing") else ""
@@ -603,8 +688,10 @@ class Runner:
                 elif it.get("restored") and it.get("spill_missing") and it.get("body_ref"):
                     content += (f"\n[ligand: the file {it['spill']} is gone; session_recall(call_id={it['call_id']!r}, "
                                 "offset=...) has the full output]")
-                parts, stub = self.image_parts(it.get("attachments"), images, old)
-                tool_src[it["call_id"]] = (it, past and (big or bool(it.get("attachments"))), content, stub, parts, full)
+                parts, stub = self.image_parts(it, images, old, images_to, pics)
+                aside = past and (big or bool(it.get("attachments"))) or bool(
+                    images and images_to and it.get("attachments") and [it["seq"], 0] <= images_to)
+                tool_src[it["call_id"]] = (it, aside, content, stub, parts, full)
                 if stub:
                     content += " " + stub
                 if parts:
@@ -643,12 +730,12 @@ class Runner:
         return self._fitted(session, trace, items)[0]
 
     def _fitted(self, session: dict, trace=CX.OFF, items: list | None = None) -> tuple[list, dict, dict]:
-        """(messages, what the rail does to them, session.memory)."""
+        """(messages, what the rail does to them, session.memory: with `images_to` as this request needs it)."""
         images = self.supports_images(session["model"], refresh=trace is CX.OFF)   # may read the model list: limits next
         items = M.live(self.store.items(session["id"]) if items is None else items)
         # read after the items: a memory among them was staged (memory.pass) before it was stored
         mem = self.store.session(session["id"]).get("memory") or {}
-        rail, msgs = self.fit(session, items, mem, images)
+        rail, msgs, mem = self.fit(session, items, mem, images)
         return (msgs if trace is CX.OFF else self.compose(session, items, mem, rail, images, trace)), rail, mem
 
     @staticmethod
@@ -661,12 +748,14 @@ class Runner:
         msgs = self.compose(session, items, {**mem, "pass": None}, {}, self.supports_images(session["model"], refresh=False))
         return self.limits(session).tokens(self.chars(msgs) + CX.tools_size(self.tool_schemas()))
 
-    def fit(self, session: dict, items: list[dict], mem: dict, images: bool) -> tuple[dict, list]:
-        """(what has to be condensed for the next request to stay under the rail, its messages). {} if nothing has: the
+    def fit(self, session: dict, items: list[dict], mem: dict, images: bool) -> tuple[dict, list, dict]:
+        """(what has to be condensed for the next request to stay under the rail, its messages, `mem`). {} if nothing has: the
         usual case. Starts from what the last request needed (session.memory.rail, unless the budget has changed), so it
         stays put until that isn't enough, then goes through the steps again. Keys, all optional: `upto` staged memories
         up to this seq are used; `elide_to` as for "Fold now"; `words: false` and `recalls_from` as in
-        memory.remembered; `from_seq` where the raw history starts; `cap` the longest output or message, in chars."""
+        memory.remembered; `from_seq` where the raw history starts; `cap` the longest output or message, in chars.
+        Before that, images: over IMAGES_MAX bytes, the oldest are dropped until IMAGES_KEEP is left (the newest always
+        stays). `mem` comes back with the new `images_to`: that cut only moves when there are too many again."""
         lim = self.limits(session)
         rail = dict(mem.get("rail") or {}) if (mem.get("rail") or {}).get("budget") == lim.budget else {}
         fixed = CX.tools_size(self.tool_schemas())
@@ -679,24 +768,33 @@ class Runner:
             rail.update(kw, budget=lim.budget)
             msgs = self.compose(session, items, mem, rail, images)
             return lim.tokens(size()) <= goal
-        msgs = self.compose(session, items, mem, rail, images)
+        pics: list = []
+        msgs = self.compose(session, items, mem, rail, images, pics=pics)
+        left = sum(n for _, n in pics)
+        if left > lim.images and len(pics) > 1:
+            pics.sort()
+            for at, n in pics[:-1]:
+                if left <= min(M.IMAGES_KEEP, lim.images // 2):
+                    break
+                left, mem = left - n, {**mem, "images_to": at}
+            msgs = self.compose(session, items, mem, rail, images)
         if lim.tokens(size()) <= lim.rail or not items:
-            return rail, msgs
+            return rail, msgs, mem
         goal = lim.rail * M.RAIL_GOAL
         staged = [it["seq"] for it in items if it["type"] == "recall" and it["seq"] > (rail.get("upto") or 0)
                   and it["seq"] > (mem.get("pass") or {}).get("after", it["seq"])]
         if staged and enough(goal, upto=staged[-1]):
-            return rail, msgs
+            return rail, msgs, mem
         to = sum(map(M.is_user, items)) - self.KEEP_TURNS
         if to > max(rail.get("elide_to") or 0, mem.get("elide_to") or 0) and enough(goal, elide_to=to):
-            return rail, msgs
+            return rail, msgs, mem
         shown = self.unstaged(items, mem, rail)
         sel, raw = M.split(shown)
         words, since = M.trim([r for r in sel if r["to_seq"] >= (rail.get("recalls_from") or 0)], items,
                               lim.chars(lim.rail * M.RAIL_MEMORIES))
         if not words and (rail.get("words", True) or since) and enough(
                 goal, words=False, recalls_from=max(since, rail.get("recalls_from") or 0)):
-            return rail, msgs
+            return rail, msgs, mem
         sizes, _ = M.load(shown, raw, *self.elision(shown, raw, max(rail.get("elide_to") or 0, mem.get("elide_to") or 0)),
                           ELIDE_MIN)
         h = next((i for i, it in enumerate(raw) if it["seq"] >= (rail.get("from_seq") or 0)), 0)
@@ -706,13 +804,32 @@ class Runner:
             drop = size() - lim.chars(lim.rail * M.RAIL_CUT)
             b = next((b for b in bounds if sum(sizes[h:b]) >= drop), bounds[-1])
             if enough(lim.rail, from_seq=raw[b]["seq"]):
-                return rail, msgs
+                return rail, msgs, mem
             h, bounds = b, [x for x in bounds if x > b]
         # the newest step alone is too long: shorten what's in it. Nothing is lost: session_recall has it in full
         cap = T.INLINE_LIMIT
         while not enough(lim.rail, cap=cap) and cap > 250:
             cap //= 2
-        return rail, msgs
+        return rail, msgs, mem
+
+    def _too_heavy(self, session: dict, items: list[dict], msgs: list, tools: list) -> str | None:
+        """If a fitted request is still over the rail: what to tell people, the largest of its fixed parts first."""
+        lim = self.limits(session)
+        total = lim.tokens(self.chars(msgs) + CX.tools_size(tools))
+        if total <= lim.rail:
+            return None
+        tr = CX.Trace()
+        self.system_message(session, tr)
+        pins = M.pin_messages(M.pinned(M.live(items)), M.turn_numbers(items))
+        parts = {"ligand's own prompt": tr.sections["base"], "the house rules": tr.sections["house"],
+                 "the project instructions (AGENTS.md)": tr.sections["project"], "the tools": CX.tools_size(tools),
+                 "the pinned messages": self.chars(pins), "the session notes": M.text_size(session.get("notes") or "")}
+        rate = total / (self.chars(msgs) + CX.tools_size(tools))
+        sizes = ", ".join(f"{k} ~{round(n * rate)}" for k, n in sorted(parts.items(), key=lambda p: -p[1]) if n)
+        return (f"not sent: the parts that every request carries leave no room for the conversation. It would be ~{total} "
+                f"tokens, and at most {lim.rail} fit a budget of {lim.budget}. In tokens: {sizes}. To go on, unpin messages, "
+                "shorten the instructions or the notes, or choose a model with a larger window (or a larger "
+                "fold_budget_tokens).")
 
     @staticmethod
     def unstaged(items: list[dict], mem: dict, rail: dict) -> list[dict]:
@@ -724,7 +841,8 @@ class Runner:
         seen = max(p["after"], rail.get("upto") or 0)
         return [it for it in items if it["type"] != "recall" or it["seq"] <= seen]
 
-    def compose(self, session: dict, items: list[dict], mem: dict, rail: dict, images: bool, trace=CX.OFF) -> list:
+    def compose(self, session: dict, items: list[dict], mem: dict, rail: dict, images: bool, trace=CX.OFF,
+                pics: list | None = None) -> list:
         """The messages of a request made of `items`, condensed as `mem` (session.memory) and `rail` (see fit) say."""
         items = self.unstaged(items, mem, rail)
         recalls, raw = M.split(items)
@@ -748,7 +866,7 @@ class Runner:
                 out.append(lead)
                 trace.add("messages", lead["content"])
             out += self.render(raw, cut, rail.get("cap"), folded_users, rail.get("cap"), images, trace,
-                               " left out for lack of room; session_recall has them")
+                               " left out for lack of room; session_recall has them", mem.get("images_to"), pics)
         notes = (session.get("notes") or "").strip()
         if notes:   # carried on the latest user message, so earlier history (and the provider's cache) is untouched
             for m in reversed(out):
@@ -910,22 +1028,52 @@ class Runner:
 
         items = st.items(sid)
         self.saw[sid] = items[-1]["seq"] if items else 0
+        refused = undo = None
         try:
-            msgs, rail, mem = self._fitted(session, items=items)
-            if rail != (mem.get("rail") or {}):   # the next requests start from it, so the prefix stays put
-                st.update_memory(sid, {"rail": rail or None})
-            with contextlib.closing(self.stream("turn", sid, turn["id"], model, msgs, schemas, session_id=sid)) as events:
-                for kind, val in events:
-                    if cancel.is_set():
-                        break
-                    if kind == "text":
-                        buf["text"] += val
-                        said.append(val)
-                    elif kind == "reasoning":
-                        buf["thinking"] += val
-                    elif kind == "tool_call":
-                        calls.append(val)
-                    flush()
+            while True:
+                msgs, rail, mem = self._fitted(session, items=items)
+                size = self.chars(msgs)
+                heavy = self._too_heavy(session, items, msgs, schemas)
+                if refused and (heavy or size >= refused[1]):
+                    raise refused[0]   # nothing more to leave out
+                if heavy:
+                    raise TooHeavy(heavy)
+                # the next requests start from what this one needed, so the prefix stays put
+                was = st.session(sid).get("memory") or {}
+                new = {k: v for k, v in (("rail", rail or None), ("images_to", mem.get("images_to"))) if v != was.get(k)}
+                if (was.get("learned") or {}).get("model", model) != model:
+                    new["learned"] = None
+                if new:
+                    st.update_memory(sid, new)
+                answered = False
+                try:
+                    with contextlib.closing(self.stream("turn", sid, turn["id"], model, msgs, schemas,
+                                                        session_id=sid)) as events:
+                        for kind, val in events:
+                            if not answered and sid in self.trying:
+                                self._learned(sid, turn)
+                            answered = True
+                            if cancel.is_set():
+                                break
+                            if kind == "text":
+                                buf["text"] += val
+                                said.append(val)
+                            elif kind == "reasoning":
+                                buf["thinking"] += val
+                            elif kind == "tool_call":
+                                calls.append(val)
+                            flush()
+                    break
+                except ProviderError as e:   # too long? Then once more, with less
+                    learned = None if refused or answered or cancel.is_set() else self.learn(session, e, msgs, schemas)
+                    if not learned:
+                        raise
+                    refused, undo = (e, size), {k: was.get(k) for k in ("rail", "images_to")}
+                    self.trying[sid] = learned
+        except TooHeavy as e:
+            self.failed[sid] = "error"
+            st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text": str(e)})
+            return False
         except RateLimited as e:
             self.failed[sid] = "rate_limited"
             flush(force=True)
@@ -938,6 +1086,9 @@ class Runner:
             flush(force=True)
             st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text": f"provider error: {e}"})
             return False
+        finally:
+            if self.trying.pop(sid, None):   # the second try failed, too: as if there had been none
+                st.update_memory(sid, undo)
         flush(force=True)
         if cancel.is_set():
             return False
