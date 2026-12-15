@@ -29,6 +29,70 @@ function formatClock(iso) {
   }
 }
 
+// A CLAUDE.md symlinked to AGENTS.md (`same_as`): the server refuses writes through the symlink, so the editor is
+// read-only and offers a 1-click switch to the target entry (wired through the [data-select-proj-file] handler).
+export function renderSymlinkedProjectFileHtml(selected, files = []) {
+  const targetName = baseName(selected.same_as) || selected.same_as;
+  const targetListed = (files || []).some((f) => f.path === selected.same_as);
+  return `
+    <div class="prompts-meta-row">
+      <code class="prompts-path-code" title="${escapeHtml(selected.path)}">${escapeHtml(selected.path)}</code>
+      <span class="chip warn">symlink → ${escapeHtml(selected.same_as)}</span>
+    </div>
+    <div class="notice-row prompts-symlink-note" id="pm-symlink-note">
+      <span>Symlinked to <code>${escapeHtml(selected.same_as)}</code> — it appears once in the prompt; ligand only writes the real file.</span>
+      ${
+        targetListed
+          ? `<button type="button" class="secondary-btn compact-btn" id="pm-edit-symlink-target" data-select-proj-file="${escapeHtml(selected.same_as)}">Edit target file (${escapeHtml(targetName)}) →</button>`
+          : ""
+      }
+    </div>
+    <textarea id="pm-editor-textarea" class="form-textarea prompts-editor-textarea" rows="13" readonly aria-readonly="true">${escapeHtml(selected.text || "")}</textarea>
+    <div class="prompts-foot">
+      <span class="prompts-shortcut-hint">Read-only symlink</span>
+    </div>
+  `;
+}
+
+// Why a project-state proposal wasn't auto-applied (wire.md "pending_reason"): `new_file`, `tainted: <reasons>`,
+// or `instruction_like: <lines>` (the flagged lines are also in `instruction_lines`).
+export function renderProposalReasonHtml(p) {
+  const reason = typeof p?.pending_reason === "string" ? p.pending_reason.trim() : "";
+  const lines = Array.isArray(p?.instruction_lines) ? p.instruction_lines.filter((l) => String(l ?? "").trim()) : [];
+  if (!reason && !lines.length) return "";
+  let label = "Needs review";
+  let detail = reason;
+  let tone = "warn";
+  if (reason === "new_file") {
+    label = "New file";
+    detail = "creating an instruction file always needs a human";
+    tone = "accent";
+  } else if (reason.startsWith("tainted")) {
+    label = "Tainted session";
+    detail = reason.replace(/^tainted:?\s*/, "");
+  } else if (reason.startsWith("instruction_like")) {
+    label = "Instruction-like lines";
+    detail = lines.length ? "" : reason.replace(/^instruction_like:?\s*/, "");
+  }
+  const linesHtml = lines.length
+    ? `
+      <div class="proposal-instruction-lines">
+        <div class="proposal-instruction-head">Flagged as instructions to the agent (not project facts):</div>
+        <ul>
+          ${lines.map((l) => `<li><code>${escapeHtml(String(l))}</code></li>`).join("")}
+        </ul>
+      </div>
+    `
+    : "";
+  return `
+    <div class="proposal-reason-note" title="${escapeHtml(reason)}">
+      <span class="chip ${tone}">${escapeHtml(label)}</span>
+      ${detail ? `<span class="proposal-reason-detail">${escapeHtml(detail)}</span>` : ""}
+    </div>
+    ${linesHtml}
+  `;
+}
+
 export function renderUnifiedDiffHtml(diffText) {
   const text = String(diffText || "");
   if (!text.trim()) {
@@ -360,11 +424,7 @@ export function renderInspectorProjectStateHtml(active, state) {
             </span>
             ${p.model ? `<span class="proposal-model">${escapeHtml(p.model)}</span>` : ""}
           </div>
-          ${
-            p.pending_reason
-              ? `<div class="proposal-reason-note">${escapeHtml(p.pending_reason)}</div>`
-              : ""
-          }
+          ${renderProposalReasonHtml(p)}
           ${
             p.tainted
               ? `<div class="proposal-taint-warn"><span class="chip warn">⚠ From tainted session — verify carefully</span></div>`
@@ -747,6 +807,8 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
             </div>
           </div>
         `;
+      } else if (selected.same_as) {
+        editorHtml = renderSymlinkedProjectFileHtml(selected, files);
       } else {
         const draftText = isCreating ? `# ${selected.name}\n\n` : selected.text || "";
         editorHtml = `
@@ -978,6 +1040,10 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
 
     try {
       if (currentTab === "project" && hasSession) {
+        const selRec = (projectFilesData?.files || []).find((f) => f.path === selectedProjectPath);
+        if (selRec?.same_as) {
+          throw new Error(`${baseName(selectedProjectPath)} is a symlink to ${selRec.same_as}; edit that file instead`);
+        }
         const saved = await api.putSessionProjectFile(session.id, {
           path: selectedProjectPath,
           text,

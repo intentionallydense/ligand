@@ -920,6 +920,11 @@ button:disabled {
   color: var(--muted);
 }
 
+.workspace-bar-discarded .workspace-stats > span:last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .workspace-blocker-row {
   display: flex;
   align-items: center;
@@ -1431,6 +1436,12 @@ button:disabled {
 }
 
 .notice-row.warn { border-left-color: var(--warn); background: var(--warn-soft); color: var(--warn); }
+
+.notice-row.interrupted-notice { color: var(--muted); font-style: italic; border-left-style: dashed; }
+
+.notice-row.job-wake-paused-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+
+.inspector-taint-reasons { font-size: 11.5px; color: var(--text-secondary); overflow-wrap: anywhere; }
 
 .notice-row.hook-notice {
   align-items: flex-start;
@@ -3822,12 +3833,46 @@ button:disabled {
 }
 
 .proposal-reason-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
   padding: 5px 7px;
   border-radius: var(--radius-sm);
   background: var(--accent-soft);
   color: var(--accent);
   font-size: 11.5px;
   line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.proposal-reason-detail {
+  min-width: 0;
+}
+
+.proposal-instruction-lines {
+  padding: 5px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warn);
+  background: var(--warn-soft);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.proposal-instruction-head {
+  font-weight: 600;
+  margin-bottom: 3px;
+}
+
+.proposal-instruction-lines ul {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.proposal-instruction-lines code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .proposal-taint-warn {
@@ -4078,4 +4123,11 @@ button:disabled {
   .composer-wrap {
     padding: 8px 10px 10px;
   }
+}
+
+/* Symlinked CLAUDE.md -> AGENTS.md entry in the Prompts modal (read-only, jump to target) */
+.notice-row.prompts-symlink-note {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
 }

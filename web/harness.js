@@ -888,6 +888,14 @@ export function renderSingleItemHtml(it, { participantById, knownSlugs, toolResu
         </div>
       `;
     }
+    if (it.kind === "job_wake_paused") {
+      // Background job notices stopped waking the agent (reason: "cap" | "interrupted"); a human message resumes it.
+      const badge = it.reason === "cap" ? "wake cap reached" : it.reason === "interrupted" ? "paused after interrupt" : "wake paused";
+      return `<div class="notice-row warn job-wake-paused-notice" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span class="chip warn">⏸ ${escapeHtml(badge)}</span><span>${escapeHtml(it.text || "Background job notices won't wake the agent until you send a message.")}</span></div>`;
+    }
+    if (it.interrupted === true) {
+      return `<div class="notice-row interrupted-notice" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span>⏹ ${escapeHtml(it.text || "interrupted")}</span></div>`;
+    }
     const isWarn = it.kind === "budget_warn" || it.kind === "rate_limit";
     return `<div class="notice-row ${isWarn ? "warn" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span>ℹ ${escapeHtml(it.text || "")}</span></div>`;
   }
@@ -1038,6 +1046,12 @@ function renderInspectorNotesHtml(active, state) {
   `;
 }
 
+// session.taint_reasons (wire.md): why the session is tainted, oldest first.
+export function formatTaintReasons(active) {
+  if (!active?.taint || !Array.isArray(active.taint_reasons)) return "";
+  return active.taint_reasons.map((r) => String(r ?? "").trim()).filter(Boolean).join("; ");
+}
+
 export function renderSessionDynamicChipsHtml(active) {
   if (!active) return "";
   const grantsHtml = (active.grants || [])
@@ -1059,8 +1073,11 @@ export function renderSessionDynamicChipsHtml(active) {
       : active.state === "awaiting_approval"
       ? `<span class="chip warn">awaiting approval</span>`
       : "";
+  const taintReasons = formatTaintReasons(active);
   const taintChip = active.taint
-    ? `<span class="chip warn" title="Untrusted external content read this turn; outward tools require approval">tainted</span>`
+    ? `<span class="chip warn session-taint-chip" title="${escapeHtml(
+        `Sticky: the model may have seen outside content; outward tools require approval${taintReasons ? ` — ${taintReasons}` : ""}`
+      )}">tainted</span>`
     : "";
   const ctxTokens = active.usage?.context_tokens;
   const ctxChip =
@@ -1070,18 +1087,46 @@ export function renderSessionDynamicChipsHtml(active) {
   return `${jobsChip}${stateChip}${taintChip}${ctxChip}${grantsHtml}`;
 }
 
+// Discard is non-destructive (wire.md "POST /api/sessions/:id/discard"): a worktree's work is kept at `kept_ref`
+// (snapshot commit `kept_rev`), an overlay's upper dir is moved to `trash`. Say where, so it can be recovered.
+export function renderDiscardKeptHtml(ws) {
+  const keptRef = ws?.kept_ref ? String(ws.kept_ref) : "";
+  const keptRev = ws?.kept_rev ? String(ws.kept_rev).slice(0, 8) : "";
+  const trash = ws?.trash ? String(ws.trash) : "";
+  const branchRev = ws?.branch_rev ? String(ws.branch_rev).slice(0, 8) : "";
+  if (keptRef) {
+    return `Sandbox discarded — work kept at <code class="ws-kept-ref">${escapeHtml(keptRef)}</code>${
+      keptRev ? ` (<code>${escapeHtml(keptRev)}</code>)` : ""
+    }; recover with <code>git branch &lt;name&gt; ${escapeHtml(keptRef)}</code>.`;
+  }
+  if (trash) {
+    return `Sandbox discarded — overlay changes moved to <code class="ws-trash-path">${escapeHtml(trash)}</code> (<code>upper/</code> holds the changes).`;
+  }
+  return `Sandbox discarded${branchRev ? ` — last branch tip <code>${escapeHtml(branchRev)}</code>` : ""}.`;
+}
+
+export const DISCARD_CONFIRM_TEXT =
+  "Discard this sandbox? Its worktree/overlay is removed and the session can't take new input, but nothing is lost: " +
+  "a worktree's work (uncommitted files included) is kept as refs/ligand-discarded/<handle>, an overlay's changes are moved to ~/.cache/ligand/trash/.";
+
+// Merge only what was reviewed: the server requires the fingerprint `/diff` (or workspace_status) reported.
+export async function resolveMergeFingerprint(api, session) {
+  const fp = session?.workspace_status?.fingerprint;
+  if (typeof fp === "string" && fp) return fp;
+  const latestDiff = await api.getSessionDiff(session.id);
+  if (latestDiff?.workspace_status) session.workspace_status = latestDiff.workspace_status;
+  return latestDiff?.fingerprint ?? latestDiff?.workspace_status?.fingerprint ?? null;
+}
+
 export function renderWorkspaceBarHtml(active) {
   const ws = active?.workspace_status;
   if (!ws || typeof ws !== "object") return "";
   if (ws.state === "discarded") {
-    const revShort = ws.branch_rev ? String(ws.branch_rev).slice(0, 8) : "";
     return `
       <div class="workspace-bar workspace-bar-discarded">
         <div class="workspace-stats">
           <span class="chip muted-chip">discarded</span>
-          <span>Sandbox discarded${
-            revShort ? ` — last commit <code>${escapeHtml(revShort)}</code> (recoverable via <code>git branch</code>)` : ""
-          }. History is read-only.</span>
+          <span>${renderDiscardKeptHtml(ws)} History is read-only.</span>
         </div>
       </div>
     `;
@@ -1111,7 +1156,7 @@ export function renderWorkspaceBarHtml(active) {
     : `Merge into ${ws.target_branch || "canonical folder"}`;
   const discardTitle = isBusy
     ? "Wait for running turns and background jobs to finish before discarding"
-    : "Discard all changes in this sandbox";
+    : "Discard this sandbox (its work is kept as a ref / moved to trash, not destroyed)";
 
   const showBlocker = (ws.mergeable === false && ws.merge_blocker) || ws.error;
   const conflicts = Array.isArray(ws.conflicts) ? ws.conflicts : [];
@@ -1364,7 +1409,7 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
             const icon = act.kind === "file" ? "📄" : act.kind === "wiki" ? "📖" : act.kind === "cmd" ? "⌘" : "⚙";
             const dotCls = act.status === "done" ? "good" : act.status === "error" || act.status === "denied" ? "bad" : "warn";
             const labelHtml = act.href
-              ? `<a href="${act.href}" class="activity-label">${escapeHtml(act.label)}</a>`
+              ? `<a href="${escapeHtml(act.href)}" class="activity-label">${escapeHtml(act.label)}</a>`
               : `<span class="activity-label ${act.kind === "cmd" || act.kind === "file" ? "mono" : ""}">${escapeHtml(act.label)}</span>`;
             return `
               <li class="activity-row" title="${escapeHtml(act.title)}">
@@ -1497,6 +1542,20 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
           <dt>Mode</dt>
           <dd><span class="chip ${active.mode === "bypass" ? "warn" : ""}">${escapeHtml(active.mode || "default")}</span></dd>
         </div>
+        ${
+          active.taint
+            ? `
+              <div class="inspector-kv-row">
+                <dt>Taint</dt>
+                <dd class="inspector-taint-dd"><span class="chip warn">tainted</span>${
+                  formatTaintReasons(active)
+                    ? ` <span class="inspector-taint-reasons">${escapeHtml(formatTaintReasons(active))}</span>`
+                    : ""
+                }</dd>
+              </div>
+            `
+            : ""
+        }
         <div class="inspector-kv-row">
           <dt>Grants</dt>
           <dd class="inspector-grants-dd">${grantsHtml}</dd>
@@ -1825,18 +1884,13 @@ function wireWorkspaceBar(container, ctx, active) {
     if (btn) btn.disabled = true;
     errEl?.classList.add("hidden");
     try {
-      let mergeOpts = {
-        head_rev: active.workspace_status?.head_rev,
-        fingerprint: active.workspace_status?.fingerprint,
-      };
-      if (!mergeOpts.head_rev && !mergeOpts.fingerprint) {
-        const latestDiff = await api.getSessionDiff(active.id);
-        mergeOpts = {
-          head_rev: latestDiff?.head_rev ?? latestDiff?.workspace_status?.head_rev,
-          fingerprint: latestDiff?.fingerprint ?? latestDiff?.workspace_status?.fingerprint,
-        };
+      const fingerprint = await resolveMergeFingerprint(api, active);
+      if (!fingerprint) {
+        throw Object.assign(new Error("no reviewable changes (the workspace has no fingerprint); open Review Diff"), {
+          reason: "changed_since_review",
+        });
       }
-      const res = await api.mergeSession(active.id, mergeOpts);
+      const res = await api.mergeSession(active.id, { fingerprint });
       if (res?.workspace_status) active.workspace_status = res.workspace_status;
       await syncPendingMerges?.();
       await refreshSession(active.id);
@@ -1890,7 +1944,7 @@ function wireWorkspaceBar(container, ctx, active) {
   });
 
   slot.querySelector("#btn-discard-ws")?.addEventListener("click", async () => {
-    if (!window.confirm("Discard all uncommitted and unmerged sandbox changes in this worktree/overlay? The session history will become read-only.")) {
+    if (!window.confirm(DISCARD_CONFIRM_TEXT)) {
       return;
     }
     const btn = slot.querySelector("#btn-discard-ws");
@@ -3372,8 +3426,8 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
         if (mergeBtn) mergeBtn.disabled = true;
         errEl?.classList.add("hidden");
         try {
+          // Pin the merge to exactly the diff shown in this modal (409 changed_since_review if it moved).
           const merged = await api.mergeSession(session.id, {
-            head_rev: diffRes?.head_rev ?? diffRes?.workspace_status?.head_rev,
             fingerprint: diffRes?.fingerprint ?? diffRes?.workspace_status?.fingerprint,
           });
           if (merged?.workspace_status) session.workspace_status = merged.workspace_status;
@@ -3420,7 +3474,7 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
         }
       });
       document.querySelector("#diff-modal-discard")?.addEventListener("click", async () => {
-        if (!window.confirm("Discard all uncommitted and unmerged sandbox changes? The session history will become read-only.")) {
+        if (!window.confirm(DISCARD_CONFIRM_TEXT)) {
           return;
         }
         const discBtn = document.querySelector("#diff-modal-discard");

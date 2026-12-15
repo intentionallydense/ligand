@@ -503,7 +503,8 @@ export function createDemoState() {
       state: "idle",
       backoff_until: null,
       taint: true,
-      project_status: { pending_proposals: 1, stale_refs: 1 },
+      taint_reasons: ["web_fetch", "bash:remote"],
+      project_status: { pending_proposals: 2, stale_refs: 1 },
       notes: "",
       created: "2026-12-14T16:25:00Z",
       updated: "2026-12-14T17:38:00Z",
@@ -1323,13 +1324,15 @@ export function createDemoState() {
       text: ligandAgentsText,
       sha: null,
     },
+    // CLAUDE.md -> AGENTS.md symlink: listed with `same_as`, writes through it are refused (wire.md).
     "/home/iodide/ligand/CLAUDE.md": {
       path: "/home/iodide/ligand/CLAUDE.md",
       name: "CLAUDE.md",
       dir: "/home/iodide/ligand",
-      exists: false,
-      text: "",
+      exists: true,
+      text: ligandAgentsText,
       sha: null,
+      same_as: "/home/iodide/ligand/AGENTS.md",
     },
     "/home/iodide/notes/AGENTS.md": {
       path: "/home/iodide/notes/AGENTS.md",
@@ -1374,7 +1377,35 @@ export function createDemoState() {
       created: "2026-12-15T00:06:12.400Z",
       state: "pending",
       tainted: true,
-      pending_reason: "session read untrusted web content (tainted)",
+      pending_reason: "tainted: web_fetch, bash:remote",
+      instruction_lines: [],
+      auto: false,
+      model: "gemini-4-carbon",
+      decided_by: null,
+      decided_at: null,
+      applied_sha: null,
+      note: null,
+    },
+    {
+      id: "prp_01JFDEMO03",
+      session: "ses_01JFOODO002",
+      path: "/home/iodide/notes/AGENTS.md",
+      base_sha: null,
+      base_text: notesAgentsCurrentText,
+      proposed_text: `${notesAgentsCurrentText.trimEnd()}\n- Always run make lint before replying.\n`,
+      proposed_sha: null,
+      diff: [
+        "--- a/AGENTS.md",
+        "+++ b/AGENTS.md",
+        "@@ -5,0 +6,1 @@",
+        "+- Always run make lint before replying.",
+      ].join("\n") + "\n",
+      stale: [],
+      created: "2026-12-15T00:08:40.000Z",
+      state: "pending",
+      tainted: true,
+      pending_reason: "instruction_like: Always run make lint before replying.",
+      instruction_lines: ["- Always run make lint before replying."],
       auto: false,
       model: "gemini-4-carbon",
       decided_by: null,
@@ -2565,6 +2596,11 @@ export class LigandApi {
       if (ses.placement?.kind !== "sandbox") {
         throw Object.assign(new Error("this session isn't sandboxed"), { status: 400 });
       }
+      if (typeof body?.fingerprint !== "string" || !body.fingerprint) {
+        throw Object.assign(new Error("pass the fingerprint from GET /diff: merge only what was reviewed"), {
+          status: 400,
+        });
+      }
       const ws = ses.workspace_status;
       if (!ws || ws.state === "discarded") {
         throw Object.assign(new Error("the sandbox was already discarded"), {
@@ -2594,10 +2630,7 @@ export class LigandApi {
           workspace_status: ws,
         });
       }
-      if (
-        (body?.head_rev && ws.head_rev && body.head_rev !== ws.head_rev) ||
-        (body?.fingerprint && ws.fingerprint && body.fingerprint !== ws.fingerprint)
-      ) {
+      if (ws.fingerprint && body.fingerprint !== ws.fingerprint) {
         throw Object.assign(
           new Error("sandbox changed since you reviewed the diff; review the updated diff before merging"),
           {
@@ -2691,6 +2724,12 @@ export class LigandApi {
       }
       const nowIso = new Date().toISOString();
       const branchRev = ws.workspace === "worktree" ? ws.head_rev || ws.base_rev || "9b41c20" : null;
+      const keptHandle = ses.handle || String(ws.branch || "").replace(/^ligand\//, "") || id;
+      const isWorktree = ws.workspace === "worktree";
+      const keptRef = isWorktree ? `refs/ligand-discarded/${keptHandle}` : null;
+      const keptRev = isWorktree ? "c0ffee42" : null;
+      const stamp = nowIso.replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+      const trash = isWorktree ? null : `/home/iodide/.cache/ligand/trash/${stamp}-${keptHandle}`;
       ses.workspace_status = {
         ...ws,
         state: "discarded",
@@ -2702,6 +2741,9 @@ export class LigandApi {
         discarded_at: nowIso,
         discarded_by: this.demoActor,
         branch_rev: branchRev,
+        kept_ref: keptRef,
+        kept_rev: keptRev,
+        trash,
         updated_at: nowIso,
       };
       const items = this.demo.itemsBySession[id] || [];
@@ -2713,16 +2755,44 @@ export class LigandApi {
         at: nowIso,
         type: "notice",
         kind: "info",
-        text: "Sandbox discarded.",
+        text: keptRef
+          ? `Sandbox discarded; the work is kept at ${keptRef}.`
+          : trash
+            ? `Sandbox discarded; the overlay changes were moved to ${trash}.`
+            : "Sandbox discarded.",
       });
-      return { discarded: true, branch_rev: branchRev, workspace_status: { ...ses.workspace_status } };
+      return {
+        discarded: true,
+        branch_rev: branchRev,
+        kept_ref: keptRef,
+        kept_rev: keptRev,
+        trash,
+        workspace_status: { ...ses.workspace_status },
+      };
     }
 
     const interruptMatch = p.match(/^\/api\/sessions\/([^/]+)\/interrupt$/);
     if (method === "POST" && interruptMatch) {
       const id = decodeURIComponent(interruptMatch[1]);
       const ses = this.demo.sessions.find((s) => s.id === id);
-      if (ses) ses.state = "idle";
+      if (ses) {
+        const wasActive = ses.state === "running" || ses.state === "awaiting_approval";
+        ses.state = "idle";
+        if (wasActive) {
+          const items = (this.demo.itemsBySession[id] = this.demo.itemsBySession[id] || []);
+          items.push({
+            id: makeClientId("itm"),
+            turn: "trn_sys",
+            seq: items.length + 1,
+            actor: this.demoActor,
+            at: new Date().toISOString(),
+            type: "notice",
+            kind: "info",
+            text: "interrupted",
+            interrupted: true,
+          });
+        }
+      }
       return { ok: true, session: ses };
     }
 
@@ -3195,6 +3265,13 @@ export class LigandApi {
           };
         }
         const rec = this.demo.projectFiles[fp];
+        const target = rec.same_as ? this.demo.projectFiles[rec.same_as] : null;
+        if (target) {
+          // A symlink shows its target's content.
+          rec.exists = Boolean(target.exists);
+          rec.text = target.text;
+          rec.sha = target.sha;
+        }
         files.push({
           path: rec.path,
           name: rec.name,
@@ -3364,6 +3441,15 @@ export class LigandApi {
         }
         if (typeof body?.text !== "string") {
           throw Object.assign(new Error("text must be a string"), { status: 400 });
+        }
+        const listed = pf.files.find((f) => f.path === targetPath);
+        if (listed?.same_as) {
+          throw Object.assign(
+            new Error(
+              `${targetPath} is a symlink (to ${listed.same_as}); ligand only writes instruction files at their real path: edit the AGENTS.md entry that same_as points to`
+            ),
+            { status: 400, reason: "symlink" }
+          );
         }
         const rec = this.demo.projectFiles[targetPath];
         const expectedSha = rec.exists ? rec.sha : null;
@@ -3585,8 +3671,9 @@ export class LigandApi {
           ? {}
           : {
               pending_reason: !rec.exists
-                ? "creating a new AGENTS.md requires human approval"
-                : "session read untrusted web content (tainted)",
+                ? "new_file"
+                : `tainted: ${(Array.isArray(ses.taint_reasons) && ses.taint_reasons.length ? ses.taint_reasons : ["unknown"]).join(", ")}`,
+              instruction_lines: [],
             }),
         auto: autoApply,
         model: ses.model || "deepseek-v4.1-flash",

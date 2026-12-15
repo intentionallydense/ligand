@@ -37,6 +37,9 @@ import {
   renderUnifiedDiffHtml,
   getPendingMergeEntries,
   isImageAttachment,
+  formatTaintReasons,
+  renderDiscardKeptHtml,
+  resolveMergeFingerprint,
 } from "./harness.js";
 import {
   formatTokenCount,
@@ -54,6 +57,8 @@ import {
   renderPromptButtonBadgeHtml,
   upsertSessionProposal,
   patchSessionProposal,
+  renderProposalReasonHtml,
+  renderSymlinkedProjectFileHtml,
 } from "./prompts.js";
 
 test("XSS-safe markdown + WikiLinks + redlinks + Talk links", () => {
@@ -1638,9 +1643,10 @@ test("Sandboxes & Pending Merges UI: demo sandbox lifecycle, diff, merge, confli
   assert.equal(ovSes.placement.workspace, "overlay");
   assert.equal(ovSes.workspace_status.branch, null);
 
-  // Clean sandbox refuses merge with 409 nothing_to_merge
+  // Merge requires the reviewed fingerprint (400 without it); a clean sandbox refuses with 409 nothing_to_merge
+  await assert.rejects(() => api.mergeSession(wtSes.id), (err) => err.status === 400 && /fingerprint/.test(err.message));
   await assert.rejects(
-    () => api.mergeSession(wtSes.id),
+    () => api.mergeSession(wtSes.id, { fingerprint: wtSes.workspace_status.fingerprint }),
     (err) => err.status === 409 && err.reason === "nothing_to_merge"
   );
 
@@ -1665,6 +1671,8 @@ test("Sandboxes & Pending Merges UI: demo sandbox lifecycle, diff, merge, confli
   // 3. GET /api/sessions/:id/diff returns full files[] + unified diff + workspace_status
   const diffRes = await api.getSessionDiff(wtSes.id);
   assert.equal(diffRes.workspace, "worktree");
+  assert.ok(diffRes.fingerprint, "diff carries a top-level fingerprint");
+  assert.ok(diffRes.head_rev, "worktree diff carries head_rev");
   assert.equal(diffRes.target_branch, "main");
   assert.equal(diffRes.truncated, false);
   assert.ok(Array.isArray(diffRes.files) && diffRes.files.length >= 1);
@@ -1676,12 +1684,13 @@ test("Sandboxes & Pending Merges UI: demo sandbox lifecycle, diff, merge, confli
   assert.match(udiffHtml, /udiff-del/);
 
   // 4. Running job blocks merge with 409 busy on ses_01JFMOVE001; killing job allows merge (and landSession alias works)
+  const moveDiff = await api.getSessionDiff("ses_01JFMOVE001");
   await assert.rejects(
-    () => api.mergeSession("ses_01JFMOVE001"),
+    () => api.mergeSession("ses_01JFMOVE001", { fingerprint: moveDiff.fingerprint }),
     (err) => err.status === 409 && err.reason === "busy"
   );
   await api.killSessionJob("ses_01JFMOVE001", "job_01JFDEMO01");
-  const mergedDefault = await api.landSession("ses_01JFMOVE001");
+  const mergedDefault = await api.landSession("ses_01JFMOVE001", { fingerprint: moveDiff.fingerprint });
   assert.equal(mergedDefault.merged, true);
   assert.equal(mergedDefault.workspace_status.pending, false);
 
@@ -1697,7 +1706,7 @@ test("Sandboxes & Pending Merges UI: demo sandbox lifecycle, diff, merge, confli
   assert.match(conflictBarHtml, /README\.md/);
   assert.doesNotMatch(conflictBarHtml, /Keep Branch/);
   await assert.rejects(
-    () => api.mergeSession(wtSes.id),
+    () => api.mergeSession(wtSes.id, { fingerprint: diffRes.fingerprint }),
     (err) => err.status === 409 && err.reason === "conflict" && err.conflicts?.includes("README.md")
   );
 
@@ -1706,7 +1715,7 @@ test("Sandboxes & Pending Merges UI: demo sandbox lifecycle, diff, merge, confli
   wtObj.workspace_status.merge_blocker = null;
   wtObj.workspace_status.merge_blocker_code = null;
   wtObj.workspace_status.conflicts = [];
-  const mergeOk = await api.mergeSession(wtSes.id);
+  const mergeOk = await api.mergeSession(wtSes.id, { fingerprint: diffRes.fingerprint });
   assert.equal(mergeOk.merged, true);
   assert.equal(mergeOk.target_branch, "main");
   assert.equal(mergeOk.workspace_status.pending, false);
@@ -1720,11 +1729,17 @@ test("Sandboxes & Pending Merges UI: demo sandbox lifecycle, diff, merge, confli
   assert.ok(discRes.branch_rev);
   assert.equal(discRes.workspace_status.state, "discarded");
   assert.equal(discRes.workspace_status.pending, false);
+  // Discard is non-destructive: worktree work kept at refs/ligand-discarded/<handle>
+  assert.match(discRes.kept_ref, /^refs\/ligand-discarded\//);
+  assert.ok(discRes.kept_rev);
+  assert.equal(discRes.trash, null);
+  assert.equal(discRes.workspace_status.kept_ref, discRes.kept_ref);
 
   const discBarHtml = renderWorkspaceBarHtml(wtObj);
   assert.match(discBarHtml, /workspace-bar-discarded/);
   assert.match(discBarHtml, /History is read-only/);
-  assert.match(discBarHtml, new RegExp(discRes.branch_rev.slice(0, 8)));
+  assert.match(discBarHtml, new RegExp(discRes.kept_ref.replace(/\//g, "\\/")));
+  assert.match(discBarHtml, new RegExp(discRes.kept_rev.slice(0, 8)));
   assert.match(renderSessionRowBadgesHtml(wtObj), /discarded/);
 
   await assert.rejects(
@@ -1994,9 +2009,9 @@ test("Project-State proposals (pending/tainted/accept/dismiss/revert), badges, u
   // 1. project_status badges in sidebar, header button, and Inspector
   const snap = await api.getSession("ses_01JFOODO002");
   const ses = snap.session;
-  assert.deepEqual(ses.project_status, { pending_proposals: 1, stale_refs: 1 });
+  assert.deepEqual(ses.project_status, { pending_proposals: 2, stale_refs: 1 });
   const rowBadges = renderSessionRowBadgesHtml(ses);
-  assert.match(rowBadges, /1 proposal/);
+  assert.match(rowBadges, /2 proposal/);
   assert.match(rowBadges, /1 stale/);
   assert.match(renderPromptButtonBadgeHtml(ses), /prompt-btn-badge accent/);
 
@@ -2008,8 +2023,10 @@ test("Project-State proposals (pending/tainted/accept/dismiss/revert), badges, u
 
   // 2. Proposals list & Inspector Project State card (pending_reason, tainted, stale, auto-applied revert)
   const propRes = await api.listProjectProposals({ sessionId: "ses_01JFOODO002" });
-  assert.equal(propRes.proposals.length, 2);
-  const pendingProp = propRes.proposals.find((p) => p.state === "pending");
+  assert.equal(propRes.proposals.length, 3);
+  const pendingProp = propRes.proposals.find((p) => p.state === "pending" && p.pending_reason?.startsWith("tainted"));
+  const instrProp = propRes.proposals.find((p) => p.state === "pending" && p.pending_reason?.startsWith("instruction_like"));
+  assert.ok(instrProp && instrProp.instruction_lines.length === 1);
   const autoProp = propRes.proposals.find((p) => p.state === "accepted" && p.auto === true);
   assert.ok(pendingProp && pendingProp.tainted === true && pendingProp.pending_reason);
   assert.ok(autoProp);
@@ -2021,10 +2038,13 @@ test("Project-State proposals (pending/tainted/accept/dismiss/revert), badges, u
   };
   const inspHtml = renderInspectorProjectStateHtml(ses, mockState);
   assert.match(inspHtml, /Project State/);
-  assert.match(inspHtml, /1 pending/);
+  assert.match(inspHtml, /2 pending/);
   assert.match(inspHtml, /1 stale/);
   assert.match(inspHtml, /From tainted session — verify carefully/);
-  assert.match(inspHtml, /session read untrusted web content/);
+  assert.match(inspHtml, /Tainted session/);
+  assert.match(inspHtml, /web_fetch, bash:remote/);
+  assert.match(inspHtml, /Instruction-like lines/);
+  assert.match(inspHtml, /Always run make lint before replying\./);
   assert.match(inspHtml, /scripts\/old_eval\.py:4/);
   assert.match(inspHtml, new RegExp(`data-accept-proposal="${pendingProp.id}"`));
   assert.match(inspHtml, new RegExp(`data-dismiss-proposal="${pendingProp.id}"`));
@@ -2048,6 +2068,7 @@ test("Project-State proposals (pending/tainted/accept/dismiss/revert), badges, u
   );
   const dismissed = await api.dismissProjectProposal(pendingProp.id);
   assert.equal(dismissed.state, "dismissed");
+  await api.dismissProjectProposal(instrProp.id);
   assert.equal((await api.getSession("ses_01JFOODO002")).session.project_status.pending_proposals, 0);
 
   // 4. Manual POST /api/sessions/:id/project-state creates a fresh pending proposal (tainted session) -> accept succeeds
@@ -2061,18 +2082,16 @@ test("Project-State proposals (pending/tainted/accept/dismiss/revert), badges, u
   assert.equal(accepted.state, "accepted");
   assert.ok(accepted.applied_sha);
 
-  // 5. Diff-pinned merge (#265): mismatched head_rev/fingerprint -> 409 changed_since_review; matching -> 200
+  // 5. Diff-pinned merge (#265): missing fingerprint -> 400; mismatched -> 409 changed_since_review; matching -> 200
   await api.killSessionJob("ses_01JFMOVE001", "job_01JFDEMO01");
   const diffRes = await api.getSessionDiff("ses_01JFMOVE001");
   assert.ok(diffRes.head_rev && diffRes.fingerprint);
+  await assert.rejects(() => api.mergeSession("ses_01JFMOVE001", { head_rev: diffRes.head_rev }), (err) => err.status === 400);
   await assert.rejects(
-    () => api.mergeSession("ses_01JFMOVE001", { head_rev: "stale_rev_000", fingerprint: "stale_fp" }),
+    () => api.mergeSession("ses_01JFMOVE001", { fingerprint: "stale_fp" }),
     (err) => err.status === 409 && err.reason === "changed_since_review"
   );
-  const merged = await api.mergeSession("ses_01JFMOVE001", {
-    head_rev: diffRes.head_rev,
-    fingerprint: diffRes.fingerprint,
-  });
+  const merged = await api.mergeSession("ses_01JFMOVE001", { fingerprint: diffRes.fingerprint });
   assert.equal(merged.merged, true);
 });
 
@@ -2186,4 +2205,126 @@ test("Live server: Prompts & Project State E2E (/api/prompt/base CAS+reset, proj
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+test("#266 review-fix wire contract: fingerprint merge, non-destructive discard, pending_reason/instruction_lines, taint_reasons, job_wake_paused, interrupted, same_as", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+  const participantById = new Map();
+  const knownSlugs = new Set();
+  const renderOpts = { participantById, knownSlugs, toolResultsByCallId: new Map(), openDetails: new Set() };
+
+  // (1) Diff-pinned merge: /diff returns fingerprint + head_rev; merge needs it (400 missing, 409 moved)
+  await api.killSessionJob("ses_01JFMOVE001", "job_01JFDEMO01");
+  const diff = await api.getSessionDiff("ses_01JFMOVE001");
+  assert.equal(typeof diff.fingerprint, "string");
+  assert.ok(diff.head_rev);
+  await assert.rejects(() => api.mergeSession("ses_01JFMOVE001"), (err) => err.status === 400);
+  await assert.rejects(() => api.mergeSession("ses_01JFMOVE001", { fingerprint: "" }), (err) => err.status === 400);
+  // The sandbox moves after review -> 409 changed_since_review with workspace_status
+  const moveSes = api.demo.sessions.find((s) => s.id === "ses_01JFMOVE001");
+  const reviewedFp = diff.fingerprint;
+  moveSes.workspace_status.fingerprint = "demo_fp_moved";
+  await assert.rejects(
+    () => api.mergeSession("ses_01JFMOVE001", { fingerprint: reviewedFp }),
+    (err) => err.status === 409 && err.reason === "changed_since_review" && err.workspace_status?.fingerprint === "demo_fp_moved"
+  );
+  // Quick merge resolves the fingerprint from workspace_status, or fetches /diff when it's missing
+  assert.equal(await resolveMergeFingerprint(api, moveSes), "demo_fp_moved");
+  const noFp = { id: "ses_01JFMOVE001", workspace_status: { fingerprint: null } };
+  assert.equal(await resolveMergeFingerprint(api, noFp), "demo_fp_moved");
+  const ok = await api.mergeSession("ses_01JFMOVE001", { fingerprint: "demo_fp_moved" });
+  assert.equal(ok.merged, true);
+
+  // (2) Discard keeps the work: worktree -> kept_ref/kept_rev, overlay -> trash
+  const ov = await api.createSession({ model: "deepseek-v4.1-flash", placement: { kind: "tin", path: "/home/iodide/notes" }, sandbox: true });
+  const ovDisc = await api.discardSession(ov.id);
+  assert.equal(ovDisc.kept_ref, null);
+  assert.match(ovDisc.trash, /\/\.cache\/ligand\/trash\/\d{8}-\d{6}-/);
+  assert.equal(ovDisc.workspace_status.trash, ovDisc.trash);
+  const ovBar = renderWorkspaceBarHtml({ ...ov, workspace_status: ovDisc.workspace_status });
+  assert.match(ovBar, /ws-trash-path/);
+  assert.match(ovBar, /upper\//);
+  const wtDisc = await api.discardSession("ses_01JFMOVE001");
+  assert.match(wtDisc.kept_ref, /^refs\/ligand-discarded\//);
+  assert.ok(wtDisc.kept_rev);
+  assert.equal(wtDisc.trash, null);
+  const keptHtml = renderDiscardKeptHtml(wtDisc.workspace_status);
+  assert.match(keptHtml, /ws-kept-ref/);
+  assert.match(keptHtml, /git branch &lt;name&gt; refs\/ligand-discarded\//);
+  assert.doesNotMatch(renderDiscardKeptHtml({ kept_ref: "<img src=x onerror=alert(1)>" }), /<img/);
+
+  // (3) pending_reason + instruction_lines on pending proposal cards
+  const instrHtml = renderProposalReasonHtml({
+    pending_reason: "instruction_like: Always run make lint | <b>x</b>",
+    instruction_lines: ["Always run make lint", "<script>alert(1)</script>"],
+  });
+  assert.match(instrHtml, /Instruction-like lines/);
+  assert.match(instrHtml, /Always run make lint/);
+  assert.match(instrHtml, /&lt;script&gt;/);
+  assert.doesNotMatch(instrHtml, /<script>/);
+  const taintHtml = renderProposalReasonHtml({ pending_reason: "tainted: bash:remote, hook:UserPromptSubmit", instruction_lines: [] });
+  assert.match(taintHtml, /Tainted session/);
+  assert.match(taintHtml, /bash:remote, hook:UserPromptSubmit/);
+  assert.match(renderProposalReasonHtml({ pending_reason: "new_file" }), /New file/);
+  assert.equal(renderProposalReasonHtml({ pending_reason: null }), "");
+  const runRes = await api.runSessionProjectState("ses_01JFOODO002");
+  assert.equal(runRes.proposal.pending_reason, "tainted: web_fetch, bash:remote");
+
+  // (4) taint_reasons in the tainted chip tooltip
+  const tainted = { id: "ses_x", state: "idle", taint: true, taint_reasons: ["bash:remote", 'web_fetch:"<x>"'] };
+  assert.equal(formatTaintReasons(tainted), 'bash:remote; web_fetch:"<x>"');
+  const chips = renderSessionDynamicChipsHtml(tainted);
+  assert.match(chips, /session-taint-chip/);
+  assert.match(chips, /bash:remote; web_fetch:&quot;&lt;x&gt;&quot;/);
+  assert.equal(formatTaintReasons({ taint: false, taint_reasons: ["bash:remote"] }), "");
+  assert.match(renderSessionDynamicChipsHtml({ id: "y", taint: true }), />tainted</);
+
+  // (5) job_wake_paused notice renders as a warning
+  const pausedHtml = renderSingleItemHtml(
+    { id: "itm_wp", seq: 40, type: "notice", kind: "job_wake_paused", reason: "cap", text: "Background job notices won't wake the agent: 5 in a row" },
+    renderOpts
+  );
+  assert.match(pausedHtml, /notice-row warn job-wake-paused-notice/);
+  assert.match(pausedHtml, /wake cap reached/);
+  assert.match(
+    renderSingleItemHtml({ id: "itm_wp2", seq: 41, type: "notice", kind: "job_wake_paused", reason: "interrupted", text: "t" }, renderOpts),
+    /paused after interrupt/
+  );
+
+  // (6) interrupted: true notice gets the subtle interrupted styling; the demo interrupt emits one
+  const intHtml = renderSingleItemHtml(
+    { id: "itm_int", seq: 42, type: "notice", kind: "info", text: "interrupted", interrupted: true },
+    renderOpts
+  );
+  assert.match(intHtml, /interrupted-notice/);
+  assert.doesNotMatch(intHtml, /notice-row warn/);
+  const running = api.demo.sessions.find((s) => s.id === "ses_01JFOODO002");
+  running.state = "running";
+  await api.interruptSession("ses_01JFOODO002");
+  const items = api.demo.itemsBySession["ses_01JFOODO002"];
+  assert.equal(items[items.length - 1].interrupted, true);
+
+  // (8) Symlinked CLAUDE.md: listed with same_as; PUT refused; editor is read-only with a jump to the target
+  const ligSes = await api.createSession({ model: "deepseek-v4.1-flash", placement: { kind: "tin", path: "/home/iodide/ligand" } });
+  const pf = await api.getSessionProjectFiles(ligSes.id);
+  const claude = pf.files.find((f) => f.name === "CLAUDE.md" && f.dir === "/home/iodide/ligand");
+  const agents = pf.files.find((f) => f.name === "AGENTS.md" && f.dir === "/home/iodide/ligand");
+  assert.equal(claude.same_as, agents.path);
+  assert.equal(claude.in_prompt, false);
+  assert.equal(claude.text, agents.text);
+  await assert.rejects(
+    () => api.putSessionProjectFile(ligSes.id, { path: claude.path, text: "x", base_sha: claude.sha }),
+    (err) => err.status === 400 && /same_as/.test(err.message)
+  );
+  const saved = await api.putSessionProjectFile(ligSes.id, { path: agents.path, text: "# AGENTS\n", base_sha: agents.sha });
+  assert.equal(saved.text, "# AGENTS\n");
+  const pf2 = await api.getSessionProjectFiles(ligSes.id);
+  assert.equal(pf2.files.find((f) => f.path === claude.path).text, "# AGENTS\n");
+  const symHtml = renderSymlinkedProjectFileHtml(claude, pf.files);
+  assert.match(symHtml, /Symlinked to <code>\/home\/iodide\/ligand\/AGENTS\.md<\/code>/);
+  assert.match(symHtml, /data-select-proj-file="\/home\/iodide\/ligand\/AGENTS\.md"/);
+  assert.match(symHtml, /Edit target file \(AGENTS\.md\) →/);
+  assert.match(symHtml, /readonly/);
+  assert.doesNotMatch(symHtml, /pm-save-btn/);
 });
