@@ -2,6 +2,7 @@ import { LigandApi, applyItemUpdate, insertItemBySeq, sortItemsBySeq } from "./a
 import { escapeHtml, normalizeSlug, slugToTitle } from "./markdown.js";
 import { renderHarnessView, patchHarnessStream } from "./harness.js";
 import { openPromptsModal, notifyPromptUpdated, upsertSessionProposal, patchSessionProposal } from "./prompts.js";
+import { ensureSessionContext, invalidateSessionContext } from "./context.js";
 import { renderWikiView } from "./wiki.js";
 import { renderCalendarView } from "./calendar.js";
 import { renderUsageView } from "./usage.js";
@@ -77,6 +78,9 @@ const state = {
   turnToSession: new Map(),
   proposalsBySession: new Map(),
   projectErrorsBySession: new Map(),
+  contextBySession: new Map(),
+  contextLoadingBySession: new Set(),
+  contextNoticeBySession: new Map(),
   knownWikiSlugs: new Set(),
   wikiSummaryCache: new Map(),
   currentWikiPage: null,
@@ -177,11 +181,16 @@ function initTheme() {
 function openModal(title, html) {
   modalTitle.textContent = title;
   modalBody.innerHTML = html;
+  const card = modalBackdrop?.querySelector(".modal-card");
+  if (card) {
+    card.classList.toggle("modal-card-wide", Boolean(modalBody.querySelector(".recall-reader-root")));
+  }
   modalBackdrop.classList.remove("hidden");
 }
 
 function closeModal() {
   modalBackdrop.classList.add("hidden");
+  modalBackdrop?.querySelector(".modal-card")?.classList.remove("modal-card-wide");
   modalBody.innerHTML = "";
 }
 
@@ -552,6 +561,12 @@ async function refreshSession(sessionId) {
   state.itemsBySession.set(ses.id, items);
   updateApprovalBadges();
   updateMergeBadges();
+  if (parseHashRoute(window.location.hash).tab === "harness" && state.activeSessionId === ses.id) {
+    // Not awaited with the session: it may be slow the first time, and one loader keeps answers in order.
+    ensureSessionContext(mainView, buildCtx(), ses.id, { force: true });
+  } else {
+    invalidateSessionContext(state, ses.id);
+  }
   if (parseHashRoute(window.location.hash).tab === "harness") {
     renderHarnessView(mainView, buildCtx());
   }
@@ -786,6 +801,17 @@ function handleSseEvent(type, data) {
 
   if (type === "prompt.updated") {
     notifyPromptUpdated(data);
+    return;
+  }
+
+  if (type === "context.updated") {
+    const sid = data?.session_id || data?.session || null;
+    if (!sid) return;
+    if (sid === state.activeSessionId && parseHashRoute(window.location.hash).tab === "harness") {
+      ensureSessionContext(mainView, buildCtx(), sid, { force: true });
+    } else {
+      invalidateSessionContext(state, sid);
+    }
     return;
   }
 

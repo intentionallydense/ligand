@@ -15,6 +15,19 @@ import {
   wireInspectorProjectState,
   renderPromptButtonBadgeHtml,
 } from "./prompts.js";
+import {
+  renderInspectorContextHtml,
+  wireInspectorContext,
+  ensureSessionContext,
+  wireStreamContextControls,
+  findCoveringRecall,
+  isItemPinned,
+  canWriteSessionContext,
+  getActiveRunningTurnId,
+  isPinnableMessage,
+  isGrowingReply,
+  syncStreamContextBadges,
+} from "./context.js";
 
 export { renderUnifiedDiffHtml };
 
@@ -616,7 +629,20 @@ function formatToolArgsText(tool, argsObj, canonical = "") {
   return canonical || JSON.stringify(obj, null, 2);
 }
 
-export function renderSingleItemHtml(it, { participantById, knownSlugs, toolResultsByCallId, openDetails, activeSession = null }) {
+export function renderSingleItemHtml(
+  it,
+  {
+    participantById,
+    knownSlugs,
+    toolResultsByCallId,
+    openDetails,
+    activeSession = null,
+    contextData = null,
+    state = null,
+    items = null,
+    activeTurnId = null,
+  }
+) {
   if (!it) return "";
   if (it.type === "steps") return ""; // shown in inspector & compact steps bar
   if (it.type === "tool_result" && it.call_id) return ""; // paired inside tool_call card
@@ -678,14 +704,29 @@ export function renderSingleItemHtml(it, { participantById, knownSlugs, toolResu
       `
       : "";
     const attHtml = renderAttachmentsHtml(it.attachments);
+    const isLiveMsg = isPinnableMessage(it);
+    const covRecall = isLiveMsg ? findCoveringRecall(it, contextData, items) : null;
+    const isPinned = isLiveMsg ? isItemPinned(it, contextData) : false;
+    const writable = canWriteSessionContext(activeSession, state);
+    const foldedChipHtml = covRecall
+      ? `<button type="button" class="chip subtle-chip msg-folded-chip" data-open-recall="${escapeHtml(covRecall.id)}" title="Covered by memory L${Number(covRecall.level || 1)} — click to compare side-by-side">Folded → L${Number(covRecall.level || 1)}</button>`
+      : "";
     const statusChips = [
       isQueued ? `<span class="chip accent queued-pill">queued</span>` : "",
       isCancelled ? `<span class="chip muted-chip">cancelled</span>` : "",
       isHookBlocked ? `<span class="chip bad">blocked by hook</span>` : "",
       isSteer ? `<span class="chip warn">steer</span>` : "",
+      foldedChipHtml,
     ]
       .filter(Boolean)
       .join("");
+    const pinControlHtml = isLiveMsg
+      ? writable && !isGrowingReply(it, activeTurnId)
+        ? `<button type="button" class="ghost-btn compact-btn msg-pin-btn ${isPinned ? "is-pinned" : ""}" data-toggle-pin="${escapeHtml(it.id)}" data-pinned="${isPinned ? "1" : "0"}" title="${isPinned ? "Pinned verbatim in model context — click to unpin" : "Pin message verbatim in model context"}">${isPinned ? "📌 Pinned" : "📌 Pin"}</button>`
+        : isPinned
+        ? `<span class="chip accent msg-pinned-chip" title="Pinned verbatim in model context">📌 Pinned</span>`
+        : ""
+      : "";
     const cancelBtn = isQueued
       ? `<button type="button" class="ghost-btn compact-btn cancel-queued-btn" data-cancel-queued="${escapeHtml(it.id)}" title="Cancel queued message">✕ Cancel</button>`
       : "";
@@ -711,6 +752,7 @@ export function renderSingleItemHtml(it, { participantById, knownSlugs, toolResu
             ${statusChips}
           </span>
           <span class="msg-head-right">
+            ${pinControlHtml}
             ${cancelBtn}
             <span>${escapeHtml(formatClock(it.at))}</span>
           </span>
@@ -829,6 +871,7 @@ export function renderSingleItemHtml(it, { participantById, knownSlugs, toolResu
     const detailKey = `recall:${it.id}`;
     const isOpen = openDetails?.has(detailKey);
     const lvl = Number(it.level || 1);
+    const isEdited = Boolean(it.edited || (Array.isArray(it.edits) && it.edits.length > 0));
     const turnSpan =
       it.from_turn != null && it.to_turn != null
         ? it.from_turn === it.to_turn
@@ -838,8 +881,8 @@ export function renderSingleItemHtml(it, { participantById, knownSlugs, toolResu
     return `
       <details class="recall-box" data-item-id="${escapeHtml(it.id)}"${seqAttr} data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
         <summary>
-          <span class="recall-summary-title">Memory: ${escapeHtml(turnSpan)} <span class="chip">L${lvl}</span></span>
-          <span style="display:inline-flex;gap:6px;align-items:center;">${
+          <span class="recall-summary-title">Memory: ${escapeHtml(turnSpan)} <span class="chip">L${lvl}</span>${isEdited ? ` <span class="chip accent">edited</span>` : ""}</span>
+          <span style="display:inline-flex;gap:6px;align-items:center;"><button type="button" class="ghost-btn compact-btn job-mini-btn recall-sbs-btn" data-open-recall="${escapeHtml(it.id)}" title="Compare memory side-by-side with original turns">Side-by-side</button>${
             it.model ? `<code>${escapeHtml(it.model)}</code>` : ""
           }<span>${escapeHtml(formatClock(it.at))}</span></span>
         </summary>
@@ -1482,42 +1525,8 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
   const place = active.placement || { kind: "sandbox", workspace: "worktree", path: "" };
   const isTin = place.kind === "tin";
 
-  // 0. Coarsest Recall Tiling ("What the agent remembers")
-  const tiledRecalls = selectRecalls(items);
-  const memoriesSectionHtml = tiledRecalls.length
-    ? `
-      <div class="inspector-section">
-        <div class="inspector-heading">
-          <span>What agent remembers</span>
-          <span class="chip">${tiledRecalls.length}</span>
-        </div>
-        <div class="inspector-recall-list">
-          ${tiledRecalls
-            .map((r) => {
-              const key = `insp-recall:${r.id}`;
-              const isOpen = state?.openDetails?.has(key);
-              const lvl = Number(r.level || 1);
-              const span =
-                r.from_turn != null && r.to_turn != null
-                  ? r.from_turn === r.to_turn
-                    ? `Turn ${r.from_turn}`
-                    : `Turns ${r.from_turn}–${r.to_turn}`
-                  : `Seq ${r.from_seq ?? "?"}–${r.to_seq ?? "?"}`;
-              return `
-                <details class="inspector-recall-card" data-detail-key="${escapeHtml(key)}" ${isOpen ? "open" : ""}>
-                  <summary>
-                    <span>${escapeHtml(span)}</span>
-                    <span class="chip">L${lvl}</span>
-                  </summary>
-                  <div class="inspector-recall-body">${renderMarkdown(r.text || "", { knownSlugs: state?.knownWikiSlugs })}</div>
-                </details>
-              `;
-            })
-            .join("")}
-        </div>
-      </div>
-    `
-    : "";
+  // 0. Context Window Inspector & Controls (replaces legacy "What agent remembers")
+  const contextSectionHtml = `<div class="inspector-section" id="inspector-context-slot">${renderInspectorContextHtml(active, items, state)}</div>`;
 
   // 1. Steps section
   let stepsBody = `<div class="inspector-empty">No active checklist yet.</div>`;
@@ -1618,7 +1627,7 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
 
     ${projectStateHtml}
 
-    ${memoriesSectionHtml}
+    ${contextSectionHtml}
 
     <div class="inspector-section">
       <div class="inspector-heading">
@@ -1945,6 +1954,9 @@ function wireItemSubtree(root, container, ctx, active) {
       }
     });
   });
+
+  // Wire side-by-side recall reader & message pin buttons in stream/inspector subtrees
+  wireStreamContextControls(root, container, ctx, active);
 }
 
 export function buildRebasePromptText({ targetBranch = "main", conflicts = "", workspace = "worktree" } = {}) {
@@ -2528,6 +2540,7 @@ function updateInspectorDom(container, ctx, active, items) {
     if (liveSlot && notesSlot) {
       liveSlot.innerHTML = renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId, ctx.state);
       wireItemSubtree(liveSlot, container, ctx, active);
+      wireInspectorContext(liveSlot.querySelector("#inspector-context-slot"), container, ctx, active);
       wireInspectorProjectState(liveSlot, container, ctx, active, {
         onUpdate: () => updateInspectorDom(container, ctx, active, ctx.state.itemsBySession.get(active.id) || []),
       });
@@ -2545,6 +2558,7 @@ function updateInspectorDom(container, ctx, active, items) {
       inspectorEl.innerHTML = renderInspectorHtml(active, items, latestSteps, toolResultsByCallId, ctx.state);
       wireInspectorNotes(container, ctx, active);
       wireItemSubtree(inspectorEl, container, ctx, active);
+      wireInspectorContext(inspectorEl.querySelector("#inspector-context-slot"), container, ctx, active);
       wireInspectorProjectState(inspectorEl, container, ctx, active, {
         onUpdate: () => updateInspectorDom(container, ctx, active, ctx.state.itemsBySession.get(active.id) || []),
       });
@@ -2602,6 +2616,31 @@ export function patchHarnessStream(container, ctx, evt) {
   const participantById = new Map((state.participants || []).map((p) => [p.id, p]));
   const knownSlugs = state.knownWikiSlugs;
   const { toolResultsByCallId } = getLatestStepsAndToolResults(items);
+  const contextData = state.contextBySession?.get?.(active.id) || null;
+  const activeTurnId = getActiveRunningTurnId(active, items);
+  const itemRenderOpts = {
+    participantById,
+    knownSlugs,
+    toolResultsByCallId,
+    openDetails: state.openDetails,
+    activeSession: active,
+    contextData,
+    state,
+    items,
+    activeTurnId,
+  };
+
+  if (evt.kind === "context.updated") {
+    if (!evt.sessionId || evt.sessionId === active.id) {
+      const ctxSlot = container.querySelector("#inspector-context-slot");
+      if (ctxSlot) {
+        ctxSlot.innerHTML = renderInspectorContextHtml(active, items, state);
+        wireInspectorContext(ctxSlot, container, ctx, active);
+      }
+      syncStreamContextBadges(container, ctx, active);
+    }
+    return true;
+  }
 
   if (evt.kind === "session.created") {
     const groupsSlot = container.querySelector("#project-groups-slot");
@@ -2705,6 +2744,10 @@ export function patchHarnessStream(container, ctx, evt) {
       if (fileInp) fileInp.disabled = discarded;
       updateComposerTray(container, ctx, active);
       updateInspectorDom(container, ctx, active, items);
+      // Pin buttons depend on the state too: a finished turn's reply can be pinned, an ended session's can't.
+      if (!evt.patch || "state" in evt.patch || "workspace_status" in evt.patch) {
+        syncStreamContextBadges(container, ctx, active);
+      }
     }
     return true;
   }
@@ -2720,13 +2763,7 @@ export function patchHarnessStream(container, ctx, evt) {
       const tc = items.find((x) => x.type === "tool_call" && x.call_id === it.call_id);
       const existingTc = streamInner.querySelector(`[data-call-id="${cssEsc(it.call_id)}"]`);
       if (tc && existingTc) {
-        const html = renderSingleItemHtml(tc, {
-          participantById,
-          knownSlugs,
-          toolResultsByCallId,
-          openDetails: state.openDetails,
-          activeSession: active,
-        });
+        const html = renderSingleItemHtml(tc, itemRenderOpts);
         const tpl = document.createElement("template");
         tpl.innerHTML = html.trim();
         const nextEl = tpl.content.firstElementChild;
@@ -2745,13 +2782,7 @@ export function patchHarnessStream(container, ctx, evt) {
 
     const existing = streamInner.querySelector(`[data-item-id="${cssEsc(it.id)}"]`);
     if (!existing) {
-      const html = renderSingleItemHtml(it, {
-        participantById,
-        knownSlugs,
-        toolResultsByCallId,
-        openDetails: state.openDetails,
-        activeSession: active,
-      });
+      const html = renderSingleItemHtml(it, itemRenderOpts);
       if (html) {
         const tpl = document.createElement("template");
         tpl.innerHTML = html.trim();
@@ -2793,16 +2824,11 @@ export function patchHarnessStream(container, ctx, evt) {
               "hook_context" in patch ||
               "hooks_checked" in patch ||
               "hook_feedback" in patch ||
-              "attachments" in patch));
+              "attachments" in patch ||
+              "pinned" in patch));
         if (needsCardReplace) {
           const tpl = document.createElement("template");
-          tpl.innerHTML = renderSingleItemHtml(it, {
-            participantById,
-            knownSlugs,
-            toolResultsByCallId,
-            openDetails: state.openDetails,
-            activeSession: active,
-          }).trim();
+          tpl.innerHTML = renderSingleItemHtml(it, itemRenderOpts).trim();
           const fresh = tpl.content.firstElementChild;
           if (fresh) {
             existing.replaceWith(fresh);
@@ -2821,13 +2847,7 @@ export function patchHarnessStream(container, ctx, evt) {
         }
       } else {
         const tpl = document.createElement("template");
-        tpl.innerHTML = renderSingleItemHtml(it, {
-          participantById,
-          knownSlugs,
-          toolResultsByCallId,
-          openDetails: state.openDetails,
-          activeSession: active,
-        }).trim();
+        tpl.innerHTML = renderSingleItemHtml(it, itemRenderOpts).trim();
         const fresh = tpl.content.firstElementChild;
         if (fresh) {
           existing.replaceWith(fresh);
@@ -2837,13 +2857,7 @@ export function patchHarnessStream(container, ctx, evt) {
     } else {
       const emptyEl = streamInner.querySelector(".stream-empty");
       if (emptyEl) emptyEl.remove();
-      const html = renderSingleItemHtml(it, {
-        participantById,
-        knownSlugs,
-        toolResultsByCallId,
-        openDetails: state.openDetails,
-        activeSession: active,
-      });
+      const html = renderSingleItemHtml(it, itemRenderOpts);
       if (html) {
         const tpl = document.createElement("template");
         tpl.innerHTML = html.trim();
@@ -2946,6 +2960,8 @@ export function renderHarnessView(container, ctx) {
 
     const compactStepsHtml = renderCompactStepsHtml(latestSteps, state);
 
+    const contextData = state.contextBySession?.get?.(active.id) || null;
+    const activeTurnId = getActiveRunningTurnId(active, items);
     const streamItemsHtml = items
       .map((it) =>
         renderSingleItemHtml(it, {
@@ -2954,6 +2970,10 @@ export function renderHarnessView(container, ctx) {
           toolResultsByCallId,
           openDetails: state.openDetails,
           activeSession: active,
+          contextData,
+          state,
+          items,
+          activeTurnId,
         })
       )
       .join("");
@@ -3155,9 +3175,13 @@ export function renderHarnessView(container, ctx) {
   wireInspectorNotes(container, ctx, active);
   wireItemSubtree(container, container, ctx, active);
   if (active) {
+    wireInspectorContext(container.querySelector("#inspector-context-slot"), container, ctx, active);
     wireInspectorProjectState(container.querySelector("#harness-inspector"), container, ctx, active, {
       onUpdate: () => updateInspectorDom(container, ctx, active, state.itemsBySession.get(active.id) || []),
     });
+    if (!state.contextBySession?.has?.(active.id)) {
+      ensureSessionContext(container, ctx, active.id);
+    }
   }
   if (notesHadFocus) {
     const nextNotesTa = container.querySelector("#inspector-notes-textarea");
