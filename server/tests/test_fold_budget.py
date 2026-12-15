@@ -309,6 +309,156 @@ class Budget(TC.Context):
         self.assertIn("[image: u5.png: no longer sent, to keep requests small. If you need it, ask for it again]",
                       json.dumps(self.msgs()))
 
+    # ---- the provider says no
+    def window(self, tokens, error="HTTP 400: This model's maximum context length is {n} tokens. However, you requested {got} "
+                                   "tokens ({got} in the messages, 0 in the completion).", rate=3):
+        """A provider that refuses requests over `tokens`, counting `rate` bytes a token. Returns what it was asked for."""
+        good, asked = self.model.stream, []
+
+        def stream(model, messages, tools, session_id=None):
+            got = round((sum(map(CX.message_size, messages)) + CX.tools_size(tools)) / rate)
+            asked.append((got, bool(tools)))
+            if got > tokens:
+                raise ProviderError(error.format(n=tokens, got=got))
+            self.rate = lambda n: rate
+            yield from good(model, messages, tools, session_id)
+        self.model.stream = stream
+        return asked
+
+    def said(self):
+        return [i for i in self.store.items(self.sid) if i["type"] != "recall"][-1].get("text")
+
+    def grow(self, tokens):
+        while self.unrailed() < tokens:
+            self.turn(size=1000, tool=True, out=3000)
+
+    def test_a_stated_limit_is_learned(self):
+        self.model.model_info = {}
+        asked = self.window(20_000)
+        self.go()
+        self.grow(40_000)
+        self.go()
+        self.assertEqual(self.said(), "fine " * 20)      # within the same turn
+        self.assertEqual([n > 20_000 for n, turn in asked if turn], [False, True, False])
+        self.assertEqual(self.memory()["learned"]["context"], 20_000)
+        self.assertEqual(self.ctx()["budget"], 20_000)
+        self.assertTrue(any("20000 tokens" in str(i.get("text")) for i in self.store.items(self.sid) if i["type"] == "notice"))
+        n = len(asked)
+        for _ in range(5):
+            self.go(steps=2)
+        self.assertLess(max(asked[n:])[0], 20_000)
+        self.restart()
+        self.assertEqual(self.ctx()["budget"], 20_000)
+        # it was for this model in this session, and what's configured wins
+        self.assertEqual(self.runner.limits(self.store.session(self.session())).budget, 128_000)
+        self.runner.models["other"] = "p"
+        self.store.update_session(self.sid, {"model": "other"})
+        self.assertEqual(self.ctx()["budget"], 128_000)
+        self.store.update_session(self.sid, {"model": "m"})
+        self.runner.model_meta[0]["limit"] = {"context": 50_000}
+        self.assertEqual(self.ctx()["budget"], 50_000)
+        self.runner.model_meta[0].pop("limit")
+        self.model.model_info = {"m": {"limit": {"context": 300_000}}}      # the provider says now
+        self.assertEqual(self.ctx()["budget"], 300_000)
+        self.store.update_session(self.sid, {"model": "other"})
+        self.go()
+        self.assertIsNone(self.memory()["learned"])      # dropped for good
+
+    def test_an_unstated_limit_is_guessed_below_what_failed(self):
+        self.model.model_info = {}
+        self.window(30_000, "HTTP 400: context_length_exceeded")
+        self.go()
+        self.grow(33_000)
+        self.go()
+        self.assertEqual(self.said(), "fine " * 20)
+        self.assertTrue(20_000 < self.memory()["learned"]["context"] < 30_000, self.memory())
+
+    def test_a_failed_retry_teaches_nothing(self):
+        self.model.model_info = {}
+        asked = self.window(1000, "HTTP 400: prompt is too long")
+        self.grow(40_000)
+        before = self.store.session(self.sid)
+        self.go()
+        self.assertEqual([turn for _, turn in asked], [True, True])      # once, and no more
+        self.assertIn("provider error: HTTP 400: prompt is too long", self.said())
+        self.assertEqual(self.runner.limits(before).budget, self.ctx()["budget"])
+        self.assertFalse(self.memory().get("learned") or self.memory().get("rail"))
+
+    def test_a_wrong_estimate_is_corrected_not_the_window(self):
+        for error in ("HTTP 400: prompt is too long: {got} tokens > {n} maximum", "HTTP 400: context_length_exceeded"):
+            with self.subTest(error):
+                self.sid = self.session()
+                self.model.model_info = {"m": {"limit": {"context": 40_000, "output": 4000}}}
+                good = self.model.stream
+                asked = self.window(40_000, error, rate=2)      # dense text, of which nothing was counted yet
+                self.grow(33_000)
+                self.go()
+                self.assertEqual(self.said(), "fine " * 20)
+                self.assertEqual(len([1 for _, turn in asked if turn]), 2)
+                self.assertNotIn("context", self.memory()["learned"])
+                self.assertEqual(self.ctx()["budget"], 40_000)
+                self.model.stream = good
+
+    def test_a_body_too_large_drops_images(self):
+        self.model.model_info = {}
+        good, asked = self.model.stream, []
+
+        def stream(model, messages, tools, session_id=None):
+            asked.append(sum(self.shown(messages)))
+            if asked[-1] > 300_000:
+                raise ProviderError("HTTP 413: Request Entity Too Large")
+            yield from good(model, messages, tools, session_id)
+        self.model.stream = stream
+        self.shots(10)
+        self.go()
+        self.assertEqual((self.said(), len(asked)), ("fine " * 20, 2))
+        self.assertEqual(self.ctx()["budget"], 128_000)
+        self.assertTrue(self.ctx()["elided"])
+        for _ in range(6):      # and it stays under that
+            self.shots(1)
+            self.go()
+        self.assertLess(max(asked[1:]), 300_000)
+
+    def test_errors_that_teach_nothing(self):
+        self.model.model_info = {}
+        self.grow(30_000)
+        n = []
+        for text in ("HTTP 413: Request too large for model `m` on tokens per minute (TPM): Limit 6000, Requested 30000",
+                     "HTTP 400: You have exceeded your token quota per day: limit 100000 tokens",
+                     "HTTP 413: Request Entity Too Large",      # (no images to drop)
+                     "HTTP 400: max_tokens must be at most 8192", "HTTP 500: overloaded"):
+            def stream(*a, **k):
+                n.append(1)
+                raise ProviderError(text)
+                yield
+            self.model.stream = stream
+            self.go()
+            self.assertIn(text, self.said())
+            self.assertEqual((len(n), self.memory().get("learned"), self.ctx()["budget"]), (1, None, 128_000), text)
+            n.clear()
+
+    def test_what_an_error_says(self):
+        for text, want in (
+                ("This model's maximum context length is 65536 tokens. However, you requested 71000 tokens (70000 in the "
+                 "messages, 1000 in the completion)", ("context", 65536, 70000)),
+                ("prompt is too long: 210000 tokens > 200000 maximum", ("context", 200000, 210000)),
+                ("input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000", ("context", 200000, 188240)),
+                ("The input token count (1,200,000) exceeds the maximum number of tokens allowed (1,048,576).",
+                 ("context", 1048576, 1200000)),
+                ("Invalid request: Your request exceeded model token limit: 262144 (requested: 270000)",
+                 ("context", 262144, 270000)),
+                ("Range of input length should be [1, 129024]", ("context", 129024, None)),
+                ("This model's maximum prompt length is 131072 but the request contains 537812 tokens.",
+                 ("context", 131072, 537812)),
+                ("Input is too long for requested model.", ("context", None, None)),
+                ("the request exceeds the available context size (8192 tokens)", ("context", 8192, None)),
+                ("Please reduce the length of the messages. code: context_length_exceeded", ("context", None, None)),
+                ("rate_limit_exceeded: context window tokens per minute 30000", (None, None, None)),
+                ("messages: text content blocks must be non-empty", (None, None, None)),
+                ("image exceeds 5 MB maximum", ("body", None, None)),
+                ("request_too_large: Request exceeds the maximum size", ("body", None, None))):
+            self.assertEqual(M.too_long(f"HTTP 400: {text}"), want, text)
+
     # ---- sessions from before the budget
     def test_session_folded_at_the_old_thresholds(self):
         for i in range(30):

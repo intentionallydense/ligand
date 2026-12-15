@@ -962,6 +962,12 @@ all of them. Errors are `{error, reason}`. Nothing needs migrating: every stored
   memories, then the oldest raw turns (`cut`), and last shortens the newest step's outputs. It stays that way until the next
   pass is over, or the budget changes; nothing is lost, and what fits again is sent again. `used_tokens` is what is sent, so it
   can then be below `fold_at_tokens` while folding is due.
+- **A request the provider refuses as too long** is sent once more in the same turn, with less. If that works, what it taught is kept
+  for this session and model (`session.memory.learned`, internal): a smaller window (the one stated in the error, or else 80% of
+  the failed request's estimate), or, if the window is known and fits the error, a higher token estimate. For "body too large"
+  (413): a lower limit for images. An `info` notice says which, and `budget` can be lower than `limit` for it. It is dropped when
+  the model, or what is known of its window, changes. If the second try fails, the turn ends with the provider's error and
+  nothing is learned. Rate limits that mention tokens aren't taken for it.
 - **Images** also have a limit in bytes: over 24 MB of base64 in one request, the oldest are replaced by a note (what it was, and the
   `view_image` call that shows it again, if it came from a file) until 12 MB is left; the newest always stays. That cut moves only
   when there are too many again. Those from tools are in `elided[]` and can be restored if there's room (else `no_room`), until
@@ -1007,7 +1013,7 @@ matter (`path_missing: true`, and the model is no longer pointed at it). 404 unk
 
 **Live**: `context.updated` `{session_id}` after each model call and turn, on every change made here, when notes or the model
 change, and when a fold starts, makes a memory, or ends. Stored on the session: `session.memory` = `{elide_to?,
-last_fold_error?, pass?, rail?, images_to?}` (the last three are the state of an unfinished pass, of the rail and of the image cut; internal). Each control may cost one provider cache miss; none moves the prompt prefix from step to step.
+last_fold_error?, pass?, rail?, images_to?, learned?}` (the last four are internal). Each control may cost one provider cache miss; none moves the prompt prefix from step to step.
 
 ## Search (12-15) — draft, pending Mica's confirmation
 **`GET /api/search?q=&role=user|assistant|tool&session=&since=&until=&before=<cursor>&limit=`**: every session the caller can see

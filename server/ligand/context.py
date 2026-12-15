@@ -315,7 +315,7 @@ def restore(runner, me: dict, sid: str, call_id: str) -> tuple[int, dict]:
                     i["restored"] = mark
             pics: list = []
             msgs = runner.compose(s, items, mem, rail, images, pics=pics)
-            if sum(n for _, n in pics) > M.IMAGES_MAX or lim.tokens(runner.chars(msgs) + tools_size(runner.tool_schemas())) > lim.rail:
+            if sum(n for _, n in pics) > lim.images or lim.tokens(runner.chars(msgs) + tools_size(runner.tool_schemas())) > lim.rail:
                 return 413, {"error": "there's no room for this output in full; fold first, then restore it",
                              "reason": "no_room", "limit_chars": lim.chars(lim.rail)}
             it = st.update_item(sid, it["id"], patch={"restored": mark})

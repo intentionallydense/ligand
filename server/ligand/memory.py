@@ -39,6 +39,7 @@ import threading
 FOLD_BUDGET_TOKENS = 400_000   # default of config fold_budget_tokens
 HIGH, LOW = 0.80, 0.65     # a turn that ends at HIGH * budget starts a pass, which folds until LOW * budget
 UNKNOWN_LIMIT = 128_000    # tokens: a model's window if its provider doesn't say
+LEARN_MIN = 2_000          # tokens: an error that states a smaller window than this is taken to mean something else
 RESERVE_TOKENS = 32_000    # most room kept free in the window for the model's reply (see Limits)
 CHARS_PER_TOKEN = 3        # assumed for text the provider hasn't counted yet. Prose has ~4, code and tool output ~3
 MAX_CHARS_PER_TOKEN = 8    # a count that comes to more is wrong (some providers leave out what they had cached)
@@ -76,6 +77,37 @@ LN_PROMPT = (
     "was superseded or finished without consequence. Don't use tools. Under {w} words.")
 
 
+# Errors of providers whose window or body limit a request went over. Their rate limits can mention tokens, too.
+_RATE = re.compile(r"http 429|\bper[ -](?:second|minute|hour|day|month)|\b[tr]p[mhd]\b|rate.?limit|quota|daily|too many requests")
+_CONTEXT = re.compile(
+    r"context_length_exceeded|(?:maximum|max|model'?s?) context (?:length|window|size)|maximum (?:prompt|input) length"
+    r"|(?:prompt|input|conversation|messages?) (?:is|are) too long|too many (?:input |prompt )?tokens"
+    r"|exceed\w* .{0,40}(?:context|token limit)|token count.{0,40}exceed|input length should be|inputs\W{0,2} tokens \+")
+_BODY = re.compile(r"http 413|(?:entity|payload|body|request)(?: is)?[ _]too[ _]large|maximum (?:allowed )?(?:request |body |payload )?size"
+                   r"|images? (?:exceeds?|is too large|are too large)|too many images")
+_N = r"\(?(\d[\d,]*)"
+_LIMIT = [re.compile(p.replace("N", _N)) for p in (
+    r"maximum (?:context|prompt|input) length (?:is|of) N", r"tokens allowed(?: is)? N", r"\d[^>]{0,30}> N", r"\[\d+, ?N\]",
+    r"<= ?N", r"token limit\D{0,10}N", r"context (?:length|window|size|limit)\D{0,30}N")]
+_SENT = [re.compile(p.replace("N", _N)) for p in (
+    r"N in the messages", r"requested:? N", r"(?:resulted in|contains|too long:|context limit:|token count(?: of)?) N")]
+
+
+def too_long(error: str) -> tuple[str | None, int | None, int | None]:
+    """What a provider's error says about the size of the request: ("context", the model's window, the tokens of the
+    request), each number only if it's stated; ("body", None, None) if its bytes were too many; else (None, None, None)."""
+    text = error.lower()
+    if _RATE.search(text):
+        return None, None, None
+    if not _CONTEXT.search(text):
+        return ("body" if _BODY.search(text) else None), None, None
+
+    def first(patterns):
+        found = next((m for m in (p.search(text) for p in patterns) if m), None)
+        return int(found.group(1).replace(",", "")) if found else None
+    return "context", first(_LIMIT), first(_SENT)
+
+
 def text_size(s: str) -> int:
     """How long a text is for every estimate here ("chars"): its UTF-8 bytes, so plain English counts as its length. Other
     scripts take more tokens a char (Chinese about one), and more bytes too (Chinese three)."""
@@ -94,6 +126,7 @@ class Limits:
     def __init__(self, budget: int, context: int | None, output: int | None, last: dict | None, model: str):
         context = context or UNKNOWN_LIMIT
         self.budget = min(budget, context)
+        self.images = IMAGES_MAX   # bytes
         self.high, self.low = int(self.budget * HIGH), int(self.budget * LOW)
         # room for the reply, and at least 5% for what the estimate gets wrong; but the rail stays clear of HIGH
         reserve = max(context // 20, min(output or RESERVE_TOKENS, RESERVE_TOKENS, context // 8))
