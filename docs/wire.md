@@ -288,3 +288,50 @@ error) isn't recorded. `kind`: `turn` (agent loop step), `fold` (memory folding,
   Its `tool_result` item gains `attachments: [{blob_id, name, mime, size, width?, height?, path}]` (additive);
   the UI can show the image via `GET /api/blobs/:id`. The model sees it as a user message of image parts right
   after the step's tool results.
+
+## Hooks (12-15, draft — pending Mica's confirmation)
+ligand runs Claude-Code-compatible command hooks (server/ligand/hooks.py; protocol per
+https://docs.claude.com/en/docs/claude-code/hooks), so iodide's existing `~/.claude/settings.json` hooks work unchanged.
+
+**Config** (`config.json`): `"hooks": { "PreToolUse": [ {"matcher": "Bash|Read", "hooks": [ {"type": "command",
+"command": "...", "timeout": 30} ]} ], ... }` (Claude Code's shape) plus `"claude_settings_hooks": true` (default; or a
+path, or `false`) to also load the session user's `~/.claude/settings.json`. From that file only the events in
+`"claude_settings_events"` are imported (default `["PreToolUse", "PostToolUse"]`, so e.g. a SessionStart hook that
+injects news into Claude Code sessions stays out of ligand; list more events to opt in). ligand's own `hooks` keep
+every event. The worker reads that file as iodide and returns only its `hooks` and `disableAllHooks` keys. Hooks run through the worker as iodide (`bash -c command`, or exec
+form with `args`), cwd = session folder, `CLAUDE_PROJECT_DIR` set, JSON on stdin; timeout per hook (`timeout`
+seconds), default 600 s (UserPromptSubmit 30 s). Identical commands run once; matching hooks run in parallel.
+
+**Events:** `PreToolUse`, `PostToolUse` (successful calls only), `UserPromptSubmit`, `SessionStart` (`source`
+`startup` for a session's first prompt, `resume` for the first prompt after a server restart), `Stop`. Only
+`type: "command"`. Stdin carries `session_id`, `transcript_path` (always `""`: ligand has no transcript file), `cwd`,
+`permission_mode` (`bypassPermissions` | `default`), `hook_event_name`, plus `tool_name`, `tool_input`,
+`tool_use_id` (= `call_id`), `tool_response`, `duration_ms`, `prompt`, `source`, `model`, `stop_hook_active`,
+`last_assistant_message` as Claude Code sends them.
+
+**Tool names** for matchers and `tool_input`: `bash`→`Bash {command, timeout(ms)}`, `read_file`→`Read {file_path,
+offset, limit}`, `write_file`→`Write {file_path, content}`, `edit_file`→`Edit {file_path, old_string, new_string,
+replace_all}`, `web_fetch`→`WebFetch {url, prompt: ""}`. `file_path` is absolute (`~` and relative paths expanded
+against iodide's home and the session folder). Other tools (wiki_*, notes_update, session_recall) keep their ligand
+name and args. `updatedInput` is mapped back.
+
+**Outcomes:** exit 2 blocks (stderr is the reason); exit 0 applies one JSON object on stdout; other exit codes,
+timeouts, failures to start and unparseable JSON are non-blocking and logged as a notice. PreToolUse
+`permissionDecision` `deny` (or deprecated `decision: "block"`) denies; `ask` / `defer` also deny (ligand has no
+approval prompt for hooks yet); `allow` + `updatedInput` rewrites the call. `continue: false` ends the turn;
+`systemMessage` becomes a notice. `additionalContext` / plain stdout reach the model in a `<system-reminder>`.
+Not supported: http/prompt/agent/mcp_tool hooks, `onFailure`, `async`, `updatedToolOutput`, other events.
+
+**Wire additions (additive, optional fields):**
+- `tool_call` blocked by a hook: `status: "denied"`, `denied_reason: "PreToolUse:Bash hook error: [cmd]: why"`,
+  `denied_by: "hook"`. Paired `tool_result`: `{ok: false, summary: <reason, ≤300 chars>, text: <reason + any context>}`.
+- `tool_call.hook_args`: the args that actually ran when a PreToolUse hook rewrote them (`args` stays what the model sent).
+- `notice` with `kind: "hook"`: `{kind: "hook", event: "PreToolUse" | "PostToolUse" | "UserPromptSubmit" |
+  "SessionStart" | "Stop", text}` — failed hooks, `systemMessage`, `stopReason`, blocked prompts.
+- user `message`: `hooks_checked: true` once prompt hooks ran; `hook_context: ["<system-reminder>..."]` (what the
+  model sees prepended to the message; UI may show it collapsed); `hook_blocked: "<reason>"` when a
+  UserPromptSubmit hook blocked it (the model never sees that message; show it struck through / with the reason).
+- Stop-hook feedback arrives as a user-role `message` with `hook_feedback: "Stop"` and `actor` = the session's agent
+  (render as a system note, not as the human). At most 8 consecutive Stop continuations per turn.
+- PostToolUse exit-2 stderr / `decision: "block"` reason and PreToolUse/PostToolUse `additionalContext` are
+  appended to `tool_result.text`.

@@ -89,6 +89,9 @@ def main(argv=None):
     runner = Runner(store, provs, {m["id"]: m["provider"] for m in cfg["models"]}, executor, wiki,
                     model_meta=cfg["models"], auto_models=cfg.get("auto_models"))
     runner.connection_meta = cfg["providers"]
+    from .hooks import Hooks   # Claude-Code-compatible hooks: ligand's "hooks" + the session user's ~/.claude/settings.json
+    runner.hooks = Hooks(runner.executor, cfg.get("hooks"), cfg.get("claude_settings_hooks", True),
+                         cfg.get("claude_settings_events"))   # default: PreToolUse + PostToolUse only
     store.internal_agent()
     httpd = serve(store, runner, cfg["models"], cfg["host"], cfg["port"])
     print(f"ligand on http://{cfg['host']}:{cfg['port']}", flush=True)
