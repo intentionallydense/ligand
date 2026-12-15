@@ -482,6 +482,7 @@ export function createDemoState() {
       state: "awaiting_approval",
       backoff_until: null,
       taint: false,
+      project_status: { pending_proposals: 0, stale_refs: 1 },
       notes: "**Goal:** Finalize [[Move_Checklist]] utility meter steps before Dec 15.\n- Checked calendar (`evt_move`)\n- Pending approval to push `ligand/ses_01JFMOVE001`",
       created: "2026-12-14T17:10:00Z",
       updated: "2026-12-14T17:42:00Z",
@@ -502,6 +503,7 @@ export function createDemoState() {
       state: "idle",
       backoff_until: null,
       taint: true,
+      project_status: { pending_proposals: 1, stale_refs: 1 },
       notes: "",
       created: "2026-12-14T16:25:00Z",
       updated: "2026-12-14T17:38:00Z",
@@ -1222,6 +1224,22 @@ export function createDemoState() {
       reasoning_tokens: null,
       total_tokens: 9540,
     },
+    {
+      id: "use_demo_10",
+      session: "ses_01JFOODO002",
+      turn: null,
+      kind: "project",
+      model: "gemini-4-carbon",
+      connection: "go",
+      started: "2026-12-15T00:06:10.000Z",
+      ended: "2026-12-15T00:06:12.400Z",
+      finish: "stop",
+      prompt_tokens: 4800,
+      completion_tokens: 260,
+      cached_tokens: 2100,
+      reasoning_tokens: null,
+      total_tokens: 5060,
+    },
   ];
 
   const sesById = new Map(sessions.map((s) => [s.id, s]));
@@ -1231,6 +1249,170 @@ export function createDemoState() {
       s.usage = sessionUsageTotals(s.usage, call);
     }
   }
+
+  const baseDefault = [
+    'You are {display}, working in ligand, a shared workspace on Sylvia\'s server "tin".',
+    "Session folder: {cwd}. You act as the user `iodide` with real files, git and tools.",
+    "Work carefully; prefer small verifiable steps; say plainly what you did and what you didn't check.",
+    'Older parts of this conversation may be condensed into your own memories ("[ligand memory]" turns are',
+    "written by ligand, not the user). Keep your session notes current with",
+    "notes_update; they always stay with you. session_recall searches everything earlier.",
+  ].join("\n");
+
+  const basePrompt = {
+    text: null,
+    default: baseDefault,
+    sha: null,
+  };
+
+  const housePrompt = {
+    path: "/home/iodide/.claude/CLAUDE.md",
+    exists: true,
+    text: [
+      "# House Rules (tin)",
+      "",
+      "- Keep commits small, verified, and focused.",
+      "- Never leak credentials or tokens into logs, git commits, or wiki pages.",
+      "",
+    ].join("\n"),
+    sha: null,
+    truncated: false,
+  };
+
+  const notesAgentsPrevText = [
+    "# Research Notes",
+    "",
+    "- Active evaluation: coherent base models (`Llama-3.1-70B`).",
+    "- Old runner script: `scripts/old_eval.py` (needs cleanup).",
+    "",
+  ].join("\n");
+
+  const notesAgentsCurrentText = [
+    "# Research Notes",
+    "",
+    "- Active evaluation: coherent base models 20-premise OOD (`c23j`).",
+    "- Old runner script: `scripts/old_eval.py` (needs cleanup).",
+    "- Run `python3 -m unittest` to verify helper scripts.",
+    "",
+  ].join("\n");
+
+  const notesAgentsProposedText = [
+    "# Research Notes",
+    "",
+    "- Active evaluation: coherent base models 20-premise OOD (`c23j`, Arm A & Arm B 0% loops).",
+    "- Checkpoints published on Hugging Face: `sylvestris/coherent-base-models`.",
+    "- Run `python3 -m unittest` to verify helper scripts.",
+    "",
+  ].join("\n");
+
+  const ligandAgentsText = [
+    "# Ligand",
+    "",
+    "- Server: `server/ligand/server.py` (stdlib HTTP + SSE).",
+    "- Web UI: `web/app.js`, `web/harness.js`, `web/prompts.js`.",
+    "- Legacy runner: `src/old_worker.py` (removed).",
+    "",
+  ].join("\n");
+
+  const projectFiles = {
+    "/home/iodide/ligand/AGENTS.md": {
+      path: "/home/iodide/ligand/AGENTS.md",
+      name: "AGENTS.md",
+      dir: "/home/iodide/ligand",
+      exists: true,
+      text: ligandAgentsText,
+      sha: null,
+    },
+    "/home/iodide/ligand/CLAUDE.md": {
+      path: "/home/iodide/ligand/CLAUDE.md",
+      name: "CLAUDE.md",
+      dir: "/home/iodide/ligand",
+      exists: false,
+      text: "",
+      sha: null,
+    },
+    "/home/iodide/notes/AGENTS.md": {
+      path: "/home/iodide/notes/AGENTS.md",
+      name: "AGENTS.md",
+      dir: "/home/iodide/notes",
+      exists: true,
+      text: notesAgentsCurrentText,
+      sha: null,
+    },
+    "/home/iodide/notes/CLAUDE.md": {
+      path: "/home/iodide/notes/CLAUDE.md",
+      name: "CLAUDE.md",
+      dir: "/home/iodide/notes",
+      exists: false,
+      text: "",
+      sha: null,
+    },
+  };
+
+  const projectProposals = [
+    {
+      id: "prp_01JFDEMO01",
+      session: "ses_01JFOODO002",
+      path: "/home/iodide/notes/AGENTS.md",
+      base_sha: null,
+      base_text: notesAgentsCurrentText,
+      proposed_text: notesAgentsProposedText,
+      proposed_sha: null,
+      diff: [
+        "--- a/AGENTS.md",
+        "+++ b/AGENTS.md",
+        "@@ -1,5 +1,5 @@",
+        " # Research Notes",
+        " ",
+        "-- Active evaluation: coherent base models 20-premise OOD (`c23j`).",
+        "-- Old runner script: `scripts/old_eval.py` (needs cleanup).",
+        "+- Active evaluation: coherent base models 20-premise OOD (`c23j`, Arm A & Arm B 0% loops).",
+        "+- Checkpoints published on Hugging Face: `sylvestris/coherent-base-models`.",
+        " - Run `python3 -m unittest` to verify helper scripts.",
+      ].join("\n") + "\n",
+      stale: [{ ref: "scripts/old_eval.py", line: 4 }],
+      created: "2026-12-15T00:06:12.400Z",
+      state: "pending",
+      tainted: true,
+      pending_reason: "session read untrusted web content (tainted)",
+      auto: false,
+      model: "gemini-4-carbon",
+      decided_by: null,
+      decided_at: null,
+      applied_sha: null,
+      note: null,
+    },
+    {
+      id: "prp_01JFDEMO02",
+      session: "ses_01JFOODO002",
+      path: "/home/iodide/notes/AGENTS.md",
+      base_sha: null,
+      base_text: notesAgentsPrevText,
+      proposed_text: notesAgentsCurrentText,
+      proposed_sha: null,
+      diff: [
+        "--- a/AGENTS.md",
+        "+++ b/AGENTS.md",
+        "@@ -1,4 +1,5 @@",
+        " # Research Notes",
+        " ",
+        "-- Active evaluation: coherent base models (`Llama-3.1-70B`).",
+        "+- Active evaluation: coherent base models 20-premise OOD (`c23j`).",
+        " - Old runner script: `scripts/old_eval.py` (needs cleanup).",
+        "+- Run `python3 -m unittest` to verify helper scripts.",
+      ].join("\n") + "\n",
+      stale: [],
+      created: "2026-12-14T17:36:25.000Z",
+      state: "accepted",
+      tainted: false,
+      auto: true,
+      model: "gemini-4-carbon",
+      decided_by: null,
+      decided_at: "2026-12-14T17:36:30.000Z",
+      applied_sha: null,
+      note: null,
+    },
+  ];
 
   return {
     participants,
@@ -1247,6 +1429,11 @@ export function createDemoState() {
     jobLogs,
     dirs,
     usageCalls,
+    basePrompt,
+    housePrompt,
+    projectFiles,
+    projectProposals,
+    promptsInitialized: false,
     blobs: new Map(),
     eventSeq: 12,
     seenClientIds: new Map(),
@@ -1355,6 +1542,8 @@ export class LigandApi {
         if (errJson.reason !== undefined) err.reason = errJson.reason;
         if (errJson.conflicts !== undefined) err.conflicts = errJson.conflicts;
         if (errJson.workspace_status !== undefined) err.workspace_status = errJson.workspace_status;
+        if (errJson.current !== undefined) err.current = errJson.current;
+        if (errJson.current_sha !== undefined) err.current_sha = errJson.current_sha;
       }
       throw err;
     }
@@ -1486,12 +1675,17 @@ export class LigandApi {
     return this.request("GET", `/api/sessions/${encodeURIComponent(sessionId)}/diff`);
   }
 
-  mergeSession(sessionId) {
-    return this.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/merge`, {});
+  mergeSession(sessionId, opts = {}) {
+    const payload = {};
+    if (opts && typeof opts === "object") {
+      if (opts.head_rev !== undefined && opts.head_rev !== null) payload.head_rev = opts.head_rev;
+      if (opts.fingerprint !== undefined && opts.fingerprint !== null) payload.fingerprint = opts.fingerprint;
+    }
+    return this.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/merge`, payload);
   }
 
-  landSession(sessionId) {
-    return this.mergeSession(sessionId);
+  landSession(sessionId, opts = {}) {
+    return this.mergeSession(sessionId, opts);
   }
 
   discardSession(sessionId) {
@@ -1678,6 +1872,72 @@ export class LigandApi {
     return this.request("GET", `/api/usage${suffix}`);
   }
 
+  // --- System Prompt & Project State (docs/wire.md:376-446) ---
+  getBasePrompt() {
+    return this.request("GET", "/api/prompt/base");
+  }
+
+  putBasePrompt({ text, base_sha }) {
+    return this.request("PUT", "/api/prompt/base", { text, base_sha });
+  }
+
+  getHousePrompt() {
+    return this.request("GET", "/api/prompt/house");
+  }
+
+  putHousePrompt({ text, base_sha }) {
+    return this.request("PUT", "/api/prompt/house", { text, base_sha });
+  }
+
+  getSessionProjectFiles(sessionId) {
+    return this.request("GET", `/api/sessions/${encodeURIComponent(sessionId)}/project-files`);
+  }
+
+  putSessionProjectFile(sessionId, { path, text, base_sha }) {
+    return this.request("PUT", `/api/sessions/${encodeURIComponent(sessionId)}/project-files`, {
+      path,
+      text,
+      base_sha,
+    });
+  }
+
+  getSessionAssembledPrompt(sessionId) {
+    return this.request("GET", `/api/sessions/${encodeURIComponent(sessionId)}/prompt`);
+  }
+
+  getSessionProjectStale(sessionId, { path = "" } = {}) {
+    const qs = path ? `?path=${encodeURIComponent(path)}` : "";
+    return this.request("GET", `/api/sessions/${encodeURIComponent(sessionId)}/project-stale${qs}`);
+  }
+
+  listProjectProposals({ state = "", sessionId = "" } = {}) {
+    const qs = state ? `?state=${encodeURIComponent(state)}` : "";
+    if (sessionId) {
+      return this.request("GET", `/api/sessions/${encodeURIComponent(sessionId)}/project-proposals${qs}`);
+    }
+    return this.request("GET", `/api/project-proposals${qs}`);
+  }
+
+  getProjectProposal(proposalId) {
+    return this.request("GET", `/api/project-proposals/${encodeURIComponent(proposalId)}`);
+  }
+
+  acceptProjectProposal(proposalId) {
+    return this.request("POST", `/api/project-proposals/${encodeURIComponent(proposalId)}/accept`, {});
+  }
+
+  dismissProjectProposal(proposalId) {
+    return this.request("POST", `/api/project-proposals/${encodeURIComponent(proposalId)}/dismiss`, {});
+  }
+
+  revertProjectProposal(proposalId) {
+    return this.request("POST", `/api/project-proposals/${encodeURIComponent(proposalId)}/revert`, {});
+  }
+
+  runSessionProjectState(sessionId) {
+    return this.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/project-state`, {});
+  }
+
   // --- SSE ---
   connectEvents(handlers = {}) {
     this.disconnectEvents();
@@ -1706,6 +1966,10 @@ export class LigandApi {
       "approval.requested",
       "approval.resolved",
       "wiki.edited",
+      "project.proposal",
+      "project.proposal.updated",
+      "project.error",
+      "prompt.updated",
       "presence",
       "stream.resync",
     ];
@@ -2034,6 +2298,7 @@ export class LigandApi {
         state: "idle",
         backoff_until: null,
         taint: false,
+        project_status: { pending_proposals: 0, stale_refs: null },
         notes: typeof body?.notes === "string" ? body.notes : "",
         created: nowIso,
         updated: nowIso,
@@ -2189,6 +2454,7 @@ export class LigandApi {
             ws.pending = true;
             ws.changed_at = replyItem.at;
             ws.updated_at = replyItem.at;
+            ws.fingerprint = `demo_fp_${items.length}`;
             if (!ws.pending_since) ws.pending_since = replyItem.at;
           }
         } else {
@@ -2281,6 +2547,8 @@ export class LigandApi {
       return {
         workspace: ses.placement.workspace || ws?.workspace || "worktree",
         base_rev: ws?.base_rev || null,
+        head_rev: ws?.head_rev || null,
+        fingerprint: ws?.fingerprint || null,
         target_branch: ws?.target_branch || null,
         files: hasChanges ? this.demo.sandboxDiffFiles || [] : [],
         diff: hasChanges ? this.demo.sandboxDiff : "",
@@ -2325,6 +2593,25 @@ export class LigandApi {
           reason: "nothing_to_merge",
           workspace_status: ws,
         });
+      }
+      if (
+        (body?.head_rev && ws.head_rev && body.head_rev !== ws.head_rev) ||
+        (body?.fingerprint && ws.fingerprint && body.fingerprint !== ws.fingerprint)
+      ) {
+        throw Object.assign(
+          new Error("sandbox changed since you reviewed the diff; review the updated diff before merging"),
+          {
+            status: 409,
+            reason: "changed_since_review",
+            workspace_status: { ...ws },
+            data: {
+              merged: false,
+              reason: "changed_since_review",
+              error: "sandbox changed since you reviewed the diff; review the updated diff before merging",
+              workspace_status: { ...ws },
+            },
+          }
+        );
       }
       if (ws.mergeable === false) {
         const reason = ws.merge_blocker_code || "conflict";
@@ -2822,6 +3109,620 @@ export class LigandApi {
       if (method === "DELETE") {
         this.demo.calendar.events.splice(idx, 1);
         return { ok: true, id };
+      }
+    }
+
+    // --- System Prompt & Project State demo routes ---
+    if (
+      p === "/api/prompt/base" ||
+      p === "/api/prompt/house" ||
+      p === "/api/project-proposals" ||
+      p.startsWith("/api/project-proposals/") ||
+      /^\/api\/sessions\/[^/]+\/(prompt|project-files|project-stale|project-proposals|project-state)$/.test(p)
+    ) {
+      return this._demoPromptRequest(method, p, u, body);
+    }
+
+    throw Object.assign(new Error(`Demo route not implemented: ${method} ${p}`), { status: 404 });
+  }
+
+  async _demoTextSha(text) {
+    return demoHashHex(encoder.encode(String(text ?? "")));
+  }
+
+  async _ensureDemoPrompts() {
+    if (this.demo.promptsInitialized) return;
+    const bp = this.demo.basePrompt;
+    const effectiveBase = bp.text !== null && bp.text !== undefined ? bp.text : bp.default;
+    bp.sha = await this._demoTextSha(effectiveBase);
+
+    const hp = this.demo.housePrompt;
+    hp.sha = hp.exists ? await this._demoTextSha(hp.text) : null;
+
+    for (const f of Object.values(this.demo.projectFiles || {})) {
+      f.sha = f.exists ? await this._demoTextSha(f.text) : null;
+    }
+
+    for (const prp of this.demo.projectProposals || []) {
+      if (prp.base_text != null) {
+        prp.base_sha = await this._demoTextSha(prp.base_text);
+      }
+      if (prp.proposed_text != null) {
+        prp.proposed_sha = await this._demoTextSha(prp.proposed_text);
+      }
+      if (prp.state === "accepted" && !prp.applied_sha) {
+        prp.applied_sha = prp.proposed_sha;
+      }
+    }
+    this.demo.promptsInitialized = true;
+  }
+
+  _demoIsOwner() {
+    return this.demoActor === "ptc_sylvia";
+  }
+
+  _demoIsHuman() {
+    const ptc = (this.demo.participants || []).find((x) => x.id === this.demoActor);
+    return !ptc || ptc.kind === "human";
+  }
+
+  _demoSessionProjectFiles(ses) {
+    const rawCwd = String(ses.placement?.source || ses.placement?.path || "/home/iodide").replace(/\/+$/, "") || "/";
+    const isGit =
+      rawCwd === "/home/iodide/ligand" ||
+      rawCwd.startsWith("/home/iodide/ligand/") ||
+      rawCwd === "/home/iodide/paint-sim" ||
+      rawCwd.startsWith("/home/iodide/paint-sim/");
+    const root = rawCwd.startsWith("/home/iodide/ligand")
+      ? "/home/iodide/ligand"
+      : rawCwd.startsWith("/home/iodide/paint-sim")
+      ? "/home/iodide/paint-sim"
+      : null;
+    const baseDir = root || rawCwd;
+    const dirs = baseDir === rawCwd ? [baseDir] : [baseDir, rawCwd];
+    const files = [];
+    for (const dir of dirs) {
+      for (const name of ["AGENTS.md", "CLAUDE.md"]) {
+        const fp = `${dir}/${name}`;
+        if (!this.demo.projectFiles[fp]) {
+          this.demo.projectFiles[fp] = {
+            path: fp,
+            name,
+            dir,
+            exists: false,
+            text: "",
+            sha: null,
+          };
+        }
+        const rec = this.demo.projectFiles[fp];
+        files.push({
+          path: rec.path,
+          name: rec.name,
+          dir: rec.dir,
+          exists: Boolean(rec.exists),
+          text: rec.exists ? rec.text : "",
+          sha: rec.exists ? rec.sha : null,
+          ...(rec.same_as ? { same_as: rec.same_as } : {}),
+          in_prompt: Boolean(rec.exists && !rec.same_as && String(rec.text || "").trim()),
+        });
+      }
+    }
+    const targetRec = files.find((f) => f.dir === baseDir && f.name === "AGENTS.md");
+    const stateFile = targetRec && (targetRec.exists || isGit) ? targetRec.path : null;
+    return {
+      cwd: rawCwd,
+      root,
+      state_file: stateFile,
+      editable_by_viewer: this._demoIsHuman(),
+      files,
+    };
+  }
+
+  _demoScanStaleRefs(fileRec) {
+    if (!fileRec || !fileRec.exists) {
+      return { path: fileRec?.path || null, exists: false, checked: 0, missing: [] };
+    }
+    const knownExisting = new Set([
+      "server/ligand/server.py",
+      "web/app.js",
+      "web/harness.js",
+      "web/prompts.js",
+      "docs/wire.md",
+      "README.md",
+      "AGENTS.md",
+      "CLAUDE.md",
+    ]);
+    const lines = String(fileRec.text || "").split("\n");
+    const missing = [];
+    let checked = 0;
+    const seen = new Set();
+    const refRe = /`([^`\n]+)`|\[[^\]]+\]\(([^)\s]+)\)/g;
+    for (let idx = 0; idx < lines.length; idx++) {
+      const line = lines[idx];
+      let m;
+      while ((m = refRe.exec(line)) !== null) {
+        const ref = (m[1] || m[2] || "").trim();
+        if (!ref || ref.startsWith("http://") || ref.startsWith("https://") || ref.startsWith("#")) continue;
+        if (!ref.includes("/") && !/\.(py|js|mjs|ts|md|json|sh|css|html)$/i.test(ref)) continue;
+        if (ref.includes(" ")) continue;
+        checked += 1;
+        if (!knownExisting.has(ref) && (ref.includes("old_") || ref.includes("gone") || ref.includes("missing"))) {
+          const key = `${idx + 1}:${ref}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            missing.push({ ref, line: idx + 1 });
+          }
+        }
+      }
+    }
+    return { path: fileRec.path, exists: true, checked, missing };
+  }
+
+  _demoRefreshProjectStatus(ses) {
+    if (!ses) return;
+    const pf = this._demoSessionProjectFiles(ses);
+    const pending = (this.demo.projectProposals || []).filter(
+      (x) => x.session === ses.id && x.state === "pending"
+    ).length;
+    const stateRec = pf.state_file ? this.demo.projectFiles[pf.state_file] : null;
+    const staleCount = stateRec && stateRec.exists ? this._demoScanStaleRefs(stateRec).missing.length : 0;
+    ses.project_status = { pending_proposals: pending, stale_refs: staleCount };
+  }
+
+  async _demoPromptRequest(method, p, u, body) {
+    await this._ensureDemoPrompts();
+
+    // GET/PUT /api/prompt/base
+    if (p === "/api/prompt/base") {
+      const bp = this.demo.basePrompt;
+      const curObj = () => {
+        const isDef = bp.text === null || bp.text === undefined;
+        return {
+          text: isDef ? bp.default : bp.text,
+          default: bp.default,
+          is_default: isDef,
+          sha: bp.sha,
+        };
+      };
+      if (method === "GET") {
+        return { ...curObj(), editable_by_viewer: this._demoIsOwner() };
+      }
+      if (method === "PUT") {
+        if (!this._demoIsOwner()) {
+          throw Object.assign(new Error("only the owner of this ligand can edit the base prompt"), { status: 403 });
+        }
+        const nextText = body?.text;
+        if (!(nextText === null || (typeof nextText === "string" && nextText.length <= 100000))) {
+          throw Object.assign(new Error("text must be a string (at most 100000 chars) or null"), { status: 400 });
+        }
+        const cur = curObj();
+        if (body?.base_sha !== cur.sha) {
+          throw Object.assign(new Error("the base prompt changed; reload and retry"), {
+            status: 409,
+            current: cur,
+            data: { error: "the base prompt changed; reload and retry", current: cur },
+          });
+        }
+        bp.text = nextText === null ? null : nextText;
+        bp.sha = await this._demoTextSha(bp.text === null ? bp.default : bp.text);
+        return { ...curObj(), editable_by_viewer: true };
+      }
+    }
+
+    // GET/PUT /api/prompt/house
+    if (p === "/api/prompt/house") {
+      const hp = this.demo.housePrompt;
+      const curObj = () => ({
+        path: hp.path,
+        exists: Boolean(hp.exists),
+        text: hp.exists ? hp.text : "",
+        sha: hp.exists ? hp.sha : null,
+        truncated: Boolean(hp.truncated),
+      });
+      if (method === "GET") {
+        return { ...curObj(), editable_by_viewer: this._demoIsOwner() };
+      }
+      if (method === "PUT") {
+        if (!this._demoIsOwner()) {
+          throw Object.assign(new Error("only the owner of this ligand can edit the house rules"), { status: 403 });
+        }
+        if (typeof body?.text !== "string") {
+          throw Object.assign(new Error("text must be a string"), { status: 400 });
+        }
+        const expectedSha = hp.exists ? hp.sha : null;
+        if (body?.base_sha !== expectedSha) {
+          const cur = curObj();
+          throw Object.assign(new Error("the file changed since you loaded it; reload and retry"), {
+            status: 409,
+            current: cur,
+            data: { error: "the file changed since you loaded it; reload and retry", current: cur },
+          });
+        }
+        hp.exists = true;
+        hp.text = body.text;
+        hp.sha = await this._demoTextSha(hp.text);
+        hp.truncated = hp.text.length > 32000;
+        return { ...curObj(), editable_by_viewer: true };
+      }
+    }
+
+    // GET/PUT /api/sessions/:id/project-files
+    const pfMatch = p.match(/^\/api\/sessions\/([^/]+)\/project-files$/);
+    if (pfMatch) {
+      const sid = decodeURIComponent(pfMatch[1]);
+      const ses = this.demo.sessions.find((s) => s.id === sid);
+      if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
+      const pf = this._demoSessionProjectFiles(ses);
+      if (method === "GET") return pf;
+      if (method === "PUT") {
+        if (!this._demoIsHuman()) {
+          throw Object.assign(new Error("humans only (agents edit project files from their sessions)"), { status: 403 });
+        }
+        const targetPath = body?.path;
+        if (!pf.files.some((f) => f.path === targetPath)) {
+          throw Object.assign(new Error("path must be one of this session's instruction files"), { status: 400 });
+        }
+        if (typeof body?.text !== "string") {
+          throw Object.assign(new Error("text must be a string"), { status: 400 });
+        }
+        const rec = this.demo.projectFiles[targetPath];
+        const expectedSha = rec.exists ? rec.sha : null;
+        if (body?.base_sha !== expectedSha) {
+          const cur = {
+            path: rec.path,
+            exists: Boolean(rec.exists),
+            text: rec.exists ? rec.text : "",
+            sha: rec.exists ? rec.sha : null,
+          };
+          throw Object.assign(new Error("the file changed since you loaded it; reload and retry"), {
+            status: 409,
+            current: cur,
+            data: { error: "the file changed since you loaded it; reload and retry", current: cur },
+          });
+        }
+        rec.exists = true;
+        rec.text = body.text;
+        rec.sha = await this._demoTextSha(rec.text);
+        this._demoRefreshProjectStatus(ses);
+        return { path: rec.path, exists: true, text: rec.text, sha: rec.sha };
+      }
+    }
+
+    // GET /api/sessions/:id/project-stale
+    const staleMatch = p.match(/^\/api\/sessions\/([^/]+)\/project-stale$/);
+    if (method === "GET" && staleMatch) {
+      const sid = decodeURIComponent(staleMatch[1]);
+      const ses = this.demo.sessions.find((s) => s.id === sid);
+      if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
+      const pf = this._demoSessionProjectFiles(ses);
+      const qPath = u.searchParams.get("path") || "";
+      let targetPath = qPath || pf.state_file;
+      if (!targetPath) {
+        ses.project_status = { ...(ses.project_status || { pending_proposals: 0 }), stale_refs: 0 };
+        return { path: null, exists: false, checked: 0, missing: [] };
+      }
+      if (!pf.files.some((f) => f.path === targetPath)) {
+        throw Object.assign(new Error("path is not one of this session's instruction files"), { status: 400 });
+      }
+      const res = this._demoScanStaleRefs(this.demo.projectFiles[targetPath]);
+      if (targetPath === pf.state_file) {
+        ses.project_status = {
+          pending_proposals: (this.demo.projectProposals || []).filter(
+            (x) => x.session === ses.id && x.state === "pending"
+          ).length,
+          stale_refs: res.missing.length,
+        };
+      }
+      return res;
+    }
+
+    // GET /api/sessions/:id/prompt
+    const assembledMatch = p.match(/^\/api\/sessions\/([^/]+)\/prompt$/);
+    if (method === "GET" && assembledMatch) {
+      const sid = decodeURIComponent(assembledMatch[1]);
+      const ses = this.demo.sessions.find((s) => s.id === sid);
+      if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
+      const bp = this.demo.basePrompt;
+      const isDef = bp.text === null || bp.text === undefined;
+      const rawBase = isDef ? bp.default : bp.text;
+      const cwd = ses.placement?.path || "/home/iodide";
+      const renderedBase = rawBase.replace(/\{display\}/g, ses.handle || "agent").replace(/\{cwd\}/g, cwd);
+      const parts = [renderedBase];
+      if (ses.placement?.kind === "sandbox") {
+        parts.push(
+          `<sandbox>\nThis session is sandboxed. Your workspace is ${cwd}. Changes reach ${ses.placement.source || cwd} only when a human reviews and merges them.\n</sandbox>`
+        );
+      }
+      const ctxFiles = [];
+      const hp = this.demo.housePrompt;
+      if (hp.exists && hp.text.trim()) {
+        parts.push(`<house-rules path="${hp.path}">\n(Shared by every agent on tin.)\n${hp.text.trim()}\n</house-rules>`);
+        ctxFiles.push({ kind: "house", path: hp.path, sha: hp.sha, truncated: Boolean(hp.truncated) });
+      }
+      const pf = this._demoSessionProjectFiles(ses);
+      for (const f of pf.files) {
+        if (f.in_prompt) {
+          parts.push(`<project-instructions path="${f.path}">\n${f.text.trim()}\n</project-instructions>`);
+          ctxFiles.push({ kind: "project", path: f.path, sha: f.sha, truncated: f.text.length > 32000 });
+        }
+      }
+      const system = parts.join("\n\n");
+      const demoHugeB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB" + "A".repeat(4096);
+      const sesItems = this.demo.itemsBySession[sid] || [];
+      const messages = [
+        { role: "system", content: system },
+        ...sesItems
+          .filter((it) => it.type === "message")
+          .map((it) => ({ role: it.role || "user", content: it.text || "" })),
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Compare this benchmark screenshot with AGENTS.md." },
+            { type: "image_url", image_url: { url: `data:image/png;base64,${demoHugeB64}` } },
+          ],
+        },
+      ];
+      const tools = [
+        {
+          type: "function",
+          function: {
+            name: "bash",
+            description: "Run a shell command in the session workspace.",
+            parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+          },
+        },
+        {
+          type: "function",
+          function: {
+            name: "read_file",
+            description: "Read a file from disk.",
+            parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+          },
+        },
+        {
+          type: "function",
+          function: {
+            name: "edit_file",
+            description: "Edit a file in place.",
+            parameters: {
+              type: "object",
+              properties: { path: { type: "string" }, old: { type: "string" }, new: { type: "string" } },
+              required: ["path", "old", "new"],
+            },
+          },
+        },
+        {
+          type: "function",
+          function: {
+            name: "notes_update",
+            description: "Update the session working notes.",
+            parameters: { type: "object", properties: { notes: { type: "string" } }, required: ["notes"] },
+          },
+        },
+      ];
+      return {
+        session: sid,
+        live_turn: ses.state === "running",
+        system,
+        messages,
+        tools,
+        context: {
+          loaded: new Date().toISOString(),
+          error: null,
+          base: { is_default: isDef, sha: bp.sha },
+          files: ctxFiles,
+          root: pf.root,
+          cwd: pf.cwd,
+        },
+      };
+    }
+
+    // GET /api/sessions/:id/project-proposals
+    const sesPropsMatch = p.match(/^\/api\/sessions\/([^/]+)\/project-proposals$/);
+    if (method === "GET" && sesPropsMatch) {
+      const sid = decodeURIComponent(sesPropsMatch[1]);
+      const ses = this.demo.sessions.find((s) => s.id === sid);
+      if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
+      const stFilter = u.searchParams.get("state") || "";
+      const list = (this.demo.projectProposals || [])
+        .filter((prp) => prp.session === sid && (!stFilter || prp.state === stFilter))
+        .sort((a, b) => String(b.created || "").localeCompare(String(a.created || "")));
+      return { proposals: list.map((x) => ({ ...x })) };
+    }
+
+    // POST /api/sessions/:id/project-state
+    const runStateMatch = p.match(/^\/api\/sessions\/([^/]+)\/project-state$/);
+    if (method === "POST" && runStateMatch) {
+      const sid = decodeURIComponent(runStateMatch[1]);
+      const ses = this.demo.sessions.find((s) => s.id === sid);
+      if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
+      if (!this._demoIsHuman()) {
+        throw Object.assign(new Error("humans only"), { status: 403 });
+      }
+      if (ses.state === "running") {
+        throw Object.assign(new Error("session is running; try when it's idle"), { status: 409 });
+      }
+      if (ses.placement?.kind === "sandbox") {
+        throw Object.assign(new Error("the project-state pass doesn't run in sandboxed sessions"), { status: 409 });
+      }
+      const pf = this._demoSessionProjectFiles(ses);
+      const tgtPath = pf.state_file || `${pf.root || pf.cwd}/AGENTS.md`;
+      const rec = this.demo.projectFiles[tgtPath] || {
+        path: tgtPath,
+        name: "AGENTS.md",
+        dir: pf.root || pf.cwd,
+        exists: false,
+        text: "",
+        sha: null,
+      };
+      this.demo.projectFiles[tgtPath] = rec;
+      const nowIso = new Date().toISOString();
+      const baseText = rec.exists ? rec.text : "";
+      const baseSha = rec.exists ? rec.sha : null;
+      const nextText = `${baseText.trimEnd()}\n- Updated project-state snapshot (${nowIso.slice(0, 16)}Z).\n`.replace(/^\n+/, "");
+      const nextSha = await this._demoTextSha(nextText);
+      const stale = rec.exists ? this._demoScanStaleRefs(rec).missing : [];
+      const autoApply = !ses.taint && rec.exists;
+      const prp = {
+        id: makeClientId("prp"),
+        session: sid,
+        path: tgtPath,
+        base_sha: baseSha,
+        base_text: baseText,
+        proposed_text: nextText,
+        proposed_sha: nextSha,
+        diff: [
+          `--- a/${rec.name}`,
+          `+++ b/${rec.name}`,
+          "@@ -1,1 +1,2 @@",
+          `+- Updated project-state snapshot (${nowIso.slice(0, 16)}Z).`,
+        ].join("\n") + "\n",
+        stale,
+        created: nowIso,
+        state: autoApply ? "accepted" : "pending",
+        tainted: Boolean(ses.taint),
+        ...(autoApply
+          ? {}
+          : {
+              pending_reason: !rec.exists
+                ? "creating a new AGENTS.md requires human approval"
+                : "session read untrusted web content (tainted)",
+            }),
+        auto: autoApply,
+        model: ses.model || "deepseek-v4.1-flash",
+        decided_by: null,
+        decided_at: autoApply ? nowIso : null,
+        applied_sha: autoApply ? nextSha : null,
+        note: null,
+      };
+      if (autoApply) {
+        rec.exists = true;
+        rec.text = nextText;
+        rec.sha = nextSha;
+      }
+      this.demo.projectProposals.unshift(prp);
+      const usageRec = {
+        id: makeClientId("use"),
+        session: ses.id,
+        turn: null,
+        kind: "project",
+        model: prp.model,
+        connection: "go",
+        started: nowIso,
+        ended: nowIso,
+        finish: "stop",
+        prompt_tokens: 3200,
+        completion_tokens: 180,
+        cached_tokens: 1200,
+        reasoning_tokens: null,
+        total_tokens: 3380,
+      };
+      (this.demo.usageCalls = this.demo.usageCalls || []).push(usageRec);
+      ses.usage = sessionUsageTotals(ses.usage, usageRec);
+      this._demoRefreshProjectStatus(ses);
+      return { proposal: { ...prp } };
+    }
+
+    // GET /api/project-proposals
+    if (method === "GET" && p === "/api/project-proposals") {
+      const stFilter = u.searchParams.get("state") || "";
+      const list = (this.demo.projectProposals || [])
+        .filter((prp) => !stFilter || prp.state === stFilter)
+        .sort((a, b) => String(b.created || "").localeCompare(String(a.created || "")));
+      return { proposals: list.map((x) => ({ ...x })) };
+    }
+
+    // GET /api/project-proposals/:id
+    const propGetMatch = p.match(/^\/api\/project-proposals\/([^/]+)$/);
+    if (method === "GET" && propGetMatch) {
+      const pid = decodeURIComponent(propGetMatch[1]);
+      const prp = (this.demo.projectProposals || []).find((x) => x.id === pid);
+      if (!prp) throw Object.assign(new Error("no such proposal"), { status: 404 });
+      return { ...prp };
+    }
+
+    // POST /api/project-proposals/:id/(accept|dismiss|revert)
+    const propActMatch = p.match(/^\/api\/project-proposals\/([^/]+)\/(accept|dismiss|revert)$/);
+    if (method === "POST" && propActMatch) {
+      const pid = decodeURIComponent(propActMatch[1]);
+      const action = propActMatch[2];
+      const prp = (this.demo.projectProposals || []).find((x) => x.id === pid);
+      if (!prp) throw Object.assign(new Error("no such proposal"), { status: 404 });
+      if (!this._demoIsHuman()) {
+        throw Object.assign(new Error("humans only"), { status: 403 });
+      }
+      const ses = this.demo.sessions.find((s) => s.id === prp.session);
+      const rec = this.demo.projectFiles[prp.path] || {
+        path: prp.path,
+        name: prp.path.split("/").pop() || "AGENTS.md",
+        dir: prp.path.slice(0, prp.path.lastIndexOf("/")) || "/",
+        exists: false,
+        text: "",
+        sha: null,
+      };
+      this.demo.projectFiles[prp.path] = rec;
+
+      if (action === "accept") {
+        if (prp.state !== "pending") {
+          throw Object.assign(new Error(`proposal is ${prp.state}`), { status: 409 });
+        }
+        const curSha = rec.exists ? rec.sha : null;
+        if (curSha !== prp.base_sha) {
+          throw Object.assign(new Error("the file changed since this proposal was made"), {
+            status: 409,
+            current_sha: curSha,
+            data: { error: "the file changed since this proposal was made", current_sha: curSha },
+          });
+        }
+        rec.exists = true;
+        rec.text = prp.proposed_text;
+        rec.sha = await this._demoTextSha(rec.text);
+        prp.state = "accepted";
+        prp.auto = false;
+        prp.decided_by = this.demoActor;
+        prp.decided_at = new Date().toISOString();
+        prp.applied_sha = rec.sha;
+        this._demoRefreshProjectStatus(ses);
+        return { ...prp };
+      }
+
+      if (action === "dismiss") {
+        if (prp.state !== "pending") {
+          throw Object.assign(new Error(`proposal is ${prp.state}`), { status: 409 });
+        }
+        prp.state = "dismissed";
+        prp.decided_by = this.demoActor;
+        prp.decided_at = new Date().toISOString();
+        this._demoRefreshProjectStatus(ses);
+        return { ...prp };
+      }
+
+      if (action === "revert") {
+        if (prp.state !== "accepted") {
+          throw Object.assign(new Error(`proposal is ${prp.state}`), { status: 409 });
+        }
+        const curSha = rec.exists ? rec.sha : null;
+        if (curSha !== prp.applied_sha) {
+          throw Object.assign(new Error("the file changed since this proposal was applied"), {
+            status: 409,
+            current_sha: curSha,
+            data: { error: "the file changed since this proposal was applied", current_sha: curSha },
+          });
+        }
+        if (prp.base_sha === null) {
+          rec.exists = false;
+          rec.text = "";
+          rec.sha = null;
+        } else {
+          rec.exists = true;
+          rec.text = prp.base_text;
+          rec.sha = await this._demoTextSha(rec.text);
+        }
+        prp.state = "reverted";
+        prp.reverted_by = this.demoActor;
+        prp.reverted_at = new Date().toISOString();
+        this._demoRefreshProjectStatus(ses);
+        return { ...prp };
       }
     }
 

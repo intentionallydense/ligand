@@ -1,6 +1,7 @@
 import { LigandApi, applyItemUpdate, insertItemBySeq, sortItemsBySeq } from "./api.js";
 import { escapeHtml, normalizeSlug, slugToTitle } from "./markdown.js";
 import { renderHarnessView, patchHarnessStream } from "./harness.js";
+import { openPromptsModal, notifyPromptUpdated, upsertSessionProposal, patchSessionProposal } from "./prompts.js";
 import { renderWikiView } from "./wiki.js";
 import { renderCalendarView } from "./calendar.js";
 import { renderUsageView } from "./usage.js";
@@ -73,6 +74,8 @@ const state = {
   itemsBySession: new Map(),
   windowFloorBySession: new Map(),
   turnToSession: new Map(),
+  proposalsBySession: new Map(),
+  projectErrorsBySession: new Map(),
   knownWikiSlugs: new Set(),
   wikiSummaryCache: new Map(),
   currentWikiPage: null,
@@ -276,6 +279,12 @@ if (hasDom) document.getElementById("actor-btn")?.addEventListener("click", () =
           <label for="cs-token">Bearer token (optional — sliding cookie auth is used by default on tin)</label>
           <input id="cs-token" type="password" class="form-input" value="${escapeHtml(api.token)}" placeholder="ptc_... bearer key">
         </div>
+        <div class="form-field">
+          <label>System Prompts &amp; House Rules</label>
+          <div>
+            <button type="button" class="secondary-btn compact-btn" id="cs-edit-prompts">Edit House Rules &amp; Base Prompt…</button>
+          </div>
+        </div>
         <div style="display:flex;justify-content:flex-end;gap:8px;">
           <button type="button" class="secondary-btn" id="cs-cancel">Cancel</button>
           <button type="submit" class="primary-btn">Save</button>
@@ -284,6 +293,14 @@ if (hasDom) document.getElementById("actor-btn")?.addEventListener("click", () =
     `
   );
   document.getElementById("cs-cancel")?.addEventListener("click", closeModal);
+  document.getElementById("cs-edit-prompts")?.addEventListener("click", () => {
+    const activeSes = (state.sessions || []).find((s) => s.id === state.activeSessionId) || null;
+    openPromptsModal(buildCtx(), {
+      session: activeSes,
+      initialTab: "house",
+      container: mainView,
+    });
+  });
   document.getElementById("conn-settings-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const demoSel = document.getElementById("cs-demo-actor");
@@ -485,11 +502,17 @@ function setContextPill(pill) {
 
 async function refreshSession(sessionId) {
   if (!sessionId) return;
-  const data = await api.getSession(sessionId);
+  const [data, proposalsRes] = await Promise.all([
+    api.getSession(sessionId),
+    api.listProjectProposals({ sessionId }).catch(() => null),
+  ]);
   if (typeof data?.event_seq === "number") {
     api.noteEventSeq(data.event_seq);
   }
   const ses = data.session || data;
+  if (proposalsRes && Array.isArray(proposalsRes.proposals)) {
+    state.proposalsBySession.set(ses.id, proposalsRes.proposals);
+  }
   const snapItems = sortItemsBySeq(Array.isArray(data.items) ? [...data.items] : []);
   let minSeq = Number.POSITIVE_INFINITY;
   let maxSeq = -1;
@@ -727,6 +750,41 @@ function handleSseEvent(type, data) {
         renderHarnessView(mainView, ctx);
       }
     }
+    return;
+  }
+
+  if (type === "project.proposal" && data?.id && data?.session) {
+    upsertSessionProposal(state, data);
+    if (parseHashRoute(window.location.hash).tab === "harness" && state.activeSessionId === data.session) {
+      const ctx = buildCtx();
+      patchHarnessStream(mainView, ctx, { kind: "project.proposals", sessionId: data.session });
+    }
+    return;
+  }
+
+  if (type === "project.proposal.updated" && data?.id && data?.patch) {
+    const sid = patchSessionProposal(state, data.id, data.patch) || data.session || state.activeSessionId;
+    if (parseHashRoute(window.location.hash).tab === "harness" && sid && state.activeSessionId === sid) {
+      const ctx = buildCtx();
+      patchHarnessStream(mainView, ctx, { kind: "project.proposals", sessionId: sid });
+    }
+    return;
+  }
+
+  if (type === "project.error" && data?.session) {
+    state.projectErrorsBySession.set(data.session, {
+      error: data.error || "Project-state pass failed",
+      at: new Date().toISOString(),
+    });
+    if (parseHashRoute(window.location.hash).tab === "harness" && state.activeSessionId === data.session) {
+      const ctx = buildCtx();
+      patchHarnessStream(mainView, ctx, { kind: "project.error", sessionId: data.session });
+    }
+    return;
+  }
+
+  if (type === "prompt.updated") {
+    notifyPromptUpdated(data);
     return;
   }
 

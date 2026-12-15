@@ -31,6 +31,7 @@ import {
   renderSessionRowBadgesHtml,
   renderSessionDynamicChipsHtml,
   renderInspectorJobsHtml,
+  renderInspectorUsageHtml,
   renderPendingMergesHtml,
   renderWorkspaceBarHtml,
   renderUnifiedDiffHtml,
@@ -43,7 +44,17 @@ import {
   formatCachePct,
   renderTokenSpan,
   buildUsageHash,
+  USAGE_KIND_ORDER,
 } from "./usage.js";
+import {
+  collapseDataImageUrl,
+  sanitizePromptForDisplay,
+  renderAssembledPromptHtml,
+  renderInspectorProjectStateHtml,
+  renderPromptButtonBadgeHtml,
+  upsertSessionProposal,
+  patchSessionProposal,
+} from "./prompts.js";
 
 test("XSS-safe markdown + WikiLinks + redlinks + Talk links", () => {
   const knownSlugs = new Set(["Move_Checklist", "Mica_Notes"]);
@@ -1839,6 +1850,336 @@ test("Live server: Background jobs (getSessionJob, killSessionJob, job notice) &
       assert.equal(jobNotice.job?.state, "exited");
       assert.equal(jobNotice.job?.exit_code, 0);
       assert.match(jobNotice.text, /bg-done-signal/);
+    } finally {
+      proc.kill("SIGTERM");
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("System Prompt & Project Files CAS (base/house/project-files, 409 current, 403 non-owner, create null base_sha, reset null)", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  // 1. Base prompt: GET -> PUT CAS -> 409 { current } on stale SHA -> reset with text: null
+  const b0 = await api.getBasePrompt();
+  assert.equal(b0.is_default, true);
+  assert.equal(b0.editable_by_viewer, true);
+  assert.ok(b0.sha && b0.sha.length >= 32);
+
+  await assert.rejects(
+    () => api.putBasePrompt({ text: "Stale write", base_sha: "wrong_sha" }),
+    (err) => err.status === 409 && err.current?.sha === b0.sha
+  );
+
+  const b1 = await api.putBasePrompt({ text: "Custom base for {display} in {cwd}.", base_sha: b0.sha });
+  assert.equal(b1.is_default, false);
+  assert.equal(b1.text, "Custom base for {display} in {cwd}.");
+  assert.notEqual(b1.sha, b0.sha);
+
+  const bReset = await api.putBasePrompt({ text: null, base_sha: b1.sha });
+  assert.equal(bReset.is_default, true);
+  assert.equal(bReset.text, b0.default);
+  assert.equal(bReset.sha, b0.sha);
+
+  // 2. House rules: GET -> PUT CAS -> 409 { current }
+  const h0 = await api.getHousePrompt();
+  assert.equal(h0.exists, true);
+  assert.equal(h0.editable_by_viewer, true);
+  await assert.rejects(
+    () => api.putHousePrompt({ text: "Nope", base_sha: "bad_sha" }),
+    (err) => err.status === 409 && err.current?.sha === h0.sha
+  );
+  const h1 = await api.putHousePrompt({ text: `${h0.text}\n- New house rule.\n`, base_sha: h0.sha });
+  assert.notEqual(h1.sha, h0.sha);
+  assert.match(h1.text, /New house rule/);
+
+  // 3. Non-owner (ptc_mica) sees editable_by_viewer: false and gets 403 on PUT base & house
+  api.setDemoActor("ptc_mica");
+  const bMica = await api.getBasePrompt();
+  const hMica = await api.getHousePrompt();
+  assert.equal(bMica.editable_by_viewer, false);
+  assert.equal(hMica.editable_by_viewer, false);
+  await assert.rejects(
+    () => api.putBasePrompt({ text: "Unauthorized", base_sha: bMica.sha }),
+    (err) => err.status === 403
+  );
+  await assert.rejects(
+    () => api.putHousePrompt({ text: "Unauthorized", base_sha: hMica.sha }),
+    (err) => err.status === 403
+  );
+
+  // Switch back to owner (ptc_sylvia) for project files
+  api.setDemoActor("ptc_sylvia");
+
+  // 4. Project files: lists existing AGENTS.md + non-existent candidate CLAUDE.md
+  const pf0 = await api.getSessionProjectFiles("ses_01JFOODO002");
+  assert.equal(pf0.editable_by_viewer, true);
+  const agentsF = pf0.files.find((f) => f.name === "AGENTS.md");
+  const claudeF = pf0.files.find((f) => f.name === "CLAUDE.md");
+  assert.ok(agentsF && agentsF.exists === true && agentsF.in_prompt === true);
+  assert.ok(claudeF && claudeF.exists === false && claudeF.sha === null && claudeF.in_prompt === false);
+
+  // Stale refs check detects scripts/old_eval.py
+  const stale0 = await api.getSessionProjectStale("ses_01JFOODO002", { path: agentsF.path });
+  assert.equal(stale0.exists, true);
+  assert.ok(stale0.missing.some((m) => m.ref === "scripts/old_eval.py"));
+
+  // Create non-existent CLAUDE.md with base_sha: null -> 409 if re-created with null
+  const createdClaude = await api.putSessionProjectFile("ses_01JFOODO002", {
+    path: claudeF.path,
+    text: "# CLAUDE.md\n\n- Project instructions.\n",
+    base_sha: null,
+  });
+  assert.equal(createdClaude.exists, true);
+  assert.ok(createdClaude.sha);
+  await assert.rejects(
+    () =>
+      api.putSessionProjectFile("ses_01JFOODO002", {
+        path: claudeF.path,
+        text: "Conflict",
+        base_sha: null,
+      }),
+    (err) => err.status === 409 && err.current?.sha === createdClaude.sha
+  );
+});
+
+test("Assembled Prompt base64 image collapsing (#261) prevents huge data:image payloads in rendered HTML", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  const hugeB64 = "A".repeat(60000);
+  const rawUrl = `data:image/png;base64,${hugeB64}`;
+  const collapsed = collapseDataImageUrl(rawUrl);
+  assert.match(collapsed, /\[inline base64 image · image\/png · ~43\.9 KB — collapsed\]/);
+  assert.ok(!collapsed.includes("AAAAAAAAAAAA"));
+
+  // Sanitizer handles OpenAI image_url + Anthropic source.data + nested strings
+  const sanitized = sanitizePromptForDisplay([
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "See image" },
+        { type: "image_url", image_url: { url: rawUrl } },
+        { type: "image", source: { type: "base64", media_type: "image/webp", data: "B".repeat(20000) } },
+      ],
+    },
+  ]);
+  assert.match(sanitized[0].content[1].image_url.url, /inline base64 image · image\/png/);
+  assert.match(sanitized[0].content[2].source.data, /inline base64 image · image\/webp/);
+  assert.ok(!JSON.stringify(sanitized).includes("AAAAAAAAAAAA"));
+  assert.ok(!JSON.stringify(sanitized).includes("BBBBBBBBBBBB"));
+
+  // Demo GET /api/sessions/:id/prompt contains a large data:image/png;base64,... part,
+  // and renderAssembledPromptHtml MUST collapse it completely
+  const assembled = await api.getSessionAssembledPrompt("ses_01JFOODO002");
+  assert.equal(assembled.live_turn, false);
+  assert.ok(assembled.system.includes("<house-rules"));
+  assert.ok(assembled.system.includes("<project-instructions"));
+  const rawJson = JSON.stringify(assembled.messages);
+  assert.ok(rawJson.includes("data:image/png;base64,"), "demo fixture should include raw data:image/png;base64 payload");
+
+  const html = renderAssembledPromptHtml(assembled);
+  assert.match(html, /Fresh preview for next turn/);
+  assert.match(html, /inline base64 image · image\/png/);
+  assert.doesNotMatch(html, /data:image\/png;base64,iVBOR/);
+  assert.doesNotMatch(html, /AAAAAAAAAAAAAAAAAAAA/);
+});
+
+test("Project-State proposals (pending/tainted/accept/dismiss/revert), badges, usage kind 'project', & diff-pinned merge (#265)", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  // 1. project_status badges in sidebar, header button, and Inspector
+  const snap = await api.getSession("ses_01JFOODO002");
+  const ses = snap.session;
+  assert.deepEqual(ses.project_status, { pending_proposals: 1, stale_refs: 1 });
+  const rowBadges = renderSessionRowBadgesHtml(ses);
+  assert.match(rowBadges, /1 proposal/);
+  assert.match(rowBadges, /1 stale/);
+  assert.match(renderPromptButtonBadgeHtml(ses), /prompt-btn-badge accent/);
+
+  // Usage kind 'project' is ordered in USAGE_KIND_ORDER and rendered in Inspector Usage
+  assert.deepEqual(USAGE_KIND_ORDER, ["turn", "fold", "title", "project"]);
+  assert.ok(ses.usage?.by_kind?.project, "demo session should include by_kind.project");
+  const usageHtml = renderInspectorUsageHtml(ses);
+  assert.match(usageHtml, /<span class="chip" title="Project-state passes">project<\/span>/);
+
+  // 2. Proposals list & Inspector Project State card (pending_reason, tainted, stale, auto-applied revert)
+  const propRes = await api.listProjectProposals({ sessionId: "ses_01JFOODO002" });
+  assert.equal(propRes.proposals.length, 2);
+  const pendingProp = propRes.proposals.find((p) => p.state === "pending");
+  const autoProp = propRes.proposals.find((p) => p.state === "accepted" && p.auto === true);
+  assert.ok(pendingProp && pendingProp.tainted === true && pendingProp.pending_reason);
+  assert.ok(autoProp);
+
+  const mockState = {
+    proposalsBySession: new Map([["ses_01JFOODO002", propRes.proposals]]),
+    projectErrorsBySession: new Map([["ses_01JFOODO002", { error: "worker timeout", at: "2026-12-15T00:07:00Z" }]]),
+    openDetails: new Set(),
+  };
+  const inspHtml = renderInspectorProjectStateHtml(ses, mockState);
+  assert.match(inspHtml, /Project State/);
+  assert.match(inspHtml, /1 pending/);
+  assert.match(inspHtml, /1 stale/);
+  assert.match(inspHtml, /From tainted session — verify carefully/);
+  assert.match(inspHtml, /session read untrusted web content/);
+  assert.match(inspHtml, /scripts\/old_eval\.py:4/);
+  assert.match(inspHtml, new RegExp(`data-accept-proposal="${pendingProp.id}"`));
+  assert.match(inspHtml, new RegExp(`data-dismiss-proposal="${pendingProp.id}"`));
+  assert.match(inspHtml, /Auto-updated <code>AGENTS\.md<\/code>/);
+  assert.match(inspHtml, new RegExp(`data-revert-proposal="${autoProp.id}"`));
+  assert.match(inspHtml, /worker timeout/);
+
+  // Sandboxed session notes project-state pass disabled
+  const sbSes = (await api.getSession("ses_01JFMOVE001")).session;
+  const sbInspHtml = renderInspectorProjectStateHtml(sbSes, mockState);
+  assert.match(sbInspHtml, /disabled in sandboxed sessions/i);
+  assert.match(sbInspHtml, /id="btn-run-project-state" disabled/);
+  await assert.rejects(() => api.runSessionProjectState("ses_01JFMOVE001"), (err) => err.status === 409);
+
+  // 3. Revert auto-applied proposal -> restores previous file -> pending proposal now gets 409 stale!
+  const reverted = await api.revertProjectProposal(autoProp.id);
+  assert.equal(reverted.state, "reverted");
+  await assert.rejects(
+    () => api.acceptProjectProposal(pendingProp.id),
+    (err) => err.status === 409 && Boolean(err.current_sha)
+  );
+  const dismissed = await api.dismissProjectProposal(pendingProp.id);
+  assert.equal(dismissed.state, "dismissed");
+  assert.equal((await api.getSession("ses_01JFOODO002")).session.project_status.pending_proposals, 0);
+
+  // 4. Manual POST /api/sessions/:id/project-state creates a fresh pending proposal (tainted session) -> accept succeeds
+  const runRes = await api.runSessionProjectState("ses_01JFOODO002");
+  assert.ok(runRes.proposal && runRes.proposal.state === "pending");
+  upsertSessionProposal(mockState, runRes.proposal);
+  patchSessionProposal(mockState, runRes.proposal.id, { note: "patched via SSE" });
+  assert.equal(mockState.proposalsBySession.get("ses_01JFOODO002")[0].note, "patched via SSE");
+
+  const accepted = await api.acceptProjectProposal(runRes.proposal.id);
+  assert.equal(accepted.state, "accepted");
+  assert.ok(accepted.applied_sha);
+
+  // 5. Diff-pinned merge (#265): mismatched head_rev/fingerprint -> 409 changed_since_review; matching -> 200
+  await api.killSessionJob("ses_01JFMOVE001", "job_01JFDEMO01");
+  const diffRes = await api.getSessionDiff("ses_01JFMOVE001");
+  assert.ok(diffRes.head_rev && diffRes.fingerprint);
+  await assert.rejects(
+    () => api.mergeSession("ses_01JFMOVE001", { head_rev: "stale_rev_000", fingerprint: "stale_fp" }),
+    (err) => err.status === 409 && err.reason === "changed_since_review"
+  );
+  const merged = await api.mergeSession("ses_01JFMOVE001", {
+    head_rev: diffRes.head_rev,
+    fingerprint: diffRes.fingerprint,
+  });
+  assert.equal(merged.merged, true);
+});
+
+test("Live server: Prompts & Project State E2E (/api/prompt/base CAS+reset, project-files create+409, project-stale, assembled prompt, proposals)", async () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const serverDir = join(here, "..", "server");
+  const dataDir = mkdtempSync(join(tmpdir(), "ligand-ui-prompts-"));
+  const port = 22900 + Math.floor(Math.random() * 1000);
+  try {
+    execFileSync("python3", ["-m", "ligand", "init", dataDir], { cwd: serverDir });
+    const cfgPath = join(dataDir, "config.json");
+    const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+    cfg.port = port;
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+
+    const outHuman = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "sylvia", "--kind", "human", "--display", "Sylvia"],
+      { cwd: serverDir, encoding: "utf8" }
+    );
+    const key = outHuman.match(/key \(shown once\): (lgk_\S+)/)[1];
+
+    const proc = spawn("python3", ["-m", "ligand", "serve", dataDir], {
+      cwd: serverDir,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("server start timeout")), 5000);
+        proc.stdout.on("data", (chunk) => {
+          if (String(chunk).includes("ligand on http://")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      const api = new LigandApi(`http://127.0.0.1:${port}`);
+      await api.setToken(key);
+      await api.bootstrap();
+
+      // 1. GET/PUT /api/prompt/base (CAS + 409 on wrong base_sha + reset text: null)
+      const base0 = await api.getBasePrompt();
+      assert.equal(base0.is_default, true);
+      assert.equal(base0.editable_by_viewer, true);
+      assert.ok(base0.sha);
+
+      await assert.rejects(
+        () => api.putBasePrompt({ text: "bad cas", base_sha: "0".repeat(64) }),
+        (err) => err.status === 409 && err.current?.sha === base0.sha
+      );
+
+      const base1 = await api.putBasePrompt({
+        text: "Live custom base for {display} at {cwd}.",
+        base_sha: base0.sha,
+      });
+      assert.equal(base1.is_default, false);
+      assert.notEqual(base1.sha, base0.sha);
+
+      const baseReset = await api.putBasePrompt({ text: null, base_sha: base1.sha });
+      assert.equal(baseReset.is_default, true);
+      assert.equal(baseReset.sha, base0.sha);
+
+      // 2. Session project-files: GET candidates -> PUT creating AGENTS.md (base_sha: null) -> 409 on stale base_sha
+      const ses = await api.createSession({ model: "stub", placement: { kind: "tin", path: dataDir } });
+      const pf0 = await api.getSessionProjectFiles(ses.id);
+      assert.equal(pf0.editable_by_viewer, true);
+      const agentsCand = pf0.files.find((f) => f.name === "AGENTS.md");
+      assert.ok(agentsCand && agentsCand.exists === false);
+
+      const agentsCreated = await api.putSessionProjectFile(ses.id, {
+        path: agentsCand.path,
+        text: "# Project State\n\n- Config: `config.json`\n- Missing ref: `does/not_exist.py`\n",
+        base_sha: null,
+      });
+      assert.equal(agentsCreated.exists, true);
+      assert.ok(agentsCreated.sha);
+
+      await assert.rejects(
+        () =>
+          api.putSessionProjectFile(ses.id, {
+            path: agentsCand.path,
+            text: "# Stale overwrite\n",
+            base_sha: null,
+          }),
+        (err) => err.status === 409 && err.current?.sha === agentsCreated.sha
+      );
+
+      // 3. GET /api/sessions/:id/project-stale detects missing ref does/not_exist.py
+      const stale = await api.getSessionProjectStale(ses.id, { path: agentsCand.path });
+      assert.equal(stale.exists, true);
+      assert.ok(stale.missing.some((m) => m.ref === "does/not_exist.py"));
+
+      // 4. GET /api/sessions/:id/prompt returns assembled prompt containing AGENTS.md in system & context.files
+      const assembled = await api.getSessionAssembledPrompt(ses.id);
+      assert.equal(assembled.session, ses.id);
+      assert.equal(assembled.live_turn, false);
+      assert.match(assembled.system, /# Project State/);
+      assert.ok(assembled.context.files.some((f) => f.kind === "project" && f.path === agentsCand.path));
+      assert.ok(Array.isArray(assembled.messages) && assembled.messages.length >= 1);
+      assert.ok(Array.isArray(assembled.tools) && assembled.tools.length >= 1);
+
+      // 5. GET /api/project-proposals & /api/sessions/:id/project-proposals
+      const allProps = await api.listProjectProposals();
+      assert.ok(Array.isArray(allProps.proposals));
+      const sesProps = await api.listProjectProposals({ sessionId: ses.id });
+      assert.ok(Array.isArray(sesProps.proposals));
     } finally {
       proc.kill("SIGTERM");
     }

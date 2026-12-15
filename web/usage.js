@@ -1,5 +1,19 @@
 import { escapeHtml } from "./markdown.js";
 
+export const USAGE_KIND_ORDER = ["turn", "fold", "title", "project"];
+export const USAGE_KIND_LABELS = {
+  turn: "turn",
+  fold: "fold",
+  title: "title",
+  project: "project",
+};
+export const USAGE_KIND_TITLES = {
+  turn: "Conversation turns",
+  fold: "Memory folds",
+  title: "Auto-titles",
+  project: "Project-state passes",
+};
+
 /**
  * Format a token count compactly (e.g. 1.24M, 81.2k, 512, 0).
  * Per docs/wire.md, counts not reported by a provider are `null` (NEVER `0`)
@@ -314,7 +328,7 @@ export async function renderUsageView(container, ctx, route = {}) {
         <div class="usage-header">
           <div>
             <h1 class="usage-title">Token Usage</h1>
-            <p class="usage-subtitle">Recorded provider usage across turns, memory folds, and auto-titles (UTC).</p>
+            <p class="usage-subtitle">Recorded provider usage across turns, memory folds, auto-titles, and project-state passes (UTC).</p>
           </div>
           <button type="button" class="secondary-btn compact-btn" id="usage-refresh-btn">↻ Refresh</button>
         </div>

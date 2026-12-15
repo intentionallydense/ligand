@@ -1,6 +1,22 @@
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import { makeClientId, insertItemBySeq, sortItemsBySeq, MAX_ATTACHMENTS, BLOB_UPLOAD_MAX } from "./api.js";
-import { formatTokenCount, formatExactTokens, formatCachePct, renderTokenSpan } from "./usage.js";
+import {
+  formatTokenCount,
+  formatExactTokens,
+  formatCachePct,
+  renderTokenSpan,
+  USAGE_KIND_ORDER,
+  USAGE_KIND_TITLES,
+} from "./usage.js";
+import {
+  renderUnifiedDiffHtml,
+  openPromptsModal,
+  renderInspectorProjectStateHtml,
+  wireInspectorProjectState,
+  renderPromptButtonBadgeHtml,
+} from "./prompts.js";
+
+export { renderUnifiedDiffHtml };
 
 function formatClock(iso) {
   if (!iso) return "";
@@ -71,29 +87,6 @@ function formatPlacementLabel(session) {
     return `sandbox · worktree (${branch}${target ? ` → ${target}` : ""})`;
   }
   return `sandbox · ${wsKind}`;
-}
-
-export function renderUnifiedDiffHtml(diffText) {
-  const text = String(diffText || "");
-  if (!text.trim()) {
-    return `<div class="diff-empty-note">No diff lines.</div>`;
-  }
-  const lines = text.split("\n");
-  return `
-    <div class="unified-diff-view">
-      ${lines
-        .map((ln) => {
-          let cls = "udiff-ctx";
-          if (ln.startsWith("diff --git ") || ln.startsWith("diff --ligand ")) cls = "udiff-file";
-          else if (ln.startsWith("+++ ") || ln.startsWith("--- ") || ln.startsWith("index ")) cls = "udiff-meta";
-          else if (ln.startsWith("@@")) cls = "udiff-hunk";
-          else if (ln.startsWith("+")) cls = "udiff-add";
-          else if (ln.startsWith("-")) cls = "udiff-del";
-          return `<div class="udiff-line ${cls}">${escapeHtml(ln || " ")}</div>`;
-        })
-        .join("")}
-    </div>
-  `;
 }
 
 function renderApprovalPreview(preview) {
@@ -372,6 +365,18 @@ export function renderSessionRowBadgesHtml(s) {
     badges.push(`<span class="chip muted-chip">discarded</span>`);
   } else if (s.workspace_status?.pending === true) {
     badges.push(`<span class="chip warn" title="Unmerged sandbox changes">unmerged</span>`);
+  }
+  const pendingProps = Number(s.project_status?.pending_proposals || 0);
+  if (pendingProps > 0) {
+    badges.push(
+      `<span class="chip accent" title="Pending AGENTS.md proposals">${pendingProps} proposal${pendingProps > 1 ? "s" : ""}</span>`
+    );
+  }
+  const staleRefs = Number(s.project_status?.stale_refs || 0);
+  if (staleRefs > 0) {
+    badges.push(
+      `<span class="chip warn" title="Missing file references in AGENTS.md">${staleRefs} stale</span>`
+    );
   }
   return badges.join("");
 }
@@ -1217,12 +1222,12 @@ export function renderInspectorJobsHtml(active) {
   `;
 }
 
-function renderInspectorUsageHtml(active) {
+export function renderInspectorUsageHtml(active) {
   const u = active?.usage;
   if (!u || typeof u !== "object") return "";
   const cachePct = formatCachePct(u.cached_tokens, u.prompt_tokens);
   const byKind = u.by_kind && typeof u.by_kind === "object" ? u.by_kind : {};
-  const kindOrder = ["turn", "fold", "title"];
+  const kindOrder = USAGE_KIND_ORDER;
   const kindKeys = [
     ...kindOrder.filter((k) => byKind[k]),
     ...Object.keys(byKind).filter((k) => !kindOrder.includes(k)),
@@ -1237,9 +1242,10 @@ function renderInspectorUsageHtml(active) {
               .map((k) => {
                 const kt = byKind[k];
                 const unrep = kt.unreported > 0 ? ` · ${kt.unreported} unrep` : "";
+                const tip = USAGE_KIND_TITLES[k] || k;
                 return `
                   <div class="inspector-usage-kind-row">
-                    <span class="chip">${escapeHtml(k)}</span>
+                    <span class="chip" title="${escapeHtml(tip)}">${escapeHtml(k)}</span>
                     <span class="inspector-usage-kind-meta">${Number(kt.calls || 0)}×${escapeHtml(unrep)} · ${renderTokenSpan(kt.total_tokens)}</span>
                   </div>
                 `;
@@ -1419,12 +1425,15 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
       : "good";
 
   const jobsSectionHtml = renderInspectorJobsHtml(active);
+  const projectStateHtml = renderInspectorProjectStateHtml(active, state);
   const usageSectionHtml = renderInspectorUsageHtml(active);
   const sourcePath = place.source || place.path || "/home/iodide";
   const distinctSandboxPath = !isTin && place.source && place.path && place.source !== place.path ? place.path : "";
 
   return `
     ${jobsSectionHtml}
+
+    ${projectStateHtml}
 
     ${memoriesSectionHtml}
 
@@ -1816,7 +1825,18 @@ function wireWorkspaceBar(container, ctx, active) {
     if (btn) btn.disabled = true;
     errEl?.classList.add("hidden");
     try {
-      const res = await api.mergeSession(active.id);
+      let mergeOpts = {
+        head_rev: active.workspace_status?.head_rev,
+        fingerprint: active.workspace_status?.fingerprint,
+      };
+      if (!mergeOpts.head_rev && !mergeOpts.fingerprint) {
+        const latestDiff = await api.getSessionDiff(active.id);
+        mergeOpts = {
+          head_rev: latestDiff?.head_rev ?? latestDiff?.workspace_status?.head_rev,
+          fingerprint: latestDiff?.fingerprint ?? latestDiff?.workspace_status?.fingerprint,
+        };
+      }
+      const res = await api.mergeSession(active.id, mergeOpts);
       if (res?.workspace_status) active.workspace_status = res.workspace_status;
       await syncPendingMerges?.();
       await refreshSession(active.id);
@@ -1828,21 +1848,32 @@ function wireWorkspaceBar(container, ctx, active) {
         wireWorkspaceBar(container, ctx, active);
         updatePendingMergesDom(container, ctx, active);
       }
+      if (err?.reason === "changed_since_review") {
+        openDiffReviewModal(ctx, container, active, {
+          notice: "Sandbox changed since last check — review the updated diff before merging.",
+        });
+      }
       const errTarget = slot.querySelector("#ws-action-error");
       if (errTarget) {
         const conflicts = Array.isArray(err?.conflicts) ? err.conflicts : [];
         const isConflict = err?.reason === "conflict" || conflicts.length > 0;
+        const isChanged = err?.reason === "changed_since_review";
         const targetBr = active.workspace_status?.target_branch || "main";
         const wsKind = active.workspace_status?.workspace || active.placement?.workspace || "worktree";
         errTarget.innerHTML = `
           <span class="workspace-blocker-text">⚠ Merge refused${err?.reason ? ` (${escapeHtml(err.reason)})` : ""}: ${escapeHtml(err?.message || "Merge failed")}</span>
           ${
-            isConflict
+            isChanged
+              ? `<button type="button" class="secondary-btn compact-btn" id="btn-review-updated-diff">Review updated diff</button>`
+              : isConflict
               ? `<button type="button" class="secondary-btn compact-btn" id="btn-ask-rebase-err">Ask agent to rebase</button>`
               : ""
           }
         `;
         errTarget.classList.remove("hidden");
+        errTarget.querySelector("#btn-review-updated-diff")?.addEventListener("click", () => {
+          openDiffReviewModal(ctx, container, active);
+        });
         errTarget.querySelector("#btn-ask-rebase-err")?.addEventListener("click", () => {
           populateRebasePrompt(container, ctx, {
             targetBranch: targetBr,
@@ -2210,6 +2241,9 @@ function updateInspectorDom(container, ctx, active, items) {
     if (liveSlot && notesSlot) {
       liveSlot.innerHTML = renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId, ctx.state);
       wireItemSubtree(liveSlot, container, ctx, active);
+      wireInspectorProjectState(liveSlot, container, ctx, active, {
+        onUpdate: () => updateInspectorDom(container, ctx, active, ctx.state.itemsBySession.get(active.id) || []),
+      });
       const isEditingActiveNotes =
         ctx.state.notesEditingSessionId === active.id && Boolean(notesSlot.querySelector("#inspector-notes-textarea"));
       if (isEditingActiveNotes) {
@@ -2224,6 +2258,9 @@ function updateInspectorDom(container, ctx, active, items) {
       inspectorEl.innerHTML = renderInspectorHtml(active, items, latestSteps, toolResultsByCallId, ctx.state);
       wireInspectorNotes(container, ctx, active);
       wireItemSubtree(inspectorEl, container, ctx, active);
+      wireInspectorProjectState(inspectorEl, container, ctx, active, {
+        onUpdate: () => updateInspectorDom(container, ctx, active, ctx.state.itemsBySession.get(active.id) || []),
+      });
     }
   } else if (inspectorEl) {
     inspectorEl.innerHTML = renderInspectorHtml(active, items, latestSteps, toolResultsByCallId, ctx.state);
@@ -2290,6 +2327,13 @@ export function patchHarnessStream(container, ctx, evt) {
     return true;
   }
 
+  if (evt.kind === "project.proposals" || evt.kind === "project.error") {
+    if (!evt.sessionId || evt.sessionId === active.id) {
+      updateInspectorDom(container, ctx, active, items);
+    }
+    return true;
+  }
+
   if (evt.kind === "session.merge") {
     updatePendingMergesDom(container, ctx, active);
     const wsSlot = container.querySelector("#workspace-bar-slot");
@@ -2345,6 +2389,10 @@ export function patchHarnessStream(container, ctx, evt) {
       if (chipsSlot) {
         chipsSlot.innerHTML = renderSessionDynamicChipsHtml(active);
         wireHeaderDynamicChips(container, ctx, active);
+      }
+      const promptsBadgeSlot = container.querySelector("#prompts-btn-badge-slot");
+      if (promptsBadgeSlot) {
+        promptsBadgeSlot.innerHTML = renderPromptButtonBadgeHtml(active);
       }
       const wsSlot = container.querySelector("#workspace-bar-slot");
       if (wsSlot && (!evt.patch || "workspace_status" in evt.patch || "state" in evt.patch || "jobs" in evt.patch)) {
@@ -2661,6 +2709,7 @@ export function renderHarnessView(container, ctx) {
               <option value="default" ${active.mode === "default" ? "selected" : ""}>mode: default (ask)</option>
               <option value="bypass" ${active.mode === "bypass" ? "selected" : ""}>mode: bypass</option>
             </select>
+            <button type="button" class="secondary-btn compact-btn" id="btn-open-prompts" title="System prompt, house rules, AGENTS.md & exact model view">Prompts<span id="prompts-btn-badge-slot">${renderPromptButtonBadgeHtml(active)}</span></button>
             <button type="button" class="secondary-btn compact-btn" id="btn-manage-grants">+ Grant</button>
             <button type="button" class="secondary-btn compact-btn ${state.inspectorOpen ? "active-toggle" : ""}" id="btn-toggle-inspector" aria-pressed="${state.inspectorOpen ? "true" : "false"}" title="Toggle right inspector panel">Inspector</button>
           </div>
@@ -2818,9 +2867,14 @@ export function renderHarnessView(container, ctx) {
     scrollStreamToBottom(container.querySelector("#turn-stream"), container, state, true);
   });
 
-  // Wire details, approvals, queued cancellations, notes editor, and wikilinks across main & inspector
+  // Wire details, approvals, queued cancellations, notes editor, project state, and wikilinks across main & inspector
   wireInspectorNotes(container, ctx, active);
   wireItemSubtree(container, container, ctx, active);
+  if (active) {
+    wireInspectorProjectState(container.querySelector("#harness-inspector"), container, ctx, active, {
+      onUpdate: () => updateInspectorDom(container, ctx, active, state.itemsBySession.get(active.id) || []),
+    });
+  }
   if (notesHadFocus) {
     const nextNotesTa = container.querySelector("#inspector-notes-textarea");
     if (nextNotesTa) {
@@ -2929,6 +2983,10 @@ export function renderHarnessView(container, ctx) {
       window.alert(`Mode update failed: ${err.message}`);
       renderHarnessView(container, ctx);
     }
+  });
+
+  container.querySelector("#btn-open-prompts")?.addEventListener("click", () => {
+    openPromptsModal(ctx, { session: active, initialTab: "project", container });
   });
 
   container.querySelector("#btn-manage-grants")?.addEventListener("click", () => {
@@ -3192,7 +3250,7 @@ function openJobLogModal(ctx, container, session, jobId) {
   loadAndRender();
 }
 
-function openDiffReviewModal(ctx, container, session) {
+function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
   const { api, openModal, closeModal, refreshSession, syncPendingMerges } = ctx;
   openModal(
     `Review Sandbox Diff — ${session.handle || session.title || session.id}`,
@@ -3284,6 +3342,7 @@ function openDiffReviewModal(ctx, container, session) {
             <span class="diff-ins">+${Number(ws.insertions || 0)}</span>
             <span class="diff-del">-${Number(ws.deletions || 0)}</span>
           </div>
+          ${notice ? `<div class="notice-row warn">⚠ ${escapeHtml(notice)}</div>` : ""}
           ${blockerHtml}
           ${truncatedHtml}
           ${filesTableHtml}
@@ -3313,7 +3372,10 @@ function openDiffReviewModal(ctx, container, session) {
         if (mergeBtn) mergeBtn.disabled = true;
         errEl?.classList.add("hidden");
         try {
-          const merged = await api.mergeSession(session.id);
+          const merged = await api.mergeSession(session.id, {
+            head_rev: diffRes?.head_rev ?? diffRes?.workspace_status?.head_rev,
+            fingerprint: diffRes?.fingerprint ?? diffRes?.workspace_status?.fingerprint,
+          });
           if (merged?.workspace_status) session.workspace_status = merged.workspace_status;
           closeModal();
           await syncPendingMerges?.();
@@ -3331,15 +3393,21 @@ function openDiffReviewModal(ctx, container, session) {
           if (errEl) {
             const errConflicts = Array.isArray(err?.conflicts) ? err.conflicts : [];
             const conflictRefusal = err?.reason === "conflict" || errConflicts.length > 0;
+            const changedRefusal = err?.reason === "changed_since_review";
             errEl.innerHTML = `
               <span>⚠ Merge refused${err?.reason ? ` (${escapeHtml(err.reason)})` : ""}: ${escapeHtml(err?.message || "Merge failed")}</span>
               ${
-                conflictRefusal
+                changedRefusal
+                  ? `<button type="button" class="secondary-btn compact-btn" id="diff-modal-err-reload">Reload updated diff</button>`
+                  : conflictRefusal
                   ? `<button type="button" class="secondary-btn compact-btn" id="diff-modal-err-rebase">Ask agent to rebase</button>`
                   : ""
               }
             `;
             errEl.classList.remove("hidden");
+            errEl.querySelector("#diff-modal-err-reload")?.addEventListener("click", () => {
+              openDiffReviewModal(ctx, container, session);
+            });
             errEl.querySelector("#diff-modal-err-rebase")?.addEventListener("click", () => {
               populateRebasePrompt(container, ctx, {
                 targetBranch: ws.target_branch || "main",
