@@ -377,6 +377,16 @@ function aggregateUsageRows(rows, group, sessionsById) {
   return out;
 }
 
+function formatDemoAge(secs) {
+  const s = Math.max(0, Math.floor(Number(secs) || 0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
 // ============================================================================
 // Demo Fixtures (used automatically when /api is unreachable or ?demo=1)
 // ============================================================================
@@ -406,15 +416,67 @@ export function createDemoState() {
       agent: "ptc_ligand_go",
       handle: "amber-finch",
       model: "deepseek-v4.1-flash",
-      placement: { kind: "sandbox", workspace: "worktree", path: "/home/iodide/ligand" },
-      workspace_status: {
-        branch: "ligand/ses_01JFMOVE001",
+      placement: {
+        kind: "sandbox",
+        workspace: "worktree",
+        path: "/home/iodide/.cache/ligand/worktrees/amber-finch",
+        source: "/home/iodide/ligand",
+        repo: "/home/iodide/ligand",
+        root: "/home/iodide/.cache/ligand/worktrees/amber-finch",
+        branch: "ligand/amber-finch",
         base_rev: "7df29ae",
-        dirty_files: 2,
+        target_branch: "main",
+      },
+      workspace_status: {
+        state: "active",
+        workspace: "worktree",
+        branch: "ligand/amber-finch",
+        base_rev: "7df29ae",
+        target_branch: "main",
+        target_rev: "7df29ae",
+        head_rev: "9b41c20",
+        ahead: 1,
+        behind: 0,
+        dirty_files: 1,
+        files: 2,
         insertions: 38,
         deletions: 6,
+        pending: true,
         mergeable: true,
+        merge_blocker: null,
+        merge_blocker_code: null,
+        conflicts: [],
+        created_at: "2026-12-14T17:10:00Z",
+        updated_at: "2026-12-14T17:42:00Z",
+        changed_at: "2026-12-14T17:41:00Z",
+        pending_since: "2026-12-14T17:12:10Z",
+        fingerprint: "demo_fp_01",
+        error: null,
       },
+      jobs: [
+        {
+          id: "job_01JFDEMO01",
+          command: "nix build .#ligand-server --print-build-logs",
+          call_id: "call_bg_01",
+          state: "running",
+          exit_code: null,
+          pid: 42108,
+          log: "/home/iodide/.cache/ligand/sessions/ses_01JFMOVE001/jobs/job_01JFDEMO01.log",
+          started: "2026-12-15T00:25:00.000Z",
+          ended: null,
+        },
+        {
+          id: "job_01JFDEMO02",
+          command: "python3 -m unittest discover -s server/tests",
+          call_id: "call_bg_00",
+          state: "exited",
+          exit_code: 0,
+          pid: 41990,
+          log: "/home/iodide/.cache/ligand/sessions/ses_01JFMOVE001/jobs/job_01JFDEMO02.log",
+          started: "2026-12-15T00:10:00.000Z",
+          ended: "2026-12-15T00:10:14.000Z",
+        },
+      ],
       mode: "default",
       grants: [{ kind: "spend", budget_usd: 15, spent_usd: 1.4 }],
       state: "awaiting_approval",
@@ -434,6 +496,7 @@ export function createDemoState() {
       model: "gemini-4-carbon",
       placement: { kind: "tin", path: "/home/iodide/notes" },
       workspace_status: null,
+      jobs: [],
       mode: "bypass",
       grants: [],
       state: "idle",
@@ -941,6 +1004,27 @@ export function createDemoState() {
     "+- [ ] Set aside passport + charger pouch in daypack",
   ].join("\n");
 
+  const sandboxDiffFiles = [
+    { path: "wiki/Move_Checklist.md", status: "modified", insertions: 3, deletions: 1, binary: false },
+    { path: "docs/move_notes.md", status: "added", insertions: 35, deletions: 5, binary: false },
+  ];
+
+  const jobLogs = {
+    job_01JFDEMO01: [
+      "[00:25:01] evaluating derivation .#ligand-server",
+      "[00:25:04] building python3-ligand-0.1.0",
+      "[00:25:09] running pytestCheckPhase (114 tests)...",
+      "[00:25:14] test_sandbox.py .... ok",
+    ].join("\n") + "\n",
+    job_01JFDEMO02: [
+      "................................................................................",
+      "----------------------------------------------------------------------",
+      "Ran 114 tests in 13.842s",
+      "",
+      "OK",
+    ].join("\n") + "\n",
+  };
+
   const dirs = {
     "/": {
       parent: null,
@@ -1159,6 +1243,8 @@ export function createDemoState() {
     wikiHistory,
     calendar,
     sandboxDiff,
+    sandboxDiffFiles,
+    jobLogs,
     dirs,
     usageCalls,
     blobs: new Map(),
@@ -1254,8 +1340,9 @@ export class LigandApi {
     const res = await fetch(this.baseUrl + path, { method, headers, body: payload, credentials: "same-origin" });
     if (!res.ok) {
       let detail = `${res.status} ${res.statusText}`;
+      let errJson = null;
       try {
-        const errJson = await res.json();
+        errJson = await res.json();
         if (errJson?.error) detail = errJson.error;
         else if (errJson?.message) detail = errJson.message;
       } catch (_) {
@@ -1263,6 +1350,12 @@ export class LigandApi {
       }
       const err = new Error(detail);
       err.status = res.status;
+      if (errJson && typeof errJson === "object") {
+        err.data = errJson;
+        if (errJson.reason !== undefined) err.reason = errJson.reason;
+        if (errJson.conflicts !== undefined) err.conflicts = errJson.conflicts;
+        if (errJson.workspace_status !== undefined) err.workspace_status = errJson.workspace_status;
+      }
       throw err;
     }
     const ct = res.headers.get("content-type") || "";
@@ -1393,12 +1486,36 @@ export class LigandApi {
     return this.request("GET", `/api/sessions/${encodeURIComponent(sessionId)}/diff`);
   }
 
-  landSession(sessionId, strategy = "merge") {
-    return this.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/land`, { strategy });
+  mergeSession(sessionId) {
+    return this.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/merge`, {});
+  }
+
+  landSession(sessionId) {
+    return this.mergeSession(sessionId);
   }
 
   discardSession(sessionId) {
     return this.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/discard`, {});
+  }
+
+  getPendingMerges({ refresh = false } = {}) {
+    return this.request("GET", `/api/pending-merges${refresh ? "?refresh=1" : ""}`);
+  }
+
+  getSessionJob(sessionId, jobId, { lines = 40 } = {}) {
+    const qs = new URLSearchParams({ lines: String(lines) });
+    return this.request(
+      "GET",
+      `/api/sessions/${encodeURIComponent(sessionId)}/jobs/${encodeURIComponent(jobId)}?${qs.toString()}`
+    );
+  }
+
+  killSessionJob(sessionId, jobId) {
+    return this.request(
+      "POST",
+      `/api/sessions/${encodeURIComponent(sessionId)}/jobs/${encodeURIComponent(jobId)}/kill`,
+      {}
+    );
   }
 
   decideApproval(approvalId, { choice, note = "" }) {
@@ -1581,6 +1698,7 @@ export class LigandApi {
       "participant.created",
       "session.created",
       "session.updated",
+      "session.merge",
       "turn.started",
       "turn.ended",
       "item.created",
@@ -1722,7 +1840,7 @@ export class LigandApi {
       }
       const byPath = new Map();
       for (const s of this.demo.sessions) {
-        const sp = (s.placement?.path || "/home/iodide").replace(/\/+$/, "") || "/";
+        const sp = (s.placement?.source || s.placement?.path || "/home/iodide").replace(/\/+$/, "") || "/";
         const prev = byPath.get(sp);
         const ts = s.updated || s.created || null;
         if (!prev) {
@@ -1770,12 +1888,136 @@ export class LigandApi {
       return { path: resolved, parent, entries: [] };
     }
 
+    if (method === "GET" && p === "/api/pending-merges") {
+      const nowMs = Date.now();
+      const out = [];
+      for (const s of this.demo.sessions) {
+        const pl = s.placement || {};
+        if (pl.kind !== "sandbox") continue;
+        const st = s.workspace_status;
+        if (!st || st.state === "discarded" || !st.pending) continue;
+        const since = st.pending_since || st.created_at || s.created || new Date().toISOString();
+        const sinceMs = Date.parse(since);
+        const secs = Number.isFinite(sinceMs) ? Math.max(0, Math.floor((nowMs - sinceMs) / 1000)) : 0;
+        out.push({
+          session: s.id,
+          handle: s.handle || null,
+          title: s.title,
+          state: s.state,
+          workspace: pl.workspace || st.workspace || "worktree",
+          source: pl.source || pl.path || null,
+          branch: st.branch || null,
+          pending_since: since,
+          age_seconds: secs,
+          age: formatDemoAge(secs),
+          workspace_status: { ...st },
+        });
+      }
+      out.sort((a, b) => b.age_seconds - a.age_seconds);
+      return { count: out.length, pending: out };
+    }
+
     if (method === "POST" && p === "/api/sessions") {
       const rawTitle = typeof body?.title === "string" ? body.title.trim() : "";
       const adjs = ["slate", "cedar", "cobalt", "moss", "coral", "flint"];
       const nouns = ["wren", "lark", "otter", "swift", "kestrel", "robin"];
       const idx = this.demo.sessions.length;
       const demoHandle = `${adjs[idx % adjs.length]}-${nouns[(idx * 3 + 1) % nouns.length]}`;
+      const nowIso = new Date().toISOString();
+      const rawPl = body?.placement || { kind: "tin", path: "/home/iodide/ligand" };
+      const sandboxed = body?.sandbox === true || rawPl.kind === "sandbox";
+      const srcPath = String(rawPl.source || rawPl.path || "/home/iodide/ligand").replace(/\/+$/, "") || "/";
+
+      const gitPaths = new Set();
+      for (const dir of Object.values(this.demo.dirs || {})) {
+        for (const ent of dir.entries || []) {
+          if (ent.is_git) gitPaths.add(ent.path);
+        }
+      }
+      const isGitDir = gitPaths.has(srcPath) || Array.from(gitPaths).some((gp) => srcPath.startsWith(`${gp}/`));
+
+      let placement;
+      let workspace_status = null;
+      if (sandboxed) {
+        const wsKind = rawPl.workspace || (isGitDir ? "worktree" : "overlay");
+        if (wsKind === "overlay") {
+          placement = {
+            kind: "sandbox",
+            workspace: "overlay",
+            path: srcPath,
+            source: srcPath,
+            root: srcPath,
+            upper: `/home/iodide/.cache/ligand/overlays/${demoHandle}/upper`,
+            work: `/home/iodide/.cache/ligand/overlays/${demoHandle}/work`,
+          };
+          workspace_status = {
+            state: "active",
+            workspace: "overlay",
+            branch: null,
+            base_rev: null,
+            target_branch: null,
+            ahead: 0,
+            behind: 0,
+            dirty_files: 0,
+            files: 0,
+            insertions: 0,
+            deletions: 0,
+            pending: false,
+            mergeable: true,
+            merge_blocker: null,
+            merge_blocker_code: null,
+            conflicts: [],
+            created_at: nowIso,
+            updated_at: nowIso,
+            changed_at: null,
+            pending_since: null,
+            fingerprint: "clean",
+            error: null,
+          };
+        } else {
+          const wtPath = `/home/iodide/.cache/ligand/worktrees/${demoHandle}`;
+          placement = {
+            kind: "sandbox",
+            workspace: "worktree",
+            path: wtPath,
+            source: srcPath,
+            repo: srcPath,
+            root: wtPath,
+            branch: `ligand/${demoHandle}`,
+            base_rev: "7df29ae",
+            target_branch: "main",
+          };
+          workspace_status = {
+            state: "active",
+            workspace: "worktree",
+            branch: `ligand/${demoHandle}`,
+            base_rev: "7df29ae",
+            target_branch: "main",
+            target_rev: "7df29ae",
+            head_rev: "7df29ae",
+            ahead: 0,
+            behind: 0,
+            dirty_files: 0,
+            files: 0,
+            insertions: 0,
+            deletions: 0,
+            pending: false,
+            mergeable: true,
+            merge_blocker: null,
+            merge_blocker_code: null,
+            conflicts: [],
+            created_at: nowIso,
+            updated_at: nowIso,
+            changed_at: null,
+            pending_since: null,
+            fingerprint: "clean",
+            error: null,
+          };
+        }
+      } else {
+        placement = { kind: "tin", path: srcPath };
+      }
+
       const ses = {
         id: makeClientId("ses"),
         title: rawTitle || "New session",
@@ -1784,19 +2026,17 @@ export class LigandApi {
         agent: body.agent || "ptc_ligand",
         handle: demoHandle,
         model: body.model || "deepseek-v4.1-flash",
-        placement: body.placement || { kind: "sandbox", workspace: "worktree", path: "/home/iodide/ligand" },
-        workspace_status:
-          body.placement?.kind === "tin"
-            ? null
-            : { branch: "ligand/new", base_rev: "7df29ae", dirty_files: 0, insertions: 0, deletions: 0, mergeable: true },
+        placement,
+        workspace_status,
+        jobs: [],
         mode: body.mode || "bypass",
         grants: body.grants || [],
         state: "idle",
         backoff_until: null,
         taint: false,
         notes: typeof body?.notes === "string" ? body.notes : "",
-        created: new Date().toISOString(),
-        updated: new Date().toISOString(),
+        created: nowIso,
+        updated: nowIso,
       };
       this.demo.sessions.unshift(ses);
       this.demo.itemsBySession[ses.id] = [];
@@ -1835,6 +2075,13 @@ export class LigandApi {
     const inputMatch = p.match(/^\/api\/sessions\/([^/]+)\/input$/);
     if (method === "POST" && inputMatch) {
       const id = decodeURIComponent(inputMatch[1]);
+      const sesCheck = this.demo.sessions.find((s) => s.id === id);
+      if (sesCheck?.workspace_status?.state === "discarded") {
+        throw Object.assign(
+          new Error("this session's sandbox was discarded; start a new session"),
+          { status: 409, reason: "discarded" }
+        );
+      }
       if (body.client_id && this.demo.seenClientIds.has(body.client_id)) {
         return this.demo.seenClientIds.get(body.client_id);
       }
@@ -1934,6 +2181,16 @@ export class LigandApi {
           };
           (this.demo.usageCalls = this.demo.usageCalls || []).push(usageRec);
           ses.usage = sessionUsageTotals(ses.usage, usageRec);
+          if (ses.placement?.kind === "sandbox" && ses.workspace_status && ses.workspace_status.state !== "discarded") {
+            const ws = ses.workspace_status;
+            ws.dirty_files = (ws.dirty_files || 0) + 1;
+            ws.files = Math.max(ws.files || 0, ws.dirty_files);
+            ws.insertions = (ws.insertions || 0) + 4;
+            ws.pending = true;
+            ws.changed_at = replyItem.at;
+            ws.updated_at = replyItem.at;
+            if (!ws.pending_since) ws.pending_since = replyItem.at;
+          }
         } else {
           ses.updated = userItem.at;
         }
@@ -1978,34 +2235,207 @@ export class LigandApi {
       return ses;
     }
 
-    const diffMatch = p.match(/^\/api\/sessions\/([^/]+)\/diff$/);
-    if (method === "GET" && diffMatch) {
-      return { diff: this.demo.sandboxDiff };
+    const jobKillMatch = p.match(/^\/api\/sessions\/([^/]+)\/jobs\/([^/]+)\/kill$/);
+    if (method === "POST" && jobKillMatch) {
+      const sid = decodeURIComponent(jobKillMatch[1]);
+      const jid = decodeURIComponent(jobKillMatch[2]);
+      const ses = this.demo.sessions.find((s) => s.id === sid);
+      if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
+      const job = (ses.jobs || []).find((j) => j.id === jid);
+      if (!job) throw Object.assign(new Error("no such job"), { status: 404 });
+      if (job.state === "running") {
+        job.state = "killed";
+        job.ended = new Date().toISOString();
+      }
+      return { job: { ...job } };
     }
 
-    const landMatch = p.match(/^\/api\/sessions\/([^/]+)\/(land|discard|interrupt)$/);
-    if (method === "POST" && landMatch) {
-      const id = decodeURIComponent(landMatch[1]);
-      const action = landMatch[2];
+    const jobGetMatch = p.match(/^\/api\/sessions\/([^/]+)\/jobs\/([^/]+)$/);
+    if (method === "GET" && jobGetMatch) {
+      const sid = decodeURIComponent(jobGetMatch[1]);
+      const jid = decodeURIComponent(jobGetMatch[2]);
+      const ses = this.demo.sessions.find((s) => s.id === sid);
+      if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
+      const job = (ses.jobs || []).find((j) => j.id === jid);
+      if (!job) throw Object.assign(new Error("no such job"), { status: 404 });
+      const lines = Math.max(1, parseInt(u.searchParams.get("lines") || "40", 10) || 40);
+      const fullLog = (this.demo.jobLogs && this.demo.jobLogs[jid]) || "";
+      const split = fullLog.split("\n");
+      const tail = split.slice(-lines - (fullLog.endsWith("\n") ? 1 : 0)).join("\n");
+      return { job: { ...job }, tail, bytes: encoder.encode(fullLog).length };
+    }
+
+    const diffMatch = p.match(/^\/api\/sessions\/([^/]+)\/diff$/);
+    if (method === "GET" && diffMatch) {
+      const id = decodeURIComponent(diffMatch[1]);
       const ses = this.demo.sessions.find((s) => s.id === id);
-      if (ses) {
-        if (action === "land" || action === "discard") {
-          ses.workspace_status = null;
-          const items = this.demo.itemsBySession[id] || [];
-          items.push({
-            id: makeClientId("itm"),
-            turn: "trn_sys",
-            seq: items.length + 1,
-            actor: this.demoActor,
-            at: new Date().toISOString(),
-            type: "notice",
-            kind: "info",
-            text: action === "land" ? `Sandbox changes landed (${body?.strategy || "merge"}).` : "Sandbox worktree discarded.",
-          });
-        } else if (action === "interrupt") {
-          ses.state = "idle";
-        }
+      if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
+      if (ses.placement?.kind !== "sandbox") {
+        throw Object.assign(new Error("this session isn't sandboxed"), { status: 400 });
       }
+      const ws = ses.workspace_status;
+      if (ws?.state === "discarded") {
+        throw Object.assign(new Error("the sandbox was discarded"), { status: 409, reason: "discarded" });
+      }
+      const hasChanges = Boolean(ws?.pending);
+      return {
+        workspace: ses.placement.workspace || ws?.workspace || "worktree",
+        base_rev: ws?.base_rev || null,
+        target_branch: ws?.target_branch || null,
+        files: hasChanges ? this.demo.sandboxDiffFiles || [] : [],
+        diff: hasChanges ? this.demo.sandboxDiff : "",
+        truncated: false,
+        workspace_status: ws ? { ...ws } : null,
+      };
+    }
+
+    const mergeMatch = p.match(/^\/api\/sessions\/([^/]+)\/(merge|land)$/);
+    if (method === "POST" && mergeMatch) {
+      const id = decodeURIComponent(mergeMatch[1]);
+      const ses = this.demo.sessions.find((s) => s.id === id);
+      if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
+      if (ses.placement?.kind !== "sandbox") {
+        throw Object.assign(new Error("this session isn't sandboxed"), { status: 400 });
+      }
+      const ws = ses.workspace_status;
+      if (!ws || ws.state === "discarded") {
+        throw Object.assign(new Error("the sandbox was already discarded"), {
+          status: 409,
+          reason: "discarded",
+          workspace_status: ws,
+        });
+      }
+      if (ses.state === "running") {
+        throw Object.assign(new Error("the session is running; merge or discard between turns"), {
+          status: 409,
+          reason: "busy",
+          workspace_status: ws,
+        });
+      }
+      if ((ses.jobs || []).some((j) => j.state === "running")) {
+        throw Object.assign(new Error("background jobs are still running in the sandbox; wait for them or kill them"), {
+          status: 409,
+          reason: "busy",
+          workspace_status: ws,
+        });
+      }
+      if (!ws.pending) {
+        throw Object.assign(new Error("nothing to merge"), {
+          status: 409,
+          reason: "nothing_to_merge",
+          workspace_status: ws,
+        });
+      }
+      if (ws.mergeable === false) {
+        const reason = ws.merge_blocker_code || "conflict";
+        const conflicts = Array.isArray(ws.conflicts) ? [...ws.conflicts] : [];
+        throw Object.assign(new Error(ws.merge_blocker || "merge conflict"), {
+          status: 409,
+          reason,
+          conflicts,
+          workspace_status: { ...ws },
+          data: { merged: false, reason, error: ws.merge_blocker || "merge conflict", conflicts, workspace_status: { ...ws } },
+        });
+      }
+      const nowIso = new Date().toISOString();
+      const hadDirty = (ws.dirty_files || 0) > 0;
+      const mergedFiles = ws.files || ws.dirty_files || 0;
+      const mergeRev = "a1b2c3d4";
+      const commitRev = hadDirty ? "e5f60718" : null;
+      const targetBranch = ws.target_branch || (ws.workspace === "worktree" ? "main" : null);
+      Object.assign(ws, {
+        ahead: 0,
+        behind: 0,
+        dirty_files: 0,
+        files: 0,
+        insertions: 0,
+        deletions: 0,
+        pending: false,
+        pending_since: null,
+        mergeable: true,
+        merge_blocker: null,
+        merge_blocker_code: null,
+        conflicts: [],
+        updated_at: nowIso,
+        ...(ws.workspace === "worktree" ? { base_rev: mergeRev, target_rev: mergeRev, head_rev: mergeRev } : {}),
+      });
+      const items = this.demo.itemsBySession[id] || [];
+      items.push({
+        id: makeClientId("itm"),
+        turn: "trn_sys",
+        seq: items.length + 1,
+        actor: this.demoActor,
+        at: nowIso,
+        type: "notice",
+        kind: "info",
+        text: targetBranch
+          ? `Merged sandbox changes into ${targetBranch} (${mergeRev}).`
+          : `Merged ${mergedFiles} file(s) into canonical folder.`,
+      });
+      if (ws.workspace === "overlay") {
+        return { merged: true, files: mergedFiles, workspace_status: { ...ws } };
+      }
+      return {
+        merged: true,
+        merge_rev: mergeRev,
+        commit_rev: commitRev,
+        target_branch: targetBranch,
+        workspace_status: { ...ws },
+      };
+    }
+
+    const discardMatch = p.match(/^\/api\/sessions\/([^/]+)\/discard$/);
+    if (method === "POST" && discardMatch) {
+      const id = decodeURIComponent(discardMatch[1]);
+      const ses = this.demo.sessions.find((s) => s.id === id);
+      if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
+      if (ses.placement?.kind !== "sandbox") {
+        throw Object.assign(new Error("this session isn't sandboxed"), { status: 400 });
+      }
+      const ws = ses.workspace_status;
+      if (!ws || ws.state === "discarded") {
+        throw Object.assign(new Error("the sandbox was already discarded"), { status: 409, reason: "discarded" });
+      }
+      if (ses.state === "running" || (ses.jobs || []).some((j) => j.state === "running")) {
+        throw Object.assign(new Error("the session is busy; stop turns and background jobs before discarding"), {
+          status: 409,
+          reason: "busy",
+        });
+      }
+      const nowIso = new Date().toISOString();
+      const branchRev = ws.workspace === "worktree" ? ws.head_rev || ws.base_rev || "9b41c20" : null;
+      ses.workspace_status = {
+        ...ws,
+        state: "discarded",
+        pending: false,
+        mergeable: false,
+        merge_blocker: "discarded",
+        merge_blocker_code: null,
+        pending_since: null,
+        discarded_at: nowIso,
+        discarded_by: this.demoActor,
+        branch_rev: branchRev,
+        updated_at: nowIso,
+      };
+      const items = this.demo.itemsBySession[id] || [];
+      items.push({
+        id: makeClientId("itm"),
+        turn: "trn_sys",
+        seq: items.length + 1,
+        actor: this.demoActor,
+        at: nowIso,
+        type: "notice",
+        kind: "info",
+        text: "Sandbox discarded.",
+      });
+      return { discarded: true, branch_rev: branchRev, workspace_status: { ...ses.workspace_status } };
+    }
+
+    const interruptMatch = p.match(/^\/api\/sessions\/([^/]+)\/interrupt$/);
+    if (method === "POST" && interruptMatch) {
+      const id = decodeURIComponent(interruptMatch[1]);
+      const ses = this.demo.sessions.find((s) => s.id === id);
+      if (ses) ses.state = "idle";
       return { ok: true, session: ses };
     }
 

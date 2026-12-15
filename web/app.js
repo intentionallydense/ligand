@@ -45,12 +45,26 @@ function loadInspectorOpen() {
   }
 }
 
+function loadPreferSandbox() {
+  try {
+    if (typeof localStorage !== "undefined") {
+      const raw = localStorage.getItem("ligand_prefer_sandbox");
+      return raw === "1" || raw === "true";
+    }
+    return false;
+  } catch (_) {
+    return false;
+  }
+}
+
 const state = {
   me: null,
   participants: [],
   connections: [],
   models: [],
   projects: [],
+  pendingMerges: [],
+  preferSandbox: loadPreferSandbox(),
   preferredModel: loadPreferredModel(),
   pinnedProjects: loadPinnedProjects(),
   collapsedProjects: new Set(),
@@ -84,6 +98,15 @@ function setInspectorOpen(open) {
   try {
     if (typeof localStorage !== "undefined") {
       localStorage.setItem("ligand_inspector_open", state.inspectorOpen ? "1" : "0");
+    }
+  } catch (_) {}
+}
+
+function setPreferSandbox(enabled) {
+  state.preferSandbox = Boolean(enabled);
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("ligand_prefer_sandbox", state.preferSandbox ? "1" : "0");
     }
   } catch (_) {}
 }
@@ -290,6 +313,59 @@ function updateActorBadge() {
   }
 }
 
+function updateMergeBadges() {
+  const sesById = new Map((state.sessions || []).map((s) => [s.id, s]));
+  const pendingIds = new Set();
+  for (const s of state.sessions || []) {
+    if (s?.workspace_status?.pending === true && s?.workspace_status?.state !== "discarded") {
+      pendingIds.add(s.id);
+    }
+  }
+  for (const pm of state.pendingMerges || []) {
+    const sid = pm?.session;
+    if (!sid) continue;
+    const live = sesById.get(sid);
+    if (live) {
+      if (live.workspace_status?.pending === true && live.workspace_status?.state !== "discarded") {
+        pendingIds.add(sid);
+      }
+    } else if (pm.workspace_status?.state !== "discarded" && pm.workspace_status?.pending !== false) {
+      pendingIds.add(sid);
+    }
+  }
+  const mergeCount = pendingIds.size;
+  const tip = `${mergeCount} unmerged sandbox session${mergeCount === 1 ? "" : "s"}`;
+  for (const id of ["nav-merge-badge", "mob-merge-badge"]) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.textContent = String(mergeCount);
+    el.title = tip;
+    el.classList.toggle("hidden", mergeCount === 0);
+  }
+}
+
+async function syncPendingMerges({ refresh = false } = {}) {
+  try {
+    const res = await api.getPendingMerges({ refresh });
+    const pending = Array.isArray(res?.pending) ? res.pending : [];
+    state.pendingMerges = pending;
+    if (refresh) {
+      const sesById = new Map((state.sessions || []).map((s) => [s.id, s]));
+      for (const pm of pending) {
+        const s = sesById.get(pm.session);
+        if (s && pm.workspace_status) {
+          s.workspace_status = pm.workspace_status;
+        }
+      }
+    }
+    updateMergeBadges();
+    return res;
+  } catch (_) {
+    updateMergeBadges();
+    return { count: 0, pending: [] };
+  }
+}
+
 function updateApprovalBadges() {
   let pendingCount = 0;
   for (const s of state.sessions) {
@@ -451,19 +527,22 @@ async function refreshSession(sessionId) {
   else state.sessions.unshift(ses);
   state.itemsBySession.set(ses.id, items);
   updateApprovalBadges();
+  updateMergeBadges();
   if (parseHashRoute(window.location.hash).tab === "harness") {
     renderHarnessView(mainView, buildCtx());
   }
 }
 
 async function fullSync() {
-  const [sessions, wikiIdx, projects] = await Promise.all([
+  const [sessions, wikiIdx, projects, pendingRes] = await Promise.all([
     api.listSessions().catch(() => []),
     api.listWikiIndex().catch(() => []),
     api.listProjects().catch(() => []),
+    api.getPendingMerges().catch(() => ({ count: 0, pending: [] })),
   ]);
   state.sessions = Array.isArray(sessions) ? sessions : sessions?.sessions || [];
   state.projects = Array.isArray(projects) ? projects : projects?.projects || [];
+  state.pendingMerges = Array.isArray(pendingRes?.pending) ? pendingRes.pending : [];
   for (const pg of Array.isArray(wikiIdx) ? wikiIdx : wikiIdx?.pages || []) {
     if (pg.slug) state.knownWikiSlugs.add(pg.slug);
     const summary = pg.summary ?? pg.frontmatter?.summary ?? "";
@@ -476,6 +555,7 @@ async function fullSync() {
     await refreshSession(state.activeSessionId).catch(() => {});
   }
   updateApprovalBadges();
+  updateMergeBadges();
 }
 
 function buildCtx() {
@@ -488,7 +568,10 @@ function buildCtx() {
     refreshSession,
     setContextPill,
     setPreferredModel,
+    setPreferSandbox,
     setInspectorOpen,
+    syncPendingMerges,
+    updateMergeBadges,
     pinProject,
     openRedlinkSheet,
     askHarnessToDraft,
@@ -537,6 +620,7 @@ function handleSseEvent(type, data) {
     if (!state.sessions.some((s) => s.id === data.id)) {
       state.sessions.unshift(data);
       if (!state.activeSessionId) state.activeSessionId = data.id;
+      updateMergeBadges();
       if (parseHashRoute(window.location.hash).tab === "harness") {
         const ctx = buildCtx();
         if (!patchHarnessStream(mainView, ctx, { kind: "session.created", data })) {
@@ -544,6 +628,16 @@ function handleSseEvent(type, data) {
         }
       }
     }
+    return;
+  }
+
+  if (type === "session.merge") {
+    syncPendingMerges().then(() => {
+      if (parseHashRoute(window.location.hash).tab === "harness") {
+        const ctx = buildCtx();
+        patchHarnessStream(mainView, ctx, { kind: "session.merge", data });
+      }
+    });
     return;
   }
 
@@ -560,7 +654,14 @@ function handleSseEvent(type, data) {
     const ses = state.sessions.find((s) => s.id === data.id);
     if (ses && data.patch) {
       Object.assign(ses, data.patch);
+      if ("workspace_status" in data.patch) {
+        const ws = ses.workspace_status;
+        if (!ws || ws.state === "discarded" || !ws.pending) {
+          state.pendingMerges = (state.pendingMerges || []).filter((pm) => pm.session !== ses.id);
+        }
+      }
       updateApprovalBadges();
+      updateMergeBadges();
       if (parseHashRoute(window.location.hash).tab === "harness") {
         const ctx = buildCtx();
         if (!patchHarnessStream(mainView, ctx, { kind: "session.updated", session: ses, patch: data.patch })) {

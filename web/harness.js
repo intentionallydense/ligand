@@ -19,6 +19,83 @@ function formatBytes(n) {
   return `${(b / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+export function formatAge(iso, nowMs = Date.now()) {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const secs = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (secs < 60) return "just now";
+  const d = Math.floor(secs / 86400);
+  const h = Math.floor((secs % 86400) / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+function formatDuration(startedIso, endedIso = null, nowMs = Date.now()) {
+  if (!startedIso) return "";
+  const startMs = Date.parse(startedIso);
+  if (!Number.isFinite(startMs)) return "";
+  const endMs = endedIso ? Date.parse(endedIso) : nowMs;
+  if (!Number.isFinite(endMs)) return "";
+  const secs = Math.max(0, Math.floor((endMs - startMs) / 1000));
+  if (secs < 60) return `${secs}s`;
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m ${s}s`;
+}
+
+function getRunningJobs(session) {
+  return (session?.jobs || []).filter((j) => j && j.state === "running");
+}
+
+function isSessionDiscarded(session) {
+  return Boolean(session?.workspace_status?.state === "discarded");
+}
+
+function sessionSourcePath(session) {
+  return normalizeProjectPath(session?.placement?.source || session?.placement?.path || "/home/iodide");
+}
+
+function formatPlacementLabel(session) {
+  const place = session?.placement || { kind: "tin", path: "" };
+  if (place.kind === "tin") return "on tin";
+  const wsKind = place.workspace || session?.workspace_status?.workspace || "worktree";
+  if (wsKind === "overlay") return "sandbox · overlay";
+  const branch = place.branch || session?.workspace_status?.branch || "";
+  const target = place.target_branch || session?.workspace_status?.target_branch || "";
+  if (branch) {
+    return `sandbox · worktree (${branch}${target ? ` → ${target}` : ""})`;
+  }
+  return `sandbox · ${wsKind}`;
+}
+
+export function renderUnifiedDiffHtml(diffText) {
+  const text = String(diffText || "");
+  if (!text.trim()) {
+    return `<div class="diff-empty-note">No diff lines.</div>`;
+  }
+  const lines = text.split("\n");
+  return `
+    <div class="unified-diff-view">
+      ${lines
+        .map((ln) => {
+          let cls = "udiff-ctx";
+          if (ln.startsWith("diff --git ") || ln.startsWith("diff --ligand ")) cls = "udiff-file";
+          else if (ln.startsWith("+++ ") || ln.startsWith("--- ") || ln.startsWith("index ")) cls = "udiff-meta";
+          else if (ln.startsWith("@@")) cls = "udiff-hunk";
+          else if (ln.startsWith("+")) cls = "udiff-add";
+          else if (ln.startsWith("-")) cls = "udiff-del";
+          return `<div class="udiff-line ${cls}">${escapeHtml(ln || " ")}</div>`;
+        })
+        .join("")}
+    </div>
+  `;
+}
+
 function renderApprovalPreview(preview) {
   if (!preview || typeof preview !== "object") {
     return `<div class="approval-preview">No preview attached.</div>`;
@@ -109,27 +186,34 @@ function buildProjectGroups(state) {
     if (p?.path) ensureGroup(p.path, p);
   }
   for (const s of state.sessions || []) {
-    const g = ensureGroup(s.placement?.path || "/home/iodide");
+    const g = ensureGroup(sessionSourcePath(s));
     g.sessions.push(s);
   }
   return Array.from(groups.values());
 }
 
-async function quickCreateSessionInPath(rawPath, container, ctx) {
+async function quickCreateSessionInPath(rawPath, container, ctx, { sandbox } = {}) {
   const { state, api, refreshSession } = ctx;
   const path = normalizeProjectPath(rawPath);
   const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
   const defaultModelId = state.models?.[0]?.id || "deepseek-v4.1-flash";
   const model = state.preferredModel || active?.model || defaultModelId;
-  const placement = api.demoMode
-    ? { kind: "sandbox", workspace: "worktree", path }
-    : { kind: "tin", path };
+  const useSandbox = sandbox !== undefined ? Boolean(sandbox) : Boolean(state.preferSandbox);
 
-  const created = await api.createSession({
-    model,
-    placement,
-    mode: "bypass",
-  });
+  let created;
+  try {
+    created = await api.createSession({
+      model,
+      placement: { kind: "tin", path },
+      sandbox: useSandbox,
+      mode: "bypass",
+    });
+  } catch (err) {
+    if (err?.status === 503) {
+      throw new Error(`Sandbox unavailable (bubblewrap missing on worker): ${err.message}`);
+    }
+    throw err;
+  }
   if (!state.sessions.some((s) => s.id === created.id)) {
     state.sessions.unshift(created);
   }
@@ -173,6 +257,125 @@ export function selectRecalls(items) {
     .sort((a, b) => Number(a.from_seq || 0) - Number(b.from_seq || 0));
 }
 
+export function getPendingMergeEntries(state) {
+  const sesById = new Map((state?.sessions || []).map((s) => [s.id, s]));
+  const byId = new Map();
+
+  for (const pm of state?.pendingMerges || []) {
+    const sid = pm?.session;
+    if (!sid) continue;
+    const live = sesById.get(sid);
+    const ws = live?.workspace_status || pm.workspace_status;
+    if (!ws || ws.state === "discarded" || ws.pending === false) continue;
+    byId.set(sid, {
+      session: sid,
+      handle: live?.handle || pm.handle || "",
+      title: live?.title || pm.title || sid,
+      state: live?.state || pm.state || "idle",
+      workspace: live?.placement?.workspace || pm.workspace || ws.workspace || "worktree",
+      source: live?.placement?.source || pm.source || live?.placement?.path || "",
+      branch: ws.branch || pm.branch || null,
+      pending_since: ws.pending_since || pm.pending_since || ws.created_at || live?.created || null,
+      age: pm.age || null,
+      workspace_status: ws,
+    });
+  }
+
+  for (const s of state?.sessions || []) {
+    const ws = s?.workspace_status;
+    if (!ws || ws.state === "discarded" || ws.pending !== true) continue;
+    if (!byId.has(s.id)) {
+      byId.set(s.id, {
+        session: s.id,
+        handle: s.handle || "",
+        title: s.title || s.id,
+        state: s.state || "idle",
+        workspace: s.placement?.workspace || ws.workspace || "worktree",
+        source: s.placement?.source || s.placement?.path || "",
+        branch: ws.branch || null,
+        pending_since: ws.pending_since || ws.created_at || s.created || null,
+        age: null,
+        workspace_status: ws,
+      });
+    }
+  }
+
+  const list = Array.from(byId.values());
+  list.sort((a, b) => {
+    const ta = a.pending_since ? Date.parse(a.pending_since) : Number.POSITIVE_INFINITY;
+    const tb = b.pending_since ? Date.parse(b.pending_since) : Number.POSITIVE_INFINITY;
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+    return String(a.session).localeCompare(String(b.session));
+  });
+  return list;
+}
+
+export function renderPendingMergesHtml(state, active) {
+  const entries = getPendingMergeEntries(state);
+  if (!entries.length) return "";
+  const rowsHtml = entries
+    .map((ent) => {
+      const ws = ent.workspace_status || {};
+      const isAct = active && active.id === ent.session;
+      const ageLabel = ent.pending_since ? formatAge(ent.pending_since) : ent.age || "";
+      const wsLabel = ent.branch || (ent.workspace === "overlay" ? "overlay" : "worktree");
+      const conflictBadge =
+        ws.mergeable === false
+          ? `<span class="chip bad" title="${escapeHtml(ws.merge_blocker || "Merge blocked")}">${
+              ws.merge_blocker_code === "conflict" ? "conflict" : "blocked"
+            }</span>`
+          : "";
+      return `
+        <div class="pm-row ${isAct ? "active" : ""}">
+          <button type="button" class="pm-select-btn" data-select-session="${escapeHtml(ent.session)}">
+            <div class="pm-row-top">
+              <span class="pm-row-title">${escapeHtml(ent.handle || ent.title)}</span>
+              <span class="pm-row-badges">${conflictBadge}${ageLabel ? `<span class="pm-age">${escapeHtml(ageLabel)}</span>` : ""}</span>
+            </div>
+            <div class="pm-row-meta">
+              <code class="pm-branch" title="${escapeHtml(wsLabel)}">${escapeHtml(wsLabel)}</code>
+              <span class="diff-ins">+${Number(ws.insertions || 0)}</span>
+              <span class="diff-del">-${Number(ws.deletions || 0)}</span>
+            </div>
+          </button>
+          <button type="button" class="secondary-btn compact-btn pm-review-btn" data-review-merge="${escapeHtml(ent.session)}" title="Review diff & merge">Review</button>
+        </div>
+      `;
+    })
+    .join("");
+
+  return `
+    <section class="pending-merges-card" id="pending-merges-section" aria-label="Pending Merges">
+      <div class="pm-head">
+        <span class="pm-title">Pending Merges <span class="chip warn">${entries.length}</span></span>
+        <button type="button" class="ghost-btn compact-btn pm-refresh-btn" id="btn-refresh-pending-merges" title="Recompute pending sandbox merges" aria-label="Refresh pending merges">↻</button>
+      </div>
+      <div class="pm-list">${rowsHtml}</div>
+    </section>
+  `;
+}
+
+export function renderSessionRowBadgesHtml(s) {
+  const badges = [];
+  const runningJobs = getRunningJobs(s).length;
+  if (runningJobs > 0) {
+    badges.push(
+      `<span class="chip accent" title="Running background shell jobs">⚙ ${runningJobs} job${runningJobs > 1 ? "s" : ""}</span>`
+    );
+  }
+  if (s.state === "awaiting_approval") {
+    badges.push(`<span class="chip warn">approval</span>`);
+  } else if (s.state === "running") {
+    badges.push(`<span class="chip accent">running</span>`);
+  }
+  if (s.workspace_status?.state === "discarded") {
+    badges.push(`<span class="chip muted-chip">discarded</span>`);
+  } else if (s.workspace_status?.pending === true) {
+    badges.push(`<span class="chip warn" title="Unmerged sandbox changes">unmerged</span>`);
+  }
+  return badges.join("");
+}
+
 function renderSidebarGroupsHtml(state, active) {
   const projectGroups = buildProjectGroups(state);
   return projectGroups
@@ -186,17 +389,12 @@ function renderSidebarGroupsHtml(state, active) {
             .map((s) => {
               const isAct = active && s.id === active.id;
               const placeTag = s.placement?.kind === "tin" ? "on tin" : s.placement?.workspace || "sandbox";
-              const stateBadge =
-                s.state === "awaiting_approval"
-                  ? `<span class="chip warn">approval</span>`
-                  : s.state === "running"
-                  ? `<span class="chip accent">running</span>`
-                  : "";
+              const badgesHtml = renderSessionRowBadgesHtml(s);
               return `
                 <button type="button" class="session-item ${isAct ? "active" : ""}" data-select-session="${escapeHtml(s.id)}">
                   <div class="session-item-title">
                     <span class="session-item-name">${escapeHtml(s.title || s.id)}</span>
-                    <span class="session-item-badge">${stateBadge}</span>
+                    <span class="session-item-badge">${badgesHtml}</span>
                   </div>
                   <div class="session-item-meta">
                     ${s.handle ? `<code class="session-item-handle">${escapeHtml(s.handle)}</code><span>·</span>` : ""}
@@ -531,9 +729,14 @@ export function renderSingleItemHtml(it, { participantById, knownSlugs, toolResu
     const hasHookArgs = Boolean(it.hook_args && typeof it.hook_args === "object");
     const effectiveArgs = hasHookArgs ? it.hook_args : args;
     const cmdText = String(effectiveArgs.command || effectiveArgs.cmd || "").replace(/\s+/g, " ").trim();
+    const isBgBash = it.tool === "bash" && Boolean(effectiveArgs.background || effectiveArgs.run_in_background);
     const recallQuery = typeof effectiveArgs.query === "string" ? effectiveArgs.query.trim() : "";
     const targetHint = cmdText
-      ? `$ ${cmdText.length > 78 ? cmdText.slice(0, 75) + "…" : cmdText}`
+      ? `${isBgBash ? "[bg] " : ""}$ ${cmdText.length > 78 ? cmdText.slice(0, 75) + "…" : cmdText}`
+      : it.tool === "job_status" || it.tool === "job_kill"
+      ? effectiveArgs.job || args.job || ""
+      : it.tool === "job_list"
+      ? ""
       : it.tool === "notes_update" && typeof effectiveArgs.notes === "string"
       ? `${effectiveArgs.notes.length} chars`
       : it.tool === "session_recall"
@@ -622,6 +825,63 @@ export function renderSingleItemHtml(it, { participantById, knownSlugs, toolResu
       const isHookWarn = /\b(error|failed|blocked|timeout|timed out|stopped|ending)\b/i.test(String(it.text || ""));
       const evLabel = it.event ? ` (${escapeHtml(it.event)})` : "";
       return `<div class="notice-row hook-notice ${isHookWarn ? "warn" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span class="hook-notice-badge">⚙ hook${evLabel}</span><span class="hook-notice-text">${escapeHtml(it.text || "")}</span></div>`;
+    }
+    if (it.kind === "job") {
+      const job = it.job && typeof it.job === "object" ? it.job : null;
+      const rawText = String(it.text || "");
+      const nlIdx = rawText.indexOf("\n");
+      const headline = nlIdx >= 0 ? rawText.slice(0, nlIdx).trim() : rawText.trim();
+      const tailText = nlIdx >= 0 ? rawText.slice(nlIdx + 1).replace(/^\n+/, "") : "";
+      let statusCls = "good";
+      let statusLabel = "exited 0";
+      let rowTone = "job-good";
+      if (job?.state === "lost" || (!job && /\blost\b/i.test(headline))) {
+        statusCls = "bad";
+        statusLabel = "lost";
+        rowTone = "job-bad";
+      } else if (job?.state === "killed") {
+        statusCls = "warn";
+        statusLabel = "killed";
+        rowTone = "warn";
+      } else if (job?.state === "exited" && job.exit_code !== 0 && job.exit_code !== null && job.exit_code !== undefined) {
+        statusCls = "bad";
+        statusLabel = `exited ${job.exit_code}`;
+        rowTone = "job-bad";
+      } else if (job?.state === "exited" && job.exit_code === 0) {
+        statusCls = "good";
+        statusLabel = "exited 0";
+        rowTone = "job-good";
+      } else if (!job) {
+        const m = headline.match(/\bexited\s+(-?\d+)/i);
+        if (m) {
+          const code = Number(m[1]);
+          statusCls = code === 0 ? "good" : "bad";
+          statusLabel = `exited ${code}`;
+          rowTone = code === 0 ? "job-good" : "job-bad";
+        } else {
+          statusCls = "";
+          statusLabel = "job";
+          rowTone = "";
+        }
+      }
+      const logBtn = job?.id
+        ? `<button type="button" class="ghost-btn compact-btn" data-open-job-log="${escapeHtml(job.id)}" title="Open full job log tail">Log</button>`
+        : "";
+      return `
+        <div class="notice-row job-notice ${rowTone}" data-item-id="${escapeHtml(it.id)}"${seqAttr}>
+          <div class="job-notice-head">
+            <span class="job-notice-title">
+              <span class="chip ${statusCls}">${escapeHtml(statusLabel)}</span>
+              <span>${escapeHtml(headline || "Background job finished")}</span>
+            </span>
+            <span class="job-notice-actions">
+              ${logBtn}
+              <span class="hook-feedback-time">${escapeHtml(formatClock(it.at))}</span>
+            </span>
+          </div>
+          ${tailText ? `<pre class="job-notice-log">${escapeHtml(tailText)}</pre>` : ""}
+        </div>
+      `;
     }
     const isWarn = it.kind === "budget_warn" || it.kind === "rate_limit";
     return `<div class="notice-row ${isWarn ? "warn" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span>ℹ ${escapeHtml(it.text || "")}</span></div>`;
@@ -773,7 +1033,7 @@ function renderInspectorNotesHtml(active, state) {
   `;
 }
 
-function renderSessionDynamicChipsHtml(active) {
+export function renderSessionDynamicChipsHtml(active) {
   if (!active) return "";
   const grantsHtml = (active.grants || [])
     .map((g) => {
@@ -783,6 +1043,11 @@ function renderSessionDynamicChipsHtml(active) {
       return `<span class="chip warn">${escapeHtml(g.kind)}</span>`;
     })
     .join("");
+  const runningJobs = getRunningJobs(active);
+  const jobsChip =
+    runningJobs.length > 0
+      ? `<button type="button" class="chip accent chip-btn" id="btn-header-jobs" title="View running background jobs in Inspector">⚙ ${runningJobs.length} job${runningJobs.length > 1 ? "s" : ""} running</button>`
+      : "";
   const stateChip =
     active.state === "running"
       ? `<span class="chip accent">running</span>`
@@ -797,7 +1062,159 @@ function renderSessionDynamicChipsHtml(active) {
     ctxTokens !== null && ctxTokens !== undefined
       ? `<span class="chip usage-ctx-chip" title="Latest turn prompt context size (${escapeHtml(formatExactTokens(ctxTokens))} tokens)">ctx ${escapeHtml(formatTokenCount(ctxTokens))}</span>`
       : "";
-  return `${stateChip}${taintChip}${ctxChip}${grantsHtml}`;
+  return `${jobsChip}${stateChip}${taintChip}${ctxChip}${grantsHtml}`;
+}
+
+export function renderWorkspaceBarHtml(active) {
+  const ws = active?.workspace_status;
+  if (!ws || typeof ws !== "object") return "";
+  if (ws.state === "discarded") {
+    const revShort = ws.branch_rev ? String(ws.branch_rev).slice(0, 8) : "";
+    return `
+      <div class="workspace-bar workspace-bar-discarded">
+        <div class="workspace-stats">
+          <span class="chip muted-chip">discarded</span>
+          <span>Sandbox discarded${
+            revShort ? ` — last commit <code>${escapeHtml(revShort)}</code> (recoverable via <code>git branch</code>)` : ""
+          }. History is read-only.</span>
+        </div>
+      </div>
+    `;
+  }
+
+  const runningJobs = getRunningJobs(active);
+  const isBusy = active.state === "running" || runningJobs.length > 0;
+  const isWorktree = (ws.workspace || active.placement?.workspace) !== "overlay";
+  const branchLabel = ws.branch
+    ? `<span>Branch <code>${escapeHtml(ws.branch)}</code>${ws.target_branch ? ` → <code>${escapeHtml(ws.target_branch)}</code>` : ""}</span>`
+    : `<span>Overlay <code>${escapeHtml(projectDisplayName(active.placement?.source || active.placement?.path || ""))}</code></span>`;
+  const aheadHtml = Number(ws.ahead || 0) > 0 ? `<span>·</span><span>${Number(ws.ahead)} ahead</span>` : "";
+  const behindHtml = Number(ws.behind || 0) > 0 ? `<span>·</span><span>${Number(ws.behind)} behind</span>` : "";
+  const fileCount = Number(ws.files ?? ws.dirty_files ?? 0);
+  const ageStr = ws.pending && ws.pending_since ? formatAge(ws.pending_since) : "";
+  const pendingChip = ws.pending
+    ? `<span class="chip warn" title="Unmerged since ${escapeHtml(ws.pending_since || "")}">unmerged${ageStr ? ` · ${escapeHtml(ageStr)}` : ""}</span>`
+    : `<span class="chip good">clean</span>`;
+
+  const mergeDisabled = !ws.pending || isBusy || ws.mergeable === false;
+  const mergeTitle = isBusy
+    ? "Wait for running turns and background jobs to finish before merging"
+    : !ws.pending
+    ? "No unmerged changes"
+    : ws.mergeable === false
+    ? ws.merge_blocker || "Merge blocked"
+    : `Merge into ${ws.target_branch || "canonical folder"}`;
+  const discardTitle = isBusy
+    ? "Wait for running turns and background jobs to finish before discarding"
+    : "Discard all changes in this sandbox";
+
+  const showBlocker = (ws.mergeable === false && ws.merge_blocker) || ws.error;
+  const conflicts = Array.isArray(ws.conflicts) ? ws.conflicts : [];
+  const isConflict = ws.merge_blocker_code === "conflict" || conflicts.length > 0;
+  const blockerHtml = showBlocker
+    ? `
+      <div class="workspace-blocker-row">
+        <span class="workspace-blocker-text">⚠ ${escapeHtml(ws.merge_blocker || ws.error)}</span>
+        ${
+          isConflict
+            ? `<button type="button" class="secondary-btn compact-btn" id="btn-ask-rebase" data-rebase-target="${escapeHtml(ws.target_branch || "main")}" data-rebase-conflicts="${escapeHtml(conflicts.join(", "))}" data-rebase-ws="${isWorktree ? "worktree" : "overlay"}">Ask agent to rebase</button>`
+            : ""
+        }
+      </div>
+    `
+    : "";
+
+  return `
+    <div class="workspace-bar ${ws.mergeable === false ? "workspace-bar-blocked" : ""}">
+      <div class="workspace-bar-main">
+        <div class="workspace-stats">
+          ${branchLabel}
+          ${aheadHtml}
+          ${behindHtml}
+          <span>·</span>
+          <span>${fileCount} file${fileCount === 1 ? "" : "s"}</span>
+          <span class="diff-ins">+${Number(ws.insertions || 0)}</span>
+          <span class="diff-del">-${Number(ws.deletions || 0)}</span>
+          ${pendingChip}
+        </div>
+        <div class="session-controls">
+          <button type="button" class="secondary-btn compact-btn" id="btn-review-diff">Review Diff</button>
+          <button type="button" class="good-btn compact-btn" id="btn-merge-ws" ${mergeDisabled ? "disabled" : ""} title="${escapeHtml(mergeTitle)}">Merge</button>
+          <button type="button" class="danger-btn compact-btn" id="btn-discard-ws" ${isBusy ? "disabled" : ""} title="${escapeHtml(discardTitle)}">Discard</button>
+        </div>
+      </div>
+      ${blockerHtml}
+      <div id="ws-action-error" class="workspace-blocker-row hidden"></div>
+    </div>
+  `;
+}
+
+export function renderInspectorJobsHtml(active) {
+  const jobs = Array.isArray(active?.jobs) ? active.jobs : [];
+  if (!jobs.length) return "";
+  const running = jobs
+    .filter((j) => j.state === "running")
+    .sort((a, b) => String(b.started || "").localeCompare(String(a.started || "")));
+  const finished = jobs
+    .filter((j) => j.state !== "running")
+    .sort((a, b) => String(b.ended || b.started || "").localeCompare(String(a.ended || a.started || "")));
+  const ordered = [...running, ...finished];
+
+  const rowsHtml = ordered
+    .map((job) => {
+      const cmd = String(job.command || "").replace(/\s+/g, " ").trim();
+      const shortCmd = cmd.length > 52 ? `${cmd.slice(0, 49)}…` : cmd || job.id;
+      let chipCls = "";
+      let chipLabel = job.state || "unknown";
+      if (job.state === "running") {
+        chipCls = "accent";
+        chipLabel = "running";
+      } else if (job.state === "exited" && job.exit_code === 0) {
+        chipCls = "good";
+        chipLabel = "exit 0";
+      } else if (job.state === "exited") {
+        chipCls = "bad";
+        chipLabel = `exit ${job.exit_code ?? "?"}`;
+      } else if (job.state === "killed") {
+        chipCls = "warn";
+        chipLabel = "killed";
+      } else if (job.state === "lost") {
+        chipCls = "bad";
+        chipLabel = "lost";
+      }
+      const dur = formatDuration(job.started, job.ended);
+      const startedClk = formatClock(job.started);
+      return `
+        <div class="inspector-job-card ${job.state === "running" ? "is-running" : ""}" data-job-id="${escapeHtml(job.id)}">
+          <div class="inspector-job-top">
+            <code class="inspector-job-cmd" title="${escapeHtml(cmd)}">${escapeHtml(shortCmd)}</code>
+            <span class="chip ${chipCls}">${escapeHtml(chipLabel)}</span>
+          </div>
+          <div class="inspector-job-meta">
+            <span><code>${escapeHtml(job.id)}</code>${startedClk ? ` · ${escapeHtml(startedClk)}` : ""}${dur ? ` · ${escapeHtml(dur)}` : ""}</span>
+            <span class="inspector-job-actions">
+              <button type="button" class="secondary-btn compact-btn job-mini-btn" data-open-job-log="${escapeHtml(job.id)}">Log</button>
+              ${
+                job.state === "running"
+                  ? `<button type="button" class="danger-btn compact-btn job-mini-btn" data-kill-job="${escapeHtml(job.id)}">Kill</button>`
+                  : ""
+              }
+            </span>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  return `
+    <div class="inspector-section" id="inspector-jobs-section">
+      <div class="inspector-heading">
+        <span>Background Jobs</span>
+        <span class="chip ${running.length ? "accent" : ""}">${running.length ? `${running.length} running · ${jobs.length}` : jobs.length}</span>
+      </div>
+      <div class="inspector-jobs-list">${rowsHtml}</div>
+    </div>
+  `;
 }
 
 function renderInspectorUsageHtml(active) {
@@ -1001,9 +1418,14 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
       ? "warn"
       : "good";
 
+  const jobsSectionHtml = renderInspectorJobsHtml(active);
   const usageSectionHtml = renderInspectorUsageHtml(active);
+  const sourcePath = place.source || place.path || "/home/iodide";
+  const distinctSandboxPath = !isTin && place.source && place.path && place.source !== place.path ? place.path : "";
 
   return `
+    ${jobsSectionHtml}
+
     ${memoriesSectionHtml}
 
     <div class="inspector-section">
@@ -1042,11 +1464,21 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
         }
         <div class="inspector-kv-row">
           <dt>Workspace</dt>
-          <dd><code class="inspector-path-pill" title="${escapeHtml(place.path || "")}">${escapeHtml(place.path || "/home/iodide")}</code></dd>
+          <dd><code class="inspector-path-pill" title="${escapeHtml(sourcePath)}">${escapeHtml(sourcePath)}</code></dd>
         </div>
+        ${
+          distinctSandboxPath
+            ? `
+              <div class="inspector-kv-row">
+                <dt>Sandbox dir</dt>
+                <dd><code class="inspector-path-pill" title="${escapeHtml(distinctSandboxPath)}">${escapeHtml(distinctSandboxPath)}</code></dd>
+              </div>
+            `
+            : ""
+        }
         <div class="inspector-kv-row">
           <dt>Placement</dt>
-          <dd><span class="chip ${isTin ? "warn" : ""}">${isTin ? "on tin" : `sandbox · ${escapeHtml(place.workspace || "worktree")}`}</span></dd>
+          <dd><span class="chip ${isTin ? "warn" : ""}" title="${escapeHtml(sourcePath)}">${escapeHtml(formatPlacementLabel(active))}</span></dd>
         </div>
         <div class="inspector-kv-row">
           <dt>Model</dt>
@@ -1085,6 +1517,9 @@ function renderInspectorHtml(active, items, latestSteps, toolResultsByCallId, st
 }
 
 function renderComposerActionsHtml(active) {
+  if (isSessionDiscarded(active)) {
+    return `<button type="submit" class="primary-btn" id="btn-send" data-delivery="queue" disabled>Send ↵</button>`;
+  }
   if (active?.state === "running") {
     return `
       <button type="button" class="danger-btn" id="btn-interrupt" title="Stop current turn">Stop</button>
@@ -1096,6 +1531,9 @@ function renderComposerActionsHtml(active) {
 }
 
 function composerPlaceholder(active, participantById) {
+  if (isSessionDiscarded(active)) {
+    return "Sandbox discarded — create a new session to continue";
+  }
   if (active?.state === "running") {
     return "Queue (Enter) or steer (Cmd+Enter)…";
   }
@@ -1261,10 +1699,219 @@ function wireItemSubtree(root, container, ctx, active) {
       }
     });
   });
+
+  // Background job log modal buttons
+  root.querySelectorAll?.("[data-open-job-log]").forEach((btn) => {
+    if (btn._ligandJobLogWired) return;
+    btn._ligandJobLogWired = true;
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!active) return;
+      const jobId = btn.getAttribute("data-open-job-log");
+      if (!jobId) return;
+      openJobLogModal(ctx, container, active, jobId);
+    });
+  });
+
+  // Background job inline Kill buttons
+  root.querySelectorAll?.("[data-kill-job]").forEach((btn) => {
+    if (btn._ligandJobKillWired) return;
+    btn._ligandJobKillWired = true;
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (!active) return;
+      const jobId = btn.getAttribute("data-kill-job");
+      if (!jobId) return;
+      btn.disabled = true;
+      try {
+        const res = await api.killSessionJob(active.id, jobId);
+        if (res?.job && Array.isArray(active.jobs)) {
+          const idx = active.jobs.findIndex((j) => j.id === jobId);
+          if (idx >= 0) active.jobs[idx] = res.job;
+        }
+        patchHarnessStream(container, ctx, { kind: "session.updated", session: active, patch: { jobs: active.jobs } });
+      } catch (err) {
+        window.alert(`Could not kill job ${jobId}: ${err.message}`);
+        btn.disabled = false;
+      }
+    });
+  });
+}
+
+function populateRebasePrompt(container, ctx, { targetBranch = "main", conflicts = "", workspace = "worktree" } = {}) {
+  const { state, closeModal } = ctx;
+  closeModal?.();
+  const promptText =
+    workspace === "overlay"
+      ? `The canonical folder changed in${conflicts ? `: ${conflicts}` : " conflicting files"}. Please inspect those files and reconcile the sandbox overlay so we can merge cleanly.`
+      : `Please rebase this sandbox branch onto \`${targetBranch || "main"}\` and resolve the merge conflicts${
+          conflicts ? ` in: ${conflicts}` : ""
+        }.`;
+  state.composerDraft = promptText;
+  state.pendingInputClientId = null;
+  const ta = container?.querySelector("#composer-input");
+  if (ta && !ta.disabled) {
+    ta.value = promptText;
+    ta.focus();
+    try {
+      ta.setSelectionRange(promptText.length, promptText.length);
+    } catch (_) {}
+  }
+}
+
+function wireHeaderDynamicChips(container, ctx, active) {
+  const { state } = ctx;
+  const jobsBtn = container?.querySelector("#btn-header-jobs");
+  if (jobsBtn && !jobsBtn._ligandWired) {
+    jobsBtn._ligandWired = true;
+    jobsBtn.addEventListener("click", () => {
+      if (!state.inspectorOpen) {
+        state.inspectorOpen = true;
+        ctx.setInspectorOpen?.(true);
+        container.querySelector(".harness-layout")?.classList.remove("inspector-collapsed");
+        container.querySelector("#harness-inspector")?.classList.remove("hidden");
+        const toggleBtn = container.querySelector("#btn-toggle-inspector");
+        toggleBtn?.classList.add("active-toggle");
+        toggleBtn?.setAttribute("aria-pressed", "true");
+      }
+      const sec = container.querySelector("#inspector-jobs-section");
+      if (sec && typeof sec.scrollIntoView === "function") {
+        sec.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      } else {
+        const firstRunning = getRunningJobs(active)[0];
+        if (firstRunning && active) openJobLogModal(ctx, container, active, firstRunning.id);
+      }
+    });
+  }
+}
+
+function updatePendingMergesDom(container, ctx, active) {
+  const slot = container?.querySelector("#pending-merges-slot");
+  if (!slot) return;
+  slot.innerHTML = renderPendingMergesHtml(ctx.state, active);
+  wireSidebarEvents(container, ctx);
+}
+
+function wireWorkspaceBar(container, ctx, active) {
+  const slot = container?.querySelector("#workspace-bar-slot");
+  if (!slot || !active) return;
+  const { api, refreshSession, syncPendingMerges } = ctx;
+
+  slot.querySelector("#btn-review-diff")?.addEventListener("click", () => {
+    openDiffReviewModal(ctx, container, active);
+  });
+
+  slot.querySelector("#btn-ask-rebase")?.addEventListener("click", (e) => {
+    const btn = e.currentTarget;
+    populateRebasePrompt(container, ctx, {
+      targetBranch: btn.getAttribute("data-rebase-target") || "main",
+      conflicts: btn.getAttribute("data-rebase-conflicts") || "",
+      workspace: btn.getAttribute("data-rebase-ws") || "worktree",
+    });
+  });
+
+  slot.querySelector("#btn-merge-ws")?.addEventListener("click", async () => {
+    const btn = slot.querySelector("#btn-merge-ws");
+    const errEl = slot.querySelector("#ws-action-error");
+    if (btn) btn.disabled = true;
+    errEl?.classList.add("hidden");
+    try {
+      const res = await api.mergeSession(active.id);
+      if (res?.workspace_status) active.workspace_status = res.workspace_status;
+      await syncPendingMerges?.();
+      await refreshSession(active.id);
+    } catch (err) {
+      if (err?.workspace_status) {
+        active.workspace_status = err.workspace_status;
+        ctx.updateMergeBadges?.();
+        slot.innerHTML = renderWorkspaceBarHtml(active);
+        wireWorkspaceBar(container, ctx, active);
+        updatePendingMergesDom(container, ctx, active);
+      }
+      const errTarget = slot.querySelector("#ws-action-error");
+      if (errTarget) {
+        const conflicts = Array.isArray(err?.conflicts) ? err.conflicts : [];
+        const isConflict = err?.reason === "conflict" || conflicts.length > 0;
+        const targetBr = active.workspace_status?.target_branch || "main";
+        const wsKind = active.workspace_status?.workspace || active.placement?.workspace || "worktree";
+        errTarget.innerHTML = `
+          <span class="workspace-blocker-text">⚠ Merge refused${err?.reason ? ` (${escapeHtml(err.reason)})` : ""}: ${escapeHtml(err?.message || "Merge failed")}</span>
+          ${
+            isConflict
+              ? `<button type="button" class="secondary-btn compact-btn" id="btn-ask-rebase-err">Ask agent to rebase</button>`
+              : ""
+          }
+        `;
+        errTarget.classList.remove("hidden");
+        errTarget.querySelector("#btn-ask-rebase-err")?.addEventListener("click", () => {
+          populateRebasePrompt(container, ctx, {
+            targetBranch: targetBr,
+            conflicts: conflicts.join(", "),
+            workspace: wsKind,
+          });
+        });
+      } else {
+        window.alert(`Merge failed: ${err.message}`);
+      }
+      const curBtn = slot.querySelector("#btn-merge-ws");
+      if (curBtn) curBtn.disabled = false;
+    }
+  });
+
+  slot.querySelector("#btn-discard-ws")?.addEventListener("click", async () => {
+    if (!window.confirm("Discard all uncommitted and unmerged sandbox changes in this worktree/overlay? The session history will become read-only.")) {
+      return;
+    }
+    const btn = slot.querySelector("#btn-discard-ws");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api.discardSession(active.id);
+      if (res?.workspace_status) active.workspace_status = res.workspace_status;
+      await syncPendingMerges?.();
+      await refreshSession(active.id);
+    } catch (err) {
+      window.alert(`Discard failed: ${err.message}`);
+      if (btn) btn.disabled = false;
+    }
+  });
 }
 
 function wireSidebarEvents(container, ctx) {
   const { state, refreshSession } = ctx;
+  const refreshMergesBtn = container.querySelector("#btn-refresh-pending-merges");
+  if (refreshMergesBtn && !refreshMergesBtn._ligandWired) {
+    refreshMergesBtn._ligandWired = true;
+    refreshMergesBtn.addEventListener("click", async () => {
+      refreshMergesBtn.disabled = true;
+      try {
+        await ctx.syncPendingMerges?.({ refresh: true });
+        const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
+        updatePendingMergesDom(container, ctx, active);
+        if (active) {
+          patchHarnessStream(container, ctx, { kind: "session.updated", session: active, patch: { workspace_status: active.workspace_status } });
+        }
+      } finally {
+        refreshMergesBtn.disabled = false;
+      }
+    });
+  }
+
+  container.querySelectorAll("[data-review-merge]").forEach((btn) => {
+    if (btn._ligandWired) return;
+    btn._ligandWired = true;
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const sid = btn.getAttribute("data-review-merge");
+      if (!sid) return;
+      state.activeSessionId = sid;
+      state.mobileSidebarOpen = false;
+      state.streamPinnedToBottom = true;
+      await refreshSession(sid);
+      const ses = (state.sessions || []).find((s) => s.id === sid);
+      if (ses) openDiffReviewModal(ctx, container, ses);
+    });
+  });
+
   container.querySelectorAll("[data-toggle-project]").forEach((btn) => {
     if (btn._ligandWired) return;
     btn._ligandWired = true;
@@ -1273,10 +1920,10 @@ function wireSidebarEvents(container, ctx) {
       if (!path) return;
       if (state.collapsedProjects.has(path)) state.collapsedProjects.delete(path);
       else state.collapsedProjects.add(path);
-      const listEl = container.querySelector(".session-list");
+      const groupsSlot = container.querySelector("#project-groups-slot");
       const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
-      if (listEl) {
-        listEl.innerHTML =
+      if (groupsSlot) {
+        groupsSlot.innerHTML =
           renderSidebarGroupsHtml(state, active) ||
           `<div style="padding:16px 10px;color:var(--muted);font-size:13px;">No projects yet. Click <strong>+ Folder…</strong> to pick one.</div>`;
         wireSidebarEvents(container, ctx);
@@ -1377,7 +2024,7 @@ function createSubmitComposer(container, ctx) {
   return async function submitComposer(deliveryOverride) {
     const { state, api, refreshSession } = ctx;
     const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || null;
-    if (!active) return;
+    if (!active || isSessionDiscarded(active)) return;
     const ta = container.querySelector("#composer-input");
     const text = (ta?.value || "").trim();
     const pending = state.pendingAttachments || [];
@@ -1633,12 +2280,22 @@ export function patchHarnessStream(container, ctx, evt) {
   const { toolResultsByCallId } = getLatestStepsAndToolResults(items);
 
   if (evt.kind === "session.created") {
-    const listEl = container.querySelector(".session-list");
-    if (listEl) {
-      listEl.innerHTML =
+    const groupsSlot = container.querySelector("#project-groups-slot");
+    if (groupsSlot) {
+      groupsSlot.innerHTML =
         renderSidebarGroupsHtml(state, active) ||
         `<div style="padding:16px 10px;color:var(--muted);font-size:13px;">No projects yet. Click <strong>+ Folder…</strong> to pick one.</div>`;
-      wireSidebarEvents(container, ctx);
+    }
+    updatePendingMergesDom(container, ctx, active);
+    return true;
+  }
+
+  if (evt.kind === "session.merge") {
+    updatePendingMergesDom(container, ctx, active);
+    const wsSlot = container.querySelector("#workspace-bar-slot");
+    if (wsSlot) {
+      wsSlot.innerHTML = renderWorkspaceBarHtml(active);
+      wireWorkspaceBar(container, ctx, active);
     }
     return true;
   }
@@ -1646,22 +2303,20 @@ export function patchHarnessStream(container, ctx, evt) {
   if (evt.kind === "session.updated") {
     const ses = evt.session;
     if (!ses) return true;
-    // Update sidebar row in place
-    const row = container.querySelector(`[data-select-session="${cssEsc(ses.id)}"]`);
+    // Update sidebar row in place (including running background jobs + unmerged/discarded badges)
+    const row = container.querySelector(`.session-item[data-select-session="${cssEsc(ses.id)}"]`);
     if (row) {
       const nameEl = row.querySelector(".session-item-name");
       if (nameEl) nameEl.textContent = ses.title || ses.id;
       const badgeEl = row.querySelector(".session-item-badge");
       if (badgeEl) {
-        badgeEl.innerHTML =
-          ses.state === "awaiting_approval"
-            ? `<span class="chip warn">approval</span>`
-            : ses.state === "running"
-            ? `<span class="chip accent">running</span>`
-            : "";
+        badgeEl.innerHTML = renderSessionRowBadgesHtml(ses);
       }
       const modelEl = row.querySelector(".session-item-model");
       if (modelEl) modelEl.textContent = ses.model || "";
+    }
+    if (!evt.patch || "workspace_status" in evt.patch || "state" in evt.patch || "title" in evt.patch) {
+      updatePendingMergesDom(container, ctx, active);
     }
 
     if (ses.id === active.id) {
@@ -1669,10 +2324,11 @@ export function patchHarnessStream(container, ctx, evt) {
       if (titleEl && !container.querySelector("#rename-inline-form")) {
         titleEl.textContent = active.title || active.id;
       }
+      const discarded = isSessionDiscarded(active);
       const modeSel = container.querySelector("#sel-session-mode");
       if (modeSel) {
         modeSel.value = active.mode || "default";
-        modeSel.disabled = active.state === "running";
+        modeSel.disabled = active.state === "running" || discarded;
       }
       const modelSel = container.querySelector("#composer-model-select");
       if (modelSel) {
@@ -1683,16 +2339,22 @@ export function patchHarnessStream(container, ctx, evt) {
           modelSel.insertBefore(opt, modelSel.firstChild);
         }
         if (active.model) modelSel.value = active.model;
-        modelSel.disabled = active.state === "running";
+        modelSel.disabled = active.state === "running" || discarded;
       }
       const chipsSlot = container.querySelector("#session-dynamic-chips");
       if (chipsSlot) {
         chipsSlot.innerHTML = renderSessionDynamicChipsHtml(active);
+        wireHeaderDynamicChips(container, ctx, active);
+      }
+      const wsSlot = container.querySelector("#workspace-bar-slot");
+      if (wsSlot && (!evt.patch || "workspace_status" in evt.patch || "state" in evt.patch || "jobs" in evt.patch)) {
+        wsSlot.innerHTML = renderWorkspaceBarHtml(active);
+        wireWorkspaceBar(container, ctx, active);
       }
 
       // Update composer actions & placeholder without touching #composer-input value/focus!
       const actionsEl = container.querySelector("#composer-actions");
-      const actionsMode = active.state === "running" ? "running" : "idle";
+      const actionsMode = discarded ? "discarded" : active.state === "running" ? "running" : "idle";
       if (actionsEl && actionsEl.dataset.mode !== actionsMode) {
         actionsEl.dataset.mode = actionsMode;
         actionsEl.innerHTML = renderComposerActionsHtml(active);
@@ -1702,7 +2364,10 @@ export function patchHarnessStream(container, ctx, evt) {
       const ta = container.querySelector("#composer-input");
       if (ta) {
         ta.placeholder = composerPlaceholder(active, participantById);
+        ta.disabled = discarded;
       }
+      const fileInp = container.querySelector("#file-attach-input");
+      if (fileInp) fileInp.disabled = discarded;
       updateComposerTray(container, ctx, active);
       updateInspectorDom(container, ctx, active, items);
     }
@@ -1916,14 +2581,17 @@ export function renderHarnessView(container, ctx) {
   const knownSlugs = state.knownWikiSlugs;
 
   const { latestSteps, toolResultsByCallId } = getLatestStepsAndToolResults(items);
+  const pendingMergesHtml = renderPendingMergesHtml(state, active);
   const sidebarItemsHtml = renderSidebarGroupsHtml(state, active);
 
   let mainHtml = `<div style="padding:32px;color:var(--muted);">No sessions yet. Create one to start.</div>`;
 
   if (active) {
-    const place = active.placement || { kind: "sandbox", workspace: "worktree", path: "" };
+    const place = active.placement || { kind: "tin", path: "" };
     const isTin = place.kind === "tin";
     const isBypass = active.mode === "bypass";
+    const discarded = isSessionDiscarded(active);
+    const sourcePath = place.source || place.path || "/home/iodide";
 
     // Safety / rate-limit banners
     const banners = [];
@@ -1938,27 +2606,8 @@ export function renderHarnessView(container, ctx) {
       banners.push(`<div class="sys-banner info-banner"><span>⏳ Provider rate-limit backoff (${secs}s remaining — resumes at ${escapeHtml(formatClock(active.backoff_until))})</span></div>`);
     }
 
-    // Sandbox workspace diff/land bar
-    const ws = active.workspace_status;
-    const workspaceBarHtml = ws
-      ? `
-        <div class="workspace-bar">
-          <div class="workspace-stats">
-            <span>Branch <code>${escapeHtml(ws.branch || "")}</code></span>
-            <span>·</span>
-            <span>${Number(ws.dirty_files || 0)} files</span>
-            <span class="diff-ins">+${Number(ws.insertions || 0)}</span>
-            <span class="diff-del">-${Number(ws.deletions || 0)}</span>
-          </div>
-          <div class="session-controls">
-            <button type="button" class="secondary-btn compact-btn" id="btn-review-diff">Review Diff</button>
-            <button type="button" class="good-btn compact-btn" id="btn-land-merge" ${ws.mergeable === false ? "disabled" : ""}>Merge & Land</button>
-            <button type="button" class="secondary-btn compact-btn" id="btn-land-branch">Keep Branch</button>
-            <button type="button" class="danger-btn compact-btn" id="btn-discard-ws">Discard</button>
-          </div>
-        </div>
-      `
-      : "";
+    // Sandbox workspace diff/merge/discard bar
+    const workspaceBarHtml = renderWorkspaceBarHtml(active);
 
     const compactStepsHtml = renderCompactStepsHtml(latestSteps, state);
 
@@ -1985,6 +2634,11 @@ export function renderHarnessView(container, ctx) {
     // Composer tray (vision warning, attach error, context pill, pending image thumbnails)
     const composerTrayHtml = renderComposerTrayHtml(state, active);
 
+    const placeTooltip =
+      !isTin && place.source && place.path && place.source !== place.path
+        ? `${place.source} (sandbox: ${place.path})`
+        : sourcePath;
+
     mainHtml = `
       ${banners.join("")}
       <div class="session-header">
@@ -1995,15 +2649,15 @@ export function renderHarnessView(container, ctx) {
               <h1 class="session-title" id="session-title-text">${escapeHtml(active.title || active.id)}</h1>
               <button type="button" class="ghost-btn compact-btn rename-btn" id="btn-rename-session" title="Rename session" aria-label="Rename session">✎</button>
             </div>
-            <span class="chip ${isTin ? "warn" : ""}" title="${escapeHtml(place.path || "")}">
-              ${isTin ? "on tin" : `sandbox · ${escapeHtml(place.workspace || "worktree")}`}
+            <span class="chip ${isTin ? "warn" : ""}" title="${escapeHtml(placeTooltip)}">
+              ${escapeHtml(formatPlacementLabel(active))}
             </span>
             <span class="session-dynamic-chips" id="session-dynamic-chips">
               ${renderSessionDynamicChipsHtml(active)}
             </span>
           </div>
           <div class="session-controls">
-            <select id="sel-session-mode" class="inline-select" aria-label="Permissions mode" ${active.state === "running" ? "disabled" : ""}>
+            <select id="sel-session-mode" class="inline-select" aria-label="Permissions mode" ${active.state === "running" || discarded ? "disabled" : ""}>
               <option value="default" ${active.mode === "default" ? "selected" : ""}>mode: default (ask)</option>
               <option value="bypass" ${active.mode === "bypass" ? "selected" : ""}>mode: bypass</option>
             </select>
@@ -2011,7 +2665,7 @@ export function renderHarnessView(container, ctx) {
             <button type="button" class="secondary-btn compact-btn ${state.inspectorOpen ? "active-toggle" : ""}" id="btn-toggle-inspector" aria-pressed="${state.inspectorOpen ? "true" : "false"}" title="Toggle right inspector panel">Inspector</button>
           </div>
         </div>
-        ${workspaceBarHtml}
+        <div id="workspace-bar-slot">${workspaceBarHtml}</div>
       </div>
 
       <div class="steps-compact-slot" id="compact-steps-slot">${compactStepsHtml}</div>
@@ -2025,26 +2679,26 @@ export function renderHarnessView(container, ctx) {
         <button type="button" class="jump-bottom-btn ${state.streamPinnedToBottom ? "hidden" : ""}" id="jump-bottom-btn">↓ Jump to latest</button>
       </div>
 
-      <form class="composer-wrap composer-form" id="composer-form">
+      <form class="composer-wrap composer-form ${discarded ? "composer-discarded" : ""}" id="composer-form">
         <div class="composer-inner">
           <div class="composer-tray" id="composer-tray">${composerTrayHtml}</div>
           <div class="composer-row">
             <label class="secondary-btn icon-btn" title="Attach images (PNG, JPEG, GIF, WebP — max 8, 15 MB each)" style="cursor:pointer;">
               📎
-              <input type="file" id="file-attach-input" accept="image/png,image/jpeg,image/gif,image/webp" multiple class="hidden">
+              <input type="file" id="file-attach-input" accept="image/png,image/jpeg,image/gif,image/webp" multiple class="hidden" ${discarded ? "disabled" : ""}>
             </label>
-            <textarea id="composer-input" class="composer-textarea" rows="1" placeholder="${escapeHtml(
+            <textarea id="composer-input" class="composer-textarea" rows="1" ${discarded ? "disabled" : ""} placeholder="${escapeHtml(
               composerPlaceholder(active, participantById)
             )}">${escapeHtml(state.composerDraft || "")}</textarea>
-            <div class="composer-actions" id="composer-actions" data-mode="${active.state === "running" ? "running" : "idle"}">
+            <div class="composer-actions" id="composer-actions" data-mode="${discarded ? "discarded" : active.state === "running" ? "running" : "idle"}">
               ${renderComposerActionsHtml(active)}
             </div>
           </div>
           <div class="composer-toolbar">
-            <select id="composer-model-select" class="inline-select composer-model-select" aria-label="Model" ${active.state === "running" ? "disabled" : ""}>
+            <select id="composer-model-select" class="inline-select composer-model-select" aria-label="Model" ${active.state === "running" || discarded ? "disabled" : ""}>
               ${modelOpts}
             </select>
-            <span class="composer-path-hint" title="${escapeHtml(place.path || "")}">${escapeHtml(projectDisplayName(place.path))}</span>
+            <span class="composer-path-hint" title="${escapeHtml(placeTooltip)}">${escapeHtml(projectDisplayName(sourcePath))}</span>
           </div>
         </div>
       </form>
@@ -2072,12 +2726,19 @@ export function renderHarnessView(container, ctx) {
         <div class="sidebar-head">
           <span class="sidebar-title">Projects</span>
           <div class="sidebar-actions">
+            <label class="sidebar-sandbox-toggle" title="Create new sessions in an isolated bwrap sandbox (git worktree or overlay)">
+              <input type="checkbox" id="chk-prefer-sandbox" ${state.preferSandbox ? "checked" : ""}>
+              <span>Sandbox</span>
+            </label>
             <button type="button" class="primary-btn compact-btn" id="btn-browse-folder">+ Folder…</button>
             <button type="button" class="secondary-btn compact-btn icon-btn" id="btn-advanced-session" title="Advanced new session…" aria-label="Advanced new session">⚙</button>
           </div>
         </div>
         <div class="session-list">
-          ${sidebarItemsHtml || `<div style="padding:16px 10px;color:var(--muted);font-size:13px;">No projects yet. Click <strong>+ Folder…</strong> to pick one.</div>`}
+          <div id="pending-merges-slot">${pendingMergesHtml}</div>
+          <div id="project-groups-slot">
+            ${sidebarItemsHtml || `<div style="padding:16px 10px;color:var(--muted);font-size:13px;">No projects yet. Click <strong>+ Folder…</strong> to pick one.</div>`}
+          </div>
         </div>
       </aside>
       <section class="harness-main">
@@ -2192,6 +2853,10 @@ export function renderHarnessView(container, ctx) {
 
   wireSidebarEvents(container, ctx);
 
+  container.querySelector("#chk-prefer-sandbox")?.addEventListener("change", (e) => {
+    ctx.setPreferSandbox?.(Boolean(e.target.checked));
+  });
+
   container.querySelector("#btn-browse-folder")?.addEventListener("click", () => {
     openFolderBrowserModal(ctx, container);
   });
@@ -2270,32 +2935,9 @@ export function renderHarnessView(container, ctx) {
     if (active) openGrantsModal(ctx, active);
   });
 
-  // Sandbox diff / land / discard
-  container.querySelector("#btn-review-diff")?.addEventListener("click", async () => {
-    if (!active) return;
-    const res = await api.getSessionDiff(active.id);
-    const diffText = typeof res === "string" ? res : res?.diff || "No diff.";
-    openModal("Sandbox Workspace Diff", `<pre class="approval-preview" style="max-height:55dvh;overflow:auto;">${escapeHtml(diffText)}</pre>`);
-  });
-
-  container.querySelector("#btn-land-merge")?.addEventListener("click", async () => {
-    if (!active) return;
-    await api.landSession(active.id, "merge");
-    await refreshSession(active.id);
-  });
-
-  container.querySelector("#btn-land-branch")?.addEventListener("click", async () => {
-    if (!active) return;
-    await api.landSession(active.id, "branch");
-    await refreshSession(active.id);
-  });
-
-  container.querySelector("#btn-discard-ws")?.addEventListener("click", async () => {
-    if (!active) return;
-    if (!window.confirm("Discard all uncommitted sandbox changes in this worktree/overlay?")) return;
-    await api.discardSession(active.id);
-    await refreshSession(active.id);
-  });
+  // Header dynamic chips (running background jobs shortcut) & sandbox workspace bar
+  wireHeaderDynamicChips(container, ctx, active);
+  wireWorkspaceBar(container, ctx, active);
 
   // Composer context, image attachments, paste & drag-and-drop
   wireComposerTray(container, ctx, active);
@@ -2453,11 +3095,304 @@ export function renderHarnessView(container, ctx) {
   });
 }
 
+function openJobLogModal(ctx, container, session, jobId) {
+  const { api, openModal } = ctx;
+  const renderLoading = () => {
+    openModal(
+      `Background Job — ${jobId}`,
+      `<div style="color:var(--muted);font-size:13px;">Loading log tail for <code>${escapeHtml(jobId)}</code>…</div>`
+    );
+  };
+
+  const loadAndRender = async () => {
+    try {
+      const res = await api.getSessionJob(session.id, jobId, { lines: 80 });
+      const job = res?.job || (session.jobs || []).find((j) => j.id === jobId) || { id: jobId, state: "unknown" };
+      if (res?.job && Array.isArray(session.jobs)) {
+        const idx = session.jobs.findIndex((j) => j.id === jobId);
+        if (idx >= 0) session.jobs[idx] = res.job;
+      }
+      const chipCls =
+        job.state === "running"
+          ? "accent"
+          : job.state === "exited" && job.exit_code === 0
+          ? "good"
+          : job.state === "killed"
+          ? "warn"
+          : "bad";
+      const chipLabel =
+        job.state === "exited" ? `exit ${job.exit_code ?? "?"}` : job.state || "unknown";
+      const dur = formatDuration(job.started, job.ended);
+      const tailText = res?.tail || "";
+      openModal(
+        `Background Job — ${job.id}`,
+        `
+          <div class="job-modal-meta">
+            <div class="job-modal-meta-row">
+              <span class="chip ${chipCls}">${escapeHtml(chipLabel)}</span>
+              ${job.pid ? `<span class="chip">pid ${escapeHtml(String(job.pid))}</span>` : ""}
+              ${typeof res?.bytes === "number" ? `<span class="chip">${escapeHtml(formatBytes(res.bytes))}</span>` : ""}
+              ${dur ? `<span class="chip">${escapeHtml(dur)}</span>` : ""}
+            </div>
+            <div class="job-modal-cmd"><code>$ ${escapeHtml(job.command || "")}</code></div>
+            ${job.log ? `<div class="job-modal-path">Log: <code>${escapeHtml(job.log)}</code></div>` : ""}
+          </div>
+          <pre class="job-log-pre">${escapeHtml(tailText || "(no output yet)")}</pre>
+          <div id="job-modal-err" class="notice-row warn hidden"></div>
+          <div class="job-modal-foot">
+            <button type="button" class="secondary-btn" id="btn-job-modal-refresh">↻ Refresh</button>
+            <div style="display:flex;gap:8px;align-items:center;">
+              ${
+                job.state === "running"
+                  ? `<button type="button" class="danger-btn" id="btn-job-modal-kill">Kill Job</button>`
+                  : ""
+              }
+              <button type="button" class="primary-btn" id="btn-job-modal-close">Close</button>
+            </div>
+          </div>
+        `
+      );
+      document.querySelector("#btn-job-modal-close")?.addEventListener("click", () => ctx.closeModal?.());
+      document.querySelector("#btn-job-modal-refresh")?.addEventListener("click", () => loadAndRender());
+      document.querySelector("#btn-job-modal-kill")?.addEventListener("click", async () => {
+        const killBtn = document.querySelector("#btn-job-modal-kill");
+        if (killBtn) killBtn.disabled = true;
+        try {
+          const killed = await api.killSessionJob(session.id, jobId);
+          if (killed?.job && Array.isArray(session.jobs)) {
+            const idx = session.jobs.findIndex((j) => j.id === jobId);
+            if (idx >= 0) session.jobs[idx] = killed.job;
+          }
+          patchHarnessStream(container, ctx, { kind: "session.updated", session, patch: { jobs: session.jobs } });
+          await loadAndRender();
+        } catch (err) {
+          const errEl = document.querySelector("#job-modal-err");
+          if (errEl) {
+            errEl.textContent = `Kill failed: ${err.message}`;
+            errEl.classList.remove("hidden");
+          }
+          if (killBtn) killBtn.disabled = false;
+        }
+      });
+    } catch (err) {
+      openModal(
+        `Background Job — ${jobId}`,
+        `
+          <div class="notice-row warn">Could not load job log: ${escapeHtml(err.message)}</div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button type="button" class="secondary-btn" id="btn-job-err-close">Close</button>
+          </div>
+        `
+      );
+      document.querySelector("#btn-job-err-close")?.addEventListener("click", () => ctx.closeModal?.());
+    }
+  };
+
+  renderLoading();
+  loadAndRender();
+}
+
+function openDiffReviewModal(ctx, container, session) {
+  const { api, openModal, closeModal, refreshSession, syncPendingMerges } = ctx;
+  openModal(
+    `Review Sandbox Diff — ${session.handle || session.title || session.id}`,
+    `<div style="color:var(--muted);font-size:13px;">Loading diff…</div>`
+  );
+
+  (async () => {
+    try {
+      const diffRes = await api.getSessionDiff(session.id);
+      if (diffRes?.workspace_status) {
+        session.workspace_status = diffRes.workspace_status;
+        ctx.updateMergeBadges?.();
+        patchHarnessStream(container, ctx, {
+          kind: "session.updated",
+          session,
+          patch: { workspace_status: session.workspace_status },
+        });
+      }
+      const ws = diffRes?.workspace_status || session.workspace_status || {};
+      const files = Array.isArray(diffRes?.files) ? diffRes.files : [];
+      const diffText = typeof diffRes === "string" ? diffRes : diffRes?.diff || "";
+      const targetName = diffRes?.target_branch || ws.target_branch || "folder";
+      const wsKind = diffRes?.workspace || ws.workspace || session.placement?.workspace || "worktree";
+      const runningJobs = getRunningJobs(session);
+      const isBusy = session.state === "running" || runningJobs.length > 0;
+      const canMerge = Boolean(ws.pending) && ws.mergeable !== false && !isBusy && ws.state !== "discarded";
+
+      const filesTableHtml = files.length
+        ? `
+          <div class="diff-files-table-wrap">
+            <table class="diff-files-table">
+              <thead>
+                <tr>
+                  <th>Status</th>
+                  <th>File</th>
+                  <th style="text-align:right;">Changes</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${files
+                  .map((f) => {
+                    const stCls = f.status === "added" ? "good" : f.status === "deleted" ? "bad" : "accent";
+                    const changeCell = f.binary
+                      ? `<span class="chip">binary</span>`
+                      : `<span class="diff-ins">+${Number(f.insertions || 0)}</span> <span class="diff-del">-${Number(f.deletions || 0)}</span>`;
+                    return `
+                      <tr>
+                        <td><span class="chip ${stCls}">${escapeHtml(f.status || "modified")}</span></td>
+                        <td><code>${escapeHtml(f.path || "")}</code></td>
+                        <td style="text-align:right;white-space:nowrap;">${changeCell}</td>
+                      </tr>
+                    `;
+                  })
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        `
+        : `<div class="notice-row">No uncommitted or unmerged file changes in this sandbox.</div>`;
+
+      const truncatedHtml = diffRes?.truncated
+        ? `<div class="notice-row warn">Diff output exceeded 2 MB and was truncated. Inspect full changes in the worktree if needed.</div>`
+        : "";
+
+      const conflicts = Array.isArray(ws.conflicts) ? ws.conflicts : [];
+      const isConflict = ws.merge_blocker_code === "conflict" || conflicts.length > 0;
+      const blockerHtml =
+        ws.mergeable === false && ws.merge_blocker
+          ? `
+            <div class="notice-row warn diff-modal-blocker">
+              <span>⚠ ${escapeHtml(ws.merge_blocker)}</span>
+              ${
+                isConflict
+                  ? `<button type="button" class="secondary-btn compact-btn" id="diff-modal-rebase">Ask agent to rebase</button>`
+                  : ""
+              }
+            </div>
+          `
+          : "";
+
+      openModal(
+        `Review Diff — ${ws.branch || (wsKind === "overlay" ? "overlay" : session.handle || "sandbox")}`,
+        `
+          <div class="diff-modal-summary">
+            <span class="chip">${escapeHtml(wsKind)}</span>
+            ${ws.branch ? `<span><code>${escapeHtml(ws.branch)}</code>${ws.target_branch ? ` → <code>${escapeHtml(ws.target_branch)}</code>` : ""}</span>` : ""}
+            ${diffRes?.base_rev ? `<span class="chip">base ${escapeHtml(String(diffRes.base_rev).slice(0, 8))}</span>` : ""}
+            <span>${files.length} file${files.length === 1 ? "" : "s"}</span>
+            <span class="diff-ins">+${Number(ws.insertions || 0)}</span>
+            <span class="diff-del">-${Number(ws.deletions || 0)}</span>
+          </div>
+          ${blockerHtml}
+          ${truncatedHtml}
+          ${filesTableHtml}
+          ${renderUnifiedDiffHtml(diffText)}
+          <div id="diff-modal-err" class="notice-row warn hidden"></div>
+          <div class="diff-modal-foot">
+            <button type="button" class="danger-btn" id="diff-modal-discard" ${isBusy || ws.state === "discarded" ? "disabled" : ""}>Discard Sandbox</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="secondary-btn" id="diff-modal-close">Close</button>
+              <button type="button" class="good-btn" id="diff-modal-merge" ${canMerge ? "" : "disabled"}>Merge into ${escapeHtml(targetName)}</button>
+            </div>
+          </div>
+        `
+      );
+
+      document.querySelector("#diff-modal-close")?.addEventListener("click", closeModal);
+      document.querySelector("#diff-modal-rebase")?.addEventListener("click", () => {
+        populateRebasePrompt(container, ctx, {
+          targetBranch: ws.target_branch || "main",
+          conflicts: conflicts.join(", "),
+          workspace: wsKind,
+        });
+      });
+      document.querySelector("#diff-modal-merge")?.addEventListener("click", async () => {
+        const mergeBtn = document.querySelector("#diff-modal-merge");
+        const errEl = document.querySelector("#diff-modal-err");
+        if (mergeBtn) mergeBtn.disabled = true;
+        errEl?.classList.add("hidden");
+        try {
+          const merged = await api.mergeSession(session.id);
+          if (merged?.workspace_status) session.workspace_status = merged.workspace_status;
+          closeModal();
+          await syncPendingMerges?.();
+          await refreshSession(session.id);
+        } catch (err) {
+          if (err?.workspace_status) {
+            session.workspace_status = err.workspace_status;
+            ctx.updateMergeBadges?.();
+            patchHarnessStream(container, ctx, {
+              kind: "session.updated",
+              session,
+              patch: { workspace_status: session.workspace_status },
+            });
+          }
+          if (errEl) {
+            const errConflicts = Array.isArray(err?.conflicts) ? err.conflicts : [];
+            const conflictRefusal = err?.reason === "conflict" || errConflicts.length > 0;
+            errEl.innerHTML = `
+              <span>⚠ Merge refused${err?.reason ? ` (${escapeHtml(err.reason)})` : ""}: ${escapeHtml(err?.message || "Merge failed")}</span>
+              ${
+                conflictRefusal
+                  ? `<button type="button" class="secondary-btn compact-btn" id="diff-modal-err-rebase">Ask agent to rebase</button>`
+                  : ""
+              }
+            `;
+            errEl.classList.remove("hidden");
+            errEl.querySelector("#diff-modal-err-rebase")?.addEventListener("click", () => {
+              populateRebasePrompt(container, ctx, {
+                targetBranch: ws.target_branch || "main",
+                conflicts: errConflicts.join(", "),
+                workspace: wsKind,
+              });
+            });
+          }
+          if (mergeBtn) mergeBtn.disabled = false;
+        }
+      });
+      document.querySelector("#diff-modal-discard")?.addEventListener("click", async () => {
+        if (!window.confirm("Discard all uncommitted and unmerged sandbox changes? The session history will become read-only.")) {
+          return;
+        }
+        const discBtn = document.querySelector("#diff-modal-discard");
+        if (discBtn) discBtn.disabled = true;
+        try {
+          const disc = await api.discardSession(session.id);
+          if (disc?.workspace_status) session.workspace_status = disc.workspace_status;
+          closeModal();
+          await syncPendingMerges?.();
+          await refreshSession(session.id);
+        } catch (err) {
+          const errEl = document.querySelector("#diff-modal-err");
+          if (errEl) {
+            errEl.textContent = `Discard failed: ${err.message}`;
+            errEl.classList.remove("hidden");
+          }
+          if (discBtn) discBtn.disabled = false;
+        }
+      });
+    } catch (err) {
+      openModal(
+        "Review Sandbox Diff",
+        `
+          <div class="notice-row warn">Could not load sandbox diff: ${escapeHtml(err.message)}</div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button type="button" class="secondary-btn" id="diff-err-close">Close</button>
+          </div>
+        `
+      );
+      document.querySelector("#diff-err-close")?.addEventListener("click", closeModal);
+    }
+  })();
+}
+
 function openFolderBrowserModal(ctx, container) {
   const { state, api, openModal, closeModal } = ctx;
   const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
-  let currentPath = active?.placement?.path || "~";
+  let currentPath = active?.placement?.source || active?.placement?.path || "~";
   let showHidden = false;
+  let useSandbox = Boolean(state.preferSandbox);
   let currentDir = null;
   let currentIsGit = false;
   let filterText = "";
@@ -2498,7 +3433,12 @@ function openFolderBrowserModal(ctx, container) {
         <div id="fb-err" class="notice-row warn hidden"></div>
         <div class="fb-list">${rowsHtml}</div>
         <div class="fb-footer">
-          <button type="button" class="secondary-btn" id="fb-cancel">Cancel</button>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+            <button type="button" class="secondary-btn" id="fb-cancel">Cancel</button>
+            <label class="fb-hidden-toggle" title="Isolate edits inside a bwrap sandbox (git worktree or overlay)">
+              <input type="checkbox" id="fb-sandbox" ${useSandbox ? "checked" : ""}> Sandbox (bwrap)
+            </label>
+          </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button type="button" class="secondary-btn" id="fb-pin" ${!currentDir ? "disabled" : ""}>Pin Project</button>
             <button type="button" class="primary-btn" id="fb-new-here" ${!currentDir ? "disabled" : ""}>New Session Here</button>
@@ -2519,6 +3459,13 @@ function openFolderBrowserModal(ctx, container) {
     document.querySelector("#fb-hidden")?.addEventListener("change", (e) => {
       showHidden = Boolean(e.target.checked);
       loadDir(currentDir?.path || currentPath, currentIsGit);
+    });
+
+    document.querySelector("#fb-sandbox")?.addEventListener("change", (e) => {
+      useSandbox = Boolean(e.target.checked);
+      ctx.setPreferSandbox?.(useSandbox);
+      const sidebarChk = container?.querySelector("#chk-prefer-sandbox");
+      if (sidebarChk) sidebarChk.checked = useSandbox;
     });
 
     const filterInput = document.querySelector("#fb-filter");
@@ -2587,7 +3534,7 @@ function openFolderBrowserModal(ctx, container) {
       if (btn) btn.disabled = true;
       try {
         closeModal();
-        await quickCreateSessionInPath(targetPath, container, ctx);
+        await quickCreateSessionInPath(targetPath, container, ctx, { sandbox: useSandbox });
       } catch (err) {
         window.alert(`Could not create session: ${err.message}`);
       }
@@ -2625,7 +3572,8 @@ function openNewSessionModal(ctx, container) {
   const defaultModel = state.preferredModel || active?.model || state.models?.[0]?.id || "deepseek-v4.1-flash";
   const modelList = state.models?.length ? state.models : [{ id: defaultModel, label: defaultModel }];
   const modelOpts = renderModelOptionsHtml(modelList, state.connections, defaultModel);
-  const defaultPath = active?.placement?.path || "/home/iodide/ligand";
+  const defaultPath = active?.placement?.source || active?.placement?.path || "/home/iodide/ligand";
+  const preferSandbox = Boolean(state.preferSandbox);
 
   openModal(
     "Advanced New Session",
@@ -2642,9 +3590,8 @@ function openNewSessionModal(ctx, container) {
         <div class="form-field">
           <label for="ns-place">Placement</label>
           <select id="ns-place" class="form-select">
-            <option value="tin:live" ${!api.demoMode ? "selected" : ""}>On tin — live filesystem (supported in Server v0)</option>
-            <option value="sandbox:worktree" ${api.demoMode ? "selected" : ""}>Sandbox — git worktree</option>
-            <option value="sandbox:overlay">Sandbox — copy-on-write overlay</option>
+            <option value="tin:live" ${!preferSandbox ? "selected" : ""}>On tin — direct folder (default)</option>
+            <option value="sandbox:auto" ${preferSandbox ? "selected" : ""}>Sandbox (bwrap) — auto git worktree / overlay</option>
           </select>
         </div>
         <div class="form-field">
@@ -2677,9 +3624,10 @@ function openNewSessionModal(ctx, container) {
   document.querySelector("#ns-cancel")?.addEventListener("click", closeModal);
   document.querySelector("#new-ses-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const [pKind, pWs] = document.querySelector("#ns-place").value.split(":");
+    const [pKind] = document.querySelector("#ns-place").value.split(":");
     const path = normalizeProjectPath(document.querySelector("#ns-path").value.trim() || "/home/iodide/ligand");
-    const placement = pKind === "tin" ? { kind: "tin", path } : { kind: "sandbox", workspace: pWs, path };
+    const sandbox = pKind === "sandbox";
+    const placement = { kind: "tin", path };
     const grants = [];
     if (document.querySelector("#ns-grant-spend").checked) {
       grants.push({ kind: "spend", budget_usd: Number(document.querySelector("#ns-spend-usd").value || 10), spent_usd: 0 });
@@ -2688,6 +3636,7 @@ function openNewSessionModal(ctx, container) {
     const payload = {
       model: document.querySelector("#ns-model").value,
       placement,
+      sandbox,
       mode: document.querySelector("#ns-mode").value,
       grants,
     };
