@@ -194,7 +194,7 @@ class Wiki:
     # ---- git ------------------------------------------------------------------------------
     def _git(self, *args, env_author: tuple[str, str] | None = None, check=True) -> str:
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": self.root, "GIT_CONFIG_NOSYSTEM": "1",
-               "GIT_CONFIG_GLOBAL": "/dev/null", "LC_ALL": "C"}
+               "GIT_CONFIG_GLOBAL": "/dev/null", "LC_ALL": "C", "GIT_LITERAL_PATHSPECS": "1"}
         name, email = env_author or ("ligand", "ligand@localhost")
         env.update({"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
                     "GIT_COMMITTER_NAME": "ligand", "GIT_COMMITTER_EMAIL": "ligand@localhost"})
@@ -228,7 +228,7 @@ class Wiki:
             if not re.fullmatch(r"[0-9a-f]{7,40}", rev):
                 raise WikiError(400, "bad rev")
             r = subprocess.run(["git", "-C", self.root, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "show", "--end-of-options", f"{rev}:{rel}"],
-                               capture_output=True, text=True)
+                               capture_output=True, text=True, env={**os.environ, "GIT_LITERAL_PATHSPECS": "1"})
             if r.returncode:
                 raise WikiError(404, f"{slug} has no revision {rev}")
             return r.stdout

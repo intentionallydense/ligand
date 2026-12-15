@@ -97,10 +97,12 @@ def fingerprint(cwd: str) -> str | None:
     repo config, so it must never run outside the sandbox on anything a sandbox can write."""
     if not git_root(cwd):
         return None
+    env = {**os.environ, "GIT_LITERAL_PATHSPECS": "1"}
     try:
         out = subprocess.run(["git", *SAFE_GIT, "-C", cwd, "status", "--porcelain=v1", "-z",
-                              "--untracked-files=normal"], capture_output=True, timeout=20)
-        head = subprocess.run(["git", *SAFE_GIT, "-C", cwd, "rev-parse", "HEAD"], capture_output=True, timeout=20)
+                              "--untracked-files=normal"], capture_output=True, timeout=20, env=env)
+        head = subprocess.run(["git", *SAFE_GIT, "-C", cwd, "rev-parse", "HEAD"], capture_output=True, timeout=20,
+                              env=env)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if out.returncode:

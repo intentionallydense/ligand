@@ -7,6 +7,7 @@ the session's job list on `session.jobs` and polls running jobs. When one ends i
 - a turn is running: the notice joins it and the model sees it at its next step (like a steer);
 - idle: a new turn starts so the agent can react;
 - rate-limited: the turn starts once `backoff_until` has passed;
+- its sandbox is being merged or discarded: the turn starts afterwards (never, if discarded);
 - ended: the notice is recorded, nothing wakes.
 Never more than WAKE_CAP job-woken turns in a row without a human message, and none after the user interrupted
 until they write again (wake_blocked); the notices are still recorded and seen with the next human message.
@@ -246,7 +247,7 @@ class Jobs:
                     self.note_not_woken(sid, t["id"], why)
                 st.end_turn(t["id"])
                 return
-            if self._backing_off(s):
+            if self._backing_off(s) or sid in r.held:   # or its sandbox is being merged or discarded
                 st.end_turn(t["id"])
                 self.deferred.add(sid)
                 self.ensure_watcher()
@@ -261,6 +262,8 @@ class Jobs:
         s = st.session(sid)
         if self.runner.sandbox_off(s):
             return "sandboxes_disabled"
+        if ((s or {}).get("workspace_status") or {}).get("state") == "discarded":
+            return "discarded"
         items = [i for i in st.items(sid) if not (i.get("queued") or i.get("cancelled"))]
         humans = {p["id"] for p in st.participants() if p["kind"] == "human"}
         last = max((n for n, i in enumerate(items) if i["type"] == "message" and i.get("role") == "user"
@@ -286,6 +289,7 @@ class Jobs:
                 return
         text = {"sandboxes_disabled": "Background job notices won't wake the agent: sandboxed sessions are turned "
                                       "off on this server.",
+                "discarded": "Background job notices won't wake the agent: the session's sandbox was discarded.",
                 "interrupted": "Background job notices won't wake the agent: the session was interrupted. "
                                "They will be seen with your next message.",
                 "cap": f"Background job notices won't wake the agent: it has been woken {WAKE_CAP} times in a "
@@ -305,7 +309,7 @@ class Jobs:
             if not s or s["state"] == "ended" or r.active_turn.get(sid):
                 self.deferred.discard(sid)   # a running turn sees the notice in its history
                 return True
-            if self._backing_off(s):
+            if self._backing_off(s) or sid in r.held:
                 return False
             self.deferred.discard(sid)
             why = self.wake_blocked(sid)
