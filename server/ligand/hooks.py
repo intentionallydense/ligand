@@ -57,6 +57,8 @@ def _to_cc(name: str, args: dict, cwd: str, home: str) -> tuple[str, dict]:
                 d["timeout"] = int(float(a["timeout"]) * 1000)   # ligand: seconds; Claude Code: ms
             except (TypeError, ValueError):
                 pass
+        if a.get("background"):   # a background job (jobs.py) is a Bash call with Claude Code's flag
+            d["run_in_background"] = True
         return "Bash", d
     if name == "read_file":
         d = {"file_path": _abs(a.get("path"), cwd, home)}
@@ -78,6 +80,8 @@ def _from_cc(name: str, inp: dict) -> dict:
         d = {"command": inp.get("command", "")}
         if isinstance(inp.get("timeout"), (int, float)):
             d["timeout"] = inp["timeout"] / 1000
+        if inp.get("run_in_background"):
+            d["background"] = True
         return d
     if name == "read_file":
         return {"path": inp.get("file_path", ""), **{k: inp[k] for k in ("offset", "limit") if k in inp}}

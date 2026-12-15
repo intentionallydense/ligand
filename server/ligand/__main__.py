@@ -93,6 +93,9 @@ def main(argv=None):
     runner.hooks = Hooks(runner.executor, cfg.get("hooks"), cfg.get("claude_settings_hooks", True),
                          cfg.get("claude_settings_events"))   # default: PreToolUse + PostToolUse only
     store.internal_agent()
+    n = runner.jobs.resume()   # background jobs left running: keep watching (the worker re-adopts them)
+    if n:
+        print(f"watching {n} background job(s) from a previous process", flush=True)
     httpd = serve(store, runner, cfg["models"], cfg["host"], cfg["port"])
     print(f"ligand on http://{cfg['host']}:{cfg['port']}", flush=True)
     stop = threading.Event()

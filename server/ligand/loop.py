@@ -37,6 +37,10 @@ def _wiki_call(fn):
     return run
 
 
+def _is_job_notice(it: dict) -> bool:
+    return it["type"] == "notice" and it.get("kind") == "job"
+
+
 def _brief_page(p):
     return {k: p[k] for k in ("slug", "namespace", "title", "rev", "owner", "frontmatter", "body_md",
                               "links_out", "updated_at", "updated_by") if k in p}
@@ -232,6 +236,8 @@ SESSION_TOOLS = {
         ["path"]),
         _view_image),
 }
+from . import jobs as J  # noqa: E402 - needs SPILL_DIR/_safe above
+SESSION_TOOLS.update(J.tools())
 
 
 SYSTEM = """You are {display}, working in ligand, a shared workspace on Sylvia's server "tin".
@@ -263,6 +269,7 @@ class Runner:
         self.active_turn: dict[str, str] = {}         # session id -> running turn id
         self.queue: dict[str, list] = {}              # session id -> [(turn, item id)] waiting for the turn to end
         self.lock = threading.RLock()
+        self.jobs = J.Jobs(self, SPILL_DIR)   # background jobs (bash background=true); jobs.py
 
     # ---- models ------------------------------------------------------------------------------
     CONNECTION_LABELS = {"go": "OpenCode Go", "stub": "Stub (tests)"}
@@ -430,6 +437,13 @@ class Runner:
                 else:
                     msgs.append({"role": "user", "content": content})
                 open_asst = None
+            elif _is_job_notice(it):   # a background job ended: the model sees it as a message from ligand
+                text = f"[ligand job notice] {it['text']}"
+                if msgs and msgs[-1]["role"] == "user":
+                    msgs[-1]["content"] += "\n\n" + text
+                else:
+                    msgs.append({"role": "user", "content": text})
+                open_asst = None
             elif it["type"] == "message":
                 if msgs and msgs[-1]["role"] == "assistant" and not msgs[-1].get("tool_calls"):
                     msgs[-1]["content"] = ((msgs[-1]["content"] or "") + "\n\n" + it["text"]).strip()
@@ -558,14 +572,23 @@ class Runner:
                     self.start_turn(sid, nxt)
                 else:
                     # a steer that arrived after the model's last call would go unanswered: answer it now
+                    # (likewise a background job's exit notice)
                     live = [i for i in st.items(sid) if not i.get("queued") and not i.get("cancelled")
-                            and i["type"] in ("message", "tool_call", "tool_result")]
-                    if live and live[-1]["type"] == "message" and live[-1]["role"] == "user" \
-                            and live[-1].get("steered") and not cancel.is_set():
-                        from .store import new_id, now as _now
-                        t = st.create_turn({"id": new_id("trn"), "session": sid, "actor": live[-1]["actor"],
-                                            "client_id": None, "started": _now(), "ended": None})
-                        self.start_turn(sid, t)
+                            and (i["type"] in ("message", "tool_call", "tool_result") or _is_job_notice(i))]
+                    # ...but only if the model got to run this turn: a turn that failed (provider error) must not
+                    # restart itself forever on the same notice
+                    job_note = bool(live) and _is_job_notice(live[-1]) and any(
+                        i["turn"] == turn["id"] and i["type"] in ("message", "tool_call") for i in live)
+                    if live and not cancel.is_set() and (job_note or (
+                            live[-1]["type"] == "message" and live[-1]["role"] == "user" and live[-1].get("steered"))):
+                        if job_note and self.jobs._backing_off(st.session(sid)):
+                            self.jobs.deferred.add(sid)
+                            self.jobs.ensure_watcher()
+                        else:
+                            from .store import new_id, now as _now
+                            t = st.create_turn({"id": new_id("trn"), "session": sid, "actor": live[-1]["actor"],
+                                                "client_id": None, "started": _now(), "ended": None})
+                            self.start_turn(sid, t)
                     elif st.session(sid).get("state") != "rate_limited":
                         self.folder.kick(sid)   # idle: fold older history into memories, a few units at a time
 
@@ -781,7 +804,9 @@ class Runner:
         t0 = time.monotonic()
         ctx = T.Ctx(cwd=session["placement"]["path"], cancelled=cancel.is_set)
         try:
-            if name in SESSION_TOOLS:
+            if name == "bash" and args.get("background"):
+                res = self.jobs.start(session, args.get("command"), call_id)
+            elif name in SESSION_TOOLS:
                 res = SESSION_TOOLS[name][1](self, session, **args)
             elif name in WIKI_TOOLS:
                 res = WIKI_TOOLS[name][1](self.wiki, self._wiki_actor(session), **args)

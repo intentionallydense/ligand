@@ -46,6 +46,8 @@ class Api:
             ("POST", r"/api/sessions/(ses_\w+)/interrupt", self.post_interrupt),
             ("DELETE", r"/api/sessions/(ses_\w+)/queued/(itm_\w+)", self.delete_queued),
             ("GET", r"/api/usage", self.get_usage),
+            ("GET", r"/api/sessions/(ses_\w+)/jobs/(job_\w+)", self.get_job),
+            ("POST", r"/api/sessions/(ses_\w+)/jobs/(job_\w+)/kill", self.kill_job),
             ("GET", r"/api/fs/dirs", self.fs_dirs),
             ("GET", r"/api/projects", self.projects),
             ("GET", r"/api/wiki/index", self.wiki_index),
@@ -346,6 +348,32 @@ class Api:
             self.store.update_item(sid, iid, patch={"cancelled": True, "queued": False})
             self.store.end_turn(hit[0][0]["id"])
         return 200, {"cancelled": iid}
+
+    def get_job(self, me, body, q, sid, jid):
+        """One background job plus the tail of its log (`?lines=`, default 40)."""
+        s = self.store.session(sid)
+        if not s or not self._visible(me, s):
+            return 404, {"error": "no such session"}
+        job = next((j for j in s.get("jobs") or [] if j["id"] == jid), None)
+        if not job:
+            return 404, {"error": "no such job"}
+        from .tools import Ctx
+        r = self.runner.executor("job_tail", {"dir": self.runner.jobs.job_dir(sid), "job": jid,
+                                              "lines": int(self._q(q, "lines", "40") or 40)}, Ctx(cwd="/"))
+        st = json.loads(r.text) if r.ok else {}
+        return 200, {"job": job, "tail": st.get("tail", ""), "bytes": st.get("bytes", 0)}
+
+    def kill_job(self, me, body, q, sid, jid):
+        s = self.store.session(sid)
+        if not s or not self._visible(me, s):
+            return 404, {"error": "no such session"}
+        if me["kind"] != "human":
+            return 403, {"error": "humans only (agents use the job_kill tool)"}
+        r = self.runner.jobs.kill(s, jid)
+        if not r.ok:
+            return (404 if r.summary == "not found" else 502), {"error": r.text}
+        job = next((j for j in self.store.session(sid).get("jobs") or [] if j["id"] == jid), None)
+        return 200, {"job": job}
 
     def post_interrupt(self, me, body, q, sid):
         s = self.store.session(sid)

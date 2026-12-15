@@ -68,7 +68,8 @@ Items are an ordered, append-only list; the UI renders by `type`:
   lower recalls; the model sees the coarsest recalls that tile the folded prefix. Folding runs after turns end.
 - `approval`: see below
 - `steps`: `{ "steps": [ { "text": "...", "state": "todo" | "doing" | "done" } ] }` (pinned checklist; latest item wins)
-- `notice`: `{ "kind": "grant_used" | "budget_warn" | "rate_limit" | "placement_snapshot" | "info", "text": "..." }`
+- `notice`: `{ "kind": "grant_used" | "budget_warn" | "rate_limit" | "placement_snapshot" | "info" | "job", "text": "..." }`
+  (`job`: a background job ended; carries `"job": Job` too. See Background jobs.)
 
 ## Approval
 Persisted; survives restarts (Mica #204). Three-way domain-native card.
@@ -176,6 +177,9 @@ POST   /api/sessions/:id/grants           add/remove a grant (human only)
 GET    /api/sessions/:id/diff             git/overlay unified diff for sandbox workspace
 POST   /api/sessions/:id/land             {strategy: "merge" | "branch"} (human only; merges/keeps sandbox work)
 POST   /api/sessions/:id/discard          discard sandbox overlay/worktree (human only)
+
+GET    /api/sessions/:id/jobs/:job?lines=40   {job: Job, tail: "last lines of its log", bytes} (see Background jobs)
+POST   /api/sessions/:id/jobs/:job/kill       human only -> {job: Job} (state "killed"); agents use the job_kill tool
 
 # Approvals & blobs
 POST   /api/approvals/:id                 {choice, note?} -> 200 idempotent if same choice; 409 if already decided differently
@@ -335,3 +339,35 @@ Not supported: http/prompt/agent/mcp_tool hooks, `onFailure`, `async`, `updatedT
   (render as a system note, not as the human). At most 8 consecutive Stop continuations per turn.
 - PostToolUse exit-2 stderr / `decision: "block"` reason and PreToolUse/PostToolUse `additionalContext` are
   appended to `tool_result.text`.
+
+## Background jobs (12-15) — draft, pending Mica's confirmation
+Long commands (builds, GPU runs) no longer have to fit in the 10-minute foreground `bash` limit. The model calls
+`bash` with `background: true`; the worker starts it as the session user in its own process group and the tool
+returns a job id at once. Output (stdout+stderr) goes to `~/.cache/ligand/sessions/<sid>/jobs/<job>.log` (beside
+the spill files). Model tools: `job_status {job, lines?}`, `job_kill {job}` (TERM, then KILL after 3 s, to the
+job's process group by recorded pid, never by pattern), `job_list {}`. Interrupting a turn does not stop jobs.
+
+Additive session field (kept in step by `session.updated` patches `{"jobs": [...]}`, the whole list each time):
+```json
+"jobs": [ { "id": "job_01J...", "command": "nix build .#app",   // first 500 chars
+            "call_id": "call_...",                               // the bash call that started it
+            "state": "running" | "exited" | "killed" | "lost",   // lost = process gone, no exit code (reboot)
+            "exit_code": null | 0,                               // set when state is "exited"
+            "pid": 12345, "log": "/home/iodide/.cache/ligand/sessions/ses_.../jobs/job_....log",
+            "started": "2026-12-15T10:00:00.000Z", "ended": null | "..." } ]
+```
+Running jobs are all kept; the last 20 finished ones stay listed (their logs stay on disk, pruned after 30 days).
+
+When a job ends on its own (not via a kill), ligand appends a `notice` item
+`{ "kind": "job", "text": "Background job job_... (`cmd`) exited 0 after 4m 2s.\nLast lines of <log>: ...", "job": Job }`.
+The model sees this notice as a user-side message, so it can react. Delivery reuses queue/steer:
+- turn running: the notice joins that turn (`item.turn` = running turn) and the model sees it at its next step;
+- idle: ligand starts a new turn (`turn.started` with `actor` = the session's agent, `wake: "job"`, `client_id`
+  null) holding the notice, and the agent runs;
+- `rate_limited` with `backoff_until` in the future: the notice is recorded now, the wake turn starts after it;
+- `ended`: the notice is recorded, nothing wakes.
+Jobs survive a ligand server restart (it resumes watching from `session.jobs`) and a ligand-worker restart (the
+worker keeps pid/exit files and re-adopts) (the worker unit
+has `KillMode=process`, so restarting it doesn't kill its jobs). A background `bash` call goes through
+PreToolUse hooks like any `Bash` call (`tool_input` = `{command, run_in_background: true}`); a hook can deny or
+rewrite it before the job starts.

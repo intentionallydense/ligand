@@ -40,7 +40,9 @@ def _path(ctx: Ctx, p: str) -> str:
     return os.path.normpath(os.path.join(ctx.cwd, os.path.expanduser(p)))
 
 
-def bash(ctx: Ctx, command: str, timeout: float | None = None) -> ToolResult:
+def bash(ctx: Ctx, command: str, timeout: float | None = None, background: bool = False) -> ToolResult:
+    if background:   # the server turns these into jobs (loop.py -> jobs.py); a bare worker can't track them
+        return ToolResult(False, "background jobs are started by the ligand server", "error")
     t = min(float(timeout or ctx.timeout), ctx.timeout)
     env = {**os.environ, **ctx.env}
     p = subprocess.Popen(["bash", "-lc", command], cwd=ctx.cwd, env=env, stdout=subprocess.PIPE,
@@ -276,8 +278,158 @@ def hook_settings(ctx: Ctx, path: str | None = None) -> ToolResult:
     return ToolResult(True, _json.dumps(out), "ok")
 
 
+
+# ---- background jobs (internal; the server's jobs.py drives them) --------------------------------------
+# A job is `bash -lc <command>` in its own session/process group, started by the worker as the session user.
+# Files in `dir` (~/.cache/ligand/sessions/<sid>/jobs): <job>.json (pid, start time), <job>.log (stdout+stderr),
+# <job>.exit (exit code written by the wrapper shell, or "killed"). The worker keeps no state, so a restarted
+# worker (or server) re-adopts running jobs from these files; a job whose process is gone with no exit file
+# is "lost" (e.g. the machine rebooted).
+JOB_WRAP = 'bash -lc "$1" >>"$2" 2>&1 </dev/null; echo $? >"$3.tmp"; mv -f "$3.tmp" "$3"'
+JOB_ID = re.compile(r"job_[A-Za-z0-9]{1,40}")
+TAIL_BYTES = 64 * 1024
+
+
+def _job_files(dir: str, job: str) -> tuple[str, str, str, str]:
+    if not JOB_ID.fullmatch(job or ""):
+        raise ValueError(f"bad job id {job!r}")
+    d = os.path.expanduser(dir)
+    b = os.path.join(d, job)
+    return d, b + ".json", b + ".log", b + ".exit"
+
+
+def _proc_start(pid: int) -> int | None:
+    """Kernel start time of a live (non-zombie) pid, which tells a reused pid apart from ours."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+    return None if fields[0] in ("Z", "X") else int(fields[19])
+
+
+def _tail(path: str, lines: int) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            n = f.tell()
+            f.seek(max(0, n - TAIL_BYTES))
+            data = f.read()
+    except OSError:
+        return ""
+    out = data.decode("utf-8", errors="replace").splitlines()[-max(0, lines):] if lines > 0 else []
+    return "\n".join(out)[-8000:]
+
+
+def _job_state(dir: str, job: str, lines: int = 0) -> dict:
+    import json as _json
+    _, meta_p, log, exit_p = _job_files(dir, job)
+    try:
+        with open(meta_p) as f:
+            meta = _json.load(f)
+    except (OSError, ValueError):
+        return {"job": job, "state": "lost", "exit_code": None, "ended": None, "log": log,
+                "error": "no record of this job"}
+
+    def ended():
+        code = None
+        try:
+            with open(exit_p) as f:
+                code = f.read().strip()
+            return code, os.path.getmtime(exit_p)
+        except OSError:
+            return None, None
+    code, at = ended()
+    if code is None and _proc_start(meta["pid"]) == meta.get("start_ticks") and meta.get("start_ticks") is not None:
+        st = {"state": "running", "exit_code": None, "ended": None}
+    else:
+        if code is None:
+            code, at = ended()   # it may have finished between the two looks
+        if code is None:
+            st = {"state": "lost", "exit_code": None, "ended": time.time()}
+        elif code == "killed":
+            st = {"state": "killed", "exit_code": None, "ended": at}
+        else:
+            st = {"state": "exited", "exit_code": int(code) if code.lstrip("-").isdigit() else None, "ended": at}
+    out = {"job": job, "pid": meta["pid"], "log": log, **st}
+    try:
+        out["bytes"] = os.path.getsize(log)
+    except OSError:
+        out["bytes"] = 0
+    if lines:
+        out["tail"] = _tail(log, lines)
+    return out
+
+
+def job_start(ctx: Ctx, dir: str, job: str, command: str) -> ToolResult:
+    import json as _json
+    d, meta_p, log, exit_p = _job_files(dir, job)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    env = {**os.environ, **ctx.env}
+    p = subprocess.Popen(["bash", "-c", JOB_WRAP, "ligand-job", command, log, exit_p], cwd=ctx.cwd, env=env,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)   # own session + process group (pgid = pid): outlives the call
+    meta = {"job": job, "pid": p.pid, "start_ticks": _proc_start(p.pid), "command": command, "cwd": ctx.cwd,
+            "started": time.time()}
+    threading.Thread(target=p.wait, daemon=True).start()   # reap it while we live; init reaps it after a restart
+    with open(meta_p + ".tmp", "w") as f:
+        _json.dump(meta, f)
+    os.replace(meta_p + ".tmp", meta_p)
+    return ToolResult(True, _json.dumps({**meta, "log": log}), "started")
+
+
+def job_poll(ctx: Ctx, jobs: list, lines: int = 20) -> ToolResult:
+    """States of several jobs at once ([{dir, job}]); finished ones carry the last `lines` lines of output."""
+    import json as _json
+    out = {}
+    for j in jobs:
+        try:
+            s = _job_state(j["dir"], j["job"])
+            if s["state"] != "running":
+                s["tail"] = _tail(s["log"], lines)
+        except (ValueError, KeyError) as e:
+            s = {"job": j.get("job"), "state": "lost", "exit_code": None, "ended": None, "error": str(e)}
+        out[j.get("job")] = s
+    return ToolResult(True, _json.dumps(out), "ok")
+
+
+def job_tail(ctx: Ctx, dir: str, job: str, lines: int = 40) -> ToolResult:
+    import json as _json
+    return ToolResult(True, _json.dumps(_job_state(dir, job, max(1, min(int(lines or 40), 500)))), "ok")
+
+
+def job_kill(ctx: Ctx, dir: str, job: str, grace: float = 3.0) -> ToolResult:
+    """SIGTERM the job's process group, SIGKILL it after `grace` s. By the recorded pid (checked against its
+    start time so a reused pid is never hit), never by pattern."""
+    import json as _json
+    _, meta_p, log, exit_p = _job_files(dir, job)
+    s = _job_state(dir, job)
+    if s["state"] != "running":
+        return ToolResult(True, _json.dumps(s), s["state"])
+    with open(meta_p) as f:
+        meta = _json.load(f)
+    pgid = meta["pid"]
+    # mark it first, so a poll during the grace period never mistakes the dying job for a lost one
+    with open(exit_p + ".kill", "w") as f:
+        f.write("killed\n")
+    os.replace(exit_p + ".kill", exit_p)
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline and _proc_start(pgid) == meta.get("start_ticks"):
+        time.sleep(0.05)
+    try:   # stragglers that ignored TERM (a pgid can't be reused while its group still has members)
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    return ToolResult(True, _json.dumps(_job_state(dir, job, 20)), "killed")
+
+
 INTERNAL = {"check_dir": check_dir, "list_dirs": list_dirs, "find_projects": find_projects, "read_image": read_image,
-            "run_hook": run_hook, "hook_settings": hook_settings}
+            "run_hook": run_hook, "hook_settings": hook_settings,
+            "job_start": job_start, "job_poll": job_poll, "job_tail": job_tail, "job_kill": job_kill}
 
 
 def _schema(name, desc, props, required):
@@ -286,8 +438,12 @@ def _schema(name, desc, props, required):
 
 
 TOOLS = {
-    "bash": (_schema("bash", "Run a shell command in the session folder. Returns combined stdout/stderr.",
-                     {"command": {"type": "string"}, "timeout": {"type": "number", "description": "seconds"}},
+    "bash": (_schema("bash", "Run a shell command in the session folder. Returns combined stdout/stderr. Foreground "
+                             "commands are killed after 10 minutes: for builds, training or anything long, set "
+                             "background=true to get a job id at once (output goes to a log file); you get a notice "
+                             "when it exits, and are woken if idle. See job_status / job_kill / job_list.",
+                     {"command": {"type": "string"}, "timeout": {"type": "number", "description": "seconds"},
+                      "background": {"type": "boolean", "description": "run as a background job"}},
                      ["command"]), bash),
     "read_file": (_schema("read_file", "Read a text file with line numbers.",
                           {"path": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}},
