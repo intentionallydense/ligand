@@ -34,6 +34,7 @@ let
     host = "127.0.0.1";
     inherit port;
     worker_socket = "/run/ligand-worker/worker.sock";
+    owner = "sylvia";  # participant handle allowed to edit the base prompt and house rules (CLAUDE.md)
     providers.go = {
       type = "openai";
       base_url = "https://opencode.ai/zen/go/v1";
