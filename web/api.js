@@ -610,11 +610,116 @@ export function createDemoState() {
         context_view: null,
       },
       {
-        id: "itm_07",
+        id: "itm_rec_l1a",
         turn: "trn_01",
         seq: 7,
         actor: "ptc_ligand_go",
-        at: "2026-12-14T17:12:15Z",
+        at: "2026-12-14T17:13:00Z",
+        type: "recall",
+        level: 1,
+        from_seq: 1,
+        to_seq: 3,
+        from_turn: 1,
+        to_turn: 1,
+        model: "deepseek-v4.1-flash",
+        text: "Reviewed Sylvia's request to check Move_Checklist utility meter steps and calendar dates (Move-out 15 Dec, Flight 21 Dec).",
+        edited: {
+          by: "ptc_sylvia",
+          handle: "sylvia",
+          at: "2026-12-14T17:13:30Z",
+          original_text: "Reviewed request to check Move_Checklist utility meter steps.",
+        },
+        edits: [],
+      },
+      {
+        id: "itm_rec_l2",
+        turn: "trn_01",
+        seq: 8,
+        actor: "ptc_ligand_go",
+        at: "2026-12-14T17:14:00Z",
+        type: "recall",
+        level: 2,
+        from_seq: 1,
+        to_seq: 6,
+        from_turn: 1,
+        to_turn: 1,
+        model: "deepseek-v4.1-flash",
+        text: "Checked Move_Checklist and December calendar (Move-out 15 Dec, Flight 21 Dec). Patched Move_Checklist -> rev 7f3a91c with gas/electric meter photos and router return, and linked [[Flight_Dec_21]].",
+        edited: null,
+        edits: [
+          {
+            by: "ptc_sylvia",
+            handle: "sylvia",
+            at: "2026-12-14T17:13:30Z",
+            recall_id: "itm_rec_l1a",
+          },
+        ],
+      },
+      {
+        id: "itm_08",
+        turn: "trn_02",
+        seq: 9,
+        actor: "ptc_sylvia",
+        at: "2026-12-14T17:15:00Z",
+        type: "message",
+        role: "user",
+        text: "Can you scan the repo for any remaining stale references before we push the branch?",
+        attachments: [],
+        context_view: null,
+      },
+      {
+        id: "itm_09",
+        turn: "trn_02",
+        seq: 10,
+        actor: "ptc_ligand_go",
+        at: "2026-12-14T17:15:04Z",
+        type: "tool_call",
+        call_id: "call_grep_02",
+        tool: "bash",
+        args: { command: "rg -n 'Move_Checklist|old_eval|stale' web/ server/" },
+        args_canonical: 'bash(command="rg -n \'Move_Checklist|old_eval|stale\' web/ server/")',
+        risk: [],
+        status: "done",
+      },
+      {
+        id: "itm_10",
+        turn: "trn_02",
+        seq: 11,
+        actor: "ptc_ligand_go",
+        at: "2026-12-14T17:15:06Z",
+        type: "tool_result",
+        call_id: "call_grep_02",
+        ok: true,
+        summary: "rg output: 312 matches across web/ and server/ (18.0 KB)",
+        text: "web/api.js:649: Move_Checklist\nweb/harness.js:142: stale_refs\nserver/ligand/server.py:86: project-stale\n... (309 more lines)",
+        bytes: 18420,
+        spill: "/home/iodide/.cache/ligand/sessions/ses_01JFMOVE001/spills/call_grep_02.txt",
+        restored: null,
+        body_ref: null,
+      },
+      {
+        id: "itm_11",
+        turn: "trn_02",
+        seq: 12,
+        actor: "ptc_ligand_go",
+        at: "2026-12-14T17:15:12Z",
+        type: "message",
+        role: "assistant",
+        text: "Verified all references across `web/` and `server/`; only `AGENTS.md` had one stale path reference (`scripts/old_eval.py`). Ready to push once approved.",
+        attachments: [],
+        context_view: null,
+        pinned: {
+          by: "ptc_sylvia",
+          handle: "sylvia",
+          at: "2026-12-14T17:16:00Z",
+        },
+      },
+      {
+        id: "itm_07",
+        turn: "trn_02",
+        seq: 13,
+        actor: "ptc_ligand_go",
+        at: "2026-12-14T17:15:15Z",
         type: "approval",
         ...pendingApproval,
       },
@@ -1568,9 +1673,10 @@ export class LigandApi {
       }
       const err = new Error(detail);
       err.status = res.status;
+      err.reason = errJson && typeof errJson === "object" ? (errJson.reason ?? null) : null;
+      err.details = errJson && typeof errJson === "object" ? errJson : null;
       if (errJson && typeof errJson === "object") {
         err.data = errJson;
-        if (errJson.reason !== undefined) err.reason = errJson.reason;
         if (errJson.conflicts !== undefined) err.conflicts = errJson.conflicts;
         if (errJson.would_overwrite !== undefined) err.would_overwrite = errJson.would_overwrite;
         if (errJson.workspace_status !== undefined) err.workspace_status = errJson.workspace_status;
@@ -1690,6 +1796,61 @@ export class LigandApi {
 
   patchSession(id, patch) {
     return this.updateSession(id, patch);
+  }
+
+  getItems(sessionId, after = 0, upto = null) {
+    const qs =
+      upto != null
+        ? `?after=${encodeURIComponent(after)}&upto=${encodeURIComponent(upto)}`
+        : `?after=${encodeURIComponent(after)}`;
+    return this.request("GET", `/api/sessions/${encodeURIComponent(sessionId)}/items${qs}`);
+  }
+
+  // --- Context & Memory Controls (docs/wire.md: Context 12-15) ---
+  getSessionContext(sessionId) {
+    return this.request("GET", `/api/sessions/${encodeURIComponent(sessionId)}/context`);
+  }
+
+  foldSessionContext(sessionId) {
+    return this.request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/fold`, {});
+  }
+
+  patchSessionRecall(sessionId, recallId, { text, base_sha }) {
+    return this.request(
+      "PATCH",
+      `/api/sessions/${encodeURIComponent(sessionId)}/recalls/${encodeURIComponent(recallId)}`,
+      { text, base_sha }
+    );
+  }
+
+  pinSessionItem(sessionId, itemId) {
+    return this.request(
+      "POST",
+      `/api/sessions/${encodeURIComponent(sessionId)}/pins/${encodeURIComponent(itemId)}`,
+      {}
+    );
+  }
+
+  unpinSessionItem(sessionId, itemId) {
+    return this.request(
+      "DELETE",
+      `/api/sessions/${encodeURIComponent(sessionId)}/pins/${encodeURIComponent(itemId)}`
+    );
+  }
+
+  restoreElidedOutput(sessionId, callId) {
+    return this.request(
+      "POST",
+      `/api/sessions/${encodeURIComponent(sessionId)}/elided/${encodeURIComponent(callId)}/restore`,
+      {}
+    );
+  }
+
+  unrestoreElidedOutput(sessionId, callId) {
+    return this.request(
+      "DELETE",
+      `/api/sessions/${encodeURIComponent(sessionId)}/elided/${encodeURIComponent(callId)}/restore`
+    );
   }
 
   sendInput(sessionId, { client_id, text, attachments = [], context_view = null, delivery = "queue" }) {
@@ -2017,6 +2178,7 @@ export class LigandApi {
       "project.proposal.updated",
       "project.error",
       "prompt.updated",
+      "context.updated",
       "presence",
       "stream.resync",
     ];
@@ -3305,6 +3467,31 @@ export class LigandApi {
       }
     }
 
+    // --- Context & Items demo routes ---
+    const itemsMatch = p.match(/^\/api\/sessions\/([^/]+)\/items$/);
+    if (method === "GET" && itemsMatch) {
+      const sid = decodeURIComponent(itemsMatch[1]);
+      const ses = this.demo.sessions.find((s) => s.id === sid);
+      if (!ses) throw Object.assign(new Error("no such session"), { status: 404, reason: null, details: { error: "no such session" } });
+      const after = Number(u.searchParams.get("after") || "0");
+      const all = this.demo.itemsBySession[sid] || [];
+      let filtered = all.filter((it) => typeof it.seq === "number" && it.seq > after);
+      if (u.searchParams.has("upto") && u.searchParams.get("upto") !== "") {
+        const upto = Number(u.searchParams.get("upto"));
+        filtered = filtered.filter((it) => it.seq <= upto);
+      }
+      return { items: filtered.map((it) => ({ ...it })) };
+    }
+
+    if (
+      /^\/api\/sessions\/[^/]+\/(context|fold)$/.test(p) ||
+      /^\/api\/sessions\/[^/]+\/recalls\/[^/]+$/.test(p) ||
+      /^\/api\/sessions\/[^/]+\/pins\/[^/]+$/.test(p) ||
+      /^\/api\/sessions\/[^/]+\/elided\/[^/]+\/restore$/.test(p)
+    ) {
+      return this._demoContextRequest(method, p, u, body);
+    }
+
     // --- System Prompt & Project State demo routes ---
     if (
       p === "/api/prompt/base" ||
@@ -3936,6 +4123,484 @@ export class LigandApi {
       }
     }
 
-    throw Object.assign(new Error(`Demo route not implemented: ${method} ${p}`), { status: 404 });
+    throw Object.assign(new Error(`Demo route not implemented: ${method} ${p}`), { status: 404, reason: null, details: null });
+  }
+
+  _demoError(status, payload) {
+    const obj = typeof payload === "string" ? { error: payload } : { ...(payload || {}) };
+    const err = new Error(obj.error || `HTTP ${status}`);
+    err.status = status;
+    err.reason = obj.reason ?? null;
+    err.details = obj;
+    err.data = obj;
+    if (obj.current !== undefined) err.current = obj.current;
+    if (obj.current_sha !== undefined) err.current_sha = obj.current_sha;
+    return err;
+  }
+
+  _demoContextWriteCheck(sid) {
+    const ses = this.demo.sessions.find((s) => s.id === sid);
+    if (!ses) throw this._demoError(404, { error: "no such session" });
+    if (!this._demoIsHuman()) throw this._demoError(403, { error: "humans only" });
+    if (ses.state === "ended") {
+      throw this._demoError(409, { error: "the session has ended", reason: "ended" });
+    }
+    if (ses.workspace_status?.state === "discarded") {
+      throw this._demoError(409, { error: "this session's sandbox was discarded", reason: "discarded" });
+    }
+    if (ses.placement?.kind === "sandbox" && this.demo.features?.sandboxes === false) {
+      throw this._demoError(503, {
+        error:
+          'sandboxed sessions are turned off on this server (config "sandboxes": true turns them on); existing ones can be viewed and discarded, not run or merged',
+        reason: "sandboxes_disabled",
+      });
+    }
+    return ses;
+  }
+
+  _demoSelectActiveRecalls(items) {
+    const recalls = (items || []).filter((it) => it && it.type === "recall" && !it.cancelled);
+    return recalls
+      .filter(
+        (r) =>
+          !recalls.some(
+            (o) =>
+              o !== r &&
+              Number(o.level || 1) > Number(r.level || 1) &&
+              Number(o.from_seq || 0) <= Number(r.from_seq || 0) &&
+              Number(r.to_seq || 0) <= Number(o.to_seq || 0)
+          )
+      )
+      .sort((a, b) => Number(a.from_seq || 0) - Number(b.from_seq || 0));
+  }
+
+  async _demoBuildContextView(ses) {
+    const items = (this.demo.itemsBySession[ses.id] || []).filter(
+      (it) => it && !it.cancelled && !it.queued && !it.hook_blocked
+    );
+    const activeRecalls = this._demoSelectActiveRecalls(items);
+    const activeIds = new Set(activeRecalls.map((r) => r.id));
+    const maxRecallSeq = activeRecalls.length ? Math.max(...activeRecalls.map((r) => Number(r.to_seq || 0))) : 0;
+
+    // Assign turn numbers to items (1-indexed by user messages)
+    const turnBySeq = new Map();
+    let curTurn = 0;
+    for (const it of items) {
+      if (it.type === "message" && it.role === "user" && !it.hook_feedback) {
+        curTurn += 1;
+      }
+      if (typeof it.seq === "number") {
+        turnBySeq.set(it.seq, Math.max(1, curTurn));
+      }
+    }
+
+    const allRecalls = items
+      .filter((it) => it.type === "recall")
+      .sort((a, b) => Number(a.from_seq || 0) - Number(b.from_seq || 0) || Number(a.level || 1) - Number(b.level || 1));
+
+    const recallsOut = [];
+    for (const r of allRecalls) {
+      const text = String(r.text || "");
+      const sha = await this._demoTextSha(text);
+      const tok = Math.max(20, Math.round(text.length / 4) + 120);
+      recallsOut.push({
+        id: r.id,
+        active: activeIds.has(r.id),
+        level: Number(r.level || 1),
+        from_seq: Number(r.from_seq || 1),
+        to_seq: Number(r.to_seq || 1),
+        from_turn: Number(r.from_turn || 1),
+        to_turn: Number(r.to_turn || 1),
+        tokens: tok,
+        text,
+        sha,
+        model: r.model || ses.model || null,
+        edited: r.edited ? { ...r.edited } : null,
+        edits: Array.isArray(r.edits) ? r.edits.map((e) => ({ ...e })) : [],
+      });
+    }
+
+    // Timeline: active recalls + remaining raw tail
+    const timeline = activeRecalls.map((r) => ({
+      from_seq: Number(r.from_seq || 1),
+      to_seq: Number(r.to_seq || 1),
+      from_turn: Number(r.from_turn || 1),
+      to_turn: Number(r.to_turn || 1),
+      fidelity: "recall",
+      level: Number(r.level || 1),
+      recall_id: r.id,
+    }));
+    const rawItems = items.filter(
+      (it) => it.type !== "recall" && typeof it.seq === "number" && it.seq > maxRecallSeq
+    );
+    if (rawItems.length > 0) {
+      const firstSeq = rawItems[0].seq;
+      const lastSeq = rawItems[rawItems.length - 1].seq;
+      timeline.push({
+        from_seq: firstSeq,
+        to_seq: lastSeq,
+        from_turn: turnBySeq.get(firstSeq) || 1,
+        to_turn: turnBySeq.get(lastSeq) || 1,
+        fidelity: "raw",
+        level: 0,
+      });
+    }
+
+    // Elided tool outputs past set-aside line (unfolded tool_results with spill or bytes >= 4096)
+    const toolNameByCall = new Map();
+    for (const it of items) {
+      if (it.type === "tool_call" && it.call_id) {
+        toolNameByCall.set(it.call_id, it.tool || null);
+      }
+    }
+    const elided = [];
+    for (const it of rawItems) {
+      if (it.type !== "tool_result" || !it.call_id) continue;
+      const byteLen = Number(it.bytes || encoder.encode(String(it.text || "")).length);
+      if (!it.spill && byteLen < 4096 && !it._demo_elided) continue;
+      const isRestored = Boolean(it.restored);
+      const pointerTok = 45;
+      const fullTok = Math.max(pointerTok + 200, Math.round(byteLen / 8.5));
+      const nowTok = isRestored ? fullTok : pointerTok;
+      const savedTok = isRestored ? 0 : Math.max(0, fullTok - pointerTok);
+      elided.push({
+        call_id: it.call_id,
+        seq: it.seq,
+        tool: toolNameByCall.get(it.call_id) || null,
+        summary: it.summary || "",
+        bytes: byteLen,
+        path: it.spill_missing ? null : (it.spill || null),
+        restored: isRestored,
+        tokens: nowTok,
+        saved_tokens: savedTok,
+      });
+    }
+
+    // Pinned messages
+    const pins = [];
+    for (const it of items) {
+      if (it.type === "message" && (it.role === "user" || it.role === "assistant") && it.pinned) {
+        const tok = Math.max(10, Math.round(String(it.text || "").length / 4));
+        pins.push({
+          item_id: it.id,
+          seq: it.seq,
+          turn: turnBySeq.get(it.seq) || 1,
+          role: it.role,
+          tokens: tok,
+        });
+      }
+    }
+
+    // Build all 10 canonical sections summing EXACTLY to used_tokens
+    const isMoveFixture = ses.id === "ses_01JFMOVE001";
+    const elidedRestoredBonus = elided.reduce((acc, e) => acc + (e.restored ? Math.max(0, e.tokens - 45) : 0), 0);
+    const recallsTok = recallsOut.filter((r) => r.active).reduce((acc, r) => acc + r.tokens, 0);
+    const pinsTok = pins.reduce((acc, p) => acc + p.tokens, 0);
+    const rawMsgTok = rawItems
+      .filter((it) => it.type === "message")
+      .reduce((acc, it) => acc + Math.max(20, Math.round(String(it.text || "").length / 4)), 0);
+
+    let sectionMap;
+    if (isMoveFixture) {
+      sectionMap = {
+        base: 2450,
+        house: 1180,
+        project: 4320,
+        tools: 3890,
+        recalls: Math.max(recallsTok, 920),
+        messages: 18400 + pinsTok,
+        tool_results: 9640 + elidedRestoredBonus,
+        images: 1600,
+        notes: ses.notes ? Math.max(60, Math.round(ses.notes.length / 4)) : 0,
+        other: 2710,
+      };
+    } else {
+      sectionMap = {
+        base: 2100,
+        house: 950,
+        project: 1200,
+        tools: 3400,
+        recalls: recallsTok,
+        messages: Math.max(120, rawMsgTok + pinsTok),
+        tool_results: elided.reduce((acc, e) => acc + e.tokens, 0),
+        images: 0,
+        notes: ses.notes ? Math.max(40, Math.round(ses.notes.length / 4)) : 0,
+        other: 320,
+      };
+    }
+
+    const SECTION_ORDER = [
+      "base",
+      "house",
+      "project",
+      "tools",
+      "recalls",
+      "messages",
+      "tool_results",
+      "images",
+      "notes",
+      "other",
+    ];
+    const sections = SECTION_ORDER.map((key) => ({ key, tokens: Math.max(0, Math.round(sectionMap[key] || 0)) }));
+    const used_tokens = sections.reduce((acc, s) => acc + s.tokens, 0);
+
+    const limit = ses.model === "deepseek-v4.1-flash" ? 1000000 : ses.model === "claude-opus-5-5" ? 200000 : 1000000;
+    const fold_at_tokens = isMoveFixture ? 61800 : 32000;
+    const estimated = !isMoveFixture;
+    const cache = isMoveFixture
+      ? { hit_rate: 0.93, cached_tokens: Math.round(used_tokens * 0.93), prompt_tokens: used_tokens }
+      : null;
+
+    return {
+      used_tokens,
+      estimated,
+      limit,
+      fold_at_tokens,
+      sections,
+      recalls: recallsOut,
+      timeline,
+      elided,
+      pins,
+      cache,
+      folding: Boolean(ses._demoFolding),
+      last_fold_error: (ses.memory && ses.memory.last_fold_error) || null,
+    };
+  }
+
+  async _demoContextRequest(method, p, u, body) {
+    // GET /api/sessions/:id/context
+    const ctxMatch = p.match(/^\/api\/sessions\/([^/]+)\/context$/);
+    if (method === "GET" && ctxMatch) {
+      const sid = decodeURIComponent(ctxMatch[1]);
+      const ses = this.demo.sessions.find((s) => s.id === sid);
+      if (!ses) throw this._demoError(404, { error: "no such session" });
+      return this._demoBuildContextView(ses);
+    }
+
+    // POST /api/sessions/:id/fold
+    const foldMatch = p.match(/^\/api\/sessions\/([^/]+)\/fold$/);
+    if (method === "POST" && foldMatch) {
+      const sid = decodeURIComponent(foldMatch[1]);
+      const ses = this._demoContextWriteCheck(sid);
+      if (ses.state === "running") {
+        throw this._demoError(409, { error: "the session is running; fold between turns", reason: "running" });
+      }
+      if (ses.merge_in_progress) {
+        throw this._demoError(409, { error: "a merge or discard is running in this session", reason: "busy" });
+      }
+      if (ses.state === "rate_limited" && ses.backoff_until) {
+        throw this._demoError(409, {
+          error: "the provider is rate limiting this session; try again later",
+          reason: "rate_limited",
+          backoff_until: ses.backoff_until,
+        });
+      }
+      if (ses._demoFolding) {
+        throw this._demoError(409, { error: "folding is already in progress", reason: "folding" });
+      }
+      const items = this.demo.itemsBySession[sid] || [];
+      let setAside = 0;
+      for (const it of items) {
+        if (it.type === "tool_result" && it.restored) {
+          it.restored = null;
+          setAside += 1;
+        }
+      }
+      const canFoldDemo = Boolean(ses.id === "ses_01JFMOVE001" && !ses._demoFoldedOnce);
+      if (setAside === 0 && !canFoldDemo) {
+        throw this._demoError(409, {
+          error: "nothing to fold: everything older than the last few turns is already folded",
+          reason: "nothing_to_fold",
+        });
+      }
+      if (canFoldDemo) {
+        ses._demoFoldedOnce = true;
+      }
+      return { folding: canFoldDemo, set_aside: setAside };
+    }
+
+    // PATCH /api/sessions/:id/recalls/:rid
+    const recallMatch = p.match(/^\/api\/sessions\/([^/]+)\/recalls\/([^/]+)$/);
+    if (method === "PATCH" && recallMatch) {
+      const sid = decodeURIComponent(recallMatch[1]);
+      const rid = decodeURIComponent(recallMatch[2]);
+      const ses = this._demoContextWriteCheck(sid);
+      const text = body?.text;
+      if (
+        !body ||
+        !Object.prototype.hasOwnProperty.call(body, "text") ||
+        !(text === null || (typeof text === "string" && text.trim().length > 0 && text.length <= 20000))
+      ) {
+        throw this._demoError(400, {
+          error: "text must be a non-empty string of at most 20000 chars, or null for the original",
+        });
+      }
+      if (ses._demoFolding) {
+        throw this._demoError(409, {
+          error: "memories are being folded; try again when that's done",
+          reason: "folding",
+        });
+      }
+      const items = this.demo.itemsBySession[sid] || [];
+      const r = items.find((it) => it.id === rid && it.type === "recall");
+      if (!r) throw this._demoError(404, { error: "no such memory" });
+      const activeIds = new Set(this._demoSelectActiveRecalls(items).map((x) => x.id));
+      if (!activeIds.has(rid)) {
+        throw this._demoError(409, {
+          error: "this memory has been merged into a later one; edit that instead",
+          reason: "merged",
+        });
+      }
+      const curSha = await this._demoTextSha(r.text || "");
+      if (body.base_sha !== curSha) {
+        throw this._demoError(409, {
+          error: "the memory changed since you loaded it; reload and retry",
+          reason: "conflict",
+          current: { text: r.text || "", sha: curSha },
+          current_sha: curSha,
+        });
+      }
+      const original = r.edited?.original_text ?? (r.text || "");
+      const nextText = text === null ? original : text;
+      const actorObj = (this.demo.participants || []).find((pt) => pt.id === this.demoActor);
+      if (nextText !== r.text) {
+        r.text = nextText;
+        r.edited =
+          nextText === original
+            ? null
+            : {
+                by: this.demoActor,
+                handle: actorObj?.handle || "sylvia",
+                at: new Date().toISOString(),
+                original_text: original,
+              };
+      }
+      const newSha = await this._demoTextSha(r.text || "");
+      return {
+        recall: {
+          id: r.id,
+          level: Number(r.level || 1),
+          from_seq: Number(r.from_seq || 1),
+          to_seq: Number(r.to_seq || 1),
+          from_turn: Number(r.from_turn || 1),
+          to_turn: Number(r.to_turn || 1),
+          text: r.text,
+          model: r.model || ses.model || null,
+          sha: newSha,
+          edited: r.edited ? { ...r.edited } : null,
+          edits: Array.isArray(r.edits) ? r.edits.map((e) => ({ ...e })) : [],
+        },
+      };
+    }
+
+    // POST / DELETE /api/sessions/:id/pins/:item_id
+    const pinMatch = p.match(/^\/api\/sessions\/([^/]+)\/pins\/([^/]+)$/);
+    if ((method === "POST" || method === "DELETE") && pinMatch) {
+      const sid = decodeURIComponent(pinMatch[1]);
+      const iid = decodeURIComponent(pinMatch[2]);
+      const ses = this._demoContextWriteCheck(sid);
+      const items = this.demo.itemsBySession[sid] || [];
+      const it = items.find((x) => x.id === iid);
+      if (!it) throw this._demoError(404, { error: "no such item" });
+      if (method === "DELETE") {
+        it.pinned = null;
+        return { item_id: iid, pinned: false };
+      }
+      if (it.type !== "message" || (it.role !== "user" && it.role !== "assistant")) {
+        throw this._demoError(400, {
+          error: "only user and assistant messages can be pinned",
+          reason: "not_a_message",
+        });
+      }
+      if (!String(it.text || "").trim()) {
+        throw this._demoError(400, { error: "the message has no text to pin", reason: "no_text" });
+      }
+      if (it.queued || it.cancelled || it.hook_blocked || it.hook_feedback) {
+        throw this._demoError(409, {
+          error: "this message isn't in the conversation (queued, cancelled or blocked)",
+          reason: "not_sent",
+        });
+      }
+      if (!it.pinned) {
+        const PIN_MAX_CHARS = 40000;
+        const usedChars = items
+          .filter((x) => x.type === "message" && x.pinned && !x.cancelled)
+          .reduce((acc, x) => acc + String(x.text || "").length, 0);
+        const itemChars = String(it.text || "").length;
+        if (usedChars + itemChars > PIN_MAX_CHARS) {
+          throw this._demoError(413, {
+            error: `pinned messages may take ${PIN_MAX_CHARS} chars in total: ${usedChars} are used and this one needs ${itemChars}`,
+            reason: "pins_full",
+            limit_chars: PIN_MAX_CHARS,
+            used_chars: usedChars,
+            item_chars: itemChars,
+          });
+        }
+        const actorObj = (this.demo.participants || []).find((pt) => pt.id === this.demoActor);
+        it.pinned = {
+          by: this.demoActor,
+          handle: actorObj?.handle || "sylvia",
+          at: new Date().toISOString(),
+        };
+      }
+      return { item_id: iid, pinned: true };
+    }
+
+    // POST / DELETE /api/sessions/:id/elided/:call_id/restore
+    const elidedMatch = p.match(/^\/api\/sessions\/([^/]+)\/elided\/([^/]+)\/restore$/);
+    if ((method === "POST" || method === "DELETE") && elidedMatch) {
+      const sid = decodeURIComponent(elidedMatch[1]);
+      const callId = decodeURIComponent(elidedMatch[2]);
+      const ses = this._demoContextWriteCheck(sid);
+      const items = this.demo.itemsBySession[sid] || [];
+      const results = items.filter((it) => it.type === "tool_result" && it.call_id === callId);
+      if (!results.length) throw this._demoError(404, { error: "no such tool output" });
+      const target = results[results.length - 1];
+      if (method === "DELETE") {
+        for (const r of results) r.restored = null;
+        return { call_id: callId, restored: false };
+      }
+      if (ses._demoFolding) {
+        throw this._demoError(409, {
+          error: "memories are being folded; try again when that's done",
+          reason: "folding",
+        });
+      }
+      const activeRecalls = this._demoSelectActiveRecalls(items);
+      const maxRecallSeq = activeRecalls.length ? Math.max(...activeRecalls.map((r) => Number(r.to_seq || 0))) : 0;
+      if (maxRecallSeq > 0 && typeof target.seq === "number" && target.seq <= maxRecallSeq) {
+        throw this._demoError(409, {
+          error: "this output has been folded into a memory, so it can't be put back; the agent can fetch it with session_recall",
+          reason: "folded",
+        });
+      }
+      const byteLen = Number(target.bytes || encoder.encode(String(target.text || "")).length);
+      if (!target.spill && byteLen < 4096 && !target._demo_elided) {
+        throw this._demoError(409, { error: "this output isn't set aside", reason: "not_set_aside" });
+      }
+      if (target._demoNoRoom) {
+        throw this._demoError(413, {
+          error: "there's no room for this output in full; fold first, then restore it",
+          reason: "no_room",
+          limit_chars: 200000,
+        });
+      }
+      const actorObj = (this.demo.participants || []).find((pt) => pt.id === this.demoActor);
+      target.restored = {
+        by: this.demoActor,
+        handle: actorObj?.handle || "sylvia",
+        at: new Date().toISOString(),
+      };
+      const missing = Boolean(target.spill_missing);
+      return {
+        call_id: callId,
+        restored: true,
+        path: missing ? null : (target.spill || null),
+        path_missing: missing,
+        truncated: Boolean(target.body_ref),
+      };
+    }
+
+    throw this._demoError(404, { error: `Demo context route not implemented: ${method} ${p}` });
   }
 }

@@ -67,6 +67,18 @@ import {
   renderProposalReasonHtml,
   renderSymlinkedProjectFileHtml,
 } from "./prompts.js";
+import {
+  CONTEXT_SECTION_ORDER,
+  canWriteSessionContext,
+  computeContextBarLayout,
+  renderInspectorContextHtml,
+  findCoveringRecall,
+  isItemPinned,
+  isPinnableMessage,
+  ensureSessionContext,
+  invalidateSessionContext,
+  openRecallReaderModal,
+} from "./context.js";
 
 test("XSS-safe markdown + WikiLinks + redlinks + Talk links", () => {
   const knownSlugs = new Set(["Move_Checklist", "Mica_Notes"]);
@@ -2636,4 +2648,812 @@ test("#278 ad6bb70 polish: workspace_status.note, active-overlay cleanup_error, 
   // 3. lost_on_discard.submodules.unknown warns even when edited count is 0
   const confirmUnknownSub = buildDiscardConfirmText(notedWorktree.workspace_status);
   assert.match(confirmUnknownSub, /1 unchecked submodule: vendor\/huge-sub/);
+});
+
+test("Context Inspector & Controls: Demo API contract (context, items upto, fold, recall CAS/restore/merged, pin/unpin/413, elided restore/unrestore + URL encoding)", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  // 1. GET /api/sessions/:id/items?after=&upto= (upto inclusive)
+  const bounded = await api.getItems("ses_01JFMOVE001", 0, 6);
+  assert.ok(Array.isArray(bounded.items) && bounded.items.length === 6);
+  assert.equal(bounded.items[0].seq, 1);
+  assert.equal(bounded.items[bounded.items.length - 1].seq, 6);
+  const midSlice = await api.getItems("ses_01JFMOVE001", 3, 6);
+  assert.deepEqual(
+    midSlice.items.map((it) => it.seq),
+    [4, 5, 6]
+  );
+
+  // 2. GET /api/sessions/:id/context returns all 10 canonical sections summing EXACTLY to used_tokens
+  const ctx0 = await api.getSessionContext("ses_01JFMOVE001");
+  assert.deepEqual(
+    ctx0.sections.map((s) => s.key),
+    CONTEXT_SECTION_ORDER
+  );
+  assert.equal(
+    ctx0.sections.reduce((acc, s) => acc + s.tokens, 0),
+    ctx0.used_tokens
+  );
+  assert.equal(ctx0.estimated, false);
+  assert.equal(ctx0.limit, 1000000);
+  assert.ok(ctx0.cache && ctx0.cache.hit_rate > 0.9);
+  assert.ok(ctx0.recalls.some((r) => r.id === "itm_rec_l2" && r.active === true));
+  assert.ok(ctx0.recalls.some((r) => r.id === "itm_rec_l1a" && r.active === false));
+  assert.ok(ctx0.timeline.some((t) => t.fidelity === "recall" && t.recall_id === "itm_rec_l2"));
+  assert.ok(ctx0.timeline.some((t) => t.fidelity === "raw"));
+
+  // 3. PATCH /recalls/:rid — edit active recall, 409 conflict with reason/current/current_sha, text: null restore, 409 merged
+  const activeRec = ctx0.recalls.find((r) => r.id === "itm_rec_l2");
+  const origText = activeRec.text;
+  const origSha = activeRec.sha;
+
+  // Stale base_sha -> 409 conflict with current + current_sha
+  await assert.rejects(
+    () => api.patchSessionRecall("ses_01JFMOVE001", "itm_rec_l2", { text: "Stale edit", base_sha: "deadbeef" }),
+    (err) =>
+      err.status === 409 &&
+      err.reason === "conflict" &&
+      err.current?.text === origText &&
+      err.current?.sha === origSha &&
+      err.current_sha === origSha
+  );
+
+  // Valid edit succeeds & marks edited
+  const edited = await api.patchSessionRecall("ses_01JFMOVE001", "itm_rec_l2", {
+    text: "Edited L2 summary with meter note.",
+    base_sha: origSha,
+  });
+  assert.equal(edited.recall.text, "Edited L2 summary with meter note.");
+  assert.equal(edited.recall.edited?.handle, "sylvia");
+  assert.equal(edited.recall.edited?.original_text, origText);
+  assert.notEqual(edited.recall.sha, origSha);
+
+  // text: null restores original & clears edited
+  const restoredRec = await api.patchSessionRecall("ses_01JFMOVE001", "itm_rec_l2", {
+    text: null,
+    base_sha: edited.recall.sha,
+  });
+  assert.equal(restoredRec.recall.text, origText);
+  assert.equal(restoredRec.recall.edited, null);
+
+  // Merged recall cannot be edited (409 merged)
+  const mergedRec = ctx0.recalls.find((r) => r.id === "itm_rec_l1a");
+  await assert.rejects(
+    () => api.patchSessionRecall("ses_01JFMOVE001", "itm_rec_l1a", { text: "Nope", base_sha: mergedRec.sha }),
+    (err) => err.status === 409 && err.reason === "merged"
+  );
+
+  // 4. POST/DELETE /pins/:item_id works on BOTH unfolded AND already-folded messages
+  // itm_01 (seq 1) is already folded under itm_rec_l2 (seq 1..6)
+  const pinFolded = await api.pinSessionItem("ses_01JFMOVE001", "itm_01");
+  assert.deepEqual(pinFolded, { item_id: "itm_01", pinned: true });
+  const ctxPinned = await api.getSessionContext("ses_01JFMOVE001");
+  assert.ok(ctxPinned.pins.some((p) => p.item_id === "itm_01"));
+  assert.equal(
+    ctxPinned.sections.reduce((acc, s) => acc + s.tokens, 0),
+    ctxPinned.used_tokens
+  );
+  const unpinFolded = await api.unpinSessionItem("ses_01JFMOVE001", "itm_01");
+  assert.deepEqual(unpinFolded, { item_id: "itm_01", pinned: false });
+
+  // 413 pins_full includes limit_chars/used_chars/item_chars in err.details
+  const hugeMsg = {
+    id: "itm_huge_pin",
+    turn: "trn_02",
+    seq: 99,
+    actor: "ptc_sylvia",
+    at: "2026-12-14T17:20:00Z",
+    type: "message",
+    role: "user",
+    text: "x".repeat(40005),
+  };
+  api.demo.itemsBySession.ses_01JFMOVE001.push(hugeMsg);
+  await assert.rejects(
+    () => api.pinSessionItem("ses_01JFMOVE001", "itm_huge_pin"),
+    (err) =>
+      err.status === 413 &&
+      err.reason === "pins_full" &&
+      err.details?.limit_chars === 40000 &&
+      err.details?.item_chars === 40005
+  );
+
+  // 5. POST/DELETE /elided/:call_id/restore updates restored & saved_tokens (0 while restored), supports URL-encoded call_id
+  const specialCallId = "call/special:id?7";
+  api.demo.itemsBySession.ses_01JFMOVE001.push({
+    id: "itm_tr_special",
+    turn: "trn_02",
+    seq: 100,
+    actor: "ptc_ligand_go",
+    at: "2026-12-14T17:21:00Z",
+    type: "tool_result",
+    call_id: specialCallId,
+    ok: true,
+    summary: "Large special output",
+    text: "line\n".repeat(1200),
+    bytes: 6000,
+    spill: "/home/iodide/.cache/ligand/spills/special.txt",
+    restored: null,
+  });
+  const ctxPreRestore = await api.getSessionContext("ses_01JFMOVE001");
+  const elBefore = ctxPreRestore.elided.find((e) => e.call_id === specialCallId);
+  assert.equal(elBefore.restored, false);
+  assert.ok(elBefore.saved_tokens > 0);
+
+  const restRes = await api.restoreElidedOutput("ses_01JFMOVE001", specialCallId);
+  assert.equal(restRes.call_id, specialCallId);
+  assert.equal(restRes.restored, true);
+  const ctxPostRestore = await api.getSessionContext("ses_01JFMOVE001");
+  const elAfter = ctxPostRestore.elided.find((e) => e.call_id === specialCallId);
+  assert.equal(elAfter.restored, true);
+  assert.equal(elAfter.saved_tokens, 0);
+  assert.equal(
+    ctxPostRestore.sections.reduce((acc, s) => acc + s.tokens, 0),
+    ctxPostRestore.used_tokens
+  );
+
+  const unrestRes = await api.unrestoreElidedOutput("ses_01JFMOVE001", specialCallId);
+  assert.deepEqual(unrestRes, { call_id: specialCallId, restored: false });
+  const ctxPostUnrestore = await api.getSessionContext("ses_01JFMOVE001");
+  assert.equal(ctxPostUnrestore.elided.find((e) => e.call_id === specialCallId).restored, false);
+
+  // 6. POST /fold returns 202 first time on demo fixture, then 409 nothing_to_fold
+  const fold1 = await api.foldSessionContext("ses_01JFMOVE001");
+  assert.equal(typeof fold1.folding, "boolean");
+  await assert.rejects(
+    () => api.foldSessionContext("ses_01JFMOVE001"),
+    (err) => err.status === 409 && err.reason === "nothing_to_fold"
+  );
+
+  // 7. Non-human actor receives 403 on write endpoints while GET /context still succeeds
+  api.setDemoActor("ptc_mica");
+  const agentRead = await api.getSessionContext("ses_01JFMOVE001");
+  assert.ok(agentRead.used_tokens > 0);
+  await assert.rejects(() => api.foldSessionContext("ses_01JFMOVE001"), (err) => err.status === 403);
+  await assert.rejects(() => api.pinSessionItem("ses_01JFMOVE001", "itm_08"), (err) => err.status === 403);
+  api.setDemoActor("ptc_sylvia");
+});
+
+test("Context Inspector rendering: smart 45k/1M scale-break vs near-limit, ~estimated, cache, last_fold_error, quiet nothing_to_fold, timeline (recall/cut/raw), recalls, elided, pins, read-only gating", () => {
+  // 1. Smart bar layout math: 45k / 1M breaks scale so filled bar isn't a 4% sliver
+  const wideData = {
+    used_tokens: 45210,
+    estimated: false,
+    limit: 1000000,
+    fold_at_tokens: 61800,
+    sections: [
+      { key: "base", tokens: 2450 },
+      { key: "house", tokens: 1180 },
+      { key: "project", tokens: 4320 },
+      { key: "tools", tokens: 3890 },
+      { key: "recalls", tokens: 920 },
+      { key: "messages", tokens: 18400 },
+      { key: "tool_results", tokens: 9640 },
+      { key: "images", tokens: 1600 },
+      { key: "notes", tokens: 100 },
+      { key: "other", tokens: 2710 },
+    ],
+    recalls: [
+      {
+        id: "itm_r1",
+        active: false,
+        level: 1,
+        from_seq: 1,
+        to_seq: 10,
+        from_turn: 1,
+        to_turn: 2,
+        tokens: 300,
+        text: "L1 early",
+        sha: "aaa",
+        model: "deepseek-v4.1-flash",
+        edited: null,
+        edits: [],
+      },
+      {
+        id: "itm_r2",
+        active: true,
+        level: 2,
+        from_seq: 1,
+        to_seq: 20,
+        from_turn: 1,
+        to_turn: 4,
+        tokens: 920,
+        text: "L2 merged memory",
+        sha: "bbb",
+        model: "deepseek-v4.1-flash",
+        edited: { by: "ptc_sylvia", handle: "sylvia", at: "2026-12-15T10:00:00Z", original_text: "orig" },
+        edits: [],
+      },
+      {
+        id: "itm_r_next",
+        active: false,
+        level: 1,
+        from_seq: 21,
+        to_seq: 30,
+        from_turn: 5,
+        to_turn: 6,
+        tokens: 280,
+        text: "Fresh L1 active on next turn",
+        sha: "ccc",
+        model: "deepseek-v4.1-flash",
+        edited: null,
+        edits: [],
+      },
+    ],
+    timeline: [
+      { from_seq: 1, to_seq: 20, from_turn: 1, to_turn: 4, fidelity: "recall", level: 2, recall_id: "itm_r2" },
+      { from_seq: 21, to_seq: 30, from_turn: 5, to_turn: 6, fidelity: "cut", level: 0 },
+      { from_seq: 31, to_seq: 42, from_turn: 7, to_turn: 9, fidelity: "raw", level: 0 },
+    ],
+    elided: [
+      {
+        call_id: "call_big_1",
+        seq: 34,
+        tool: "bash",
+        summary: "rg output (18 KB)",
+        bytes: 18420,
+        path: "/home/iodide/spills/call_big_1.txt",
+        restored: false,
+        tokens: 45,
+        saved_tokens: 2100,
+      },
+      {
+        call_id: "call_big_2",
+        seq: 36,
+        tool: "read_file",
+        summary: "server.py",
+        bytes: 12000,
+        path: null,
+        restored: true,
+        tokens: 1500,
+        saved_tokens: 0,
+      },
+    ],
+    pins: [{ item_id: "itm_p1", seq: 12, turn: 3, role: "assistant", tokens: 180 }],
+    cache: { hit_rate: 0.93, cached_tokens: 42045, prompt_tokens: 45210 },
+    folding: false,
+    last_fold_error: "the provider answered with an error (HTTP 400)",
+  };
+
+  const wideLayout = computeContextBarLayout(wideData);
+  assert.equal(wideLayout.scaleBroken, true);
+  assert.equal(wideLayout.limitPct, 100);
+  const totalSegWidth = wideLayout.segments.reduce((acc, s) => acc + s.widthPct, 0);
+  assert.ok(totalSegWidth > 45 && totalSegWidth < 90, `expected readable bar width, got ${totalSegWidth}`);
+  assert.ok(wideLayout.foldPct > totalSegWidth && wideLayout.foldPct < 100);
+  assert.equal(wideLayout.foldDue, false);
+
+  // Near-limit uses exact linear scale (scaleBroken: false) + foldDue when fold_at_tokens <= used_tokens
+  const nearLimit = computeContextBarLayout({
+    used_tokens: 80000,
+    limit: 100000,
+    fold_at_tokens: 60000,
+    sections: [{ key: "messages", tokens: 80000 }],
+  });
+  assert.equal(nearLimit.scaleBroken, false);
+  assert.equal(nearLimit.limitPct, 100);
+  assert.equal(nearLimit.foldPct, 60);
+  assert.equal(nearLimit.foldDue, true);
+  assert.equal(Math.round(nearLimit.segments[0].widthPct), 80);
+
+  // Null limit omits limit marker
+  const noLimit = computeContextBarLayout({
+    used_tokens: 12000,
+    limit: null,
+    fold_at_tokens: 30000,
+    sections: [{ key: "messages", tokens: 12000 }],
+  });
+  assert.equal(noLimit.limitPct, null);
+  assert.equal(noLimit.scaleBroken, false);
+
+  // 2. Full human render checks
+  const session = { id: "ses_ctx_1", state: "idle", placement: { kind: "tin", path: "/home/iodide" } };
+  const humanState = {
+    me: { id: "ptc_sylvia", kind: "human", handle: "sylvia" },
+    features: { sandboxes: true },
+    contextBySession: new Map([["ses_ctx_1", wideData]]),
+    contextLoadingBySession: new Set(),
+    contextNoticeBySession: new Map([
+      ["ses_ctx_1", { tone: "muted", text: "Nothing to fold — recent turns stay verbatim." }],
+    ]),
+    openDetails: new Set(),
+    knownWikiSlugs: new Set(),
+  };
+
+  const html = renderInspectorContextHtml(session, [], humanState);
+  assert.match(html, /45\.2k \/ 1\.00M/);
+  assert.doesNotMatch(html, /~45\.2k/); // exact, not estimated
+  assert.match(html, /cache 93%/);
+  assert.match(html, /id="btn-context-fold-now"/);
+  assert.match(html, /Last fold failed: the provider answered with an error \(HTTP 400\)/);
+  assert.match(html, /class="ctx-inline-notice muted"[^>]*>Nothing to fold — recent turns stay verbatim\./);
+  assert.match(html, /ctx-scale-break/);
+  assert.match(html, /ctx-tl-recall[^>]*data-open-recall="itm_r2"[^>]*>L2</);
+  assert.match(html, /ctx-tl-cut[^>]*>cut</);
+  assert.match(html, /ctx-tl-raw[^>]*data-jump-seq-from="31"[^>]*>raw</);
+  assert.match(html, /\+1 merged/);
+  assert.match(html, />edited</);
+  assert.match(html, />next turn</);
+  assert.match(html, /data-open-recall="itm_r2"[^>]*>Side-by-side</);
+  assert.match(html, /data-restore-elided="call_big_1"[^>]*>Bring back</);
+  assert.match(html, /data-unrestore-elided="call_big_2"[^>]*>Set aside</);
+  assert.match(html, /in-store/);
+  assert.match(html, /−2\.1k tok/);
+  assert.match(html, /Pinned \(1\)/);
+  assert.match(html, /data-unpin-item="itm_p1"/);
+
+  // 3. Estimated ~ prefix when estimated: true
+  const estState = {
+    ...humanState,
+    contextBySession: new Map([["ses_ctx_1", { ...wideData, estimated: true, cache: null, last_fold_error: null }]]),
+  };
+  const estHtml = renderInspectorContextHtml(session, [], estState);
+  assert.match(estHtml, /~45\.2k \/ 1\.00M/);
+  assert.doesNotMatch(estHtml, /ctx-cache-chip/);
+  assert.doesNotMatch(estHtml, /Last fold failed/);
+
+  // 4. Non-human read-only gating omits all write controls
+  const agentState = { ...humanState, me: { id: "ptc_mica", kind: "agent", handle: "mica" } };
+  assert.equal(canWriteSessionContext(session, agentState), false);
+  const agentHtml = renderInspectorContextHtml(session, [], agentState);
+  assert.doesNotMatch(agentHtml, /btn-context-fold-now/);
+  assert.doesNotMatch(agentHtml, /data-restore-elided/);
+  assert.doesNotMatch(agentHtml, /data-unrestore-elided/);
+  assert.doesNotMatch(agentHtml, /data-unpin-item/);
+
+  // 5. Ended / discarded / sandbox-off sessions disable write controls
+  assert.equal(canWriteSessionContext({ ...session, state: "ended" }, humanState), false);
+  assert.equal(
+    canWriteSessionContext({ ...session, workspace_status: { state: "discarded" } }, humanState),
+    false
+  );
+  assert.equal(
+    canWriteSessionContext(
+      { id: "ses_sb", state: "idle", placement: { kind: "sandbox", workspace: "worktree" } },
+      { ...humanState, features: { sandboxes: false } }
+    ),
+    false
+  );
+});
+
+test("Stream message cards ([Folded -> L2], [Pin]/[Pinned] on folded & unfolded messages, .recall-box Side-by-side) and patchHarnessStream pinned replace", () => {
+  const ctxData = {
+    recalls: [
+      { id: "itm_r2", active: true, level: 2, from_seq: 1, to_seq: 6, from_turn: 1, to_turn: 1, text: "Summary" },
+    ],
+    pins: [{ item_id: "itm_raw_pinned", seq: 9, turn: 2, role: "assistant", tokens: 40 }],
+  };
+  const humanState = {
+    me: { id: "ptc_sylvia", kind: "human", handle: "sylvia" },
+    features: { sandboxes: true },
+    openDetails: new Set(),
+    knownWikiSlugs: new Set(),
+  };
+  const activeSession = { id: "ses_1", state: "idle", handle: "amber-finch", model: "deepseek-v4.1-flash" };
+  const baseOpts = {
+    participantById: new Map([["ptc_sylvia", { id: "ptc_sylvia", kind: "human", display: "Sylvia" }]]),
+    knownSlugs: new Set(),
+    toolResultsByCallId: new Map(),
+    openDetails: new Set(),
+    activeSession,
+    contextData: ctxData,
+    state: humanState,
+  };
+
+  // Already-folded user message gets BOTH [Folded -> L2] AND working [📌 Pin] button
+  const foldedUser = {
+    id: "itm_folded_u",
+    seq: 1,
+    turn: "trn_1",
+    actor: "ptc_sylvia",
+    at: "2026-12-15T10:00:00Z",
+    type: "message",
+    role: "user",
+    text: "Early user question",
+  };
+  assert.equal(findCoveringRecall(foldedUser, ctxData)?.id, "itm_r2");
+  const foldedHtml = renderSingleItemHtml(foldedUser, baseOpts);
+  assert.match(foldedHtml, /class="chip subtle-chip msg-folded-chip" data-open-recall="itm_r2"/);
+  assert.match(foldedHtml, /Folded → L2/);
+  assert.match(foldedHtml, /data-toggle-pin="itm_folded_u" data-pinned="0"[^>]*>📌 Pin</);
+
+  // Unfolded pinned assistant message gets [📌 Pinned] without Folded chip
+  const rawPinnedAsst = {
+    id: "itm_raw_pinned",
+    seq: 9,
+    turn: "trn_2",
+    actor: "ptc_ligand",
+    at: "2026-12-15T10:05:00Z",
+    type: "message",
+    role: "assistant",
+    text: "Important pinned conclusion",
+    pinned: { by: "ptc_sylvia", handle: "sylvia", at: "2026-12-15T10:06:00Z" },
+  };
+  assert.equal(isItemPinned(rawPinnedAsst, ctxData), true);
+  const pinnedHtml = renderSingleItemHtml(rawPinnedAsst, baseOpts);
+  assert.doesNotMatch(pinnedHtml, /msg-folded-chip/);
+  assert.match(pinnedHtml, /data-toggle-pin="itm_raw_pinned" data-pinned="1"[^>]*>📌 Pinned</);
+
+  // Growing assistant reply during running turn hides Pin button
+  const growingHtml = renderSingleItemHtml(
+    { id: "itm_grow", seq: 15, turn: "trn_live", type: "message", role: "assistant", text: "Streaming..." },
+    { ...baseOpts, activeSession: { ...activeSession, state: "running" }, activeTurnId: "trn_live" }
+  );
+  assert.doesNotMatch(growingHtml, /data-toggle-pin/);
+
+  // Non-human sees read-only Pinned chip (no button)
+  const agentPinnedHtml = renderSingleItemHtml(rawPinnedAsst, {
+    ...baseOpts,
+    state: { ...humanState, me: { id: "ptc_mica", kind: "agent", handle: "mica" } },
+  });
+  assert.doesNotMatch(agentPinnedHtml, /data-toggle-pin/);
+  assert.match(agentPinnedHtml, /class="chip accent msg-pinned-chip"/);
+
+  // .recall-box includes edited chip and Side-by-side button
+  const recHtml = renderSingleItemHtml(
+    {
+      id: "itm_r2",
+      seq: 7,
+      type: "recall",
+      level: 2,
+      from_seq: 1,
+      to_seq: 6,
+      from_turn: 1,
+      to_turn: 1,
+      model: "deepseek-v4.1-flash",
+      text: "Summary",
+      edited: { by: "ptc_sylvia", handle: "sylvia", at: "2026-12-15T10:02:00Z", original_text: "Old" },
+    },
+    baseOpts
+  );
+  assert.match(recHtml, />edited</);
+  assert.match(recHtml, /data-open-recall="itm_r2"[^>]*>Side-by-side</);
+
+  // patchHarnessStream replaces message card in-place when item.updated patches `pinned`
+  let replacedWithHtml = null;
+  const fakeMsgEl = {
+    classList: { contains: (c) => c === "msg-card" },
+    replaceWith(node) {
+      replacedWithHtml = node._html;
+    },
+  };
+  const fakeStreamInner = {
+    querySelector(sel) {
+      if (sel.includes('data-item-id="itm_raw_pinned"')) return fakeMsgEl;
+      return null;
+    },
+  };
+  const fakeStreamEl = {
+    scrollHeight: 100,
+    scrollTop: 0,
+    querySelector: (s) => (s === ".stream-inner" ? fakeStreamInner : null),
+  };
+  const fakeContainer = {
+    querySelector(sel) {
+      if (sel === ".harness-layout") return {};
+      if (sel === "#turn-stream") return fakeStreamEl;
+      return null;
+    },
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement(tag) {
+      if (tag === "template") {
+        const t = { _inner: "", content: { firstElementChild: null } };
+        Object.defineProperty(t, "innerHTML", {
+          set(v) {
+            t._inner = v;
+            t.content.firstElementChild = {
+              _html: v,
+              querySelectorAll: () => [],
+              matches: () => false,
+            };
+          },
+        });
+        return t;
+      }
+      return { querySelectorAll: () => [] };
+    },
+  };
+  try {
+    const patched = patchHarnessStream(
+      fakeContainer,
+      {
+        state: {
+          ...humanState,
+          sessions: [activeSession],
+          activeSessionId: activeSession.id,
+          itemsBySession: new Map([[activeSession.id, [rawPinnedAsst]]]),
+          contextBySession: new Map([[activeSession.id, ctxData]]),
+          participants: [{ id: "ptc_sylvia", kind: "human", display: "Sylvia" }],
+          streamPinnedToBottom: false,
+        },
+        api: new LigandApi(),
+      },
+      {
+        kind: "item.updated",
+        item: { ...rawPinnedAsst, pinned: null },
+        payload: { id: "itm_raw_pinned", patch: { pinned: null } },
+      }
+    );
+    assert.equal(patched, true);
+    assert.ok(replacedWithHtml, "expected item.updated with pinned patch to replace message card in-place");
+    assert.match(replacedWithHtml, /data-toggle-pin="itm_raw_pinned"/);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("Live server: Context Inspector E2E (GET /context, GET /items?after=&upto=, POST /fold 409 nothing_to_fold, pin/unpin + SSE context.updated, URL-encoded elided restore, non-human 403)", async () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const serverDir = join(here, "..", "server");
+  const dataDir = mkdtempSync(join(tmpdir(), "ligand-ctx-e2e-"));
+  const port = 18890 + Math.floor(Math.random() * 900);
+
+  try {
+    execFileSync("python3", ["-m", "ligand", "init", dataDir], { cwd: serverDir });
+    const cfgPath = join(dataDir, "config.json");
+    const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+    cfg.port = port;
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+
+    const outHuman = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "sylvia", "--kind", "human", "--display", "Sylvia"],
+      { cwd: serverDir, encoding: "utf8" }
+    );
+    const humanKey = outHuman.match(/key \(shown once\): (lgk_\S+)/)[1];
+
+    const outExtAgent = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "mica", "--kind", "agent", "--display", "Mica", "--home", "external"],
+      { cwd: serverDir, encoding: "utf8" }
+    );
+    const agentKey = outExtAgent.match(/key \(shown once\): (lgk_\S+)/)[1];
+
+    const proc = spawn("python3", ["-m", "ligand", "serve", dataDir], {
+      cwd: serverDir,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("server start timeout")), 5000);
+        proc.stdout.on("data", (chunk) => {
+          if (String(chunk).includes("ligand on http://")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      const baseUrl = `http://127.0.0.1:${port}`;
+      const api = new LigandApi(baseUrl);
+      await api.setToken(humanKey);
+
+      const sseEvents = [];
+      api.connectEvents({ after: 0, onEvent: (type, data) => sseEvents.push({ type, data }) });
+
+      const ses = await api.createSession({
+        model: "stub",
+        placement: { kind: "tin", path: dataDir },
+      });
+      await api.sendInput(ses.id, { client_id: "cli_ctx_1", text: "run: echo hello-context-e2e" });
+
+      // Wait for turn to finish
+      const deadline = Date.now() + 5000;
+      let snap = null;
+      while (Date.now() < deadline) {
+        snap = await api.getSession(ses.id);
+        const done = (snap.items || []).some(
+          (it) => it.type === "message" && it.role === "assistant" && String(it.text).includes("hello-context-e2e")
+        );
+        if (done && snap.session.state === "idle") break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      assert.ok(snap && snap.items.length >= 3);
+
+      // 1. GET /items?after=0&upto=2 returns inclusive seq <= 2
+      const slice = await api.getItems(ses.id, 0, 2);
+      assert.ok(Array.isArray(slice.items) && slice.items.length >= 1);
+      assert.ok(slice.items.every((it) => it.seq > 0 && it.seq <= 2));
+      assert.equal(slice.items[slice.items.length - 1].seq, 2);
+
+      // 2. GET /context returns all 10 sections summing exactly to used_tokens
+      const ctxView = await api.getSessionContext(ses.id);
+      assert.deepEqual(
+        ctxView.sections.map((s) => s.key),
+        CONTEXT_SECTION_ORDER
+      );
+      assert.equal(
+        ctxView.sections.reduce((acc, s) => acc + s.tokens, 0),
+        ctxView.used_tokens
+      );
+      assert.equal(typeof ctxView.estimated, "boolean");
+      assert.equal(typeof ctxView.fold_at_tokens, "number");
+      assert.ok(Array.isArray(ctxView.timeline) && ctxView.timeline.length >= 1);
+      assert.equal(ctxView.folding, false);
+
+      // 3. POST /fold on 1-turn session returns 409 nothing_to_fold with structured err.reason & err.details
+      await assert.rejects(
+        () => api.foldSessionContext(ses.id),
+        (err) => err.status === 409 && err.reason === "nothing_to_fold" && err.details?.reason === "nothing_to_fold"
+      );
+
+      // 4. POST / DELETE /pins/:item_id pins message, emits SSE context.updated { session_id }, and unpins cleanly
+      const userMsg = snap.items.find((it) => it.type === "message" && it.role === "user");
+      const toolCall = snap.items.find((it) => it.type === "tool_call");
+      assert.ok(userMsg);
+
+      const pinnedRes = await api.pinSessionItem(ses.id, userMsg.id);
+      assert.deepEqual(pinnedRes, { item_id: userMsg.id, pinned: true });
+      const ctxAfterPin = await api.getSessionContext(ses.id);
+      assert.ok(ctxAfterPin.pins.some((p) => p.item_id === userMsg.id));
+
+      // Wait briefly for SSE context.updated event carrying session_id
+      const sseDeadline = Date.now() + 2000;
+      while (Date.now() < sseDeadline) {
+        if (sseEvents.some((e) => e.type === "context.updated" && e.data?.session_id === ses.id)) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(
+        sseEvents.some((e) => e.type === "context.updated" && e.data?.session_id === ses.id),
+        "expected SSE context.updated with session_id"
+      );
+
+      const unpinnedRes = await api.unpinSessionItem(ses.id, userMsg.id);
+      assert.deepEqual(unpinnedRes, { item_id: userMsg.id, pinned: false });
+
+      if (toolCall) {
+        await assert.rejects(
+          () => api.pinSessionItem(ses.id, toolCall.id),
+          (err) => err.status === 400 && err.reason === "not_a_message"
+        );
+        // Existing non-set-aside tool output -> 409 not_set_aside
+        await assert.rejects(
+          () => api.restoreElidedOutput(ses.id, toolCall.call_id),
+          (err) => err.status === 409 && err.reason === "not_set_aside"
+        );
+        // DELETE unrestore on existing tool_result is idempotent 200
+        const unrest = await api.unrestoreElidedOutput(ses.id, toolCall.call_id);
+        assert.deepEqual(unrest, { call_id: toolCall.call_id, restored: false });
+      }
+
+      // 5. URL-encoded call_id with slash & colon routes cleanly to restore handler (404 "no such tool output")
+      await assert.rejects(
+        () => api.restoreElidedOutput(ses.id, "call/with:slash?1"),
+        (err) => err.status === 404 && /no such tool output/i.test(err.message)
+      );
+
+      // 6. Non-human external agent cannot write (403)
+      const agentApi = new LigandApi(baseUrl);
+      await agentApi.setToken(agentKey);
+      await assert.rejects(
+        () => agentApi.foldSessionContext(ses.id),
+        (err) => err.status === 403 || err.status === 404
+      );
+
+      api.disconnectEvents();
+    } finally {
+      proc.kill("SIGTERM");
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+// A GET /context whose answers the test releases one by one.
+function deferredContextApi() {
+  const pending = [];
+  return {
+    pending,
+    getSessionContext: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+  };
+}
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+test("ensureSessionContext: bursts coalesce, forced callers get data requested after their call, stale answers are dropped", async () => {
+  const api = deferredContextApi();
+  const state = { sessions: [], contextBySession: new Map() };
+  const ctx = { api, state };
+
+  const first = ensureSessionContext(null, ctx, "ses_coalesce", { force: true });
+  const burst = Array.from({ length: 10 }, () => ensureSessionContext(null, ctx, "ses_coalesce", { force: true }));
+  assert.equal(api.pending.length, 1);
+  let burstDone = false;
+  burst[0].then(() => { burstDone = true; });
+  api.pending[0].resolve({ v: "before" });
+  assert.deepEqual(await first, { v: "before" });
+  await tick();
+  assert.equal(burstDone, false, "a forced caller must not be handed the request that predates it");
+  assert.equal(api.pending.length, 2);
+  api.pending[1].resolve({ v: "after" });
+  for (const res of await Promise.all(burst)) assert.deepEqual(res, { v: "after" });
+  assert.equal(api.pending.length, 2);
+
+  // context.updated for a session that isn't shown, while its request is in flight
+  const late = ensureSessionContext(null, ctx, "ses_coalesce", { force: true });
+  invalidateSessionContext(state, "ses_coalesce");
+  api.pending[2].resolve({ v: "stale" });
+  await late;
+  assert.equal(state.contextBySession.has("ses_coalesce"), false);
+});
+
+test("ensureSessionContext: an answer for a session the user left is not drawn into the open one", async () => {
+  const api = deferredContextApi();
+  const slot = { innerHTML: "session B", querySelector: () => null, querySelectorAll: () => [] };
+  const container = { querySelector: (s) => (s === "#inspector-context-slot" ? slot : null) };
+  const state = {
+    sessions: [{ id: "ses_a", state: "idle" }, { id: "ses_b", state: "idle" }],
+    activeSessionId: "ses_b",
+    contextBySession: new Map(),
+  };
+  const done = ensureSessionContext(container, { api, state }, "ses_a", { force: true });
+  api.pending[0].resolve({ used_tokens: 1, sections: [] });
+  await done;
+  assert.equal(slot.innerHTML, "session B");
+  assert.equal(state.contextBySession.get("ses_a").used_tokens, 1);
+});
+
+test("Pins and memories: item.pinned beats an older pins list, unpinnable messages, superseded memories are not 'next turn'", () => {
+  const ctxData = { pins: [{ item_id: "itm_1" }] };
+  assert.equal(isItemPinned({ id: "itm_1", pinned: null }, ctxData), false); // item.updated came before GET /context
+  assert.equal(isItemPinned({ id: "itm_1" }, ctxData), true);
+
+  const msg = { type: "message", role: "user", text: "hi" };
+  assert.equal(isPinnableMessage(msg), true);
+  for (const patch of [
+    { queued: true }, { cancelled: true }, { hook_blocked: "no" }, { hook_feedback: "Stop" }, { text: "  " },
+    { type: "thinking" }, { role: "system" },
+  ]) {
+    assert.equal(isPinnableMessage({ ...msg, ...patch }), false, JSON.stringify(patch));
+  }
+
+  const rec = (id, level, from_seq, to_seq) => ({
+    id, level, from_seq, to_seq, from_turn: 1, to_turn: 1, active: false, tokens: 1, text: id, sha: id, edited: null, edits: [],
+  });
+  // a level-2 memory finished during this turn, with the level-1 one merged into it
+  const data = { used_tokens: 10, limit: null, sections: [], recalls: [rec("itm_l1", 1, 1, 4), rec("itm_l2", 2, 1, 8)] };
+  const html = renderInspectorContextHtml({ id: "s", state: "running" }, [], { contextBySession: new Map([["s", data]]) });
+  assert.equal(html.match(/>next turn</g).length, 1);
+  assert.match(html, /data-detail-key="ctx-recall:itm_l2"/);
+  assert.doesNotMatch(html, /data-detail-key="ctx-recall:itm_l1"/);
+});
+
+test("Memory reader: closing it while the original turns load does not bring it back", async () => {
+  const recall = {
+    id: "itm_r", active: true, level: 1, from_seq: 1, to_seq: 3, from_turn: 1, to_turn: 1, tokens: 5, text: "memory",
+    sha: "s", model: "m", edited: null, edits: [],
+  };
+  let root = null;
+  let opened = 0;
+  let release;
+  const prevDoc = globalThis.document;
+  globalThis.document = { getElementById: (id) => (id === "recall-reader-root" ? root : null), activeElement: null };
+  try {
+    const session = { id: "ses_reader", state: "idle" };
+    const ctx = {
+      api: { getItems: () => new Promise((r) => { release = r; }) },
+      state: {
+        me: { kind: "human" }, sessions: [session], activeSessionId: session.id,
+        contextBySession: new Map([[session.id, { recalls: [recall], pins: [] }]]),
+      },
+      openModal: (_title, html) => {
+        opened += 1;
+        const token = html.match(/data-reader="(\d+)"/)[1];
+        root = {
+          getAttribute: () => token, querySelector: () => null, querySelectorAll: () => [], closest: () => null,
+        };
+      },
+    };
+    openRecallReaderModal(ctx, null, session, "itm_r");
+    await tick();
+    assert.equal(opened, 1);
+    root = null; // Escape / backdrop / close button empty the modal body
+    release({ items: [] });
+    await tick();
+    assert.equal(opened, 1);
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });

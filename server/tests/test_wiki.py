@@ -1,7 +1,9 @@
 """Wiki: git-backed pages, revs, conflicts, ownership, talk, history/diff, redirects, HTTP and agent tools."""
+import atexit
 import json
 import os
 import socket
+import shutil
 import sys
 import tempfile
 import time
@@ -17,9 +19,16 @@ from ligand.store import Store  # noqa: E402
 from ligand.wiki import Wiki, WikiError  # noqa: E402
 
 
+def tmpdir() -> str:
+    """A temp dir that is gone when the test run ends (/tmp may be RAM)."""
+    d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, ignore_errors=True)
+    return d
+
+
 class WikiCore(unittest.TestCase):
     def setUp(self):
-        d = tempfile.mkdtemp()
+        d = tmpdir()
         self.store = Store(d)
         self.w = Wiki(os.path.join(d, "wiki"), self.store)
         self.syl, _ = self.store.add_participant("sylvia", "human", "Sylvia")
@@ -148,7 +157,7 @@ class WikiCore(unittest.TestCase):
 
 class WikiHttp(unittest.TestCase):
     def test_http(self):
-        d = tempfile.mkdtemp()
+        d = tmpdir()
         store = Store(d)
         _, hk = store.add_participant("sylvia", "human", "Sylvia")
         wiki = Wiki(os.path.join(d, "wiki"), store)
@@ -201,7 +210,7 @@ class ToolTitlePatch(unittest.TestCase):
     def test_wiki_patch_title_only(self):
         import tempfile
         from ligand import loop
-        w = Wiki(tempfile.mkdtemp())
+        w = Wiki(tmpdir())
         a = {"id": "p1", "kind": "agent", "display": "T", "handle": "t"}
         loop.WIKI_TOOLS["wiki_create"][1](w, a, slug="T_Page", body_md="# x\n\nhi", summary="s", title="A &amp; B")
         rev = w.page("T_Page", "main", viewer=a)["rev"]
@@ -213,7 +222,7 @@ class ToolTitlePatch(unittest.TestCase):
 class Move(unittest.TestCase):
     def setUp(self):
         import tempfile
-        self.w = Wiki(tempfile.mkdtemp())
+        self.w = Wiki(tmpdir())
         self.a = {"id": "p1", "kind": "agent", "display": "T", "handle": "t"}
         self.h = {"id": "h1", "kind": "human", "display": "S", "handle": "s"}
 
@@ -276,7 +285,7 @@ class MoveReview(unittest.TestCase):
     """Regressions from the 12-14 review of wiki move."""
     def setUp(self):
         import tempfile
-        self.w = Wiki(tempfile.mkdtemp())
+        self.w = Wiki(tmpdir())
         self.a = {"id": "p1", "kind": "agent", "display": "T", "handle": "t"}
         self.h = {"id": "h1", "kind": "human", "display": "S", "handle": "s"}
 
@@ -350,7 +359,7 @@ class SessionHandles(unittest.TestCase):
     """One session = one username: handles, session attribution in wiki commits, ownership per participant."""
 
     def setUp(self):
-        d = tempfile.mkdtemp()
+        d = tmpdir()
         self.store = Store(d)
         self.w = Wiki(os.path.join(d, "wiki"), self.store)
         self.runner = Runner(self.store, {"s": Stub()}, {"stub": "s"}, wiki=self.w,

@@ -1,5 +1,6 @@
 """End-to-end with the stub model: create participants, a session, run a turn with a tool call,
 read it back over HTTP and SSE, check idempotency, interrupt, and the hash chain."""
+import atexit
 import json
 import os
 import shutil
@@ -19,6 +20,13 @@ from ligand.server import serve  # noqa: E402
 from ligand.store import Store, new_id, now  # noqa: E402
 
 
+def tmpdir() -> str:
+    """A temp dir that is gone when the test run ends (/tmp may be RAM)."""
+    d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, ignore_errors=True)
+    return d
+
+
 def free_port():
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -30,8 +38,8 @@ def free_port():
 class E2E(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp()
-        cls.work = tempfile.mkdtemp()
+        cls.tmp = tmpdir()
+        cls.work = tmpdir()
         cls.store = Store(cls.tmp)
         cls.human, cls.hkey = cls.store.add_participant("sylvia", "human", "Sylvia")
         cls.agent, cls.akey = cls.store.add_participant("flash", "agent", "Flash", "stub", "ligand")
@@ -46,8 +54,6 @@ class E2E(unittest.TestCase):
     def tearDownClass(cls):
         cls.httpd.shutdown()
         cls.store.close()
-        shutil.rmtree(cls.tmp, ignore_errors=True)
-        shutil.rmtree(cls.work, ignore_errors=True)
 
     def req(self, method, path, body=None, key=None, csrf=True):
         h = {"Authorization": f"Bearer {key or self.hkey}", "Content-Type": "application/json"}
@@ -390,7 +396,7 @@ class E2E(unittest.TestCase):
 
 class StoreTx(unittest.TestCase):
     def test_failed_write_rolls_back(self):
-        st = Store(tempfile.mkdtemp())
+        st = Store(tmpdir())
         st.add_participant("s", "human", "S")
         with self.assertRaises(TypeError):
             st.add_participant("x", "agent", object())   # not JSON-serialisable, fails mid-transaction
