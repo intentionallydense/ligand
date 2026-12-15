@@ -44,7 +44,8 @@ class Memory(unittest.TestCase):
         self.human, _ = self.store.add_participant("s", "human", "S")
         self.agent, _ = self.store.add_participant("f", "agent", "F", "m", "ligand")
         self.scribe = Scribe()
-        self.runner = Runner(self.store, {"p": self.scribe}, {"m": "p"})
+        self.runner = Runner(self.store, {"p": self.scribe}, {"m": "p"},
+                             house_rules=os.path.join(self.store.dir, "no-house-rules.md"))   # hermetic
         self.sid = new_id("ses")
         self.store.create_session({"id": self.sid, "title": "t", "agent": self.agent["id"], "model": "m",
                                    "placement": {"kind": "tin", "path": "/tmp"}, "mode": "bypass",

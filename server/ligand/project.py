@@ -9,7 +9,8 @@ and held for the whole turn (and for memory folding after it), so the prompt pre
 Project-state pass: when a session that changed files goes idle, the session's model rewrites the project's
 AGENTS.md from the recent transcript: information about the project only (what exists, how to run it, what changed,
 what's broken or half-done, decisions and why), never advice on how to work. The result is a proposal in the DB;
-it is applied at once unless the session is tainted (it read web content), then it waits for a human.
+it is applied at once if it revises an existing file in an untainted session; creating a new file, or any change
+from a tainted session (one that read web content), waits for a human.
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ import difflib
 import hashlib
 import json
 import re
+import sys
 import threading
 import time
 
@@ -110,6 +112,7 @@ class Project:
         self.snap: dict[str, dict] = {}       # session id -> context snapshot used for that session's prompt
         self.lock = threading.Lock()
         self.state = StatePass(self)
+        self._warned_owner = False
 
     @property
     def store(self):
@@ -123,6 +126,11 @@ class Project:
         return json.loads(r.text)
 
     def owner(self) -> dict | None:
+        if not self.owner_handle and not self._warned_owner:
+            self._warned_owner = True
+            o = self.store.instance_owner(None)
+            print(f"ligand: warning: config `owner` is unset; treating the first human "
+                  f"({o['handle'] if o else 'none yet'}) as the owner", file=sys.stderr, flush=True)
         return self.store.instance_owner(self.owner_handle)
 
     # ---- base prompt ------------------------------------------------------------------------------------------
@@ -364,7 +372,9 @@ class StatePass:
                 "model": p.state_model or session["model"], "decided_by": None, "decided_at": None,
                 "applied_sha": None, "note": None}
         st.add_proposal(prop, actor=session["agent"])
-        if not session.get("taint"):
+        # auto-apply only revisions of an existing file in an untainted session: creating a new AGENTS.md
+        # would quietly drop an untracked file into every repo a session touches, so that always waits for a human
+        if not session.get("taint") and tgt["exists"]:
             p.apply(prop["id"], None, auto=True)
         p.refresh_status(sid)
         return st.proposal(prop["id"])

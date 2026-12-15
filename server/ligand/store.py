@@ -388,12 +388,13 @@ class Store:
 
     def instance_owner(self, handle: str | None = None) -> dict | None:
         """The human who owns this ligand: the configured handle if given, else the first human ever added
-        (ids are ULIDs, so they sort by creation time)."""
+        (insertion order: ULIDs minted in the same millisecond don't sort by creation)."""
         if handle:
             p = self.participant(handle)
             return p if p and p["kind"] == "human" else None
-        humans = [p for p in self.participants() if p["kind"] == "human" and not p.get("internal")]
-        return min(humans, key=lambda p: p["id"]) if humans else None
+        with self.lock:
+            rows = [json.loads(r[0]) for r in self.db.execute("SELECT data FROM participants ORDER BY rowid")]
+        return next((p for p in rows if p["kind"] == "human" and not p.get("internal")), None)
 
     # ---- settings (small JSON values, e.g. the editable base prompt) -------------------------
     def setting(self, key: str, default=None):

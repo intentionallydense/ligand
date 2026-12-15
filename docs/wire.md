@@ -381,7 +381,8 @@ folder; a CLAUDE.md symlinked to AGENTS.md appears once; each file capped at 32 
 and written by the worker as iodide. They are re-read at the **start of each turn** and held for the whole turn, so an
 edit takes effect at the next turn.
 
-**Owner** = config `owner` (a human handle), else the first human participant added. Only the owner may PUT the base
+**Owner** = config `owner` (a human handle; deploy sets it), else the first human participant added (logged as a
+warning at startup). Only the owner may PUT the base
 prompt or house rules (`editable_by_viewer` says whether the caller can).
 
 All writes are compare-and-swap: send the `sha` you loaded as `base_sha` (sha256 hex of the file bytes; `null` =
@@ -409,8 +410,9 @@ GET  /api/sessions/:id/project-stale[?path=]   path refs in the state file (or a
 git work tree's HEAD/status changed since the turn began), the session's model (config `project_state_model`
 overrides) rewrites the state file (`AGENTS.md` at the git root; created there if missing; outside git only an
 existing one) from the recent transcript + the current file + the stale refs: information about the project only,
-revised in place, under 8 KB. The result is a proposal. **Untainted sessions: applied at once** (recorded as
-`accepted`, `auto: true`; revertable). **Tainted sessions (`session.taint`): stays `pending`** until a human accepts.
+revised in place, under 8 KB. The result is a proposal. **Revising an existing file in an untainted session:
+applied at once** (recorded as `accepted`, `auto: true`; revertable). **Creating a new file (`base_sha: null`), or
+any proposal from a tainted session (`session.taint`): stays `pending`** until a human accepts.
 ```json
 { "id": "prp_...", "session": "ses_...", "path": "/home/iodide/repo/AGENTS.md",
   "base_sha": "..." | null, "base_text": "...", "proposed_text": "...", "proposed_sha": "...",

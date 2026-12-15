@@ -94,6 +94,8 @@ def main(argv=None):
     from .hooks import Hooks   # Claude-Code-compatible hooks: ligand's "hooks" + the session user's ~/.claude/settings.json
     runner.hooks = Hooks(runner.executor, cfg.get("hooks"), cfg.get("claude_settings_hooks", True),
                          cfg.get("claude_settings_events"))   # default: PreToolUse + PostToolUse only
+    if not cfg.get("owner"):
+        runner.project.owner()   # logs the fallback warning once, at startup
     store.internal_agent()
     n = runner.jobs.resume()   # background jobs left running: keep watching (the worker re-adopts them)
     if n:

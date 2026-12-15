@@ -36,7 +36,8 @@ class E2E(unittest.TestCase):
         cls.agent, cls.akey = cls.store.add_participant("flash", "agent", "Flash", "stub", "ligand")
         cls.other, cls.okey = cls.store.add_participant("mica", "agent", "Mica")
         models = [{"id": "stub", "provider": "stub", "label": "Stub"}]
-        cls.runner = Runner(cls.store, {"stub": Stub()}, {"stub": "stub"})
+        cls.runner = Runner(cls.store, {"stub": Stub()}, {"stub": "stub"},
+                            house_rules=os.path.join(cls.tmp, "no-house-rules.md"))   # hermetic: not ~/.claude
         cls.port = free_port()
         cls.httpd = serve(cls.store, cls.runner, models, "127.0.0.1", cls.port)
 

@@ -52,7 +52,7 @@ class Project(unittest.TestCase):
         with open(cls.house, "w") as f:
             f.write("HOUSE: be kind to tin\n")
         cls.prov = Recording()
-        cls.runner = Runner(cls.store, {"stub": cls.prov}, {"stub": "stub"}, house_rules=cls.house)
+        cls.runner = Runner(cls.store, {"stub": cls.prov}, {"stub": "stub"}, house_rules=cls.house, owner="sylvia")
         cls.runner.project.state.delay = 3600   # background passes stay asleep unless a test wants them
         cls.port = free_port()
         cls.httpd = serve(cls.store, cls.runner, [{"id": "stub", "provider": "stub", "label": "Stub"}],
@@ -311,8 +311,27 @@ class Project(unittest.TestCase):
         s = self.session(work)
         self.turn(s["id"], "run: echo x > y.txt")
         p = self.runner.project.state.run_once(s["id"])
-        self.assertEqual((p["state"], p["base_sha"]), ("accepted", None))
+        # a new file is never auto-applied, even in an untainted session
+        self.assertEqual((p["state"], p["base_sha"], p["auto"]), ("pending", None, False))
+        self.assertFalse(os.path.exists(os.path.join(d, "AGENTS.md")))
+        self.assertEqual(self.store.session(s["id"])["project_status"]["pending_proposals"], 1)
+        code, r = self.req("POST", f"/api/project-proposals/{p['id']}/accept", {})
+        self.assertEqual((code, r["state"]), (200, "accepted"), r)
         self.assertIn("# Project state", self.read(os.path.join(d, "AGENTS.md")))
+
+    def test_owner_from_config_and_warned_fallback(self):
+        import contextlib
+        import io
+        from ligand.project import Project as Proj
+        p = Proj(self.runner, owner_handle="guest")
+        self.assertEqual(p.owner()["id"], self.guest["id"])
+        self.assertIsNone(Proj(self.runner, owner_handle="mica").owner())   # an agent is never the owner
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            q = Proj(self.runner)
+            self.assertEqual(q.owner()["id"], self.owner["id"])
+            q.owner()
+        self.assertEqual(err.getvalue().count("config `owner` is unset"), 1)
 
 
 if __name__ == "__main__":
