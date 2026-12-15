@@ -54,6 +54,14 @@ OUT, LABELS = os.path.join(HERE, "pointer_results.jsonl"), os.path.join(HERE, "p
 STUB = "[ligand: older output elided"
 BASE = P.BASE_DEFAULT.replace('Sylvia\'s server "tin"', "a server")   # no names in what we send
 assert "Sylvia" not in BASE
+# after pilot 1: every arm spent most of its calls trying to re-check config/settings.yaml, which the eval can't offer
+BASE = BASE.replace("with real files, git and tools.", "with real files, git and tools. At the moment the project folder is "
+                    "offline: there is no shell, and its files can't be read.")
+assert "offline" in BASE
+# ... and a code like ZK-3044 isn't believable as a number of days, so those things are planted but never asked about
+NUMERIC = {"metrics exporter port", "API rate limit", "cron schedule for reports", "default timezone", "max upload size",
+           "log retention days", "SLA response time", "canary percentage", "secret rotation interval",
+           "queue visibility timeout"}
 M.HARD_CHARS = 10 ** 9    # for A; check_sizes() asserts that the other arms would not have reached the real cap
 REAL_HARD = 300_000
 
@@ -146,11 +154,14 @@ class Planting:
 
 
 def choose(seed: int, facts: list) -> list:
-    """12 questions: 4 of each type, 2 about corrected facts, the rest tool-only while those last."""
+    """12 questions: 4 of each type, 2 about corrected facts, tool-only ones first. The order alternates the types."""
+    facts = [f for f in facts if f["thing"] not in NUMERIC]
     rng = random.Random(f"questions-{seed}")
     last = (TURNS + 1 - L.KEEP_TURNS) // L.ELIDE_BATCH * L.ELIDE_BATCH   # tool facts after this turn are never set aside
     tool = [f for f in facts if f["source"] == "tool" and f["turn"] <= last]
-    fixed = rng.sample([f for f in tool if "old" in f], 2)
+    fixed = [f for f in tool if "old" in f]
+    fixed = rng.sample(fixed, min(2, len(fixed)))
+    fixed += rng.sample([f for f in facts if "old" in f and f["source"] == "user"], 2 - len(fixed))
     plain = [f for f in tool if "old" not in f]
     rng.shuffle(plain)
     told = [f for f in facts if f["source"] == "user" and "old" not in f]
@@ -164,7 +175,8 @@ def choose(seed: int, facts: list) -> list:
         q["decoy"] = {"turn": rng.choice([t for t in range(1, last) if t != q["turn"]]), "pos": rng.random(),
                       "value": E.code(rng)}
         q["decoy"]["line"] = f"config/settings.yaml:{rng.randint(1, 300)}: {PQ.Q[q['thing']][2]}: {q['decoy']['value']}"
-    return qs
+    nth = {q["qid"]: sum(p["type"] == q["type"] for p in qs[:i]) for i, q in enumerate(qs)}
+    return sorted(qs, key=lambda q: (nth[q["qid"]], PQ.TYPES.index(q["type"])))
 
 
 def build(seed: int, arm: str, meter: Meter, tmp: str):
@@ -204,7 +216,7 @@ INDEX_PROMPT = ("Below are {n} tool outputs from a working session. They are abo
                 "Reply with exactly one line per output, in the form `<id>: <line>`.\n\n{outs}")
 
 
-def write_index(meter: Meter, items: list, aside: set) -> dict:
+def write_index(meter: Meter, items: list, aside: set, cache_id: str) -> dict:
     """call_id -> line. Batches are what the real elision sets aside at once: ELIDE_BATCH turns. No question in sight."""
     tn, batches, cmd = M.turn_numbers(items), {}, {}
     for it in items:
@@ -218,7 +230,7 @@ def write_index(meter: Meter, items: list, aside: set) -> dict:
         for _ in range(3):
             outs = "\n\n".join(f"=== {it['call_id']} ($ {cmd[it['call_id']]})\n{it['text']}" for it in todo)
             text = "".join(v for k, v in meter.stream(MODEL, [{"role": "user", "content": INDEX_PROMPT.format(
-                n=len(todo), outs=outs)}], []) if k == "text")
+                n=len(todo), outs=outs)}], [], session_id=cache_id) if k == "text")
             for m in re.finditer(r"^[\s`*=-]*(call_\d+_\d+)[`*]*\s*:\s*[`*]*\s*(.+)$", text, re.M):
                 if m[1] in {it["call_id"] for it in todo}:
                     index[m[1]] = m[2].strip().rstrip("`")[:300]
@@ -353,9 +365,13 @@ def unit(phase, seed, arm, limit, prov, budget):
     runner = None
     try:
         done = {(r["phase"], r["arm"], r.get("qid")) for r in rows()}
+        left = [q for q in choose(seed, E.plan(random.Random(seed), TURNS, E.N_FACTS, E.N_CORRECTIONS))[:limit]
+                if (phase, arm, q["qid"]) not in done]
+        if not left:
+            return
         meter = Meter(prov, budget)
         runner, sid, qs = build(seed, arm, meter, tmp)
-        qs = [q for q in qs if (phase, arm, q["qid"]) not in done][:limit]
+        qs = [q for q in qs if q["qid"] in {x["qid"] for x in left}]
         base = M.live(runner.store.items(sid))
         probe = {"id": "p", "session": sid, "turn": "ask", "seq": base[-1]["seq"] + 1, "type": "message", "role": "user",
                  "text": "?"}
@@ -363,7 +379,7 @@ def unit(phase, seed, arm, limit, prov, budget):
         aside = {m["tool_call_id"] for m in msgs if m["role"] == "tool" and m["content"].startswith(STUB)}
         size = sum(len(json.dumps(m)) for m in msgs)
         assert (arm == "A") == (not aside) and (arm == "A" or size < REAL_HARD), (arm, len(aside), size)
-        index = write_index(meter, base, aside) if arm == "C" else {}
+        index = write_index(meter, base, aside, sid + "-index") if arm == "C" else {}
         head = {"at": now(), "phase": phase, "seed": seed, "arm": arm, "model": MODEL}
         save({**head, "kind": "prep", "set_aside": len(aside), "context_chars": size, **meter.total(), "index": index,
               "recalls": [r["text"] for r in M.select([i for i in base if i["type"] == "recall"])],
