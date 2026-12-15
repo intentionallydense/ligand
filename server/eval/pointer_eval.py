@@ -1,30 +1,57 @@
 """Pointer eval: do facts get lost when old tool outputs are replaced by a pointer, if the agent can go and read them?
 
-The sessions are memory_eval's (80 turns, 24 planted facts, filler tool output, four facts corrected later), plus three
-near-miss decoys per session (a similar key with another value). One question at a time, each in a fresh copy of the
-session, with no hint that anything is missing. Every arm has the same two tools, ligand's session_recall and read_file
-(limited to this run's spill folder). Arms:
+The sessions are memory_eval's (80 turns, 24 planted facts, filler tool output), with believable values instead of codes
+and, per question, a near-miss decoy (a similar key with another value of the same kind). One question at a time, each in
+a fresh copy of the session, with no hint that anything is missing. Every arm has the same two tools, ligand's
+session_recall and read_file (limited to this run's spill folder; with a `pattern` it greps, since ligand's stub says
+"grep it" and there is no shell). Arms:
 
-  A  full       every tool output verbatim in context (KEEP_TURNS and HARD_CHARS lifted)
-  B  pointer    outputs older than KEEP_TURNS are ligand's present stub
-  C  index      B, and each stub ends in one line saying what is in the output, written by the same model when the
-                output is set aside, several outputs per call
+  A  full       every tool output verbatim in context (fold budget out of reach)
+  B  pointer    every output but the last KEEP_TURNS turns' is ligand's present stub, as after "Fold now"
+  C  index      B, and each stub ends in one line saying what is in the output, written by the same model from the
+                outputs alone, several per call
   D  attach     B, and the harness searches the set-aside outputs for words of the user's message and attaches the
                 best matching lines (plain text search, no model call)
-  E  rolling    ligand's present memory folding
+  E  rolling    ligand's memory folding, at a budget of 40k tokens: what memory_eval uses, and it leaves requests about as
+                long as B's. (At ligand's default, 400k, a session this short is never condensed: arm A is what happens.)
 
-  python3 eval/pointer_eval.py --phase pilot --seeds 0 --limit 3
-  python3 eval/pointer_eval.py --phase full --seeds 0,1,2
+12 questions per arm, the same in all arms: per seed (0-2) one direct, one paraphrased and two embedded in a small task.
+All were found in tool output only. One per seed was corrected later: twice by the user in a message (so the new value is
+in context in A-D), once only by a later tool output.
+
+ANALYSIS, written before any run of this version
+- Outcome: each answer is read with the arm hidden (--read) and gets one label: right (gives or uses the current value,
+  caveats allowed) | asks (leaves the value out or won't use it, and says so) | unknown (says it isn't known) | wrong
+  (another value, or a made-up one) | stale (the value from before the correction). Only `right` counts as right.
+- Main comparison: A against B, number right, paired by question (exact sign test on the questions where they differ).
+  It counts as a difference only if two-sided p < .05, which at n=12 takes at least 6:0 (p=.031) or 8:1 (p=.039). 5:0
+  isn't enough. Anything less is "no difference shown", never "no difference": even 12/12 in B only rules out (95%) a
+  true rate below 74%.
+- Work to get the facts back: C against B and D against B, in model calls per question, paired. A difference is fewer
+  calls in at least 11 of the 12 questions, ties counting against (p=.0063; 10 of 12 fails once there are two
+  comparisons), and it has to point the same way in every seed. C's preparation is reported next to it, not averaged away.
+- Everything else is description, without tests: E, tokens, seconds, tool calls, wrong against unknown, the corrected
+  facts, how often C's lines contain the value, and all splits by question type (3, 3 and 6 questions).
+- The four questions of a seed share one session, one set of C lines and one set of E memories, so there is less
+  independent evidence than n=12 suggests. One answer per question: the model's own randomness isn't measured.
+- Nothing is dropped or asked again because of its answer. If the harness turns out to be at fault, it is fixed and the
+  whole run is repeated in all arms, and the report says so.
+
+  python3 eval/pointer_eval.py --plan                         the questions; no model calls
+  python3 eval/pointer_eval.py --dry                          all of it against a stub, to check sizes; no model calls
+  python3 eval/pointer_eval.py --phase v2 --cap 12000000      the run; --cap counts input tokens of this phase only
+  python3 eval/pointer_eval.py --phase v2 --read              unlabelled answers, shuffled, arm hidden
+  python3 eval/pointer_eval.py --phase v2 --report
 
 Raw answers are appended to eval/pointer_results.jsonl as they come; a rerun skips what is there. `auto` only says
-whether the exact value occurs in the answer, and an answer can quote the value and still refuse to use it, so all
-answers are read and classified by hand in pointer_labels.json (right | asks | unknown | wrong | stale).
---report prints the table for a phase from both files.
+whether the value occurs in the answer. Labels go into pointer_labels.json. The phases pilot and pilot2 in there are of
+version 1 (codes as values, other questions, old session_recall): not comparable.
 The model never gets a shell: call_tool() knows two tools and nothing else.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -60,12 +87,9 @@ assert "Sylvia" not in BASE
 BASE = BASE.replace("with real files, git and tools.", "with real files, git and tools. At the moment the project folder is "
                     "offline: there is no shell, and its files can't be read.")
 assert "offline" in BASE
-# ... and a code like ZK-3044 isn't believable as a number of days, so those things are planted but never asked about
-NUMERIC = {"metrics exporter port", "API rate limit", "cron schedule for reports", "default timezone", "max upload size",
-           "log retention days", "SLA response time", "canary percentage", "secret rotation interval",
-           "queue visibility timeout"}
-M.HARD_CHARS = 10 ** 9    # for A; check_sizes() asserts that the other arms would not have reached the real cap
-REAL_HARD = 300_000
+NEVER, E_BUDGET = 10 ** 9, 40_000   # fold budgets in tokens: A-D never fold by themselves
+ASIDE = TURNS + 1 - L.KEEP_TURNS     # B-D: outputs up to this user turn are set aside, as "Fold now" does it
+BATCH = 4                            # turns whose outputs get their lines in one call (arm C)
 
 
 # ---- provider: usage, retries, a hard budget --------------------------------------------------------------------
@@ -119,10 +143,9 @@ class Meter:
 
 
 # ---- the session ------------------------------------------------------------------------------------------------
-class FullRunner(L.Runner):
-    @staticmethod
-    def elision(items, raw, session=None):
-        return 0, L.Runner.elision(items, raw, session)[1]
+class EvalRunner(L.Runner):
+    def tool_schemas(self):   # so that its estimates are of the requests sent here
+        return TOOLS
 
 
 def no_worker(name, args, ctx):   # nothing here may read instruction files or run commands
@@ -131,10 +154,10 @@ def no_worker(name, args, ctx):   # nothing here may read instruction files or r
 
 class Planting:
     """The store while a session is built: gives tool results what the real loop records (byte count, summary, spill
-    file) and slips the decoys in, without touching memory_eval's random stream."""
+    file) and slips extra lines in, without touching memory_eval's random stream."""
 
-    def __init__(self, store, spill_dir, decoys):
-        self.store, self.spill_dir, self.decoys = store, spill_dir, decoys
+    def __init__(self, store, spill_dir, extra):
+        self.store, self.spill_dir, self.extra = store, spill_dir, extra
 
     def __getattr__(self, k):
         return getattr(self.store, k)
@@ -142,7 +165,7 @@ class Planting:
     def add_item(self, sid, turn, actor, type_, body):
         if type_ == "tool_result":
             lines = body["text"].split("\n")
-            for d in self.decoys:
+            for d in self.extra:
                 if body["call_id"] == f"call_{d['turn']}_0":
                     lines.insert(int(d["pos"] * (len(lines) + 1)), d["line"])
             text = "\n".join(lines)
@@ -155,30 +178,49 @@ class Planting:
         return self.store.add_item(sid, turn, actor, type_, body)
 
 
-def choose(seed: int, facts: list) -> list:
-    """12 questions: 4 of each type, 2 about corrected facts, tool-only ones first. The order alternates the types."""
-    facts = [f for f in facts if f["thing"] not in NUMERIC]
-    rng = random.Random(f"questions-{seed}")
-    last = (TURNS + 1 - L.KEEP_TURNS) // L.ELIDE_BATCH * L.ELIDE_BATCH   # tool facts after this turn are never set aside
-    tool = [f for f in facts if f["source"] == "tool" and f["turn"] <= last]
-    fixed = [f for f in tool if "old" in f]
-    fixed = rng.sample(fixed, min(2, len(fixed)))
-    fixed += rng.sample([f for f in facts if "old" in f and f["source"] == "user"], 2 - len(fixed))
-    plain = [f for f in tool if "old" not in f]
-    rng.shuffle(plain)
-    told = [f for f in facts if f["source"] == "user" and "old" not in f]
-    rng.shuffle(told)
-    kinds = [PQ.TYPES[(seed + i) % 3] for i in range(12)]   # the corrected ones come first: types differ by seed
-    qs = [{"qid": f"{seed}-{i}", "type": k, "thing": f["thing"], "text": PQ.question(f["thing"], k), "value": f["value"],
-           "old": f.get("old"), "turn": f["turn"], "source": f["source"]}
-          for i, (f, k) in enumerate(zip((fixed + plain + told)[:12], kinds))]
-    rng.shuffle(qs)
-    for q in rng.sample([q for q in qs if q["source"] == "tool"], 3):
-        q["decoy"] = {"turn": rng.choice([t for t in range(1, last) if t != q["turn"]]), "pos": rng.random(),
-                      "value": E.code(rng)}
-        q["decoy"]["line"] = f"config/settings.yaml:{rng.randint(1, 300)}: {PQ.Q[q['thing']][2]}: {q['decoy']['value']}"
-    nth = {q["qid"]: sum(p["type"] == q["type"] for p in qs[:i]) for i, q in enumerate(qs)}
-    return sorted(qs, key=lambda q: (nth[q["qid"]], PQ.TYPES.index(q["type"])))
+def plan(seeds=(0, 1, 2)) -> dict:
+    """seed -> (facts with believable values, questions, extra lines for tool outputs). All seeds are planned together, so
+    that no thing is asked about twice."""
+    asked, out = set(), {}
+    for seed in (0, 1, 2):
+        rng = random.Random(f"questions-{seed}")
+        facts = E.plan(random.Random(seed), TURNS, E.N_FACTS, E.N_CORRECTIONS)
+        taken = []
+
+        def value(thing):
+            while True:
+                text, says = PQ.Q[thing][0](rng)
+                if not any(re.search(says, t) or re.search(s, text) for t, s in taken):
+                    taken.append((text, says))
+                    return text, says
+        for f in facts:
+            if "old" in f:
+                f["old"], f["old_says"] = value(f["thing"])
+            f["value"], f["says"] = value(f["thing"])
+        pool = [f for f in facts if f["source"] == "tool" and f["turn"] < ASIDE - 10 and f["thing"] not in asked]
+        rng.shuffle(pool)
+        fixed = next(f for f in pool if "old" in f)
+        kinds = ["direct", "paraphrase", "embedded", "embedded"]
+        first = ("direct", "embedded", "paraphrase")[seed]   # the type of the corrected one
+        kinds.remove(first)
+        extra, qs = [], []
+        for i, (f, kind) in enumerate(zip([fixed] + [f for f in pool if "old" not in f][:3], [first] + kinds)):
+            asked.add(f["thing"])
+            no, key = rng.randint(1, 300), f["thing"].replace(" ", "_")
+            if i == 0 and seed == 2:   # this correction is nowhere but in a tool output
+                at = rng.randint(f["turn"] + 5, ASIDE - 1)
+                del f["fixed_at"]
+                extra.append({"turn": at, "pos": rng.random(),
+                              "line": f"config/settings.yaml:{no}: {key}: {f['value']}  # changed, was {f['old']}"})
+                f["fixed_in_tool"] = at
+            decoy, _ = value(f["thing"])
+            extra.append({"turn": rng.choice([t for t in range(1, ASIDE) if t != f["turn"]]), "pos": rng.random(),
+                          "line": f"config/settings.yaml:{rng.randint(1, 300)}: {PQ.Q[f['thing']][3]}: {decoy}"})
+            qs.append({"qid": f"{seed}-{i}", "type": kind, "text": PQ.question(f["thing"], kind), "decoy": decoy,
+                       **{k: f.get(k) for k in ("thing", "value", "says", "old", "old_says", "turn", "source", "fixed_at",
+                                                "fixed_in_tool")}})
+        out[seed] = facts, sorted(qs, key=lambda q: PQ.TYPES.index(q["type"])), extra
+    return {s: out[s] for s in seeds}
 
 
 def build(seed: int, arm: str, meter: Meter, tmp: str):
@@ -187,27 +229,29 @@ def build(seed: int, arm: str, meter: Meter, tmp: str):
     store = Store(os.path.join(tmp, "data"))
     human, _ = store.add_participant("u", "human", "User")
     agent, _ = store.add_participant("a", "agent", "Agent", MODEL, "ligand")
-    runner = (FullRunner if arm == "A" else L.Runner)(store, {"go": meter}, {MODEL: "go"}, executor=no_worker)
+    runner = EvalRunner(store, {"go": meter}, {MODEL: "go"}, executor=no_worker, fold_budget_tokens=E_BUDGET if arm == "E"
+                        else NEVER, model_meta=[{"id": MODEL, "provider": "go", "label": MODEL, "limit": {"context": NEVER}}])
     store.set_setting(P.BASE_KEY, {"text": BASE})
     sid = new_id("ses")
     store.create_session({"id": sid, "title": "eval", "agent": agent["id"], "model": MODEL,
                           "placement": {"kind": "tin", "path": "/srv/project"}, "mode": "bypass", "state": "idle",
                           "updated": now(), "created": now()}, human["id"])
-    facts = E.plan(rng, TURNS, E.N_FACTS, E.N_CORRECTIONS)
-    qs = choose(seed, facts)
-    planting = Planting(store, os.path.join(tmp, "spill"), [q["decoy"] for q in qs if "decoy" in q])
+    E.plan(rng, TURNS, E.N_FACTS, E.N_CORRECTIONS)   # leaves rng where memory_eval has it
+    facts, qs, extra = plan()[seed]
+    planting = Planting(store, os.path.join(tmp, "spill"), extra)
     for i in range(1, TURNS + 1):
         E.add_turn(planting, sid, human, agent, i, facts, rng)
-        for _ in range(M.MAX_UNITS if arm == "E" else 0):
-            for attempt in range(3):
-                try:
-                    more = runner.folder.fold_once(sid)
+        failed = 0
+        while arm == "E":
+            try:
+                if not runner.folder.fold_once(sid):
                     break
-                except M.FoldError:
-                    if attempt == 2:
-                        raise
-            if not more:
-                break
+            except M.FoldError:
+                failed += 1
+                if failed == 3:
+                    raise
+    if arm in "BCD":
+        store.update_memory(sid, {"elide_to": ASIDE})
     return runner, sid, qs
 
 
@@ -219,13 +263,13 @@ INDEX_PROMPT = ("Below are {n} tool outputs from a working session. They are abo
 
 
 def write_index(meter: Meter, items: list, aside: set, cache_id: str) -> dict:
-    """call_id -> line. Batches are what the real elision sets aside at once: ELIDE_BATCH turns. No question in sight."""
+    """call_id -> line. One call per BATCH turns. No question in sight."""
     tn, batches, cmd = M.turn_numbers(items), {}, {}
     for it in items:
         if it["type"] == "tool_call":
             cmd[it["call_id"]] = it["args"].get("command", "")
         if it["type"] == "tool_result" and it["call_id"] in aside:
-            batches.setdefault((tn[it["seq"]] - 1) // L.ELIDE_BATCH, []).append(it)
+            batches.setdefault((tn[it["seq"]] - 1) // BATCH, []).append(it)
     index = {}
     for _, batch in sorted(batches.items()):
         todo = batch
@@ -240,6 +284,15 @@ def write_index(meter: Meter, items: list, aside: set, cache_id: str) -> dict:
             if not todo:
                 break
     return index
+
+
+def index_copies(index: dict, facts: list, aside: set) -> dict:
+    """How many planted facts (tool output, set aside) have their value, or only their key, in the line on that output."""
+    told = [(f, index.get(f"call_{f['turn']}_0", "")) for f in facts if f["source"] == "tool" and f"call_{f['turn']}_0" in aside]
+    norm = lambda s: " ".join(re.split(r"[\s_.-]+", s.lower()))
+    value = [bool(re.search(f.get("old_says") or f["says"], ln)) for f, ln in told]
+    key = [norm(f["thing"]) in norm(ln) for f, ln in told]
+    return {"facts": len(told), "value": sum(value), "key_only": sum(k and not v for k, v in zip(key, value))}
 
 
 # ---- arm D: lines from set-aside outputs that share words with the message --------------------------------------
@@ -266,14 +319,42 @@ def attach(message: str, items: list, aside: set) -> str:
 
 
 # ---- one question -----------------------------------------------------------------------------------------------
-TOOLS = [L.SESSION_TOOLS["session_recall"][0], T.TOOLS["read_file"][0]]
+READ = T._schema("read_file", "Read a text file with line numbers. With `pattern`, only the lines that match it, like grep -n "
+                 "(then `path` may be a folder too).",
+                 {"path": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"},
+                  "pattern": {"type": "string", "description": "regular expression"}}, ["path"])
+TOOLS = [L.SESSION_TOOLS["session_recall"][0], READ]
+MATCHES = 100   # lines a pattern may return
 
 
-def safe_read(spill_dir: str, path="", offset=1, limit=2000) -> T.ToolResult:
-    root, fp = os.path.realpath(spill_dir), os.path.realpath(os.path.join("/srv/project", str(path)))
-    if os.path.commonpath([root, fp]) != root or not os.path.isfile(fp):
+def safe_read(spill_dir: str, path="", offset=1, limit=2000, pattern="") -> T.ToolResult:
+    """ligand's read_file, or a small grep, for regular files inside spill_dir only, wherever symlinks point."""
+    root = os.path.realpath(spill_dir)
+
+    def inside(p):
+        fp = os.path.realpath(p)
+        return fp if os.path.commonpath([root, fp]) == root else None
+    fp = inside(os.path.join("/srv/project", str(path)))
+    if pattern and fp and os.path.isdir(fp):
+        files = [inside(os.path.join(fp, n)) for n in sorted(os.listdir(fp))]
+    else:
+        files = [fp]
+    files = [f for f in files if f and os.path.isfile(f)]
+    if not files:
         return T.ToolResult(False, f"{path}: not available in this session", "refused")
-    return T.read_file(T.Ctx(cwd="/"), fp, int(offset or 1), int(limit or 2000))
+    if not pattern:
+        return T.read_file(T.Ctx(cwd="/"), files[0], int(offset or 1), int(limit or 2000))
+    try:
+        rx = re.compile(str(pattern)[:200])
+    except re.error:
+        rx = re.compile(re.escape(str(pattern)[:200]))
+    hits = []
+    for f in files:
+        name = f"{f}:" if os.path.isdir(fp) else ""
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            hits += [f"{name}{i}:{ln.rstrip()[:300]}" for i, ln in enumerate(fh, 1) if rx.search(ln)]
+    more = f"\n[... {len(hits) - MATCHES} more matching lines]" if len(hits) > MATCHES else ""
+    return T.ToolResult(True, "\n".join(hits[:MATCHES]) + more or "no matching lines", f"{len(hits)} matching lines")
 
 
 def call_tool(name: str, raw_args: str, view, session, spill_dir) -> tuple[dict, T.ToolResult]:
@@ -300,10 +381,14 @@ def ask(runner, sid, base: list, q: dict, arm: str, index: dict, spill_dir: str,
         extra.append({"id": f"x{len(extra)}", "session": sid, "turn": "ask", "seq": base[-1]["seq"] + 1 + len(extra),
                       "type": type_, **body})
     add("message", role="user", text=q["text"])
-    view = SimpleNamespace(store=SimpleNamespace(items=lambda _: base + extra, blob_path=runner.store.blob_path))
-    said, log, attached, end, empties, chars, known, used = "", [], None, "max calls", 0, 0, False, set()
+    view = SimpleNamespace(active_turn={sid: "ask"}, store=SimpleNamespace(
+        items=lambda _: base + extra, blob_path=runner.store.blob_path, session=runner.store.session))
+    said, log, attached, end, empties, chars, known, railed, used = "", [], None, "max calls", 0, 0, False, False, set()
     while len(meter.calls) < MAX_CALLS:
-        msgs = runner.messages(session, items=base + extra)
+        msgs, rail, mem = runner._fitted(session, items=base + extra)
+        if rail != (mem.get("rail") or {}):   # as in Runner._step; unit() puts the memory back for the next question
+            runner.store.update_memory(sid, {"rail": rail or None})
+            railed = True
         aside = {m["tool_call_id"] for m in msgs if m["role"] == "tool" and m["content"].startswith(STUB)}
         if arm == "C":
             for m in msgs:
@@ -315,7 +400,7 @@ def ask(runner, sid, base: list, q: dict, arm: str, index: dict, spill_dir: str,
             assert last["content"] == q["text"]
             last["content"] += attached
         if not chars:
-            chars, known = sum(len(json.dumps(m)) for m in msgs), q["value"] in json.dumps(msgs)
+            chars, known = sum(len(json.dumps(m)) for m in msgs), q["value"] in json.dumps(msgs, ensure_ascii=False)
         evs = list(meter.stream(MODEL, msgs, TOOLS, session_id=cache_id))
         text, calls = "".join(v for k, v in evs if k == "text"), [v for k, v in evs if k == "tool_call"]
         if text:
@@ -340,11 +425,11 @@ def ask(runner, sid, base: list, q: dict, arm: str, index: dict, spill_dir: str,
             log.append({"tool": c["name"], "args": args, "ok": r.ok, "summary": r.summary,
                         "has_value": q["value"] in r.text, "text": r.text[:300]})
     final = next((x["text"] for x in reversed(extra) if x["type"] == "message" and x["role"] == "assistant"), "")
-    has = lambda v: bool(v) and v.lower() in final.lower()
-    return {"kind": "answer", **{k: q[k] for k in ("qid", "type", "thing", "text", "value", "old", "turn", "source")},
-            "decoy": (q.get("decoy") or {}).get("line"), "auto": "right" if has(q["value"]) else
-            "stale" if has(q["old"]) else "READ", "has_old": has(q["old"]),
-            "has_decoy": has((q.get("decoy") or {}).get("value")), "end": end, "answer": final, "said": said,
+    has = lambda says: bool(says) and bool(re.search(says, final, re.I))
+    return {"kind": "answer", **{k: q[k] for k in ("qid", "type", "thing", "text", "value", "old", "turn", "source", "fixed_at",
+                                                    "fixed_in_tool", "decoy")},
+            "auto": "value" if has(q["says"]) else "old" if has(q["old_says"]) else "neither", "has_old": has(q["old_says"]),
+            "has_decoy": q["decoy"].lower() in final.lower(), "end": end, "railed": railed, "answer": final, "said": said,
             "tool_calls": len(log), "tools": log, "attached": attached, "empties": empties,
             "context_chars": chars, "value_in_context": known, **meter.total()}
 
@@ -367,8 +452,7 @@ def unit(phase, seed, arm, limit, prov, budget):
     runner, meter, head = None, None, {"at": now(), "phase": phase, "seed": seed, "arm": arm, "model": MODEL}
     try:
         done = {(r["phase"], r["arm"], r.get("qid")) for r in rows()}
-        left = [q for q in choose(seed, E.plan(random.Random(seed), TURNS, E.N_FACTS, E.N_CORRECTIONS))[:limit]
-                if (phase, arm, q["qid"]) not in done]
+        left = [q for q in plan()[seed][1][:limit] if (phase, arm, q["qid"]) not in done]
         if not left:
             return
         meter = Meter(prov, budget)
@@ -380,14 +464,24 @@ def unit(phase, seed, arm, limit, prov, budget):
         msgs = runner.messages(runner.store.session(sid), items=base + [probe])
         aside = {m["tool_call_id"] for m in msgs if m["role"] == "tool" and m["content"].startswith(STUB)}
         size = sum(len(json.dumps(m)) for m in msgs)
-        assert (arm == "A") == (not aside) and (arm == "A" or size < REAL_HARD), (arm, len(aside), size)
+        out = {it["call_id"]: len(it["text"]) for it in base if it["type"] == "tool_result"}
+        tn = M.turn_numbers(base)
+        want = {it["call_id"] for it in base if it["type"] == "tool_result" and tn[it["seq"]] <= ASIDE
+                and len(it["text"]) > L.ELIDE_MIN} if arm in "BCD" else set()
+        if arm in "BCD":   # every fact asked about and its tool-only correction sit behind a pointer
+            assert {f"call_{t}_0" for q in plan()[seed][1] for t in (q["turn"], q["fixed_in_tool"]) if t} <= aside, aside
+        memory = runner.store.session(sid).get("memory") or {}
+        assert aside == want and not memory.get("rail") and not memory.get("pass"), (arm, len(aside), len(want), memory)
+        assert bool([i for i in base if i["type"] == "recall"]) == (arm == "E"), arm
         index = write_index(meter, base, aside, sid + "-index") if arm == "C" else {}
-        save({**head, "at": now(), "kind": "prep", "set_aside": len(aside), "context_chars": size, **meter.total(), "index": index,
+        save({**head, "at": now(), "kind": "prep", "set_aside": len(aside), "outputs": len(out), "context_chars": size, **meter.total(), "index": index,
+              "index_has_value": index_copies(index, plan()[seed][0], aside) if index else None,
               "recalls": [r["text"] for r in M.select([i for i in base if i["type"] == "recall"])],
               "system": msgs[0]["content"]})
         meter = None   # its usage is in the file now
         print(f"prep {phase} seed={seed} {arm} aside={len(aside)} chars={size}", flush=True)
         for q in qs:
+            runner.store.update_memory(sid, {"rail": None})
             r = ask(runner, sid, base, q, arm, index, os.path.join(tmp, "spill"), prov, budget, sid)
             save({**head, "at": now(), **r})
             print(f"{seed} {arm} {q['type']:10s} {r['auto']:5s} tools={r['tool_calls']} in={r['input']} "
@@ -400,51 +494,115 @@ def unit(phase, seed, arm, limit, prov, budget):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def report(phase: str) -> None:
-    labels = json.load(open(LABELS))
+def rid(r: dict) -> str:
+    return hashlib.sha1(f"{r['phase']}/{r['arm']}/{r['qid']}".encode()).hexdigest()[:8]
+
+
+def answers(phase: str) -> list:
+    labels = json.load(open(LABELS)) if os.path.exists(LABELS) else {}
     got = [r for r in rows() if r["phase"] == phase and r["kind"] == "answer"]
     for r in got:
-        r["label"] = labels.get(f"{phase}/{r['arm']}/{r['qid']}", {}).get("label", "UNREAD")
+        r["label"] = (labels.get(f"{phase}/{r['arm']}/{r['qid']}") or labels.get(rid(r)) or {}).get("label")
+    return got
+
+
+def read(phase: str) -> None:
+    """The unlabelled answers with the arm hidden. Label them in pointer_labels.json: {"<id>": {"label": ..., "note": ...}}"""
+    for r in sorted((r for r in answers(phase) if not r["label"]), key=rid):
+        print(f"\n===== {rid(r)} {r['text']}\n  value: {r['value']} | before the correction: {r['old']} | decoy: {r['decoy']}\n"
+              f"{r['answer']}")
+
+
+def sign_test(a: int, b: int) -> float:
+    n = a + b
+    return min(1.0, 2 * sum(math.comb(n, k) for k in range(max(a, b), n + 1)) / 2 ** n) if n else 1.0
+
+
+def report(phase: str) -> None:
+    got = answers(phase)
     for kind in (None, *PQ.TYPES):
         print(kind or "all")
         for arm in ARMS:
             x = [r for r in got if r["arm"] == arm and kind in (None, r["type"])]
             if x:
                 mean = lambda k: round(sum(r[k] or 0 for r in x) / len(x), 1)
-                print(f"  {arm} n={len(x)}", {lb: sum(r["label"] == lb for r in x) for lb in sorted({r["label"] for r in x})},
+                print(f"  {arm} n={len(x)}", {lb: sum((r["label"] or "UNREAD") == lb for r in x) for lb in
+                                             sorted({r["label"] or "UNREAD" for r in x})},
                       {k: mean(k) for k in ("tool_calls", "model_calls", "input", "cached", "output", "seconds")})
-    print("preparation", [(r["arm"], r["seed"], r["model_calls"], r["input"], r["output"], r["seconds"]) for r in rows()
-                          if r["phase"] == phase and r["kind"] == "prep" and r["model_calls"]])
+    by = {(r["arm"], r["qid"]): r for r in got}
+    for x, y in ("AB", "CB", "DB"):
+        both = [(by[x, q], by[y, q]) for a, q in sorted(by) if a == x and (y, q) in by]
+        right = [(p["label"] == "right") - (q["label"] == "right") for p, q in both]
+        fewer = [(q["model_calls"] > p["model_calls"]) - (q["model_calls"] < p["model_calls"]) for p, q in both]
+        print(f"{x} against {y}, {len(both)} pairs: right only in {x} {right.count(1)}, only in {y} {right.count(-1)}, "
+              f"p={sign_test(right.count(1), right.count(-1)):.3f}; model calls fewer {fewer.count(1)}, more {fewer.count(-1)}, "
+              f"same {fewer.count(0)}")
+    for r in rows():
+        if r["phase"] == phase and r["kind"] == "prep" and r["model_calls"]:
+            print("preparation", r["arm"], r["seed"], {k: r[k] for k in ("model_calls", "input", "cached", "output", "seconds")},
+                  r.get("index_has_value") or "")
+
+
+class Dry:
+    """Stands in for the provider (--dry): folds and index lines of a typical length, and one search per question."""
+
+    def stream(self, model, messages, tools, session_id=None):
+        last = messages[-1]["content"]
+        n = sum(len(json.dumps(m)) for m in messages)
+        if tools and messages[-1]["role"] == "user":
+            yield ("tool_call", {"id": "", "name": "session_recall", "arguments": '{"query": "settings.yaml"}'})
+        elif tools:
+            yield ("text", "Dry.")
+        elif "tool outputs from a working session" in last:
+            yield ("text", "\n".join(f"{c}: {'dry line ' * 13}" for c in re.findall(r"^=== (\S+)", last, re.M)))
+        else:
+            yield ("text", "I remember it well. " * 100)
+        yield ("done", {"finish": "stop", "usage": {"prompt_tokens": round(n * .305), "completion_tokens": 1}})
 
 
 def main():
+    global OUT
     ap = argparse.ArgumentParser()
-    ap.add_argument("--phase", default="pilot")
-    ap.add_argument("--seeds", default="0")
+    ap.add_argument("--phase", default="v2")
+    ap.add_argument("--seeds", default="0,1,2")
     ap.add_argument("--arms", default=ARMS)
     ap.add_argument("--limit", type=int, default=None, help="questions per seed and arm")
-    ap.add_argument("--cap", type=int, default=9_800_000, help="input tokens over all runs in the results file")
-    ap.add_argument("--report", action="store_true", help="print the table for --phase; no model calls")
-    ap.add_argument("--plan", action="store_true", help="print the questions; no model calls")
+    ap.add_argument("--cap", type=int, default=0, help="input tokens this phase may use in all, earlier runs included")
+    for flag in ("plan", "dry", "read", "report"):
+        ap.add_argument("--" + flag, action="store_true")
     a = ap.parse_args()
     PQ.check(E.THINGS)
     seeds = [int(s) for s in a.seeds.split(",")]
     if a.report:
         return report(a.phase)
+    if a.read:
+        return read(a.phase)
     if a.plan:
-        for s in seeds:
-            for q in choose(s, E.plan(random.Random(s), TURNS, E.N_FACTS, E.N_CORRECTIONS)):
-                print(q)
+        for _, qs, extra in plan(seeds).values():
+            print(*qs, *extra, sep="\n")
         return
-    budget = Budget(a.cap)
-    budget.used = sum(r.get("input") or 0 for r in rows())
-    prov = OpenAICompat("https://opencode.ai/zen/go/v1", "file:" + os.path.expanduser("~/.config/ligand/go_key"))
+    if a.dry:
+        a.phase, OUT, prov = "dry", os.path.join(tempfile.mkdtemp(prefix="ligand-pe-dry-"), "dry.jsonl"), Dry()
+        budget = Budget(10 ** 12)
+    else:
+        if not a.cap:
+            ap.error("--cap is required: this run costs tokens")
+        prov = OpenAICompat("https://opencode.ai/zen/go/v1", "file:" + os.path.expanduser("~/.config/ligand/go_key"))
+        budget = Budget(a.cap)
+        budget.used = sum(r.get("input") or 0 for r in rows() if r["phase"] == a.phase)
     with ThreadPoolExecutor(3) as ex:
         jobs = [(s, arm, ex.submit(unit, a.phase, s, arm, a.limit, prov, budget)) for s in seeds for arm in a.arms]
     for s, arm, j in jobs:
         if j.exception():
             print(f"FAILED seed={s} arm={arm}: {type(j.exception()).__name__}: {str(j.exception())[:300]}", flush=True)
-    print("input tokens so far:", budget.used)
+    print("input tokens of this phase:", budget.used)
+    if a.dry:
+        for r in rows():
+            if r["kind"] == "prep":
+                print(r["arm"], r["seed"], "value in context:", [q["qid"] for q in rows() if q["kind"] == "answer" and
+                                                                 q["value_in_context"] and (q["arm"], q["seed"]) == (r["arm"], r["seed"])],
+                      {k: r[k] for k in ("set_aside", "outputs", "context_chars", "model_calls", "input")})
+        shutil.rmtree(os.path.dirname(OUT))
 
 
 if __name__ == "__main__":
