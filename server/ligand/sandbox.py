@@ -338,9 +338,11 @@ def merge_status(prev: dict | None, raw: dict, created: str) -> dict:
     return st
 
 
-def refresh(runner, sid: str, raw: dict | None = None) -> dict | None:
+def refresh(runner, sid: str, raw: dict | None = None, ending_turn: bool = False) -> dict | None:
     """Recompute (or take `raw` from a merge/diff) and store a sandbox session's workspace_status; emits
-    session.updated. None for unsandboxed sessions. A failed recompute keeps the last counts and sets `error`."""
+    session.updated. None for unsandboxed sessions. A failed recompute keeps the last counts and sets `error`.
+    While a turn (other than the one ending) or a background job runs, nothing is recomputed: the last status,
+    marked `stale`."""
     s = runner.store.session(sid)
     pl = (s or {}).get("placement") or {}
     if pl.get("kind") != "sandbox":
@@ -348,6 +350,12 @@ def refresh(runner, sid: str, raw: dict | None = None) -> dict | None:
     prev = s.get("workspace_status") or {}
     if prev.get("state") == "discarded":
         return prev
+    running = any(j.get("state") == "running" for j in s.get("jobs") or [])
+    if raw is None and (running or (runner.busy(sid) and not ending_turn)):
+        st = {**prev, "stale": True}
+        if prev and not prev.get("stale"):
+            runner.store.set_workspace_status(sid, st)
+        return st
     if raw is None:
         r = runner.executor("ws_status", {"placement": pl}, T.Ctx(cwd="/", timeout=120))
         if r.ok:
@@ -357,6 +365,6 @@ def refresh(runner, sid: str, raw: dict | None = None) -> dict | None:
                    "state": prev.get("state", "active"), "error": r.text[:500]}
     else:
         raw = {**raw, "error": None}
-    st = merge_status(prev, raw, s["created"])
+    st = {**merge_status(prev, raw, s["created"]), "stale": False}
     runner.store.set_workspace_status(sid, st)
     return st

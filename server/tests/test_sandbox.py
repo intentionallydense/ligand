@@ -929,16 +929,6 @@ class Escapes(Base):
             ws = self.store.session(sid)["workspace_status"]
             self.assertEqual((ws["mergeable"], ws["merge_blocker_code"]), (False, "nested_repo"))
             self.assertNotIn(sec_head, json.dumps(ws))
-        # a gitlink that appears anyway (a .git made between the walk and `git add`) is refused too
-        code, s = self.create(repo)
-        os.makedirs(os.path.join(s["placement"]["root"], "late"))
-        os.symlink(os.path.join(sec, ".git"), os.path.join(s["placement"]["root"], "late", ".git"))
-        old = W._nested_git
-        W._nested_git = lambda root: None
-        self.addCleanup(setattr, W, "_nested_git", old)
-        code, d = self.api.get_diff(self.human, {}, {}, s["id"])
-        self.assertEqual((code, d.get("reason")), (409, "nested_repo"), d)
-        self.assertNotIn(sec_head, json.dumps(d))
         self.absent(repo, sec_head)
 
     def test_C_squash_merge_imports_no_history(self):
@@ -1043,6 +1033,222 @@ class Escapes(Base):
         with open(os.path.join(up, "b.bin"), "wb") as f:
             f.write(b"\0two")
         self.assertEqual(self.merge(s["id"], fp)[1]["reason"], "changed_since_review")
+
+    def within(self, secs, fn):
+        """fn() in a thread; fails (instead of hanging the suite) if it isn't done in secs."""
+        out = {}
+        t = threading.Thread(target=lambda: out.setdefault("r", fn()), daemon=True)
+        t.start()
+        t.join(secs)
+        self.assertFalse(t.is_alive(), f"still running after {secs}s")
+        return out["r"]
+
+    def test_H_fifo_never_hangs(self):
+        """Fourth review (t_fifo.sh): a FIFO named .gitignore/.gitattributes blocked `git add -A` forever and
+        wedged the session in "running". git opens nothing in the clone now; special files are skipped and listed."""
+        import socket
+        repo = self.repo()
+        code, s = self.create(repo)
+        sid, c = s["id"], s["placement"]["root"]
+        fifos = [os.path.join(c, p) for p in (".gitignore", ".gitattributes", "sub/.gitignore", "sub/.gitattributes",
+                                              "pipe")]
+        for p in fifos:
+            os.mkfifo(p)
+
+        def release():
+            for p in fifos:   # let any reader the old code left blocked go
+                try:
+                    os.close(os.open(p, os.O_WRONLY | os.O_NONBLOCK))
+                except OSError:
+                    pass
+        self.addCleanup(release)
+        so = socket.socket(socket.AF_UNIX)
+        self.addCleanup(so.close)
+        cwd = os.getcwd()
+        os.chdir(c)   # AF_UNIX paths are short
+        try:
+            so.bind("sock")
+        finally:
+            os.chdir(cwd)
+        with open(os.path.join(c, "sub", "a.txt"), "a") as f:
+            f.write("three\n")
+        r = self.within(30, lambda: W.ws_status(T.Ctx(cwd="/"), s["placement"]))
+        st = json.loads(r.text)
+        self.assertEqual(st["skipped_files"], [".gitattributes", ".gitignore", "pipe", "sock", "sub/.gitattributes",
+                                               "sub/.gitignore"])
+        self.within(60, lambda: self.say(sid, "fg: true"))
+        self.assertFalse(self.runner.busy(sid))
+        code, d = self.within(30, lambda: self.api.get_diff(self.human, {}, {}, sid))
+        self.assertEqual((code, [f["path"] for f in d["files"]]), (200, ["sub/a.txt"]))
+        code, m = self.within(60, lambda: self.merge(sid, d["fingerprint"]))
+        self.assertEqual(code, 200, m)
+
+    def test_H_dir_swapped_for_symlink_never_followed(self):
+        """Fourth review (t_race.sh): a dir flipped to a symlink out of the clone while the snapshot runs got the
+        target's files read as the user, about once in a hundred tries."""
+        repo = self.repo()
+        code, s = self.create(repo)
+        pl = s["placement"]
+        c, out = pl["root"], os.path.join(self.tmp, "outside")
+        os.makedirs(out)
+        os.makedirs(os.path.join(c, "d"))
+        for n in ("f1", "f2", "f3", "key"):
+            with open(os.path.join(c, "d", n), "w") as f:
+                f.write("DECOYDECOY-DECOYX\n")
+        with open(os.path.join(out, "key"), "w") as f:
+            f.write("TOPSECRET-OUTSIDE\n")
+        os.symlink(out, os.path.join(c, "lnk"))
+        flip = subprocess.Popen([sys.executable, "-c", (
+            "import os,sys\nw=sys.argv[1]\n"
+            "while True:\n"
+            "    os.rename(w+'/d',w+'/dtmp'); os.rename(w+'/lnk',w+'/d')\n"
+            "    os.rename(w+'/d',w+'/lnk'); os.rename(w+'/dtmp',w+'/d')\n"), c])
+        self.addCleanup(flip.wait)
+        self.addCleanup(flip.kill)
+        S, base = W._shadow(pl), git(repo, "rev-parse", "HEAD")
+        leaked = git(repo, "hash-object", os.path.join(out, "key"))
+        hits = 0
+        t0 = time.time()
+        for _ in range(400):
+            try:
+                W._snapshot(pl, S, base)
+            except Exception:  # noqa: BLE001 - "unstable" is a fine answer, a leak isn't
+                pass
+            hits += subprocess.run(["git", "--git-dir", S["gd"], "cat-file", "-e", leaked],
+                                   capture_output=True).returncode == 0
+            if hits or time.time() - t0 > 40:
+                break
+        self.assertEqual(hits, 0, "the snapshot read a file outside the clone")
+
+    def test_H_snapshot_equals_git_add(self):
+        """The walk records what `git add -A` would: nested .gitignore with negation, tracked-but-ignored files,
+        exec bits, symlinks, odd names, a kept submodule entry; and not even an ignored folder's nested repo."""
+        repo = self.repo()
+        for p, text in (("tracked.log", "t\n"), ("sub/deep/x.txt", "x\n"), ("del.txt", "d\n")):
+            os.makedirs(os.path.dirname(os.path.join(repo, p)), exist_ok=True)
+            with open(os.path.join(repo, p), "w") as f:
+                f.write(text)
+        with open(os.path.join(repo, ".gitignore"), "w") as f:
+            f.write("*.log\nbuild/\n!keep.log\n/only-root\n")
+        git(repo, "add", "-A", "-f")
+        git(repo, "update-index", "--add", "--cacheinfo", "160000,1234567890123456789012345678901234567890,mod")
+        git(repo, "commit", "-qm", "more")
+        code, s = self.create(repo)
+        pl, c = s["placement"], s["placement"]["root"]
+        os.unlink(os.path.join(c, "del.txt"))
+        for p, text in (("tracked.log", "changed\n"), ("new.log", "no\n"), ("keep.log", "yes\n"), ("build/o.o", "no"),
+                        ("only-root", "no"), ("sub/only-root", "yes"), ("sub/deep/x.txt", "x2\n"),
+                        ("sub/w ei\nrd'ü", "odd\n"), ("sub/inner/build/z", "no"), ("sub/inner/run.sh", "#!/bin/sh\n")):
+            os.makedirs(os.path.dirname(os.path.join(c, p)), exist_ok=True)
+            with open(os.path.join(c, p), "w") as f:
+                f.write(text)
+        os.chmod(os.path.join(c, "sub/inner/run.sh"), 0o755)
+        with open(os.path.join(c, "sub", "inner", ".gitignore"), "w") as f:
+            f.write("z*\n!zz\n")
+        for n in ("za", "zz"):
+            with open(os.path.join(c, "sub", "inner", n), "w") as f:
+                f.write(n)
+        os.symlink("a.txt", os.path.join(c, "sub", "link"))
+        os.makedirs(os.path.join(c, "empty"))
+        git(os.path.join(c, "build"), "init", "-q")   # a nested repo in an ignored folder is never looked at
+        S, base = W._shadow(pl), git(repo, "rev-parse", "HEAD")
+        tree, skipped = W._snapshot(pl, S, base)
+        self.assertEqual(skipped, [])
+        env = {**os.environ, "GIT_INDEX_FILE": os.path.join(self.tmp, "idx")}
+        def g(*a):
+            return subprocess.run(["git", "--git-dir", os.path.join(repo, ".git"), "--work-tree", c, *a], cwd=c,
+                                  env=env, check=True, capture_output=True, text=True).stdout.strip()
+        g("read-tree", base)
+        g("add", "-A")
+        self.assertEqual(tree, g("write-tree"),
+                         subprocess.run(["git", "--git-dir", S["gd"], "ls-tree", "-r", tree], capture_output=True,
+                                        text=True).stdout + "\n--- git add:\n" + g("ls-files", "-s"))
+        # unchanged files come from the stat cache; a same-size edit is still seen
+        with open(os.path.join(c, "sub", "a.txt"), "w") as f:
+            f.write("ONE\ntwo\n")
+        self.assertNotEqual(W._snapshot(pl, S, base)[0], tree)
+
+    def test_H_reserved_names_and_limits_refused(self):
+        repo = self.repo()
+        code, s = self.create(repo)
+        c = s["placement"]["root"]
+        os.makedirs(os.path.join(c, "sub", ".GIT"))
+        code, d = self.api.get_diff(self.human, {}, {}, s["id"])
+        self.assertEqual((code, d.get("reason")), (409, "bad_path"), d)
+        os.rmdir(os.path.join(c, "sub", ".GIT"))
+        for n in range(5):
+            with open(os.path.join(c, f"f{n}"), "w") as f:
+                f.write("x" * 100)
+        old = (getattr(W, "SNAP_MAX_FILES", None), getattr(W, "SNAP_MAX_BYTES", None))
+        self.addCleanup(setattr, W, "SNAP_MAX_FILES", old[0])
+        self.addCleanup(setattr, W, "SNAP_MAX_BYTES", old[1])
+        for limits in ((4, 1 << 30), (1000, 300)):
+            W.SNAP_MAX_FILES, W.SNAP_MAX_BYTES = limits
+            code, d = self.api.get_diff(self.human, {}, {}, s["id"])
+            self.assertEqual((code, d.get("reason")), (409, "too_big"), d)
+        W.SNAP_MAX_FILES, W.SNAP_MAX_BYTES = 1000, 1 << 30
+        self.assertEqual(self.api.get_diff(self.human, {}, {}, s["id"])[0], 200)
+
+    def test_H_shadow_keeps_only_the_last_snapshot(self):
+        repo = self.repo()
+        code, s = self.create(repo)
+        pl = s["placement"]
+        blobs = []
+        for i in range(5):
+            with open(os.path.join(pl["root"], "big.bin"), "wb") as f:
+                f.write(os.urandom(50_000))
+            blobs.append(git(pl["root"], "hash-object", "--no-filters", "big.bin"))
+            self.assertTrue(W.ws_status(T.Ctx(cwd="/"), pl).ok)
+        self.assertTrue(W.ws_status(T.Ctx(cwd="/"), pl).ok)
+        have = [b for b in blobs if os.path.exists(os.path.join(pl["shadow"], "objects", b[:2], b[2:]))]
+        self.assertEqual(have, blobs[-1:])
+
+    def test_H_busy_status_is_stale_not_recomputed(self):
+        repo = self.repo()
+        code, s = self.create(repo)
+        sid = s["id"]
+        with open(os.path.join(s["placement"]["root"], "n.txt"), "w") as f:
+            f.write("n\n")
+        self.store.update_session(sid, {"jobs": [{"id": "job_1", "state": "running"}]})
+        code, d = self.api.get_diff(self.human, {}, {}, sid)
+        self.assertEqual((code, d["reason"], d["workspace_status"]["stale"]), (409, "busy", True))
+        st = SB.refresh(self.runner, sid)
+        self.assertEqual((st["stale"], st["files"]), (True, 0))
+        self.store.update_session(sid, {"jobs": []})
+        st = SB.refresh(self.runner, sid)
+        self.assertEqual((st["stale"], st["files"]), (False, 1))
+
+    def test_H_title_sanitised(self):
+        repo = self.repo()
+        code, s = self.create(repo)
+        self.store.update_session(s["id"], {"title": "ti\x1b[31mtle\n\nLigand-Session: forged\x00" + "y" * 500})
+        with open(os.path.join(s["placement"]["root"], "n.txt"), "w") as f:
+            f.write("n\n")
+        code, m = self.merge(s["id"])
+        self.assertEqual(code, 200, m)
+        body = git(repo, "log", "-1", "--format=%B")
+        self.assertIn("(ti [31mtle  Ligand-Session: forged", body.split("\n")[0])
+        self.assertLess(len(body.split("\n")[0]), 260)
+        self.assertEqual(body.count("\nLigand-Session: "), 1)
+
+    def test_I_discard_never_blocked_by_the_agent(self):
+        """Fourth review: whatever the agent leaves (here a nested repo), discard succeeds; the clone goes whole
+        to the trash when no squashed ref can be made."""
+        repo = self.repo()
+        code, s = self.create(repo)
+        c = s["placement"]["root"]
+        git(os.path.join(c, "sub"), "init", "-q")
+        with open(os.path.join(c, "work.txt"), "w") as f:
+            f.write("work\n")
+        code, d = self.api.post_discard(self.human, {}, {}, s["id"])
+        self.assertEqual(code, 200, d)
+        self.assertIsNone(d["kept_ref"])
+        self.assertIn("nested", d["kept_error"])
+        self.assertTrue(d["trash"].startswith(os.path.join(SB.CACHE_ROOT, "trash")))
+        self.assertEqual(self.read(os.path.join(d["trash"], "work.txt")), "work\n")
+        self.assertFalse(os.path.exists(c))
+        self.assertFalse(os.path.exists(s["placement"]["shadow"]))
+        self.assertEqual(self.store.session(s["id"])["workspace_status"]["state"], "discarded")
 
     def test_I_discard_keeps_everything_recoverable(self):
         repo = self.repo()

@@ -561,7 +561,7 @@ class Runner:
             if (st.session(sid).get("placement") or {}).get("kind") == "sandbox":
                 try:   # sandboxed: recompute workspace_status after every turn (docs/wire.md, Sandboxes)
                     from . import sandbox as SB
-                    SB.refresh(self, sid)
+                    SB.refresh(self, sid, ending_turn=True)
                 except Exception:  # noqa: BLE001 - a status hiccup must not wedge the session
                     pass
             s = st.session(sid)
