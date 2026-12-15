@@ -5,7 +5,7 @@ Two kinds (docs/wire.md, Sandboxes):
   of the repo into ~/.cache/ligand/sandboxes/<handle> (the repo's objects via alternates, read-only), branch
   ligand/<handle> checked out at the repo's current HEAD; the session works in the matching subdirectory. The
   sandbox writes only its clone; the canonical .git is mounted read-only, nothing in it writable.
-- overlay: any other folder. Tools see the real folder through a kernel overlay that bwrap mounts per call
+- overlay: any other folder (read and written only through fds of the two roots; see _Root). Tools see the real folder through a kernel overlay that bwrap mounts per call
   (--overlay-src/--overlay); writes land in ~/.cache/ligand/overlays/<handle>/upper. Merge = apply the upper dir
   (files, symlinks, whiteouts, opaque dirs) to the real folder, then empty it.
 
@@ -23,16 +23,20 @@ Nothing here deletes anything except ws_discard, which only a human can trigger.
 """
 from __future__ import annotations
 
+import contextlib
 import difflib
+import errno
 import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 
 from . import sandbox as SB
@@ -63,7 +67,8 @@ class WsError(Exception):
 
 
 def _ok(obj) -> T.ToolResult:
-    return T.ToolResult(True, json.dumps(obj, ensure_ascii=False), "ok")
+    # names that aren't UTF-8 (surrogates) must not break the reply
+    return T.ToolResult(True, json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace").decode(), "ok")
 
 
 GIT_TIMEOUT = 120         # seconds for any one git command ligand runs (fetch/merge: 600)
@@ -225,15 +230,6 @@ class Refused(Exception):
     def __init__(self, code: str, msg: str):
         super().__init__(msg)
         self.code = code
-
-
-def _open_nf(p: str):
-    """Read a file a sandbox may have written: never through a symlink, never a fifo/device."""
-    fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        os.close(fd)
-        raise OSError(f"{p} is not a regular file")
-    return os.fdopen(fd, "rb")
 
 
 def _no_symlinks(p: str) -> None:
@@ -422,7 +418,8 @@ class _Lock:
     """One snapshot/merge/discard at a time per sandbox (they share the shadow's objects)."""
 
     def __init__(self, pl: dict):
-        self.path = os.path.join(pl["shadow"], "ligand.lock") if pl.get("shadow") else None
+        own = pl.get("shadow") or (pl.get("upper") and os.path.dirname(pl["upper"]))
+        self.path = os.path.join(own, "ligand.lock") if own else None
 
     def __enter__(self):
         if self.path and os.path.isdir(os.path.dirname(self.path)):
@@ -737,40 +734,171 @@ def _worktree_status(pl: dict) -> dict:
             "fingerprint": hashlib.sha1(f"{base}:{tree}:{tgt}:{result}".encode()).hexdigest()}
 
 
-# ---- overlay base record (conflict check) ------------------------------------------------------------------
-def _fstate(p: str, with_sha: bool = True) -> list | None:
-    """[size, mtime_ns, sha256 | link target] of a file or symlink; None if missing or a directory."""
-    import hashlib
+# ---- overlay: every path from a root fd ---------------------------------------------------------------------
+# The upper dir is the sandbox's to shape, and a merge writes into the human's real folder. So nothing here uses a
+# path below either root: each component is opened with O_NOFOLLOW relative to the one above, and files are read,
+# created, renamed and deleted relative to their parent's fd. A symlinked (or swapped) parent is never followed.
+PATH_FLAGS = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+DEPTH_MAX = 256           # folders deep
+GONE = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)   # missing, or not reachable without following a symlink
+
+
+class _Root:
+    """A folder tree reached only through its own fd. `path` was symlink-free when it was recorded."""
+
+    def __init__(self, path: str):
+        self.path = path
+        parts = [p for p in os.path.abspath(path).split("/") if p]
+        fd = os.open("/", PATH_FLAGS if parts else DIR_FLAGS)
+        try:
+            for i, part in enumerate(parts):
+                nfd = os.open(part, DIR_FLAGS if i == len(parts) - 1 else PATH_FLAGS, dir_fd=fd)
+                os.close(fd)
+                fd = nfd
+        except OSError as e:
+            os.close(fd)
+            raise WsError(f"can't open {path} without following symlinks ({e.strerror})")
+        self.fd = fd
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        os.close(self.fd)
+
+    def dir(self, rel: str) -> int:
+        """An fd of the folder `rel` (the caller closes it); OSError in GONE if it isn't a real folder."""
+        fd = os.dup(self.fd)
+        try:
+            for part in rel.split("/") if rel else []:
+                nfd = os.open(part, DIR_FLAGS, dir_fd=fd)
+                os.close(fd)
+                fd = nfd
+        except OSError:
+            os.close(fd)
+            raise
+        return fd
+
+    @contextlib.contextmanager
+    def at(self, rel: str):
+        """(parent folder's fd, name) of `rel`."""
+        parent, _, name = rel.rpartition("/")
+        fd = self.dir(parent)
+        try:
+            yield fd, name
+        finally:
+            os.close(fd)
+
+    def lstat(self, rel: str) -> os.stat_result | None:
+        try:
+            with self.at(rel) as (d, n):
+                return os.stat(n, dir_fd=d, follow_symlinks=False)
+        except OSError as e:
+            if e.errno in GONE:
+                return None
+            raise
+
+    def is_dir(self, rel: str) -> bool:
+        st = self.lstat(rel) if rel else os.fstat(self.fd)
+        return st is not None and stat.S_ISDIR(st.st_mode)
+
+    def readlink(self, rel: str) -> str:
+        with self.at(rel) as (d, n):
+            return os.readlink(n, dir_fd=d)
+
+    def open(self, rel: str):
+        """A regular file, opened for reading."""
+        with self.at(rel) as (d, n):
+            fd = os.open(n, FILE_FLAGS, dir_fd=d)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise OSError(errno.EINVAL, "not a regular file any more")
+        return os.fdopen(fd, "rb")
+
+    def sha(self, rel: str) -> tuple[str, os.stat_result]:
+        h = hashlib.sha256()
+        with self.open(rel) as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+            return h.hexdigest(), os.fstat(f.fileno())
+
+    def list(self, rel: str) -> list[tuple[str, os.stat_result]]:
+        fd = self.dir(rel)
+        try:
+            return [(n, os.stat(n, dir_fd=fd, follow_symlinks=False)) for n in sorted(os.listdir(fd))]
+        finally:
+            os.close(fd)
+
+    def files(self, rel: str, skip_unreadable: bool = False) -> list[str]:
+        """Everything below folder `rel` that isn't a folder (symlinks included, never followed)."""
+        out, todo = [], [rel]
+        while todo:
+            d = todo.pop()
+            try:
+                listing = self.list(d)
+            except PermissionError:
+                if not skip_unreadable:
+                    raise
+                continue
+            for n, st in listing:
+                p = f"{d}/{n}" if d else n
+                (todo if stat.S_ISDIR(st.st_mode) else out).append(p)
+        return sorted(out)
+
+
+def _rm_at(dirfd: int, name: str, force: bool = False, depth: int = 0) -> None:
+    """Delete dirfd/name, recursively, without following a symlink anywhere. force: also enter folders made
+    unreadable (overlayfs leaves work/work with mode 000)."""
+    if depth > DEPTH_MAX:
+        raise OSError(errno.ENAMETOOLONG, f"folders nested over {DEPTH_MAX} deep")
     try:
-        st = os.lstat(p)
-    except OSError:
+        os.unlink(name, dir_fd=dirfd)
+        return
+    except FileNotFoundError:
+        return
+    except (IsADirectoryError, PermissionError):
+        if not stat.S_ISDIR(os.stat(name, dir_fd=dirfd, follow_symlinks=False).st_mode):
+            raise
+    if force:
+        pfd = os.open(name, PATH_FLAGS, dir_fd=dirfd)
+        try:
+            os.chmod(f"/proc/self/fd/{pfd}", 0o700)   # exactly the folder that fd is
+        finally:
+            os.close(pfd)
+    fd = os.open(name, DIR_FLAGS, dir_fd=dirfd)
+    try:
+        for n in os.listdir(fd):
+            _rm_at(fd, n, force, depth + 1)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=dirfd)
+
+
+def _empty(path: str) -> None:
+    with _Root(path) as R:
+        for n in os.listdir(R.fd):
+            _rm_at(R.fd, n, force=True)
+
+
+# ---- overlay base record (conflict check) ------------------------------------------------------------------
+def _fstate(R: _Root, rel: str, with_sha: bool = True) -> list | None:
+    """[size, mtime_ns, sha256 | link target] of a file or symlink; None if missing (or behind a symlinked
+    folder), or not a file."""
+    st = R.lstat(rel)
+    if st is None:
         return None
     if stat.S_ISLNK(st.st_mode):
-        return [0, 0, "link:" + os.readlink(p)]
+        return [0, 0, "link:" + R.readlink(rel)]
     if not stat.S_ISREG(st.st_mode):
         return None
-    h = None
-    if with_sha:
-        d = hashlib.sha256()
-        with _open_nf(p) as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                d.update(chunk)
-        h = d.hexdigest()
-    return [st.st_size, st.st_mtime_ns, h]
+    return [st.st_size, st.st_mtime_ns, R.sha(rel)[0] if with_sha else None]
 
 
 def _manifest(src: str) -> dict:
-    """{rel path: [size, mtime_ns, sha]} of every file and symlink under the real folder (dir symlinks not followed)."""
-    out = {}
-    for dp, dns, fns in os.walk(src):
-        links = [d for d in dns if os.path.islink(os.path.join(dp, d))]
-        dns[:] = [d for d in dns if d not in links]
-        for n in fns + links:
-            p = os.path.join(dp, n)
-            st = _fstate(p)
-            if st is not None:
-                out[os.path.relpath(p, src)] = st
-    return out
+    """{rel path: [size, mtime_ns, sha]} of every file and symlink under the real folder (symlinks not followed)."""
+    with _Root(src) as L:
+        return {p: st for p in L.files("", skip_unreadable=True) if (st := _fstate(L, p)) is not None}
 
 
 def _manifest_path(pl: dict) -> str:
@@ -792,228 +920,293 @@ def _read_manifest(pl: dict) -> dict:
         return {}   # no record: every touched file that exists now counts as changed (fail closed)
 
 
-def _overlay_conflicts(pl: dict, files: list[dict]) -> list[str]:
+def _overlay_conflicts(pl: dict, L: _Root, files: list[dict]) -> list[str]:
     """Touched paths whose real-folder version differs from the one recorded when the overlay was made."""
     base, out = _read_manifest(pl), []
     for f in files:
         rel = f["path"]
-        then, now_ = base.get(rel), _fstate(os.path.join(pl["root"], rel), with_sha=False)
+        then, now_ = base.get(rel), _fstate(L, rel, with_sha=False)
+        if f.pop("replaced", False) and then is None:
+            out.append(rel)   # a file or link was there that the record doesn't know (e.g. a folder turned symlink)
+            continue
         if then is None and now_ is None:
             continue
         if then is None or now_ is None or then[0] != now_[0]:
             out.append(rel)
-        elif then[1] != now_[1]:   # same size, new mtime: the content decides
-            if _fstate(os.path.join(pl["root"], rel))[2] != then[2]:
+        elif then[1] != now_[1] or str(then[2]).startswith("link:"):   # same size: the content decides
+            if (_fstate(L, rel) or [None] * 3)[2] != then[2]:
                 out.append(rel)
-        elif str(then[2]).startswith("link:") and _fstate(os.path.join(pl["root"], rel))[2] != then[2]:
-            out.append(rel)
     return out
 
 
 # ---- overlay internals ----------------------------------------------------------------------------------
-def _xattr(p: str, name: str) -> bytes | None:
+def _xattr(f, name: str) -> bytes | None:
     try:
-        return os.getxattr(p, name, follow_symlinks=False)
-    except (OSError, AttributeError):
+        return os.getxattr(f, name)
+    except OSError:
         return None
 
 
-def _whiteout(p: str, st: os.stat_result) -> bool:
-    """Kernel overlay whiteout (0/0 char device, or an xattr-marked file on newer kernels)."""
+def _whiteout(fd, st: os.stat_result) -> bool:
+    """Kernel overlay whiteout (0/0 char device, or an xattr-marked empty file on newer kernels). Nothing else
+    means "deleted": `.wh.<name>` files (another overlay's convention) are ordinary files an agent can make."""
     if stat.S_ISCHR(st.st_mode) and st.st_rdev == 0:
         return True
     return stat.S_ISREG(st.st_mode) and st.st_size == 0 and any(
-        _xattr(p, f"{ns}.overlay.whiteout") is not None for ns in ("user", "trusted"))
+        _xattr(fd, f"{ns}.overlay.whiteout") is not None for ns in ("user", "trusted"))
 
 
-def _opaque(d: str) -> bool:
-    return os.path.lexists(os.path.join(d, ".wh..wh..opq")) or any(
-        _xattr(d, f"{ns}.overlay.opaque") == b"y" for ns in ("user", "trusted"))
+def _opaque(fd) -> bool:
+    return any(_xattr(fd, f"{ns}.overlay.opaque") == b"y" for ns in ("user", "trusted"))
 
 
-def _real_dir(p: str) -> bool:
-    return os.path.isdir(p) and not os.path.islink(p)
-
-
-def _same(up: str, lp: str, st: os.stat_result) -> bool:
-    try:
-        lst = os.lstat(lp)
-    except OSError:
-        return False
-    if stat.S_IFMT(st.st_mode) != stat.S_IFMT(lst.st_mode):
-        return False
-    if stat.S_ISLNK(st.st_mode):
-        return os.readlink(up) == os.readlink(lp)
-    if stat.S_ISREG(st.st_mode):
-        if st.st_size != lst.st_size or stat.S_IMODE(st.st_mode) != stat.S_IMODE(lst.st_mode):
-            return False
-        with _open_nf(up) as a, _open_nf(lp) as b:
-            while True:
-                x, y = a.read(1 << 20), b.read(1 << 20)
-                if x != y:
-                    return False
-                if not x:
-                    return True
-    return True
-
-
-def _lower_files(lp: str, rel: str) -> list[str]:
-    """The files (and symlinks) a deletion of `rel` removes from the real folder, for the per-file list."""
-    if not _real_dir(lp):
-        return [rel]
-    out = []
-    for dp, dns, fns in os.walk(lp):
-        links = [d for d in dns if os.path.islink(os.path.join(dp, d))]
-        dns[:] = [d for d in dns if d not in links]
-        out += [os.path.join(rel, os.path.relpath(os.path.join(dp, f), lp)) for f in sorted(fns + links)]
-    return out or [rel]
-
-
-def _overlay_plan(upper: str, lower: str) -> tuple[list[tuple[str, str]], list[dict]]:
-    """Ops to apply the upper dir to the real folder, in order: ("rm" | "dir" | "file" | "link", rel path),
-    and the per-file change list [{path, status}]."""
-    ops: list[tuple[str, str]] = []
+def _overlay_plan(U: _Root, L: _Root) -> tuple[list[tuple], list[dict], list[str]]:
+    """What applying the upper dir to the real folder does: ops in order, (op, rel path, detail), with op "rm" |
+    "dir" ([mode, replaces a file or link]) | "file" ([sha256, mode]) | "link" (target); the per-file change list [{path, status}];
+    and the special files skipped. Only names listed from an fd make paths, so none can leave the folder."""
+    ops: list[tuple] = []
     files: list[dict] = []
+    skipped: list[str] = []
+    count = size = 0
+    t0 = time.time()
 
     def deleted(rel):
-        lp = os.path.join(lower, rel)
-        if os.path.lexists(lp):
-            ops.append(("rm", rel))
-            files.extend({"path": f, "status": "deleted"} for f in _lower_files(lp, rel))
+        st = L.lstat(rel)
+        if st is not None:
+            ops.append(("rm", rel, None))
+            below = L.files(rel) if stat.S_ISDIR(st.st_mode) else []
+            files.extend({"path": f, "status": "deleted"} for f in below or [rel])
 
-    def walk(rel):
-        ud, ld = os.path.join(upper, rel), os.path.join(lower, rel)
-        names = sorted(os.listdir(ud))
-        present, whited = set(), set()
-        for n in names:
-            if n == ".wh..wh..opq":
-                continue
-            if n.startswith(".wh."):
-                whited.add(n[4:])
-                deleted(os.path.join(rel, n[4:]))
-                continue
-            up, r = os.path.join(ud, n), os.path.join(rel, n)
-            st = os.lstat(up)
-            if _whiteout(up, st):
-                whited.add(n)
-                deleted(r)
-                continue
-            present.add(n)
-            lp = os.path.join(ld, n)
-            if stat.S_ISDIR(st.st_mode):
-                if os.path.lexists(lp) and not _real_dir(lp):
-                    files.append({"path": r, "status": "deleted"})   # a file or link replaced by a directory
-                if not _real_dir(lp) or stat.S_IMODE(st.st_mode) != stat.S_IMODE(os.lstat(lp).st_mode):
-                    ops.append(("dir", r))
-                walk(r)
-            elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-                if not _same(up, lp, st):
-                    if _real_dir(lp):
+    todo = [""]
+    while todo:
+        rel = todo.pop()
+        if rel.count("/") >= DEPTH_MAX:
+            raise Refused("bad_path", f"the sandbox has folders nested over {DEPTH_MAX} deep; ask the agent to "
+                                      "remove them")
+        try:
+            ufd = U.dir(rel)
+        except OSError as e:
+            raise Refused("unstable", f"can't read the sandbox's {rel or 'files'} ({e.strerror}); try again when "
+                                      "the agent is idle")
+        try:
+            opaque, present = bool(rel) and _opaque(ufd), set()
+            for n in sorted(os.listdir(ufd)):
+                r = f"{rel}/{n}" if rel else n
+                count += 1
+                if time.time() - t0 > SNAP_MAX_SECONDS:
+                    raise Refused("unstable", f"reading the sandbox took over {SNAP_MAX_SECONDS}s; refusing")
+                try:
+                    st = os.stat(n, dir_fd=ufd, follow_symlinks=False)
+                    present.add(n)
+                    if stat.S_ISREG(st.st_mode):
+                        size += st.st_size
+                    if count > SNAP_MAX_FILES or size > SNAP_MAX_BYTES:
+                        raise Refused("too_big", f"the sandbox's changes are over the limit ({SNAP_MAX_FILES} files "
+                                      f"/ {SNAP_MAX_BYTES} bytes; LIGAND_SNAPSHOT_MAX_FILES / _BYTES); ask the "
+                                      "agent to clean up")
+                    lst = L.lstat(r)
+                    if stat.S_ISDIR(st.st_mode):
+                        ldir = lst is not None and stat.S_ISDIR(lst.st_mode)
+                        if lst is not None and not ldir:
+                            files.append({"path": r, "status": "deleted", "replaced": True})   # ... by a folder
+                        mode = st.st_mode & 0o777
+                        if not ldir or mode != lst.st_mode & 0o777:
+                            ops.append(("dir", r, [mode, lst is not None and not ldir]))
+                        todo.append(r)
+                        continue
+                    if stat.S_ISLNK(st.st_mode):
+                        op, detail = "link", os.readlink(n, dir_fd=ufd)
+                        same = lst is not None and stat.S_ISLNK(lst.st_mode) and L.readlink(r) == detail
+                    elif stat.S_ISREG(st.st_mode):
+                        with U.open(r) as f:
+                            white = _whiteout(f.fileno(), os.fstat(f.fileno()))
+                        if white:
+                            deleted(r)
+                            continue
+                        sha, st = U.sha(r)
+                        op, detail = "file", [sha, st.st_mode & 0o777]
+                        same = lst is not None and stat.S_ISREG(lst.st_mode) and lst.st_size == st.st_size \
+                            and lst.st_mode & 0o777 == detail[1] and L.sha(r)[0] == sha
+                    elif _whiteout(None, st):
                         deleted(r)
-                    ops.append(("link" if stat.S_ISLNK(st.st_mode) else "file", r))
-                    files.append({"path": r, "status": "modified" if os.path.lexists(lp) else "added"})
-        if rel and _opaque(ud) and _real_dir(ld):   # an opaque dir hides everything below it in the real folder
-            for n in sorted(os.listdir(ld)):
-                if n not in present and n not in whited:
-                    deleted(os.path.join(rel, n))
-    walk("")
-    return ops, files
+                        continue
+                    else:
+                        skipped.append(r)   # a FIFO, socket or device
+                        continue
+                except OSError as e:
+                    raise Refused("unstable", f"can't read {r} ({e.strerror}); try again when the agent is idle")
+                if not same:
+                    if lst is not None and stat.S_ISDIR(lst.st_mode):
+                        deleted(r)
+                    ops.append((op, r, detail))
+                    files.append({"path": r, "status": "added" if lst is None else "modified"})
+            if opaque and L.is_dir(rel):   # an opaque folder hides everything below it in the real folder
+                for n, _ in L.list(rel):
+                    if n not in present:
+                        deleted(f"{rel}/{n}")
+        finally:
+            os.close(ufd)
+    files.sort(key=lambda f: f["path"])
+    return ops, files, sorted(skipped)
 
 
-def _text(p: str) -> list[str] | None:
+def _text(R: _Root, rel: str) -> list[str] | None:
+    """Lines of a file (a symlink: its target); [] if missing; None if binary, too big or unreadable."""
     try:
-        if os.path.islink(p):
-            return [f"-> {os.readlink(p)}\n"]
-        if not os.path.isfile(p):
+        st = R.lstat(rel)
+        if st is None:
             return []
-        if os.path.getsize(p) > TEXT_MAX:
-            return None
-        with _open_nf(p) as f:
-            data = f.read()
-        if b"\0" in data:
+        if stat.S_ISLNK(st.st_mode):
+            return [f"-> {R.readlink(rel)}\n"]
+        if not stat.S_ISREG(st.st_mode):
+            return []
+        with R.open(rel) as f:
+            data = f.read(TEXT_MAX + 1)
+        if len(data) > TEXT_MAX or b"\0" in data:
             return None
         return data.decode("utf-8").splitlines(keepends=True)
-    except UnicodeDecodeError:
+    except (UnicodeDecodeError, OSError):
         return None
-    except OSError:
-        return []
 
 
-def _overlay_diff(pl: dict) -> tuple[list[dict], str]:
-    _, files = _overlay_plan(pl["upper"], pl["root"])
+def _overlay_diff(U: _Root, L: _Root, files: list[dict]) -> str:
+    """The unified diff of the planned changes; adds insertions/deletions/binary to each of `files`."""
     chunks = []
     for f in files:
         rel = f["path"]
-        a = _text(os.path.join(pl["root"], rel)) if f["status"] != "added" else []
-        b = _text(os.path.join(pl["upper"], rel)) if f["status"] != "deleted" else []
+        a = _text(L, rel) if f["status"] != "added" else []
+        b = _text(U, rel) if f["status"] != "deleted" else []
+        head = f"diff --ligand a/{rel} b/{rel}\n"
+        if f["status"] == "modified":   # a change of mode alone is a change too: show it
+            x, y = L.lstat(rel), U.lstat(rel)
+            if x and y and stat.S_ISREG(x.st_mode) and stat.S_ISREG(y.st_mode) and (x.st_mode ^ y.st_mode) & 0o777:
+                head += f"old mode {x.st_mode & 0o100777:o}\nnew mode {y.st_mode & 0o100777:o}\n"
         if a is None or b is None:
             f.update(insertions=0, deletions=0, binary=True)
-            chunks.append(f"Binary files a/{rel} and b/{rel} differ\n")
+            chunks.append(head + f"Binary files a/{rel} and b/{rel} differ\n")
             continue
         lines = list(difflib.unified_diff(a, b, "/dev/null" if f["status"] == "added" else f"a/{rel}",
                                           "/dev/null" if f["status"] == "deleted" else f"b/{rel}"))
         f.update(insertions=sum(1 for ln in lines[2:] if ln.startswith("+")),
                  deletions=sum(1 for ln in lines[2:] if ln.startswith("-")), binary=False)
-        chunks.append(f"diff --ligand a/{rel} b/{rel}\n" + "".join(
+        chunks.append(head + "".join(
             ln if ln.endswith("\n") else ln + "\n\\ No newline at end of file\n" for ln in lines))
-    return files, "".join(chunks)
+    return "".join(chunks)
 
 
-def _overlay_status(pl: dict) -> dict:
+def _overlay_look(pl: dict) -> tuple[dict, list[dict], str, list[tuple]]:
+    """(status, files, diff, ops): one reading of the overlay. The fingerprint covers the ops, contents and modes
+    included, so a merge that applies these ops applies what was reviewed."""
     if not os.path.isdir(pl["upper"]):
         raise WsError(f"the overlay {pl['upper']} is gone")
-    files, diff = _overlay_diff(pl)
-    import hashlib
-    conflicts = _overlay_conflicts(pl, files)
+    st = {"state": "active", "workspace": "overlay", "branch": None, "base_rev": None, "target_branch": None,
+          "ahead": 0, "behind": 0, "dirty_files": 0, "files": 0, "insertions": 0, "deletions": 0, "pending": True,
+          "mergeable": False, "merge_blocker": None, "merge_blocker_code": None, "conflicts": [],
+          "skipped_files": [], "fingerprint": None, "refused": False}
+    with _Root(pl["upper"]) as U, _Root(pl["root"]) as L:
+        try:
+            ops, files, skipped = _overlay_plan(U, L)
+            diff = _overlay_diff(U, L, files)
+            conflicts = _overlay_conflicts(pl, L, files)
+        except (Refused, OSError) as e:
+            code = e.code if isinstance(e, Refused) else "unstable"
+            why = str(e) if isinstance(e, Refused) else \
+                f"files changed or couldn't be read while ligand looked at them ({e}); try again"
+            return {**st, "merge_blocker_code": code, "merge_blocker": why, "refused": True}, [], "", []
     blocker = None
     if conflicts:
         blocker = "changed in the real folder since the sandbox was made: " + ", ".join(conflicts[:10]) + \
                   (f" and {len(conflicts) - 10} more" if len(conflicts) > 10 else "")
-    return {"state": "active", "workspace": "overlay", "branch": None, "base_rev": None, "target_branch": None,
-            "ahead": 0, "behind": 0, "dirty_files": len(files), "files": len(files),
-            "insertions": sum(f["insertions"] for f in files), "deletions": sum(f["deletions"] for f in files),
-            "pending": bool(files), "mergeable": not conflicts, "merge_blocker": blocker,
-            "merge_blocker_code": "conflict" if conflicts else None, "conflicts": conflicts[:200],
-            "fingerprint": _overlay_fingerprint(pl, files) if files else None}
+    seen = json.dumps([ops, [[f["path"], f["status"]] for f in files]])
+    st.update(dirty_files=len(files), files=len(files), insertions=sum(f["insertions"] for f in files),
+              deletions=sum(f["deletions"] for f in files), pending=bool(files), mergeable=not conflicts,
+              merge_blocker=blocker, merge_blocker_code="conflict" if conflicts else None, conflicts=conflicts[:200],
+              skipped_files=skipped[:50], fingerprint=hashlib.sha1(seen.encode()).hexdigest() if files else None)
+    return st, files, diff, ops
 
 
-def _overlay_apply(pl: dict) -> int:
-    upper, lower = pl["upper"], pl["root"]
-    ops, files = _overlay_plan(upper, lower)
-    for op, rel in ops:
-        up, t = os.path.join(upper, rel), os.path.join(lower, rel)
+def _overlay_status(pl: dict) -> dict:
+    return _overlay_look(pl)[0]
+
+
+def _apply_op(U: _Root, L: _Root, op: str, rel: str, detail) -> None:
+    """One op on the real folder, relative to the fd of the destination's parent. OSError if any folder on the way
+    is (now) a symlink or missing, or the sandbox's file isn't the reviewed one; nothing is written then."""
+    with L.at(rel) as (d, n):
         if op == "rm":
-            if _real_dir(t):
-                shutil.rmtree(t)
-            elif os.path.lexists(t):
-                os.unlink(t)
-        elif op == "dir":
-            if os.path.lexists(t) and not _real_dir(t):
-                os.unlink(t)   # a file or symlink replaced by a directory: never write through the link
-            os.makedirs(t, exist_ok=True)
-            os.chmod(t, stat.S_IMODE(os.lstat(up).st_mode))
-        else:
-            if _real_dir(t):
-                shutil.rmtree(t)
-            tmp = os.path.join(os.path.dirname(t), f".ligand-merge-{os.getpid()}-{os.path.basename(t)}"[:250])
-            if os.path.lexists(tmp):
-                os.unlink(tmp)
+            return _rm_at(d, n)
+        if op == "dir":
+            try:
+                st = os.stat(n, dir_fd=d, follow_symlinks=False)
+                if not stat.S_ISDIR(st.st_mode):
+                    if not detail[1]:
+                        raise OSError(errno.ENOTDIR, "it was a folder when the diff was made")
+                    os.unlink(n, dir_fd=d)   # a file or symlink replaced by a folder: never written through
+                    os.mkdir(n, 0o700, dir_fd=d)
+            except FileNotFoundError:
+                os.mkdir(n, 0o700, dir_fd=d)
+            fd = os.open(n, DIR_FLAGS, dir_fd=d)
+            try:
+                os.fchmod(fd, (os.fstat(fd).st_mode & 0o7000) | detail[0])
+            finally:
+                os.close(fd)
+            return
+        tmp = f".ligand-merge-{secrets.token_hex(8)}"
+        try:
             if op == "link":
-                os.symlink(os.readlink(up), tmp)
+                os.symlink(detail, tmp, dir_fd=d)
             else:
-                shutil.copy2(up, tmp, follow_symlinks=False)
-            os.replace(tmp, t)   # replaces a symlink at t rather than following it
-    base = _read_manifest(pl)   # the real folder now holds these versions: they are the new base
-    for f in files:
-        st = _fstate(os.path.join(lower, f["path"]))
-        if st is None:
-            base.pop(f["path"], None)
-        else:
-            base[f["path"]] = st
-    _write_manifest(os.path.dirname(upper), base)
-    _empty(upper)
-    _empty(pl["work"])
-    return len(files)
+                h = hashlib.sha256()
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=d)
+                with os.fdopen(fd, "wb") as out, U.open(rel) as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        h.update(chunk)
+                        out.write(chunk)
+                    out.flush()
+                    if h.hexdigest() != detail[0]:
+                        raise OSError(errno.ESTALE, "the sandbox's file isn't the reviewed one any more")
+                    st = os.fstat(f.fileno())
+                    os.fchmod(out.fileno(), detail[1])
+                    os.utime(out.fileno(), ns=(st.st_atime_ns, st.st_mtime_ns))
+            os.rename(tmp, n, src_dir_fd=d, dst_dir_fd=d)   # replaces a symlink at n rather than following it
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=d)
+            raise
+
+
+def _overlay_apply(pl: dict, ops: list[tuple], files: list[dict]) -> str | None:
+    """Apply the reviewed ops to the real folder, then empty the upper dir. If one fails, stop there and say so:
+    the sandbox keeps everything, and what was already applied no longer shows as a change."""
+    err, done = None, []
+    with _Root(pl["upper"]) as U, _Root(pl["root"]) as L:
+        for op, rel, detail in ops:
+            try:
+                _apply_op(U, L, op, rel, detail)
+                done.append(rel)
+            except OSError as e:
+                err = f"stopped at {rel}: {e.strerror or e} ({len(done)} of {len(ops)} steps were applied)"
+                break
+        base, applied = _read_manifest(pl), set(done)   # the real folder holds these versions now: the new base
+        for f in files:
+            parts = f["path"].split("/")
+            if not any("/".join(parts[:i]) in applied for i in range(1, len(parts) + 1)):
+                continue
+            if err and f["path"] not in applied and f["status"] != "deleted":
+                continue
+            try:
+                st = _fstate(L, f["path"])
+            except OSError:
+                st = None   # no record: a later change there counts as a conflict (fail closed)
+            if st is None:
+                base.pop(f["path"], None)
+            else:
+                base[f["path"]] = st
+    _write_manifest(os.path.dirname(pl["upper"]), base)
+    if not err:
+        _empty(pl["upper"])
+        _empty(pl["work"])
+    return err
 
 
 def _rm_onexc(fn, p, exc):
@@ -1040,15 +1233,6 @@ def _rmtree(p: str) -> None:
             shutil.rmtree(p, onexc=_rm_onexc)
         else:
             shutil.rmtree(p, onerror=_rm_onexc)
-
-
-def _empty(d: str) -> None:
-    for n in os.listdir(d) if os.path.isdir(d) else []:
-        p = os.path.join(d, n)
-        if _real_dir(p):
-            _rmtree(p)
-        else:
-            os.unlink(p)
 
 
 # ---- internal tools -------------------------------------------------------------------------------------
@@ -1080,8 +1264,10 @@ def _ws_diff(ctx: T.Ctx, placement: dict) -> T.ToolResult:
             files = _numstat(gd, *pair) if pair else []
             diff = _diff_text(gd, pair)
         else:
-            st = _overlay_status(pl)
-            files, diff = _overlay_diff(pl)
+            st, files, diff, _ = _overlay_look(pl)
+            if st["refused"]:
+                return _ok({"refused": {"reason": st["merge_blocker_code"], "error": st["merge_blocker"]},
+                            "status": st})
     except (WsError, OSError, ValueError) as e:
         return T.ToolResult(False, str(e), "error")
     return _ok({"base_rev": st["base_rev"], "target_branch": st["target_branch"], "head_rev": st.get("head_rev"),
@@ -1115,20 +1301,27 @@ def _ws_merge(ctx: T.Ctx, placement: dict, handle: str, session: str, title: str
     pl = placement
     try:
         if pl["workspace"] == "overlay":
-            st = _overlay_status(pl)
+            st, files, diff, ops = _overlay_look(pl)
+            if st["refused"]:
+                return _ok({"merged": False, "reason": st["merge_blocker_code"], "error": st["merge_blocker"],
+                            "conflicts": [], "status": st})
             if not st["pending"]:
                 return _ok({"merged": False, "reason": "nothing_to_merge", "error": "no changes to merge"})
             if _moved(st, expect):
                 return _ok(_moved(st, expect))
-            tr = _truncated(len(_overlay_diff(pl)[1]), force_truncated)
+            tr = _truncated(len(diff), force_truncated)
             if tr:
                 return _ok({**tr, "status": st})
             if st["conflicts"]:   # never let the sandbox's version silently overwrite a newer real file
                 return _ok({"merged": False, "reason": "conflict", "conflicts": st["conflicts"], "status": st,
                             "error": st["merge_blocker"] + ". Nothing was copied; reconcile those files (or ask "
                                      "the agent to redo them on top of the new versions), then merge again."})
-            n = _overlay_apply(pl)
-            return _ok({"merged": True, "files": n, "status": _overlay_status(pl)})
+            err = _overlay_apply(pl, ops, files)
+            if err:
+                return _ok({"merged": False, "reason": "merge_failed", "conflicts": [], "status": _overlay_status(pl),
+                            "error": f"the merge {err}; the sandbox still has all its changes. Look at the real "
+                                     "folder, review the new diff, then merge again"})
+            return _ok({"merged": True, "files": len(files), "status": _overlay_status(pl)})
         st = _worktree_status(pl)
         S, CN, branch = _shadow(pl), _canon(pl), pl["branch"]
         handle = handle or branch.split("/", 1)[1]
@@ -1211,16 +1404,6 @@ def _ws_discard(ctx: T.Ctx, placement: dict, handle: str = "") -> T.ToolResult:
                     "kept_error": why and f"no squashed ref was kept ({why}); the clone is in {trash}"})
     except (WsError, OSError, ValueError, KeyError) as e:
         return T.ToolResult(False, str(e), "error")
-
-
-def _overlay_fingerprint(pl: dict, files: list[dict]) -> str:
-    """Hash of every change's path, kind and upper-dir content (binary files included)."""
-    import hashlib
-    h = hashlib.sha1()
-    for f in files:
-        st = _fstate(os.path.join(pl["upper"], f["path"])) if f["status"] != "deleted" else None
-        h.update(f"{f['path']}\0{f['status']}\0{st[2] if st else ''}\n".encode())
-    return h.hexdigest()
 
 
 def _locked(fn):
