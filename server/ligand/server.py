@@ -16,7 +16,9 @@ from urllib.parse import parse_qs, urlparse
 
 from urllib.parse import unquote
 
+from . import context as CX
 from . import media
+from . import memory as M
 from .loop import Runner
 from .wiki import WikiError
 from .project import ProjectError
@@ -47,6 +49,13 @@ class Api:
             ("GET", r"/api/sessions/(ses_\w+)/items", self.get_items),
             ("POST", r"/api/sessions/(ses_\w+)/input", self.post_input),
             ("POST", r"/api/sessions/(ses_\w+)/interrupt", self.post_interrupt),
+            ("GET", r"/api/sessions/(ses_\w+)/context", self.get_context),
+            ("POST", r"/api/sessions/(ses_\w+)/fold", self.post_fold),
+            ("PATCH", r"/api/sessions/(ses_\w+)/recalls/(itm_\w+)", self.patch_recall),
+            ("POST", r"/api/sessions/(ses_\w+)/pins/(itm_\w+)", self.post_pin),
+            ("DELETE", r"/api/sessions/(ses_\w+)/pins/(itm_\w+)", self.delete_pin),
+            ("POST", r"/api/sessions/(ses_\w+)/elided/([^/]+)/restore", self.post_restore),
+            ("DELETE", r"/api/sessions/(ses_\w+)/elided/([^/]+)/restore", self.delete_restore),
             ("DELETE", r"/api/sessions/(ses_\w+)/queued/(itm_\w+)", self.delete_queued),
             ("GET", r"/api/usage", self.get_usage),
             ("GET", r"/api/sessions/(ses_\w+)/jobs/(job_\w+)", self.get_job),
@@ -454,7 +463,49 @@ class Api:
             return 400, {"error": "only bypass mode exists until approvals are built"}
         if "model" in patch and patch["model"] not in {m["id"] for m in self.runner.model_list()}:
             return 400, {"error": "unknown model"}
-        return 200, self.store.update_session(sid, patch, actor=me["id"])
+        s = self.store.update_session(sid, patch, actor=me["id"])
+        if {"notes", "model"} & set(patch):
+            M.changed(self.store, sid, me["id"])
+        return 200, s
+
+    # ---- what's in the context window (context.py; docs/wire.md, Context) ------------------------------------
+    def get_context(self, me, body, q, sid):
+        s = self._session_for(me, sid)
+        return (200, CX.view(self.runner, s)) if s else (404, {"error": "no such session"})
+
+    def _context_write(self, me, sid):
+        """None if `me` may change what this session's model sees, else the refusal: humans only, and only while
+        the session can still run."""
+        s = self._session_for(me, sid)
+        if not s:
+            return 404, {"error": "no such session"}
+        if me["kind"] != "human":
+            return 403, {"error": "humans only"}
+        if s["state"] == "ended":
+            return 409, {"error": "the session has ended", "reason": "ended"}
+        if (s.get("workspace_status") or {}).get("state") == "discarded":
+            return 409, {"error": "this session's sandbox was discarded", "reason": "discarded"}
+        if self.runner.sandbox_off(s):
+            return 503, dict(SANDBOXES_OFF)
+        return None
+
+    def post_fold(self, me, body, q, sid):
+        return self._context_write(me, sid) or CX.fold_now(self.runner, me, sid)
+
+    def patch_recall(self, me, body, q, sid, rid):
+        return self._context_write(me, sid) or CX.edit_recall(self.runner, me, sid, rid, body)
+
+    def post_pin(self, me, body, q, sid, iid):
+        return self._context_write(me, sid) or CX.pin(self.runner, me, sid, iid, True)
+
+    def delete_pin(self, me, body, q, sid, iid):
+        return self._context_write(me, sid) or CX.pin(self.runner, me, sid, iid, False)
+
+    def post_restore(self, me, body, q, sid, call_id):
+        return self._context_write(me, sid) or CX.restore(self.runner, me, sid, unquote(call_id))
+
+    def delete_restore(self, me, body, q, sid, call_id):
+        return self._context_write(me, sid) or CX.unrestore(self.runner, me, sid, unquote(call_id))
 
     USAGE_TS = re.compile(r"\d{4}-\d{2}-\d{2}([T ][0-9:.]+Z?)?")
 
@@ -488,7 +539,11 @@ class Api:
         s = self.store.session(sid)
         if not s or not self._visible(me, s):
             return 404, {"error": "no such session"}
-        return 200, {"items": self.store.items(sid, after=int(q.get("after", ["0"])[0]))}
+        items = self.store.items(sid, after=int(q.get("after", ["0"])[0]))
+        if "upto" in q:   # inclusive: after=from_seq-1&upto=to_seq is what a recall stands for
+            upto = int(q["upto"][0])
+            items = [it for it in items if it["seq"] <= upto]
+        return 200, {"items": items}
 
     def post_input(self, me, body, q, sid):
         s = self.store.session(sid)

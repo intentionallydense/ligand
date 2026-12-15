@@ -347,6 +347,18 @@ class Store:
             self.cv.notify_all()
         return s
 
+    def update_memory(self, sid: str, patch: dict) -> dict:
+        """Merge `patch` into session.memory ({elide_to, last_fold_error}: how the session's context is condensed).
+        `updated` is left alone, as for usage."""
+        with self.lock:
+            s = self.session(sid)
+            s["memory"] = {**(s.get("memory") or {}), **patch}
+            with self._tx():
+                self.db.execute("UPDATE sessions SET data=? WHERE id=?", (canon(s), sid))
+                self._append("session.updated", {"id": sid, "patch": {"memory": s["memory"]}}, session=sid)
+            self.cv.notify_all()
+        return s
+
     def session(self, sid: str) -> dict | None:
         with self.lock:
             r = self.db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()
@@ -427,6 +439,11 @@ class Store:
         with self.lock:
             return [json.loads(r[0]) for r in self.db.execute(
                 "SELECT data FROM items WHERE session=? AND seq>? ORDER BY seq LIMIT ?", (sid, after, limit))]
+
+    def item(self, sid: str, iid: str) -> dict | None:
+        with self.lock:
+            r = self.db.execute("SELECT data FROM items WHERE id=? AND session=?", (iid, sid)).fetchone()
+        return json.loads(r[0]) if r else None
 
     def backfill_session_handles(self) -> int:
         """Give sessions created before handles existed one. `updated` is left alone so list order holds."""
@@ -564,6 +581,16 @@ class Store:
                                  session=s["id"])
             self.cv.notify_all()
         return rec
+
+    def last_prompt(self, sid: str) -> dict | None:
+        """The session's latest turn call whose prompt size the provider reported (looking at the last 50 calls)."""
+        with self.lock:
+            for (d,) in self.db.execute("SELECT data FROM usage WHERE session=? AND kind='turn' "
+                                        "ORDER BY started DESC, rowid DESC LIMIT 50", (sid,)):
+                rec = json.loads(d)
+                if rec.get("prompt_tokens"):
+                    return rec
+        return None
 
     def usage_rows(self, since: str | None = None, until: str | None = None,
                    session: str | None = None) -> list[dict]:

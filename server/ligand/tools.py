@@ -547,7 +547,18 @@ def spill_write(ctx: Ctx, dir: str, name: str, content: str) -> ToolResult:
     return ToolResult(False, "no free spill name", "error")
 
 
-INTERNAL = {"spill_write": spill_write, "check_dir": check_dir, "list_dirs": list_dirs, "find_projects": find_projects, "read_image": read_image,
+def spill_exists(ctx: Ctx, path: str) -> ToolResult:
+    """Internal: is this saved output still there (a regular file)? Text = yes | no."""
+    try:
+        _open_ro(path).close()
+        return ToolResult(True, "yes", "exists")
+    except FileNotFoundError:
+        return ToolResult(True, "no", "missing")
+    except OSError as e:
+        return ToolResult(False, str(e), "error")
+
+
+INTERNAL = {"spill_write": spill_write, "spill_exists": spill_exists, "check_dir": check_dir, "list_dirs": list_dirs, "find_projects": find_projects, "read_image": read_image,
             "run_hook": run_hook, "hook_settings": hook_settings,
             "job_start": job_start, "job_poll": job_poll, "job_tail": job_tail, "job_kill": job_kill}
 
