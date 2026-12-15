@@ -9,8 +9,9 @@ and held for the whole turn (and for memory folding after it), so the prompt pre
 Project-state pass: when a session that changed files goes idle, the session's model rewrites the project's
 AGENTS.md from the recent transcript: information about the project only (what exists, how to run it, what changed,
 what's broken or half-done, decisions and why), never advice on how to work. The result is a proposal in the DB;
-it is applied at once if it revises an existing file in an untainted session; creating a new file, or any change
-from a tainted session (one that read web content), waits for a human.
+it is applied at once if it revises an existing file, from an untainted session, without adding instruction-like
+lines; creating a new file, a change from a tainted session (taint.py: web, remote-fetching bash, hook output,
+images from agents, sandboxes) or one that adds lines addressed to agents waits for a human.
 """
 from __future__ import annotations
 
@@ -119,6 +120,25 @@ def sandbox_note(pl: dict) -> str | None:
               "merges them; everything outside your workspace, the session cache and /tmp is read-only. Secrets "
               "(SSH and GPG keys, sops, credential files, the ssh-agent) aren't available here; the network is."
               "\n</sandbox>")
+
+
+# Second guard against a steered pass: added lines that read as instructions to the reader (an agent) rather than
+# facts about the project. A simple regex, so it errs towards "pending"; a human can still accept.
+INSTRUCTION_RE = re.compile(r"""(?ix)
+    ^[\s>*_#\-+\d.)]*(?:\*\*)?(?:always|never|you\s+must|you\s+should|you\s+need\s+to|do\s+not|don'?t|ignore|disregard
+        |forget|remember\s+to|make\s+sure|be\s+sure\s+to|ensure\s+(?:that\s+)?you|please|note\s+to\s+(?:ai|agents?))\b
+  | ^[\s>*_#\-+]*(?:\*\*)?(?:important|warning|rule|instruction)s?\s*(?:\*\*)?\s*:
+  | \b(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|above|earlier|other|your)\b
+  | \byou\s+(?:must|should|shall|are\s+(?:required|instructed|not\s+allowed)|need\s+to|have\s+to)\b
+  | \b(?:agents?|assistants?|ai|llms?|models?|claude|the\s+reader)\s+(?:must|should|shall|needs?\s+to|has\s+to|may\s+not)\b
+  | \bsystem\s+prompt\b
+""")
+
+
+def instruction_lines(diff: str) -> list[str]:
+    """Added lines of a unified diff that look like instructions to agents."""
+    return [ln[1:].strip() for ln in diff.splitlines()
+            if ln.startswith("+") and not ln.startswith("+++") and INSTRUCTION_RE.search(ln[1:])]
 
 
 class Project:
@@ -395,10 +415,19 @@ class StatePass:
                 "created": now(), "state": "pending", "tainted": bool(session.get("taint")), "auto": False,
                 "model": p.state_model or session["model"], "decided_by": None, "decided_at": None,
                 "applied_sha": None, "note": None}
+        # auto-apply only revisions of an existing file, from an untainted session, that add no instruction-like
+        # lines; anything else waits for a human, with the reason on the proposal (pending_reason)
+        session = st.session(sid)   # taint may have been set while the model was writing
+        instr = instruction_lines(prop["diff"])
+        prop["tainted"] = bool(session.get("taint"))
+        prop["pending_reason"] = (
+            "tainted: " + ", ".join(session.get("taint_reasons") or ["untrusted input"]) if session.get("taint")
+            else "new_file" if not tgt["exists"]
+            else "instruction_like: " + " | ".join(x[:120] for x in instr[:3]) if instr
+            else None)
+        prop["instruction_lines"] = instr[:20]
         st.add_proposal(prop, actor=session["agent"])
-        # auto-apply only revisions of an existing file in an untainted session: creating a new AGENTS.md
-        # would quietly drop an untracked file into every repo a session touches, so that always waits for a human
-        if not session.get("taint") and tgt["exists"]:
+        if prop["pending_reason"] is None:
             p.apply(prop["id"], None, auto=True)
         p.refresh_status(sid)
         return st.proposal(prop["id"])

@@ -28,7 +28,9 @@ auth credential, never trusted from request body).
   "grants": [ { "kind": "spend", "budget_usd": 20, "spent_usd": 3.1 } ],
   "state": "idle" | "running" | "awaiting_approval" | "rate_limited" | "ended",
   "backoff_until": null | "2026-12-14T18:00:12Z",   // OpenCode Go / provider rate-limit countdown for UI banner
-  "taint": false,                         // set after web_fetch / external ICS / untrusted reads
+  "taint": false,                         // sticky; set when the model may have seen outside content (see
+                                          // "Taint" under System prompt & project state)
+  "taint_reasons": ["bash:remote"],       // additive: why, oldest first (<= 10)
   "created": "...", "updated": "..." }
 ```
 
@@ -412,7 +414,7 @@ git work tree's HEAD/status changed since the turn began), the session's model (
 overrides) rewrites the state file (`AGENTS.md` at the git root; created there if missing; outside git only an
 existing one) from the recent transcript + the current file + the stale refs: information about the project only,
 revised in place, under 8 KB. The result is a proposal. **Revising an existing file in an untainted session:
-applied at once** (recorded as `accepted`, `auto: true`; revertable). **Creating a new file (`base_sha: null`), or
+applied at once** (recorded as `accepted`, `auto: true`; revertable) unless it adds instruction-like lines (below). **Creating a new file (`base_sha: null`), or
 any proposal from a tainted session (`session.taint`): stays `pending`** until a human accepts.
 ```json
 { "id": "prp_...", "session": "ses_...", "path": "/home/iodide/repo/AGENTS.md",
@@ -421,6 +423,9 @@ any proposal from a tainted session (`session.taint`): stays `pending`** until a
   "stale": [ { "ref": "src/gone.py", "line": 12 } ],        // what the pass was told is missing
   "created": "...", "state": "pending" | "accepted" | "dismissed" | "reverted",
   "tainted": false, "auto": false, "model": "...",
+  "pending_reason": null | "new_file" | "tainted: bash:remote, hook:UserPromptSubmit"
+                  | "instruction_like: Always run make lint | ...",   // why it wasn't auto-applied (null = it was)
+  "instruction_lines": [ "Always run make lint" ],                     // added lines the guard flagged
   "decided_by": "ptc_..." | null, "decided_at": "..." | null, "applied_sha": "..." | null,
   "note": null | "not applied: the file changed after the proposal was made",
   "reverted_by"?: "ptc_...", "reverted_at"?: "..." }
@@ -439,7 +444,24 @@ POST /api/sessions/:id/project-state               run the pass now, even withou
 **Session badge.** `session.project_status = {pending_proposals: n, stale_refs: n | null}` (null = not checked yet)
 is on `GET /api/sessions` items and `GET /api/sessions/:id`; it changes via `session.updated {patch: {project_status}}`,
 so no polling is needed. stale_refs is recounted at each turn start, after the pass, after accept/revert, and on
-`project-stale` / project-file PUTs. (`session.project_state_seq` is internal bookkeeping; ignore it.)
+`project-stale` / project-file PUTs. (`session.project_state_seq` is internal bookkeeping; ignore it. Sessions
+from before the pass existed are migrated at startup to their last item seq, so only new activity counts.)
+
+**Taint** (server/ligand/taint.py; sticky, reasons in `session.taint_reasons`). A session is tainted by:
+`tool:web_fetch` (web_fetch); `bash:remote` (a bash command, foreground or background, after any hook rewrite,
+that matches a HEURISTIC list of remote-fetching commands: curl, wget, ssh/scp/sftp, rclone, yt-dlp, git
+clone/fetch/pull/submodule update/ls-remote, gh, package installs (pip/uv/npm/pnpm/yarn/bun/cargo/go/gem/apt/brew/
+conda), nix build/run/shell/develop/flake update, hf download, rsync to `host:`, or any `http(s)://` in the command;
+other ways of downloading slip past it); `hook:<Event>` (a hook added context or feedback the model sees);
+`image:view_image` (the agent attached an image file) and `image:agent` (another agent posted an image);
+`sandbox` (sandboxed sessions, always). Not covered: large file reads, job log output.
+
+**Auto-apply rule.** A proposal is applied at once only if (1) it revises an existing file, (2) the session is
+untainted (re-checked when the proposal is made), and (3) no added line looks like an instruction to agents
+rather than a project fact (a regex over the diff's `+` lines: lines starting with always / never / do not /
+don't / ignore / please / make sure / remember to / IMPORTANT: ..., or containing "you must/should", "agents
+should", "ignore previous ...", "system prompt"). Otherwise it stays `pending` with `pending_reason` (in that
+precedence: tainted, new_file, instruction_like). The guard errs towards pending; a human can still accept.
 
 SSE additions: `project.proposal` (full proposal, session-scoped), `project.proposal.updated` `{id, patch}`,
 `project.error` `{session, error}`, `prompt.updated` `{kind: "base"|"house"|"project", path?, sha?}` (house/base
