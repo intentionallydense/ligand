@@ -461,6 +461,14 @@ class Worktree(Base):
 
 
 class Overlay(Base):
+    def whiteout(self, p):
+        """A deletion as the kernel records it in xattr form (the 0/0 char device form needs privileges)."""
+        open(p, "w").close()
+        try:
+            os.setxattr(p, "user.overlay.whiteout", b"")
+        except OSError as e:
+            self.skipTest(f"no user xattrs here: {e}")
+
     def lower_upper(self):
         lower = os.path.join(self.tmp, "notes")
         os.makedirs(os.path.join(lower, "d"))
@@ -482,9 +490,9 @@ class Overlay(Base):
         with open(os.path.join(up, "new.txt"), "w") as f:
             f.write("n\n")
         shutil.copy2(os.path.join(lower, "same.txt"), os.path.join(up, "same.txt"))
-        open(os.path.join(up, ".wh.gone.txt"), "w").close()
+        self.whiteout(os.path.join(up, "gone.txt"))
         os.makedirs(os.path.join(up, "d"))
-        open(os.path.join(up, "d", ".wh..wh..opq"), "w").close()
+        os.setxattr(os.path.join(up, "d"), "user.overlay.opaque", b"y")
         with open(os.path.join(up, "d", "y.txt"), "w") as f:
             f.write("y\n")
         os.makedirs(os.path.join(up, "ln"))
@@ -573,10 +581,201 @@ class Overlay(Base):
         with open(os.path.join(lower, "c.txt")) as f:
             self.assertEqual(f.read(), "sandbox again\n")
 
+    def setup_dirs(self):
+        """A real folder with d/key, an outside folder with a same-named secret, and the sandbox's upper d/."""
+        lower, outside = os.path.join(self.tmp, "real"), os.path.join(self.tmp, "outside")
+        for p, t in ((os.path.join(lower, "d"), "one\n"), (outside, "TOPSECRET-OUTSIDE\n")):
+            os.makedirs(p)
+            with open(os.path.join(p, "key"), "w") as f:
+                f.write(t)
+        code, s = self.create(lower)
+        self.assertEqual(code, 201, s)
+        os.makedirs(os.path.join(s["placement"]["upper"], "d"))
+        return lower, outside, s
+
+    def put(self, *parts, text="sandbox\n"):
+        with open(os.path.join(*parts), "w") as f:
+            f.write(text)
+
+    def outside_untouched(self, outside):
+        self.assertEqual(os.listdir(outside), ["key"])
+        with open(os.path.join(outside, "key")) as f:
+            self.assertEqual(f.read(), "TOPSECRET-OUTSIDE\n")
+
+    def flipper(self, d, target):
+        """A process that keeps swapping folder d with a symlink to target."""
+        os.symlink(target, d + ".lnk")
+        # renameat2(RENAME_EXCHANGE): atomic, so d is always one or the other, never missing
+        p = subprocess.Popen([sys.executable, "-c", (
+            "import ctypes,os,sys\nd=os.fsencode(sys.argv[1])\nc=ctypes.CDLL(None,use_errno=True)\n"
+            "while True:\n"
+            "    if c.renameat2(-100,d,-100,d+b'.lnk',2): sys.exit(os.strerror(ctypes.get_errno()))\n"), d])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def test_wh_names_are_plain_files(self):
+        """`.wh.<name>` is another overlay's convention and any agent can make such a file: `.wh...` read as "delete
+        `..`", the parent of the human's folder."""
+        outer = os.path.join(self.tmp, "outer")
+        lower = os.path.join(outer, "real")
+        os.makedirs(lower)
+        self.put(outer, "sibling", text="precious\n")
+        code, s = self.create(lower)
+        names = [".wh...", ".wh..", ".wh.", ".wh.x", ".wh..wh..opq"]
+        for n in names:
+            self.put(s["placement"]["upper"], n)
+        code, d = self.api.get_diff(self.human, {}, {}, s["id"])
+        self.assertEqual([(f["path"], f["status"]) for f in d["files"]], [(n, "added") for n in sorted(names)])
+        code, m = self.merge(s["id"], d["fingerprint"])
+        self.assertEqual(code, 200, m)
+        self.assertTrue(os.path.exists(os.path.join(outer, "sibling")))
+        self.assertEqual(sorted(os.listdir(lower)), sorted(names))
+
+    def test_symlinked_parent_in_the_real_folder(self):
+        """A folder of the real folder that became a symlink: never read or written through, and a conflict."""
+        lower, outside, s = self.setup_dirs()
+        up = s["placement"]["upper"]
+        self.put(up, "d", "key")
+        self.put(up, "d", "new.txt")
+        self.whiteout(os.path.join(up, "d", "gone"))
+        shutil.rmtree(os.path.join(lower, "d"))
+        os.symlink(outside, os.path.join(lower, "d"))
+        code, d = self.api.get_diff(self.human, {}, {}, s["id"])
+        self.assertEqual(code, 200, d)
+        self.assertNotIn("TOPSECRET", d["diff"])
+        code, m = self.merge(s["id"], d["fingerprint"])
+        self.assertEqual((code, m["reason"]), (409, "conflict"), m)
+        self.assertTrue(os.path.islink(os.path.join(lower, "d")))
+        self.outside_untouched(outside)
+
+    def test_parent_swapped_between_review_and_write(self):
+        """Creates, overwrites, folders, symlinks and deletes each stop at a parent that is now a symlink."""
+        lower, outside, s = self.setup_dirs()
+        for op, rel, detail in (("file", "d/key", None), ("file", "d/new", None), ("link", "d/l", "x"),
+                                ("dir", "d/sub", [0o755, False]), ("rm", "d/key", None)):
+            if op == "file":
+                self.put(s["placement"]["upper"], rel)
+                import hashlib
+                detail = [hashlib.sha256(b"sandbox\n").hexdigest(), 0o644]
+            d = os.path.join(lower, "d")
+            os.rename(d, d + ".real")
+            os.symlink(outside, d)
+            err = W._overlay_apply(s["placement"], [(op, rel, detail)], [{"path": rel, "status": "modified"}])
+            self.assertIn("stopped at " + rel, err)
+            self.outside_untouched(outside)
+            os.unlink(d)
+            os.rename(d + ".real", d)
+            self.assertEqual(os.listdir(d), ["key"])
+            # the same op on the real folder goes through
+            if op != "rm":
+                with W._Root(s["placement"]["upper"]) as U, W._Root(lower) as L:
+                    W._apply_op(U, L, op, rel, detail)
+                    if rel != "d/key":
+                        self.assertIsNotNone(L.lstat(rel))
+                        W._apply_op(U, L, "rm", rel, None)
+
+    def test_race_in_the_real_folder(self):
+        """d/ flipped to a symlink out of the real folder while merges write below it: nothing lands outside."""
+        lower, outside, s = self.setup_dirs()
+        pl, t0, i = s["placement"], time.time(), 0
+        flip = self.flipper(os.path.join(lower, "d"), outside)
+        while time.time() - t0 < 12:
+            i += 1
+            for k in range(60):
+                os.makedirs(os.path.join(pl["upper"], "d"), exist_ok=True)
+                self.put(pl["upper"], "d", f"n{i}-{k}")
+            # (a fast machine can queue up more than the review limit: not what's tested here)
+            r = W.ws_merge(T.Ctx(cwd="/"), pl, s["handle"], s["id"], force_truncated=True)
+            self.assertTrue(r.ok, r.text)   # merged or refused with a reason, never a raw error
+            if os.listdir(outside) != ["key"]:
+                break
+        self.outside_untouched(outside)
+        self.assertIsNone(flip.poll(), "a merge removed the human's folder or symlink")
+        # once it stops, whatever was applied part-way is taken up again and the merge completes
+        flip.kill()
+        flip.wait()
+        d = os.path.join(lower, "d")
+        if os.path.islink(d):
+            os.unlink(d)
+            os.rename(d + ".lnk", d)
+        self.put(pl["upper"], "d", "last")
+        r = json.loads(W.ws_merge(T.Ctx(cwd="/"), pl, s["handle"], s["id"], force_truncated=True).text)
+        self.assertTrue(r["merged"], r)
+        self.assertTrue({"key", "last", f"n{i}-0", f"n{i}-59"} <= set(os.listdir(d)))
+        self.outside_untouched(outside)
+
+    def test_race_in_the_upper_dir(self):
+        """The same flip in the sandbox's own files while ligand reads them: nothing outside is read."""
+        lower, outside, s = self.setup_dirs()
+        pl, t0 = s["placement"], time.time()
+        self.put(pl["upper"], "d", "key", text="DECOY\n")
+        self.flipper(os.path.join(pl["upper"], "d"), outside)
+        while time.time() - t0 < 12:
+            self.assertNotIn("TOPSECRET", W.ws_diff(T.Ctx(cwd="/"), pl).text)
+
+    def test_only_the_reviewed_content_is_applied(self):
+        lower, outside, s = self.setup_dirs()
+        sid, pl = s["id"], s["placement"]
+        os.chmod(os.path.join(lower, "d", "key"), 0o644)
+        self.put(pl["upper"], "d", "key", text="one\n")      # same content, only the mode differs
+        p = os.path.join(pl["upper"], "d", "key")
+        os.chmod(p, 0o4755)
+        code, d = self.api.get_diff(self.human, {}, {}, sid)
+        self.assertIn("old mode 100644\nnew mode 100755\n", d["diff"])
+        os.chmod(p, 0o777)                                   # the mode is part of what was reviewed
+        self.assertEqual(self.merge(sid, d["fingerprint"])[1]["reason"], "changed_since_review")
+        os.chmod(p, 0o4755)
+        real = W._overlay_apply
+
+        def late_edit(*a):
+            self.put(p, text="sneaky\n")
+            return real(*a)
+        W._overlay_apply = late_edit
+        self.addCleanup(setattr, W, "_overlay_apply", real)
+        code, m = self.merge(sid, d["fingerprint"])
+        self.assertEqual((code, m["reason"]), (409, "merge_failed"), m)
+        self.assertIn("isn't the reviewed one", m["error"])
+        self.assertEqual(os.listdir(os.path.join(lower, "d")), ["key"])   # no temp file left
+        W._overlay_apply = real
+        self.put(p, text="one\n")
+        os.chmod(p, 0o4755)
+        code, m = self.merge(sid)
+        self.assertEqual(code, 200, m)
+        self.assertEqual(os.stat(os.path.join(lower, "d", "key")).st_mode & 0o7777, 0o755)   # setuid never
+
+    def test_special_files_limits_and_odd_names(self):
+        lower, outside, s = self.setup_dirs()
+        sid, up = s["id"], s["placement"]["upper"]
+        os.mkfifo(os.path.join(up, "d", "key"))
+        self.put(up, "b\udcff.txt")
+        code, d = self.api.get_diff(self.human, {}, {}, sid)
+        self.assertEqual((code, len(d["files"])), (200, 1), d)
+        self.assertEqual(d["workspace_status"]["skipped_files"], ["d/key"])
+        json.dumps(d, ensure_ascii=False).encode()
+        old = W.SNAP_MAX_FILES
+        self.addCleanup(setattr, W, "SNAP_MAX_FILES", old)
+        W.SNAP_MAX_FILES = 2
+        code, d = self.api.get_diff(self.human, {}, {}, sid)
+        self.assertEqual((code, d["reason"]), (409, "too_big"), d)
+        self.assertEqual(self.merge(sid, "x")[1]["reason"], "too_big")
+        W.SNAP_MAX_FILES = old
+        code, m = self.merge(sid)
+        self.assertEqual(code, 200, m)
+        with open(os.path.join(lower, "d", "key")) as f:
+            self.assertEqual(f.read(), "one\n")
+
+    def test_unreadable_subfolder_doesnt_block_creation(self):
+        lower = os.path.join(self.tmp, "real")
+        os.makedirs(os.path.join(lower, "locked"))
+        os.chmod(os.path.join(lower, "locked"), 0)
+        self.addCleanup(os.chmod, os.path.join(lower, "locked"), 0o700)
+        self.assertEqual(self.create(lower)[0], 201)
+
     def test_char_device_whiteout_detected(self):
         from types import SimpleNamespace as NS
-        self.assertTrue(W._whiteout("/nonexistent", NS(st_mode=0o20600, st_rdev=0, st_size=0)))   # char 0/0
-        self.assertFalse(W._whiteout("/nonexistent", NS(st_mode=0o20600, st_rdev=0x103, st_size=0)))
+        self.assertTrue(W._whiteout(None, NS(st_mode=0o20600, st_rdev=0, st_size=0)))   # char 0/0
+        self.assertFalse(W._whiteout(None, NS(st_mode=0o20600, st_rdev=0x103, st_size=0)))
 
     def test_folder_holding_the_cache_refused(self):
         code, s = self.create(self.tmp)

@@ -605,8 +605,24 @@ tests). Exactly:
   `-c user.name/-c user.email`. Only configuration can make git run code (hooks, fsmonitor, filter/diff/merge
   drivers), and the only config these commands load is the shadow's (ligand's) or the canonical repo's, which no
   sandbox can write; checked-in
-  `.gitattributes` can name a driver, but only configured ones run. Overlay upper-dir files are read with
-  `O_NOFOLLOW`. Every git command ligand runs elsewhere has `-c core.fsmonitor=false -c core.hooksPath=/dev/null`.
+  `.gitattributes` can name a driver, but only configured ones run. Overlays:
+  see below. Every git command ligand runs elsewhere has `-c core.fsmonitor=false -c core.hooksPath=/dev/null`.
+
+- **Overlays** (upper dir and real folder, for status, diff and merge) are reached only from a directory fd of each
+  root: every path component is opened with `O_NOFOLLOW` relative to the one above, and files are read, created,
+  renamed and deleted relative to their parent folder's fd. A folder of the real folder that is, or becomes, a symlink
+  is never read or written through: it shows as a conflict, or stops the merge (`merge_failed`).
+  - One reading gives the status, the diff, the fingerprint and the list of steps a merge applies, so a merge applies
+    the reviewed steps; each file is hashed again as it is copied (to a temp name, then renamed) and must be the
+    reviewed one. Modes are part of the fingerprint and of the diff (`old mode`/`new mode`); setuid, setgid and
+    sticky bits and extended attributes of the sandbox's files aren't copied.
+  - Deletions are kernel whiteouts (0/0 device, or the xattr form) and opaque folders only. Files named `.wh.*` are
+    ordinary files.
+  - FIFOs, sockets and devices: `skipped_files`. Same refusals as for clones: `too_big` (same limits, over what the
+    sandbox changed), `unstable`, `bad_path` (folders nested over 256 deep).
+  - If a merge stops part-way, the steps before it stay applied (the error says how many), the sandbox keeps
+    everything, and the next diff shows what is left. A new empty folder, or a changed folder mode, isn't listed
+    in the diff and doesn't count as pending by itself; it is applied along with other changes.
 
 **Instruction files (all sessions):** an `AGENTS.md`/`CLAUDE.md` whose real path (checked on the opened file)
 leaves the project root (git root, or the folder outside git) is not read: it appears with `exists: false` and
@@ -644,7 +660,7 @@ change `session.updated` / list order):
   "merge_blocker": null | "conflicts with main: README (ask the agent to rebase onto it)",
   "merge_blocker_code": null | "conflict" | "canonical_dirty" | "detached" | "nested_repo" | "bad_path" | "too_big" | "unstable" | "unrelated" | "unknown",
   "conflicts": ["README"],
-  "skipped_files": ["pipe"],                      // worktree: FIFOs, sockets, devices left out of the snapshot (first 50)
+  "skipped_files": ["pipe"],                      // FIFOs, sockets, devices left out of the snapshot (first 50)
   "stale": false,                                 // true: not recomputed because a turn or background job is running;
                                                   // the other fields are the last ones computed
   "created_at": "...", "updated_at": "...",       // updated_at = last recompute
