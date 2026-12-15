@@ -4,16 +4,27 @@ Nothing is ever deleted: items stay in the store. Only what is *sent to the mode
 
     system prompt
     recall exchanges   older history, folded into first-person memories ("what I remember from turns 3-9")
-    raw tail           the most recent items, verbatim (old tool outputs elided to a file pointer)
+    raw tail           the most recent items, verbatim
     session notes      the agent's own notes, on the latest user message
 
-Folding happens in small units after a turn ends, never as one cliff: the oldest raw stretch (~CHUNK_CHARS)
-becomes a level-1 recall; FANOUT consecutive recalls of one level merge into one of the next level.
+When: a token budget B (config fold_budget_tokens, or the model's window if that is smaller; see Limits). Below HIGH * B
+nothing is condensed, so the prompt only grows at its end and the provider's cache keeps hitting. A turn that ends at or
+above it opens a *pass* (session.memory.pass), which folds in the background, across turns if need be, until LOW * B.
+The memories it makes are staged: requests leave them out until the pass is over, so the prompt prefix changes once.
+
+How: the oldest raw stretch (~CHUNK_CHARS) becomes a level-1 recall; FANOUT consecutive recalls of one level merge
+into one of the next level.
+
+The rail: no request may be larger than Limits.rail, whatever folding has got to (a long turn, folds that fail, a switch
+to a smaller model). Runner.fit() then condenses in steps, the gentlest first: staged memories, old tool outputs set
+aside, less of the memories, the oldest raw turns left out with a note. This is the only automatic setting-aside.
+What it did is kept in session.memory.rail until the next pass is over, so it too moves in jumps.
+
 Each recall is written by the session's own model, in its own voice (after Connectome's context-manager:
 a different model writing as the agent would corrupt the record). If that model is unavailable, folding
 waits; it never falls back to another model. session_recall can always reach the original items.
 
-People steer it from the Context section (context.py): "Fold now" runs the whole pass below the thresholds; a pinned
+People steer it from the Context section (context.py): "Fold now" runs a pass at any size; a pinned
 message stays verbatim next to the recall that covers it; an edited recall is marked as edited, also once merged.
 """
 from __future__ import annotations
@@ -24,20 +35,25 @@ import json
 import re
 import threading
 
-RAW_KEEP_CHARS = 100_000   # newest raw history kept verbatim (~25k tokens)
-CHUNK_CHARS = 16_000       # raw history folded per level-1 recall (~4k tokens)
+FOLD_BUDGET_TOKENS = 400_000   # default of config fold_budget_tokens
+HIGH, LOW = 0.80, 0.65     # a turn that ends at HIGH * budget starts a pass, which folds until LOW * budget
+UNKNOWN_LIMIT = 128_000    # tokens: a model's window if its provider doesn't say
+RESERVE_TOKENS = 32_000    # most room kept free in the window for the model's reply (see Limits)
+CHARS_PER_TOKEN = 3        # assumed for text the provider hasn't counted yet. Prose has ~4, code and tool output ~3
+RAIL_GOAL, RAIL_CUT = 0.90, 0.75   # over the rail, a step that gets down to RAIL_GOAL of it is enough; leaving turns
+                           # out goes down to RAIL_CUT. The room this makes keeps the prefix still for a while
+RAIL_MEMORIES = 0.40       # ... and memories may take this much of it
+RAW_KEEP_CHARS = 100_000   # an automatic pass leaves this much raw history, unless it is over a quarter of the budget
+CHUNK_CHARS = 16_000       # raw history folded per level-1 recall (~4k tokens; less if the budget is tiny)
 FANOUT = 6                 # recalls of one level merged into one of the next
 KEEP_FINE = 2              # newest recalls of each level that are never merged
-MAX_UNITS = 3              # fold work done per idle period (more when far over budget)
-CATCHUP_UNITS = 12         # ... up to this many when the raw tail is over HARD_CHARS
-HARD_CHARS = 300_000       # never send more raw history than this: older unfolded turns become a stub
 LEDGER_PER_RECALL = 6_000  # verbatim user words carried with each recall (the user's requests never fade)
 LEDGER_ITEM = 1_500
 RESULT_CAP = 4_000         # a tool output counts (and is shown to the folding model) at most this long
 RECALL_WORDS = {1: 350, 2: 500, 3: 600}
 IMAGE_CHARS = 4_000        # an image shown to the model counts as this many chars (~1k tokens), never its base64
 IMAGE_STUB_CHARS = 40      # ... and as "[image: name]" once elided
-PIN_MAX_CHARS = 40_000     # all pinned messages of a session together (they count toward HARD_CHARS too)
+PIN_MAX_CHARS = 40_000     # all pinned messages of a session together (a tenth of the budget if that is less)
 CHANGES_MAX = 1_200        # what people changed in a recall is spelled out to the model up to this many chars
 PIN_OVERHEAD = 250         # framing sent with one pinned message
 NOW_MIN_CHARS = CHUNK_CHARS // 4   # "Fold now" leaves less raw history than this alone (a recall would be no smaller)
@@ -54,6 +70,41 @@ LN_PROMPT = (
     "Merge them into one memory, first person, that will replace them. Keep the concrete details that still "
     "matter (names, paths, numbers, decisions and why, the user's preferences, open problems); drop what "
     "was superseded or finished without consequence. Don't use tools. Under {w} words.")
+
+
+class Limits:
+    """The sizes that decide about folding, in tokens, for one session and its model; and the one estimate of what a
+    request takes, used by the trigger, the rail and GET /context alike.
+
+    `last`: the session's latest counted request (store.last_prompt). A request is taken to have the tokens per char
+    that one had; what has been added since counts at CHARS_PER_TOKEN if that is more, as does everything while nothing
+    was counted or another model's tokenizer did the counting. So the estimate errs on the high side, and is exact for
+    the request that was counted."""
+
+    def __init__(self, budget: int, context: int | None, output: int | None, last: dict | None, model: str):
+        context = context or UNKNOWN_LIMIT
+        self.budget = min(budget, context)
+        self.high, self.low = int(self.budget * HIGH), int(self.budget * LOW)
+        # room for the reply, and at least 5% for what the estimate gets wrong; but the rail stays clear of HIGH
+        reserve = max(context // 20, min(output or RESERVE_TOKENS, RESERVE_TOKENS, context // 8))
+        self.rail = min(self.budget, context - reserve)
+        last = last or {}
+        self.counted, self.counted_chars = last.get("prompt_tokens") or 0, last.get("prompt_chars") or 0
+        if not self.counted or not self.counted_chars or last.get("model") != model:
+            rate = self.counted / self.counted_chars if self.counted and self.counted_chars else 0
+            self.counted = self.counted_chars = 0
+            self.rate = self.more = max(rate, 1 / CHARS_PER_TOKEN)
+        else:
+            self.rate = self.counted / self.counted_chars
+            self.more = max(self.rate, 1 / CHARS_PER_TOKEN)
+
+    def tokens(self, chars: int) -> int:
+        """What a whole request of so many chars takes."""
+        return round(min(chars, self.counted_chars) * self.rate + max(0, chars - self.counted_chars) * self.more)
+
+    def chars(self, tokens: float) -> int:
+        """The other way round: how long a request of so many tokens is."""
+        return int(min(tokens, self.counted) / self.rate + max(0, tokens - self.counted) / self.more)
 
 
 def is_user(it: dict) -> bool:
@@ -91,7 +142,7 @@ TEXT_CAP = 8_000          # message / tool-argument text shown to the folding mo
 
 def sent_sizes(raw: list[dict], cut: int, offset: int, elide_min: int) -> list[int]:
     """Size of each raw item as it is actually sent: recent tool outputs in full, elided ones as a pointer.
-    Mirrors Runner.render(); used for the hard cap so it bounds the real prompt."""
+    Mirrors Runner.render()."""
     out, seen = [], offset
     for it in raw:
         if it["type"] == "message" and it.get("role") == "user":
@@ -113,27 +164,6 @@ def load(items: list[dict], raw: list[dict], cut: int, offset: int, elide_min: i
     sizes = [max(0, n - len(it["text"])) if it.get("pinned") and it["type"] == "message" else n
              for it, n in zip(raw, sent_sizes(raw, cut, offset, elide_min))]
     return sizes, sum(map(pin_size, pinned(items)))
-
-
-def hard_cut(raw: list[dict], sizes: list[int], pins: int = 0) -> int | None:
-    """Where to start the raw tail when it exceeds HARD_CHARS. The cut snaps to a grid of CHUNK_CHARS of
-    cumulative size and aims at 3/4 of the cap, so it moves in jumps and the prompt prefix stays cacheable.
-    `pins`: what the pinned messages take of the cap."""
-    total = sum(sizes) + pins
-    if total <= HARD_CHARS:
-        return None
-    target = total - int(HARD_CHARS * 0.75)
-    grid = max(CHUNK_CHARS, HARD_CHARS // 4)
-    snapped = -(-target // grid) * grid
-    acc, pos = 0, []
-    for s in sizes:
-        pos.append(acc)
-        acc += s
-    bounds = boundaries(raw)
-    for b in bounds:
-        if pos[b] >= snapped:
-            return b
-    return bounds[-1] if bounds else None   # the newest step alone is over the target: send just that
 
 
 def select(recalls: list[dict]) -> list[dict]:
@@ -213,16 +243,37 @@ def pin_exchange(it: dict, turn: int) -> list[dict]:
             {"role": "assistant", "content": it["text"]}]
 
 
-def remembered(recalls: list[dict], items: list[dict], trace=None) -> list[dict]:
-    """The recalls as the model sees them, each followed by the pinned messages from its range."""
+def remembered(recalls: list[dict], items: list[dict], trace=None, words: bool = True, since: int = 0) -> list[dict]:
+    """The recalls as the model sees them, each followed by the pinned messages from its range. When there's no room
+    (see trim()): words=False leaves out the user's words quoted with them, `since` the recalls that end before it."""
     tn, pins, out = turn_numbers(items), pinned(items), []
-    for r in recalls:
-        ex = exchange(r, items)
+    gone = [r for r in recalls if r["to_seq"] < since]
+    if gone:
+        end = gone[-1]["to_seq"]
+        out += [{"role": "user", "content": f"[ligand memory] (Your memories of user turns {gone[0]['from_turn']}-"
+                                            f"{gone[-1]['to_turn']} are left out: there is no room for them now. "
+                                            "session_recall can search those turns.)"},
+                {"role": "assistant", "content": "(noted)"}] + pin_messages([p for p in pins if p["seq"] <= end], tn, trace)
+        if trace:
+            trace.stretch("cut", [it for it in items if it["seq"] <= end and it["type"] != "recall"], tn)
+    for r in recalls[len(gone):]:
+        ex = exchange(r, items if words else None)
         out += ex
         if trace:
             trace.recall(r, ex)
         out += pin_messages([p for p in pins if r["from_seq"] <= p["seq"] <= r["to_seq"]], tn, trace)
     return out
+
+
+def trim(recalls: list[dict], items: list[dict], room: int) -> tuple[bool, int]:
+    """(words, since) for remembered(), so that the recalls take at most `room` chars (pinned messages aside)."""
+    if sum(len(m["content"]) for r in recalls for m in exchange(r, items)) <= room:
+        return True, 0
+    sizes = [sum(len(m["content"]) for m in exchange(r)) for r in recalls]
+    n = 0
+    while n < len(recalls) and sum(sizes[n:]) > room:
+        n += 1
+    return False, recalls[n - 1]["to_seq"] + 1 if n else 0
 
 
 def pin_messages(pins: list[dict], tn: dict, trace=None) -> list[dict]:
@@ -322,21 +373,6 @@ def covered(sel: list[dict]) -> int:
     return max((r["to_seq"] for r in sel), default=0)
 
 
-def raw_keep(items: list[dict], sel: list[dict]) -> int:
-    """Raw history automatic folding leaves verbatim; pinned messages from folded stretches use up part of it."""
-    end = covered(sel)
-    held = sum(pin_size(p) for p in pinned(items) if p["seq"] <= end)
-    return max(RAW_KEEP_CHARS // 2, RAW_KEEP_CHARS - held)
-
-
-def fold_headroom(items: list[dict]) -> int:
-    """Chars of raw history that still fit before automatic folding starts (0 or less: it is due). See Folder.plan."""
-    sel, raw = split(items)
-    sizes = [_size(it) for it in raw]
-    first = next((n for n in (sum(sizes[:b]) for b in boundaries(raw)) if n >= CHUNK_CHARS), CHUNK_CHARS)
-    return raw_keep(items, sel) + first - sum(sizes)
-
-
 def changed(store, sid: str, actor: str | None = None) -> None:
     """SSE: GET /context would answer differently now."""
     store.emit("context.updated", {"session_id": sid}, session=sid, actor=actor)
@@ -363,6 +399,7 @@ class Folder:
         self.busy: set[str] = set()      # sessions with a folding thread (it may only be checking)
         self.working: set[str] = set()   # ... that is writing a memory now
         self.manual: set[str] = set()    # sessions whose "Fold now" isn't finished (a turn may interrupt it)
+        self.again: set[str] = set()     # sessions kicked while their thread was busy: it may have looked already
         self.lock = threading.RLock()    # taken after the runner's lock and before the store's
 
     def folding(self, sid: str) -> bool:
@@ -376,9 +413,11 @@ class Folder:
         self.kick(sid)   # if a thread is just checking for work, it sees `manual` before it goes
 
     def kick(self, sid: str) -> None:
-        """Fold this session in the background: a few units, more when far over budget. One folder per session."""
+        """Fold this session in the background if it's due, to the end of the pass or until a turn starts; the kick after
+        that turn carries on. One thread per session. A failed unit ends it: the next turn's kick tries again."""
         with self.lock:
             if sid in self.busy:
+                self.again.add(sid)
                 return
             self.busy.add(sid)
         st = self.runner.store
@@ -386,13 +425,11 @@ class Folder:
         def run():
             asked = False
             try:
-                for i in itertools.count():   # every unit leaves less raw history or fewer memories, so it ends
-                    if self._blocked(sid):
-                        break
+                while not self._blocked(sid):   # every unit leaves less raw history or fewer memories, so it ends
+                    with self.lock:
+                        self.again.discard(sid)
                     manual = sid in self.manual
                     asked = asked or manual
-                    if not manual and i >= MAX_UNITS and (i >= CATCHUP_UNITS or not self.over_hard(sid)):
-                        break
                     if not self.fold_once(sid, manual):
                         if manual:
                             self.manual.discard(sid)
@@ -403,16 +440,20 @@ class Folder:
                     return   # shutting down, not a failed fold
                 st.update_memory(sid, {"last_fold_error": safe_error(e)})
                 st.emit("memory.error", {"session": sid, "error": str(e)[:300]}, session=sid)
+                if not ((st.session(sid).get("memory") or {}).get("pass") or {}).get("auto"):
+                    self.end_pass(sid)   # "Fold now" is over; what it did counts
             finally:
                 with self.lock:
                     self.busy.discard(sid)
                     worked = asked or sid in self.working
                     self.working.discard(sid)
                     again = sid in self.manual
+                    due = sid in self.again
+                    self.again.discard(sid)
                 if not st.closing.is_set():
                     if worked:   # `folding` is false again
                         changed(st, sid)
-                    if again and not self._blocked(sid):
+                    if (again or due) and not self._blocked(sid):
                         self.kick(sid)
                     elif again:
                         self.runner.jobs.ensure_watcher()   # see parked()
@@ -435,47 +476,66 @@ class Folder:
         s = r.store.session(sid)
         return r.busy(sid) or r.store.closing.is_set() or s.get("state") == "ended" or r.jobs._backing_off(s)
 
-    def over_hard(self, sid: str) -> bool:
-        items = live(self.runner.store.items(sid))
-        sel, raw = split(items)
-        cut, offset = self.runner.elision(items, raw, self.runner.store.session(sid))
-        sizes, pins = load(items, raw, cut, offset, self.runner.ELIDE_MIN)
-        recalls = sum(len(m["content"]) for r in sel for m in exchange(r, items))
-        return sum(sizes) + pins + recalls > HARD_CHARS
+    def end_pass(self, sid: str) -> None:
+        """The pass is over: from the next request on, its memories stand in for what they cover, and what the rail left
+        out is sent again (unless folding couldn't get the session below the rail). Never during a turn."""
+        r = self.runner
+        with r.lock, self.lock:
+            s = r.store.session(sid)
+            mem = s.get("memory") or {}
+            if r.busy(sid) or not (mem.get("pass") or mem.get("rail")):
+                return
+            patch = {"pass": None} if mem.get("pass") else {}
+            if mem.get("rail") and r.unrailed(s, live(r.store.items(sid))) <= r.limits(s).rail:
+                patch["rail"] = None
+            if patch:
+                r.store.update_memory(sid, patch)
+                changed(r.store, sid)
 
     def plan(self, sid: str, manual: bool = False) -> dict | None:
-        """The next unit of work: merge the oldest run of same-level recalls if there are enough, else fold the oldest
-        raw stretch. Merging goes first, so a long backlog never puts more than FANOUT + KEEP_FINE recalls of a level
-        into a request (nothing else limits what they take).
-        manual ("Fold now"): don't wait for the thresholds, but leave the last KEEP_TURNS user turns alone."""
-        items = live(self.runner.store.items(sid))
+        """The next unit of work: merge the oldest run of same-level recalls if a level is full, else fold the oldest raw
+        stretch. Merging goes first, so a long backlog never puts more than FANOUT + KEEP_FINE recalls of a level into a
+        request. None: nothing to do, or not due: automatic folding starts at Limits.high (or when the rail had to
+        condense a request) and goes on until Limits.low.
+        manual ("Fold now"): don't wait for that, but leave the last KEEP_TURNS user turns alone."""
+        r = self.runner
+        s = r.store.session(sid)
+        items, mem, lim = live(r.store.items(sid)), s.get("memory") or {}, r.limits(s)
+        total = r.unrailed(s, items)
+        auto = total > lim.low and (total >= lim.high or bool((mem.get("pass") or {}).get("auto"))
+                                    or (mem.get("rail") or {}).get("budget") == lim.budget)
+        if not (auto or manual):
+            return None
         sel, raw = split(items)
-        unit = {"items": items, "sel": sel}
+        unit = {"items": items, "sel": sel, "auto": auto}
         group = self._mergeable(sel, FANOUT)
         if group:
             return {**unit, "group": group}
-        sizes = [_size(it) for it in raw]
-        total, pos, acc = sum(sizes), [], 0
-        for s in sizes:
+        chunk = min(CHUNK_CHARS, lim.chars(lim.budget) // 16)
+        pos, acc = [], 0
+        for it in raw:
             pos.append(acc)
-            acc += s
+            acc += _size(it)
         bounds = boundaries(raw)
         if manual:
             users = [i for i, it in enumerate(raw) if is_user(it)]
-            stop = users[-self.runner.KEEP_TURNS] if len(users) >= self.runner.KEEP_TURNS else 0
+            stop = users[-r.KEEP_TURNS] if len(users) >= r.KEEP_TURNS else 0
             usable = [b for b in bounds if b <= stop]
             if usable and pos[usable[-1]] >= NOW_MIN_CHARS:
                 last = usable[-1]
-                end = next((b for b in usable if pos[b] >= CHUNK_CHARS), last)
+                end = next((b for b in usable if pos[b] >= chunk), last)
                 if pos[last] - pos[end] < NOW_MIN_CHARS:   # don't leave a crumb
                     end = last
                 return {**unit, "chunk": raw[:end]}
-        keep = raw_keep(items, sel)
-        if total > keep + CHUNK_CHARS:
-            end = next((b for b in bounds if pos[b] >= CHUNK_CHARS), None)   # so chunks stay bounded
-            if end is not None and total - pos[end] >= keep:
+        if auto:
+            sent, _ = load(items, raw, *r.elision(items, raw, mem.get("elide_to")), r.ELIDE_MIN)
+            took = list(itertools.accumulate(sent, initial=0))
+            # bounded by what the folding model is shown; or by what is sent, if that is mostly long outputs
+            end = next((b for b in bounds if pos[b] >= chunk or took[b] >= 4 * chunk), None)
+            quarter = lim.chars(lim.budget / 4)
+            if end is not None and (took[-1] > quarter or took[-1] - took[end] >= RAW_KEEP_CHARS):
                 return {**unit, "chunk": raw[:end]}
-        group = self._mergeable(sel, min(FANOUT, max(2, FANOUT // 2))) if manual else None
+        group = self._mergeable(sel, min(FANOUT, max(2, FANOUT // 2)))
         return {**unit, "group": group} if group else None
 
     @staticmethod
@@ -492,15 +552,26 @@ class Folder:
         return None
 
     def fold_once(self, sid: str, manual: bool = False) -> bool:
+        """One unit of the pass, opening it if need be. False: nothing (more) to do, and the pass is over."""
+        st = self.runner.store
+        self.runner.system_message(st.session(sid))   # reads the prompt files if nothing has yet, so not under the lock
         with self.lock:   # picked and marked in one step: no memory is edited while it is being merged
             unit = self.plan(sid, manual)
-            if not unit:
-                return False
-            fresh = sid not in self.working
-            self.working.add(sid)
+            if unit:
+                fresh = sid not in self.working
+                self.working.add(sid)
+                # before the memory is stored: no request may see it earlier than the pass that stages it
+                now_ = (st.session(sid).get("memory") or {}).get("pass")
+                new = {"after": now_["after"] if now_ else unit["items"][-1]["seq"],
+                       "auto": unit["auto"] or bool(now_ and now_["auto"])}
+                if new != now_:
+                    st.update_memory(sid, {"pass": new})
+        if not unit:
+            self.end_pass(sid)
+            return False
         try:
             if fresh:
-                changed(self.runner.store, sid)
+                changed(st, sid)
             return self._fold(sid, unit)
         finally:
             with self.lock:
@@ -508,14 +579,20 @@ class Folder:
                     self.working.discard(sid)
 
     def _fold(self, sid: str, unit: dict) -> bool:
-        session, items, sel = self.runner.store.session(sid), unit["items"], unit["sel"]
+        r = self.runner
+        session, items, sel = r.store.session(sid), unit["items"], unit["sel"]
         tn = turn_numbers(items)
+        most = int(self._room(session) * 0.6)   # for the passage; the earlier memories get what is left
         if "chunk" in unit:
             chunk = unit["chunk"]
             a, b = tn[chunk[0]["seq"]], tn[chunk[-1]["seq"]]
             lead = continuing(items, chunk[0], tn, remembered(sel, items))   # what _call() puts before it
-            msgs = ([lead] if lead else []) \
-                + self.runner.render(chunk, cut=None, result_cap=RESULT_CAP, text_cap=TEXT_CAP)
+            result_cap, text_cap = RESULT_CAP, TEXT_CAP
+            while True:
+                msgs = ([lead] if lead else []) + r.render(chunk, cut=None, result_cap=result_cap, text_cap=text_cap)
+                if r.chars(msgs) <= most or result_cap < 200:
+                    break
+                result_cap, text_cap = result_cap // 2, text_cap // 2
             prompt = L1_PROMPT.format(a=a, b=b, w=RECALL_WORDS[1])
             pins = [f"{'the user' if is_user(p) else 'you'} wrote in turn {tn[p['seq']]}" for p in pinned(chunk)]
             if pins:
@@ -524,23 +601,32 @@ class Folder:
             text = self._call(session, sel, items, msgs, prompt)
             return self._store(sid, 1, chunk[0]["seq"], chunk[-1]["seq"], a, b, text, expect_first=chunk[0]["seq"])
         group = unit["group"]
+        while len(group) > 2 and r.chars([m for g in group for m in exchange(g)]) > most:
+            group = group[:-1]
         level = group[0]["level"] + 1
         a, b = group[0]["from_turn"], group[-1]["to_turn"]
-        before = [r for r in sel if r["to_seq"] < group[0]["from_seq"]]
-        msgs = [m for r in group for m in exchange(r)]
+        before = [x for x in sel if x["to_seq"] < group[0]["from_seq"]]
+        msgs = [m for x in group for m in exchange(x)]
         prompt = LN_PROMPT.format(n=len(group), a=a, b=b, w=RECALL_WORDS.get(level, 600))
-        who = names([e for r in group for e in edits(r)])
+        who = names([e for x in group for e in edits(x)])
         if who:
             prompt += (f" Some of them were edited by {who} (marked above): those corrections are deliberate. Keep what "
                        "they say, and say in the merged memory which part was corrected by whom.")
         text = self._call(session, before, items, msgs, prompt)
         return self._store(sid, level, group[0]["from_seq"], group[-1]["to_seq"], a, b, text, expect_group=group)
 
+    def _room(self, session: dict) -> int:
+        """Chars a fold call has for its messages: under the same rail as any request."""
+        lim = self.runner.limits(session)
+        return max(0, lim.chars(lim.rail) - self.runner.chars([self.runner.system_message(session)]) - 2 * len(L1_PROMPT))
+
     def _call(self, session, before, items, msgs, prompt) -> str:
         """The session's own model, its own system prompt and earlier memories, then the passage + request.
         (No session notes here: they describe the present and would leak later facts into an older memory.)"""
         r = self.runner
-        convo = [r.system_message(session)] + remembered(before, items) + msgs
+        pins = sum(pin_size(p) for p in pinned(items) if p["seq"] <= covered(before))
+        words, since = trim(before, items, self._room(session) - r.chars(msgs) - pins)
+        convo = [r.system_message(session)] + remembered(before, items, words=words, since=since) + msgs
         if convo[-1]["role"] == "user":   # keep roles alternating for strict chat templates
             convo.append({"role": "assistant", "content": "(continuing)"})
         for attempt in range(2):

@@ -67,7 +67,7 @@ Items are an ordered, append-only list; the UI renders by `type`:
 - `tool_result`: `{ "call_id": "...", "ok": true, "summary": "...", "text": "inline if <= 64 KB",
   "body_ref": null | { "blob_id": "blob_...", "sha256": "...", "size": 291044, "mime": "text/plain" },
   "spill": null | "/home/iodide/.cache/ligand/sessions/<sid>/spill/<call_id>-<hash>.txt", "bytes": 291044 }`. `spill` is a copy of
-  outputs > 2 KB in the session user's home that agents can reopen; older outputs are elided from the model's
+  outputs > 2 KB in the session user's home that agents can reopen; older outputs can be elided from the model's
   context (not from items) with a pointer to it and to the `session_recall` tool. Additive, optional fields.
 - `recall`: `{ "level": 1, "from_seq": 12, "to_seq": 80, "from_turn": 1, "to_turn": 6, "text": "I remember ...",
   "model": "deepseek-v4.1-flash" }`. A first-person memory, written by the session's own model, that stands in
@@ -273,7 +273,8 @@ error) isn't recorded. `kind`: `turn` (agent loop step), `fold` (memory folding,
   Recording usage does not change `session.updated` timestamps / list order.
 - `UsageCall`: `{ "id": "use_...", "session": "ses_...", "turn": "trn_..." | null, "kind": "turn" | "fold" | "title",
   "model": "...", "connection": "go", "started": "...", "ended": "...", "finish": "stop" | "tool_calls" | null,
-  "prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens", "total_tokens" }` (int | null each).
+  "prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens", "total_tokens" }` (int | null each). Turn calls also have `context_limit` (the
+  model's window when it was made; int | null).
 - `GET /api/usage?since=&until=&group=day|session|model&session=` — calls with `since <= started < until`
   (UTC; `2026-12-15` or `2026-12-15T10:00:00Z`; both optional; `group` defaults to `day`, bad values -> 400).
   Only calls in sessions the viewer can see.
@@ -306,7 +307,7 @@ error) isn't recorded. `kind`: `turn` (agent loop step), `fold` (memory folding,
   modalities, then a small name table (server/ligand/media.py), else false.
 - **To the provider:** for vision models a user message becomes OpenAI-style parts
   `[{"type": "text", "text": "..."}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}]`.
-  Images in turns older than the tool-output elision cut, and in memory-folding prompts, become `[image: name]`.
+  Images in turns that "Fold now" or the rail set aside, and in memory-folding prompts, become `[image: name]`.
 - **`view_image` tool** (agents): `{path}` on tin, read as the session user; PNG/JPEG/GIF/WebP, ≤ 5 MB, ≤ 8000 px a
   side (no resizing: oversize is an error telling the agent to make a smaller copy). Errors on non-vision models.
   Its `tool_result` item gains `attachments: [{blob_id, name, mime, size, width?, height?, path}]` (additive);
@@ -922,10 +923,11 @@ all of them. Errors are `{error, reason}`. Nothing needs migrating: every stored
 
 **`GET /api/sessions/:id/context`**: no model call, and it doesn't wait for the provider's model list once that was read.
 ```json
-{ "used_tokens": 45210, "estimated": false, "limit": 1000000 | null, "fold_at_tokens": 61800,
+{ "used_tokens": 45210, "estimated": false, "limit": 1000000 | null,
+  "budget": 400000, "fold_at_tokens": 320000, "fold_to_tokens": 260000,
   "sections": [ { "key": "base" | "house" | "project" | "tools" | "recalls" | "messages" | "tool_results" | "images"
                          | "notes" | "other", "tokens": 1234 } ],       // always all ten, in this order
-  "recalls": [ { "id": "itm_...", "active": true, "level": 1, "from_seq": 1, "to_seq": 80, "from_turn": 1, "to_turn": 6,
+  "recalls": [ { "id": "itm_...", "active": true, "pending": false, "level": 1, "from_seq": 1, "to_seq": 80, "from_turn": 1, "to_turn": 6,
                  "tokens": 900, "text": "...", "sha": "sha256 of text", "model": "...",
                  "edited": null | { "by": "ptc_...", "handle": "sylvia", "at": "...", "original_text": "..." },  // the last edit
                  "edits": [ { "by", "handle", "at", "recall_id" } ] } ],  // earlier human edits: to this memory by other
@@ -943,21 +945,36 @@ all of them. Errors are `{error, reason}`. Nothing needs migrating: every stored
   quoted with a memory; `base` includes the sandbox note; `other` = hook context, job notices, framing.
 - `estimated: false`: the request is the one the provider last counted, give or take the model's reply to it, so
   `used_tokens` = its `prompt_tokens` = `session.usage.context_tokens` (that reply isn't counted yet). Otherwise `true`:
-  the current size at the session's last observed tokens-per-char (4 chars a token if nothing was ever reported).
+  the current size at the session's last observed tokens-per-char, on the high side: text added since, and everything if nothing
+  was reported yet or another model was asked, counts at least one token per 3 chars. Folding goes by the same estimate.
 - `limit`: the provider's `/models` (`limit.context`, as OpenCode Go has it, or `context_length`), else null.
-- `fold_at_tokens`: the size at which automatic folding starts (after a turn) if the conversation goes on growing.
-  At or below `used_tokens`: it is due.
-- `recalls`: all of them, oldest first. `active` = in the request now; the rest were merged into an active one (their
-  `tokens` = what they would take). A memory finished during a turn becomes active at the next turn.
-- `timeline`: oldest first. `cut` = too long to send and not folded yet: the model gets a one-line stub for it.
-- `elided`: tool outputs (and images from tools) past the set-aside line, whether replaced by a pointer or `restored`.
+- **When ligand folds** (12-15, draft — pending Mica's confirmation): `budget` = the smaller of config `fold_budget_tokens` (default
+  400000) and the model's window (its `limit`; if unknown, the one last known for this session, else 128000. Config
+  `models[].limit: {context, output}` overrides the provider's). `fold_at_tokens` = 80% of it: below that nothing is folded or set
+  aside automatically, so the prompt only grows at its end. A turn that ends at or above it starts a **pass**, which folds in
+  the background until `fold_to_tokens` = 65%. If a turn cuts in, the pass carries on after it, even below 80%. The memories
+  of an unfinished pass aren't sent yet (what they cover still is), so the prefix changes once per pass: until then they are
+  `active: false, pending: true`. A fold that fails is tried again after the next turn. `fold_at_tokens` used to move with the
+  conversation; now it only changes with the model or the config.
+- **The rail**: no request is larger than `budget`, or than the window minus room for the reply (the model's `limit.output`, at most
+  32000 and an eighth of the window, at least 5%). If one would be (a long turn, failing folds, a switch to a smaller model), ligand
+  uses the pending memories, then sets old outputs aside, then leaves out the user's words quoted with memories and the oldest
+  memories, then the oldest raw turns (`cut`), and last shortens the newest step's outputs. It stays that way until the next
+  pass is over, or the budget changes; nothing is lost, and what fits again is sent again. `used_tokens` is what is sent, so it
+  can then be below `fold_at_tokens` while folding is due.
+- `recalls`: all of them, oldest first. `active` = in the request now; the rest are `pending`, or were merged
+  into an active one, or (rarely) are left out by the rail (their `tokens` = what they would take).
+- `timeline`: oldest first. `cut` = left out by the rail: the model gets a one-line stub for it.
+- `elided`: tool outputs (and images from tools) past the set-aside line, whether replaced by a pointer or `restored`. The line no
+  longer moves by itself (it did, every 4 turns): only "Fold now" moves it, or the rail. So this is normally empty until someone folds.
   `tokens` = what it takes now, `saved_tokens` = the full size minus that (0 when restored). `path` is null if there is
   no file or it was found missing. Outputs folded into a memory aren't listed.
 - Between turns the prompt files are those of the last turn (GET /prompt re-reads them).
 
 **`POST /api/sessions/:id/fold`** ("Fold now", no body): the whole memory pass below the automatic thresholds: sets aside old
 tool outputs (restored ones too), folds everything older than the last 3 user turns, merges levels sooner. Only if those 3
-turns alone are over the automatic threshold (~116k chars) is their oldest part folded, as automatic folding does.
+turns alone are over `fold_at_tokens` is their oldest part folded, as automatic folding does.
+Its memories, too, are `pending` until the pass is over.
 `202 {folding: bool, set_aside: n}` (`folding: false`: setting outputs aside was all there was to do); it then runs in the
 background until nothing is left. `set_aside` counts user messages whose images were set aside, too. 409 `reason`: `running`, `folding`, `rate_limited` (+ `backoff_until`), `busy` (sandbox being merged or
 discarded), `nothing_to_fold`. A message sent meanwhile starts its turn at once; the pass carries on when the session is
@@ -975,18 +992,18 @@ that is already folded brings it back. **Unpinning after a fold can leave a gap*
 was told not to repeat it, so once unpinned, what it said may be nowhere in the context (a user message comes back in the
 memory's list of the user's words, up to 1 500 chars; an assistant message doesn't). The agent can still find it with
 session_recall, and pinning it again brings it back; worth a line in the UI. Its images become `[image: name]` once folded. Pins count toward ligand's own size
-limits: 413 `{reason: "pins_full", limit_chars, used_chars, item_chars}` past 40 000 chars in total. 409: `not_sent` (queued,
+limits: 413 `{reason: "pins_full", limit_chars, used_chars, item_chars}` past 40 000 chars in total, or a tenth of the budget if that is less. 409: `not_sent` (queued,
 cancelled, blocked), `running` (a reply of the running turn). The item carries `pinned: null | {by, handle, at}`.
 
 **`POST /api/sessions/:id/elided/:call_id/restore`** (URL-encode the id) -> `200 {call_id, restored: true, path, path_missing, truncated}`:
 sends the output in full again, as it was first sent (`truncated`: it was over 64 KB, so that was a shortened copy), until the
 next Fold now or until that part of the conversation is folded. It comes from ligand's store, so a missing file doesn't
 matter (`path_missing: true`, and the model is no longer pointed at it). 404 unknown id; 409 `not_set_aside`, `folded`, `folding`;
-413 `no_room`. **`DELETE`** on the same path undoes it -> `200 {call_id, restored: false}`, fine to repeat.
+413 `no_room` (the request would be over the rail). **`DELETE`** on the same path undoes it -> `200 {call_id, restored: false}`, fine to repeat.
 
 **Live**: `context.updated` `{session_id}` after each model call and turn, on every change made here, when notes or the model
 change, and when a fold starts, makes a memory, or ends. Stored on the session: `session.memory` = `{elide_to?,
-last_fold_error?}`. Each control may cost one provider cache miss; none moves the prompt prefix from step to step.
+last_fold_error?, pass?, rail?}` (the last two are the state of an unfinished pass and of the rail; internal). Each control may cost one provider cache miss; none moves the prompt prefix from step to step.
 
 ## Search (12-15) — draft, pending Mica's confirmation
 **`GET /api/search?q=&role=user|assistant|tool&session=&since=&until=&before=<cursor>&limit=`**: every session the caller can see

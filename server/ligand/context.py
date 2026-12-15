@@ -15,7 +15,6 @@ from .tools import Ctx
 
 SECTIONS = ("base", "house", "project", "tools", "recalls", "messages", "tool_results", "images", "notes", "other")
 MSG_OVERHEAD = 16        # chars counted per message for its role and framing
-CHARS_PER_TOKEN = 4      # until the provider has reported a prompt size for this session
 RECALL_TEXT_MAX = 8_000   # chars; memories are sent with every request
 
 
@@ -119,7 +118,7 @@ def view(runner, session: dict) -> dict:
     msgs, tools = runner.build(session, tr), runner.tool_schemas()
     tr.sections["tools"] = tools_size(tools)
     total = sum(map(message_size, msgs)) + tools_size(tools)
-    last = st.last_prompt(sid) or {}
+    last, lim = st.last_prompt(sid) or {}, runner.limits(session)
     reported, then, n = last.get("prompt_tokens"), last.get("prompt_chars"), last.get("prompt_msgs") or 0
     tail = msgs[n:]
     # the request the provider counted, plus at most the model's own answer to it (not in that count): exact
@@ -129,24 +128,22 @@ def view(runner, session: dict) -> dict:
     if exact:
         for m in tail:
             tr.sections["messages"] -= content_size(m["content"])
-        total, ratio = then, reported / then
-    elif reported and then:
-        ratio = reported / then
-    elif reported:   # counted before ligand recorded request sizes
-        ratio = reported / total
-    else:
-        ratio = 1 / CHARS_PER_TOKEN
+        total = then
     tr.sections["other"] += max(0, total - sum(tr.sections.values()))
-    used = reported if exact else round(total * ratio)
+    used = reported if exact else lim.tokens(total)
+    ratio = used / total
     items = M.live(st.items(sid))
+    after = ((session.get("memory") or {}).get("pass") or {}).get("after")
+    standing = {r["id"] for r in M.split(items)[0]}
     tn = M.turn_numbers(items)
     cached = last.get("cached_tokens")
     sent = {r["id"]: n for r, n in tr.recalls}
     return {
         "used_tokens": used, "estimated": not exact, "limit": runner.context_limit(model),
-        "fold_at_tokens": max(0, used + round(M.fold_headroom(items) * ratio)),
+        "budget": lim.budget, "fold_at_tokens": lim.high, "fold_to_tokens": lim.low,
         "sections": [{"key": k, "tokens": v} for k, v in _share(tr.sections, used).items()],
         "recalls": [{**recall_json(r), "active": r["id"] in sent,
+                     "pending": bool(after is not None and r["seq"] > after and r["id"] in standing and r["id"] not in sent),
                      "tokens": round(sent.get(r["id"], sum(content_size(m["content"]) for m in M.exchange(r, items))) * ratio)}
                     for r in sorted((i for i in items if i["type"] == "recall"), key=lambda r: (r["from_seq"], r["level"]))],
         "timeline": tr.timeline,
@@ -188,7 +185,7 @@ def fold_now(runner, me: dict, sid: str) -> tuple[int, dict]:
             return 409, {"error": "folding is already in progress", "reason": "folding"}
         items = M.live(st.items(sid))
         _, raw = M.split(items)
-        cut, seen = runner.elision(items, raw, s)
+        cut, seen = runner.elision(items, raw, (s.get("memory") or {}).get("elide_to"))
         to = max(cut, sum(1 for i in items if M.is_user(i)) - runner.KEEP_TURNS)
         aside = []
         for it in raw:
@@ -267,9 +264,11 @@ def pin(runner, me: dict, sid: str, iid: str, on: bool) -> tuple[int, dict]:
             return 409, {"error": "this message may still be growing; pin it when the turn ends", "reason": "running"}
         if not it.get("pinned"):
             used, size = sum(map(M.pin_size, M.pinned(M.live(st.items(sid))))), M.pin_size(it)
-            if used + size > M.PIN_MAX_CHARS:
-                return 413, {"error": f"pinned messages may take {M.PIN_MAX_CHARS} chars in total: {used} are used and "
-                                      f"this one needs {size}", "reason": "pins_full", "limit_chars": M.PIN_MAX_CHARS,
+            lim = runner.limits(st.session(sid))
+            most = min(M.PIN_MAX_CHARS, lim.chars(lim.budget / 10))
+            if used + size > most:
+                return 413, {"error": f"pinned messages may take {most} chars in total: {used} are used and "
+                                      f"this one needs {size}", "reason": "pins_full", "limit_chars": most,
                              "used_chars": used, "item_chars": size}
             st.update_item(sid, iid, patch={"pinned": _mark(me)})
             M.changed(st, sid, me["id"])
@@ -304,15 +303,16 @@ def restore(runner, me: dict, sid: str, call_id: str) -> tuple[int, dict]:
         if missing and not it.get("spill_missing"):
             it = st.update_item(sid, it["id"], patch={"spill_missing": True})
         if not it.get("restored"):
-            mark = _mark(me)
-            cut, offset = runner.elision(items, raw, s)
+            mark, lim = _mark(me), runner.limits(s)
+            mem, images = s.get("memory") or {}, runner.supports_images(s["model"], refresh=False)
+            rail, _ = runner.fit(s, items, mem, images)
             for i in raw:
                 if i["id"] == it["id"]:
                     i["restored"] = mark
-            sizes, pins = M.load(items, raw, cut, offset, runner.ELIDE_MIN)
-            if sum(sizes) + pins > M.HARD_CHARS:
+            msgs = runner.compose(s, items, mem, rail, images)
+            if lim.tokens(runner.chars(msgs) + tools_size(runner.tool_schemas())) > lim.rail:
                 return 413, {"error": "there's no room for this output in full; fold first, then restore it",
-                             "reason": "no_room", "limit_chars": M.HARD_CHARS}
+                             "reason": "no_room", "limit_chars": lim.chars(lim.rail)}
             it = st.update_item(sid, it["id"], patch={"restored": mark})
         M.changed(st, sid, me["id"])
     return 200, {"call_id": call_id, "restored": True, "path": None if missing else it.get("spill"),
