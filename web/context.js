@@ -269,15 +269,20 @@ export function isGrowingReply(it, activeTurnId) {
 }
 
 /**
- * Compute linear window-gauge percentage (`0..limit`, never axis-broken) and
- * `100%`-normalized composition breakdown of `used_tokens` for `GET /api/sessions/:id/context`.
+ * Compute linear window-gauge percentage (`0..budget` when `budget` is present, else `0..limit`, never axis-broken)
+ * and `100%`-normalized composition breakdown of `used_tokens` for `GET /api/sessions/:id/context`.
  */
 export function computeContextBarLayout(ctxData) {
   const used = Math.max(0, Number(ctxData?.used_tokens) || 0);
+  const rawBudget = ctxData?.budget;
+  const budget = rawBudget !== null && rawBudget !== undefined && Number(rawBudget) > 0 ? Number(rawBudget) : null;
   const rawLimit = ctxData?.limit;
   const limit = rawLimit !== null && rawLimit !== undefined && Number(rawLimit) > 0 ? Number(rawLimit) : null;
+  const cap = budget !== null ? budget : limit;
   const rawFold = ctxData?.fold_at_tokens;
   const foldAt = rawFold !== null && rawFold !== undefined && Number(rawFold) >= 0 ? Number(rawFold) : null;
+  const rawFoldTo = ctxData?.fold_to_tokens;
+  const foldTo = rawFoldTo !== null && rawFoldTo !== undefined && Number(rawFoldTo) > 0 ? Number(rawFoldTo) : null;
 
   const foldDue = foldAt !== null && foldAt <= used;
 
@@ -285,12 +290,17 @@ export function computeContextBarLayout(ctxData) {
   let usedPct = null;
   let limitPct = null;
   let foldPct = null;
-  if (limit !== null) {
-    barSpan = Math.max(limit, used, 1);
+  let foldToPct = null;
+  if (cap !== null) {
+    barSpan = Math.max(cap, used, 1);
     usedPct = Math.max(0, Math.min(100, (used / barSpan) * 100));
-    limitPct = Math.max(0, Math.min(100, (limit / barSpan) * 100));
-    // Never draw a bogus tick at 0% when foldDue clamped fold_at_tokens to 0.
-    foldPct = !foldDue && foldAt !== null && foldAt > 0 ? Math.max(0, Math.min(100, (foldAt / barSpan) * 100)) : null;
+    limitPct = limit !== null ? Math.max(0, Math.min(100, (limit / barSpan) * 100)) : null;
+    // Never draw a bogus tick at 0% when legacy fold_at_tokens is 0; keep real >0 threshold tick anchored at 80%.
+    foldPct = foldAt !== null && foldAt > 0 ? Math.max(0, Math.min(100, (foldAt / barSpan) * 100)) : null;
+    foldToPct =
+      foldTo !== null && foldAt !== null && foldTo > 0 && foldTo < foldAt
+        ? Math.max(0, Math.min(100, (foldTo / barSpan) * 100))
+        : null;
   } else {
     barSpan = Math.max(used, foldAt || 0, 1);
   }
@@ -313,7 +323,7 @@ export function computeContextBarLayout(ctxData) {
     const tokens = byKey.get(key) || 0;
     if (tokens <= 0) continue;
     const compPct = Math.max(0, Math.min(100, (tokens / compDenom) * 100));
-    const widthPct = limit !== null ? Math.max(0, Math.min(100, (tokens / barSpan) * 100)) : compPct;
+    const widthPct = cap !== null ? Math.max(0, Math.min(100, (tokens / barSpan) * 100)) : compPct;
     const sharePct = compDenom > 0 ? Math.round((tokens / compDenom) * 100) : 0;
     segments.push({
       key,
@@ -327,12 +337,16 @@ export function computeContextBarLayout(ctxData) {
 
   return {
     used,
+    budget,
     limit,
+    cap,
     foldAt,
+    foldTo,
     barSpan,
     scaleBroken: false,
     usedPct,
     foldPct,
+    foldToPct,
     limitPct,
     foldDue,
     segments,
@@ -583,6 +597,27 @@ export function syncStreamContextBadges(container, ctx, active) {
       }
     }
   }
+
+  // Sync pending status chip on stream `.recall-box` cards as fold passes progress/finish
+  const recallById = new Map((ctxData.recalls || []).map((r) => [r.id, r]));
+  streamInner.querySelectorAll(".recall-box[data-item-id]").forEach((box) => {
+    const rid = box.getAttribute("data-item-id");
+    const rec = recallById.get(rid);
+    const titleEl = box.querySelector(".recall-summary-title");
+    const existingPending = box.querySelector(".recall-pending-chip");
+    if (rec?.pending) {
+      if (!existingPending && titleEl) {
+        const chip = document.createElement("span");
+        chip.className = "chip accent recall-pending-chip";
+        chip.title = "Ready, takes effect when this pass finishes";
+        chip.textContent = "ready, takes effect when this pass finishes";
+        titleEl.appendChild(document.createTextNode(" "));
+        titleEl.appendChild(chip);
+      }
+    } else if (existingPending) {
+      existingPending.remove();
+    }
+  });
 }
 
 /**
@@ -652,8 +687,10 @@ export function renderHeaderContextRingHtml(active, state) {
   const rawUsed = ctxData?.used_tokens ?? active?.usage?.context_tokens;
   const hasUsed = rawUsed !== null && rawUsed !== undefined && Number.isFinite(Number(rawUsed));
   const usedTokens = hasUsed ? Math.max(0, Number(rawUsed)) : 0;
-  const rawDenom = ctxData?.limit || ctxData?.fold_at_tokens || 100000;
-  const denom = Number(rawDenom) > 0 ? Number(rawDenom) : 100000;
+  const budget = ctxData?.budget != null && Number(ctxData.budget) > 0 ? Number(ctxData.budget) : null;
+  const limit = ctxData?.limit != null && Number(ctxData.limit) > 0 ? Number(ctxData.limit) : null;
+  const rawDenom = budget || limit || ctxData?.fold_at_tokens || 400000;
+  const denom = Number(rawDenom) > 0 ? Number(rawDenom) : 400000;
   const pct = Math.max(0, Math.min(1, usedTokens / denom));
   const estimated = Boolean(ctxData?.estimated);
   const label = hasUsed ? `${estimated ? "~" : ""}${formatTokenCount(usedTokens)}` : "—";
@@ -661,15 +698,18 @@ export function renderHeaderContextRingHtml(active, state) {
   const circ = 2 * Math.PI * r;
   const dashOffset = circ * (1 - pct);
   const foldAt = ctxData?.fold_at_tokens != null ? Number(ctxData.fold_at_tokens) : null;
+  const foldTo = ctxData?.fold_to_tokens != null ? Number(ctxData.fold_to_tokens) : null;
   const toneCls =
-    pct >= 0.85
+    (foldAt !== null && foldAt > 0 && usedTokens >= foldAt) || pct >= 0.8
       ? "ctx-ring-bad"
-      : pct >= 0.65 || (foldAt !== null && foldAt > 0 && usedTokens >= foldAt)
+      : (foldTo !== null && foldTo > 0 && usedTokens >= foldTo) || pct >= 0.65
       ? "ctx-ring-warn"
       : "ctx-ring-accent";
   const pctLabel = Math.round(pct * 100);
+  const maxSuffix = budget && limit && limit > budget ? ` · ${formatExactTokens(limit)} model max` : "";
+  const denomKind = budget ? "budget" : "tokens";
   const tooltip = hasUsed
-    ? `Context: ${estimated ? "~" : ""}${formatExactTokens(usedTokens)} / ${formatExactTokens(denom)} tokens (${pctLabel}%) — click to inspect`
+    ? `Context: ${estimated ? "~" : ""}${formatExactTokens(usedTokens)} / ${formatExactTokens(denom)} ${denomKind} (${pctLabel}%${maxSuffix}) — click to inspect`
     : "Context window — click to inspect";
 
   return `
@@ -745,7 +785,7 @@ export function renderInspectorContextHtml(active, items, state) {
 
   const layout = computeContextBarLayout(ctxData);
   const estPrefix = ctxData.estimated ? "~" : "";
-  const usedDisplay = `${estPrefix}${formatTokenCount(layout.used)}${layout.limit ? ` / ${formatTokenCount(layout.limit)}` : ""}`;
+  const usedDisplay = `${estPrefix}${formatTokenCount(layout.used)}${layout.cap ? ` / ${formatTokenCount(layout.cap)}` : ""}`;
   const usedTitle = ctxData.estimated
     ? `Estimated from session tokens-per-char ratio (${formatExactTokens(layout.used)} tokens)`
     : `Exact prompt token count reported by provider (${formatExactTokens(layout.used)} tokens)`;
@@ -777,7 +817,7 @@ export function renderInspectorContextHtml(active, items, state) {
     ? `<div class="notice-row warn ctx-fold-error">Last fold failed: ${escapeHtml(ctxData.last_fold_error)}</div>`
     : "";
 
-  // 1a. Honest Linear Window Gauge (0 -> limit, e.g. 52.2k / 1.00M = 5.2% filled, never axis-broken!)
+  // 1a. Honest Linear Budget/Window Gauge (0 -> budget [or limit], never axis-broken!)
   const usedOnlyLabel = `${estPrefix}${formatTokenCount(layout.used)}`;
   const pctReadout =
     layout.usedPct !== null
@@ -788,33 +828,59 @@ export function renderInspectorContextHtml(active, items, state) {
         : `${Math.round(layout.usedPct)}%`
       : "";
 
+  const foldBandHtml =
+    layout.foldToPct !== null && layout.foldPct !== null
+      ? `<span class="ctx-fold-band" style="left:${layout.foldToPct.toFixed(2)}%;width:${Math.max(0, layout.foldPct - layout.foldToPct).toFixed(2)}%" title="Auto-fold band: starts at ${formatExactTokens(layout.foldAt)} tok (80%) and folds back to ${formatExactTokens(layout.foldTo)} tok (65%)"></span>`
+      : "";
+
   const foldMarkerHtml =
     layout.foldPct !== null
-      ? `<span class="ctx-bar-marker ctx-marker-fold" style="left:${layout.foldPct.toFixed(2)}%" title="Auto-fold threshold: ${formatExactTokens(layout.foldAt)} tok (raw unfolded history budget)"></span>`
+      ? `<span class="ctx-bar-marker ctx-marker-fold${layout.foldDue ? " due" : ""}" style="left:${layout.foldPct.toFixed(2)}%" title="Auto-fold threshold: ${formatExactTokens(layout.foldAt)} tok${layout.foldTo ? ` (folds back to ${formatExactTokens(layout.foldTo)} tok)` : ""}"></span>`
       : "";
 
-  const foldMetaLabel =
-    layout.foldAt !== null
-      ? `<span class="ctx-bar-meta-item ctx-meta-fold${layout.foldDue ? " due" : ""}" title="${
-          layout.foldDue
-            ? "Raw unfolded history passed Ligand's ~50k-token raw window; click Fold now (or finish a turn) to summarize older turns into memories"
-            : `Ligand auto-folds older raw turns around ${formatExactTokens(layout.foldAt)} tok to keep prompts fast & lean`
-        }">${
-          layout.foldDue ? "Auto-fold due" : `Auto-folds @ ${escapeHtml(formatTokenCount(layout.foldAt))}`
-        }</span>`
+  const foldMetaText = ctxData.folding
+    ? `Folding${layout.foldTo ? ` → ${formatTokenCount(layout.foldTo)}` : "…"}`
+    : layout.foldDue
+    ? `Auto-fold due${layout.foldTo ? ` (→ ${formatTokenCount(layout.foldTo)})` : ""}`
+    : layout.foldAt !== null
+    ? `Auto-folds @ ${formatTokenCount(layout.foldAt)}${layout.foldTo ? ` → ${formatTokenCount(layout.foldTo)}` : ""}`
+    : "";
+
+  const foldMetaLabel = foldMetaText
+    ? `<span class="ctx-bar-meta-item ctx-meta-fold${layout.foldDue ? " due" : ""}" title="${
+        layout.foldDue
+          ? `Context reached the ${layout.foldAt ? formatExactTokens(layout.foldAt) : "80%"} auto-fold threshold${layout.foldTo ? ` (folds back to ${formatExactTokens(layout.foldTo)})` : ""}`
+          : `All turns & tool outputs stay verbatim below ${layout.foldAt ? formatExactTokens(layout.foldAt) : "80%"}${layout.foldTo ? `; a pass folds back to ${formatExactTokens(layout.foldTo)} and updates the prefix once` : ""}`
+      }">${escapeHtml(foldMetaText)}</span>`
+    : "";
+
+  const limitMetaText =
+    layout.budget !== null
+      ? layout.limit !== null && layout.limit > layout.budget
+        ? `${pctReadout} of ${formatTokenCount(layout.budget)} budget · ${formatTokenCount(layout.limit)} max`
+        : `${pctReadout} of ${formatTokenCount(layout.budget)} budget`
+      : layout.limit !== null
+      ? `${pctReadout} of ${formatTokenCount(layout.limit)} limit`
       : "";
 
-  const limitMetaLabel =
-    layout.limit !== null
-      ? `<span class="ctx-bar-meta-item ctx-meta-limit">${escapeHtml(pctReadout)} of ${escapeHtml(formatTokenCount(layout.limit))} limit</span>`
+  const limitMetaLabel = limitMetaText
+    ? `<span class="ctx-bar-meta-item ctx-meta-limit">${escapeHtml(limitMetaText)}</span>`
+    : "";
+
+  const fillToneCls =
+    layout.foldDue || (layout.usedPct !== null && layout.usedPct >= 80)
+      ? " bad"
+      : (layout.foldTo !== null && layout.used >= layout.foldTo) || (layout.usedPct !== null && layout.usedPct >= 65)
+      ? " warn"
       : "";
 
   const windowGaugeHtml =
-    layout.limit !== null
+    layout.cap !== null
       ? `
         <div class="ctx-window-gauge">
-          <div class="ctx-window-track" role="img" aria-label="Context window fullness: ${escapeHtml(usedDisplay)} (${escapeHtml(pctReadout)})">
-            <span class="ctx-window-fill${layout.usedPct >= 85 ? " bad" : layout.usedPct >= 65 ? " warn" : ""}" style="width:${(layout.usedPct || 0).toFixed(3)}%"></span>
+          <div class="ctx-window-track" role="img" aria-label="Context fullness: ${escapeHtml(usedDisplay)} (${escapeHtml(pctReadout)})">
+            ${foldBandHtml}
+            <span class="ctx-window-fill${fillToneCls}" style="width:${(layout.usedPct || 0).toFixed(3)}%"></span>
             ${foldMarkerHtml}
           </div>
           <div class="ctx-bar-meta">
@@ -885,20 +951,21 @@ export function renderInspectorContextHtml(active, items, state) {
     `;
   }
 
-  // 3. Memories (active + newly-created unmerged recalls)
+  // 3. Memories (active + pending + unmerged inactive recalls)
   const allRecalls = Array.isArray(ctxData.recalls) ? ctxData.recalls : [];
   const activeRecalls = allRecalls.filter((r) => r && r.active);
   const nextTurnRecalls = allRecalls.filter(
     (r) =>
       r &&
       !r.active &&
-      !allRecalls.some(
-        (a) =>
-          a &&
-          Number(a.level || 1) > Number(r.level || 1) &&
-          Number(a.from_seq || 0) <= Number(r.from_seq || 0) &&
-          Number(r.to_seq || 0) <= Number(a.to_seq || 0)
-      )
+      (r.pending ||
+        !allRecalls.some(
+          (a) =>
+            a &&
+            Number(a.level || 1) > Number(r.level || 1) &&
+            Number(a.from_seq || 0) <= Number(r.from_seq || 0) &&
+            Number(r.to_seq || 0) <= Number(a.to_seq || 0)
+        ))
   );
   const shownRecalls = [...activeRecalls, ...nextTurnRecalls].sort(
     (a, b) => Number(a.from_seq || 0) - Number(b.from_seq || 0) || Number(a.level || 1) - Number(b.level || 1)
@@ -919,8 +986,17 @@ export function renderInspectorContextHtml(active, items, state) {
               const lvl = Number(r.level || 1);
               const span = formatTurnSpan(r.from_turn, r.to_turn, r.from_seq, r.to_seq);
               const isEdited = Boolean(r.edited || (Array.isArray(r.edits) && r.edits.length > 0));
-              const isNextTurn = !r.active;
+              const isPendingPass = Boolean(r.pending);
+              const isOmittedByRail = !r.active && r.pending === false;
+              const isLegacyNextTurn = !r.active && r.pending === undefined;
               const mergedSubs = getMergedSubRecalls(r, allRecalls);
+              const inactiveChipHtml = isPendingPass
+                ? `<span class="chip accent ctx-recall-pending-chip" title="Ready, takes effect when this pass finishes">ready, takes effect when this pass finishes</span>`
+                : isOmittedByRail
+                ? `<span class="chip warn" title="Temporarily left out by the budget rail until the next fold pass">omitted by rail</span>`
+                : isLegacyNextTurn
+                ? `<span class="chip accent" title="Becomes active on the next turn">next turn</span>`
+                : "";
               return `
                 <details class="inspector-recall-card ctx-recall-card" data-detail-key="${escapeHtml(key)}" ${isOpen ? "open" : ""}>
                   <summary>
@@ -929,7 +1005,7 @@ export function renderInspectorContextHtml(active, items, state) {
                       <span class="chip">L${lvl}</span>
                       <span class="ctx-tok-mini">${escapeHtml(formatTokenCount(r.tokens))} tok</span>
                       ${isEdited ? `<span class="chip accent">edited</span>` : ""}
-                      ${isNextTurn ? `<span class="chip accent" title="Becomes active on the next turn">next turn</span>` : ""}
+                      ${inactiveChipHtml}
                       ${mergedSubs.length ? `<span class="chip muted-chip" title="Merged from ${mergedSubs.length} lower-level memories">+${mergedSubs.length} merged</span>` : ""}
                     </span>
                     <button type="button" class="ghost-btn compact-btn job-mini-btn ctx-sbs-btn" data-open-recall="${escapeHtml(r.id)}" title="Open side-by-side memory reader">Side-by-side</button>
@@ -1560,7 +1636,7 @@ export function openRecallReaderModal(ctx, container, openedFor, initialRecallId
   const isClosed = () => shown && !readerRoot();
 
   const signature = (r, ctxData) =>
-    [r?.sha, r?.active, Boolean(ctxData?.folding), canWriteSessionContext(active, state)].join("|");
+    [r?.sha, r?.active, r?.pending, Boolean(ctxData?.folding), canWriteSessionContext(active, state)].join("|");
 
   const loadVerbatimForRecall = async (r) => {
     if (!r) return;
@@ -1755,11 +1831,19 @@ export function openRecallReaderModal(ctx, container, openedFor, initialRecallId
         </div>
       `;
     } else {
-      const isPending = r.active === false && !coveringActive;
+      const isPendingPass = Boolean(r.pending);
+      const isOmittedByRail = r.active === false && !coveringActive && r.pending === false;
+      const inactiveNoteText = isPendingPass
+        ? "Pending — ready, takes effect when this pass finishes. It can be edited once active."
+        : coveringActive
+        ? "Merged into a higher-level memory — read-only."
+        : isOmittedByRail
+        ? "Temporarily left out by the context budget rail — read-only until it fits again."
+        : "Not in use yet: it becomes active at the next turn, and can be edited then.";
       const inactiveNoteHtml = r.active === false
         ? `
           <div class="notice-row rr-merged-note">
-            <span>${isPending ? "Not in use yet: it becomes active at the next turn, and can be edited then." : "Merged into a higher-level memory — read-only."}</span>
+            <span>${escapeHtml(inactiveNoteText)}</span>
             ${
               coveringActive
                 ? `<button type="button" class="secondary-btn compact-btn" id="rr-open-covering" data-switch-recall="${escapeHtml(coveringActive.id)}">Jump to active L${Number(coveringActive.level || 2)} memory →</button>`
@@ -1818,7 +1902,21 @@ export function openRecallReaderModal(ctx, container, openedFor, initialRecallId
                 <span class="chip muted-chip">seq ${escapeHtml(String(r.from_seq))}–${escapeHtml(String(r.to_seq))}</span>
                 ${r.tokens != null ? `<span class="chip">${escapeHtml(formatTokenCount(r.tokens))} tok</span>` : ""}
                 ${r.model ? `<span class="chip"><code>${escapeHtml(r.model)}</code></span>` : ""}
-                ${r.active == null ? "" : `<span class="chip ${r.active ? "good" : "muted-chip"}">${r.active ? "active" : coveringActive ? "merged" : "next turn"}</span>`}
+                ${
+                  r.active == null
+                    ? ""
+                    : `<span class="chip ${r.active ? "good" : r.pending ? "accent" : "muted-chip"}">${
+                        r.active
+                          ? "active"
+                          : r.pending
+                          ? "ready, takes effect when this pass finishes"
+                          : coveringActive
+                          ? "merged"
+                          : r.pending === false
+                          ? "omitted by rail"
+                          : "next turn"
+                      }</span>`
+                }
               </div>
             </div>
             ${editedBannerHtml}

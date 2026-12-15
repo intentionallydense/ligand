@@ -4874,9 +4874,11 @@ export class LigandApi {
       const text = String(r.text || "");
       const sha = await this._demoTextSha(text);
       const tok = Math.max(20, Math.round(text.length / 4) + 120);
+      const isPending = Boolean(r.pending);
       recallsOut.push({
         id: r.id,
-        active: activeIds.has(r.id),
+        active: isPending ? false : activeIds.has(r.id),
+        pending: isPending,
         level: Number(r.level || 1),
         from_seq: Number(r.from_seq || 1),
         to_seq: Number(r.to_seq || 1),
@@ -5016,7 +5018,9 @@ export class LigandApi {
     const used_tokens = sections.reduce((acc, s) => acc + s.tokens, 0);
 
     const limit = ses.model === "deepseek-v4.1-flash" ? 1000000 : ses.model === "claude-opus-5-5" ? 200000 : 1000000;
-    const fold_at_tokens = isMoveFixture ? 61800 : 32000;
+    const budget = Math.min(400000, limit || 128000);
+    const fold_at_tokens = Math.round(budget * 0.8);
+    const fold_to_tokens = Math.round(budget * 0.65);
     const estimated = !isMoveFixture;
     const cache = isMoveFixture
       ? { hit_rate: 0.93, cached_tokens: Math.round(used_tokens * 0.93), prompt_tokens: used_tokens }
@@ -5026,7 +5030,9 @@ export class LigandApi {
       used_tokens,
       estimated,
       limit,
+      budget,
       fold_at_tokens,
+      fold_to_tokens,
       sections,
       recalls: recallsOut,
       timeline,

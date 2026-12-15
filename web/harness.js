@@ -1082,6 +1082,10 @@ export function renderSingleItemHtml(
     const isOpen = openDetails?.has(detailKey);
     const lvl = Number(it.level || 1);
     const isEdited = Boolean(it.edited || (Array.isArray(it.edits) && it.edits.length > 0));
+    const ctxRecall = Array.isArray(contextData?.recalls)
+      ? contextData.recalls.find((r) => r && r.id === it.id)
+      : null;
+    const isPendingPass = Boolean(ctxRecall?.pending || it.pending);
     const turnSpan =
       it.from_turn != null && it.to_turn != null
         ? it.from_turn === it.to_turn
@@ -1091,7 +1095,7 @@ export function renderSingleItemHtml(
     return `
       <details class="recall-box" data-item-id="${escapeHtml(it.id)}"${seqAttr} data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
         <summary>
-          <span class="recall-summary-title">Memory: ${escapeHtml(turnSpan)} <span class="chip">L${lvl}</span>${isEdited ? ` <span class="chip accent">edited</span>` : ""}</span>
+          <span class="recall-summary-title">Memory: ${escapeHtml(turnSpan)} <span class="chip">L${lvl}</span>${isEdited ? ` <span class="chip accent">edited</span>` : ""}${isPendingPass ? ` <span class="chip accent recall-pending-chip" title="Ready, takes effect when this pass finishes">ready, takes effect when this pass finishes</span>` : ""}</span>
           <span style="display:inline-flex;gap:6px;align-items:center;"><button type="button" class="ghost-btn compact-btn job-mini-btn recall-sbs-btn" data-open-recall="${escapeHtml(it.id)}" title="Compare memory side-by-side with original turns">Side-by-side</button>${
             it.model ? `<code>${escapeHtml(it.model)}</code>` : ""
           }<span>${escapeHtml(formatClock(it.at))}</span></span>
@@ -1190,7 +1194,7 @@ export function renderSingleItemHtml(
       return `<div class="notice-row late-notice" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span>↳ ${escapeHtml(it.text || "Arrived while the previous answer was finishing.")}</span></div>`;
     }
     const isWarn = it.kind === "budget_warn" || it.kind === "rate_limit";
-    return `<div class="notice-row ${isWarn ? "warn" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span>ℹ ${escapeHtml(it.text || "")}</span></div>`;
+    return `<div class="notice-row ${it.kind === "info" ? "info-notice " : ""}${isWarn ? "warn" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span class="notice-row-text">ℹ ${escapeHtml(it.text || "")}</span></div>`;
   }
 
   if (it.type === "approval") {

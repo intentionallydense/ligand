@@ -5263,3 +5263,140 @@ test("Audit: rate-limit banner is live, unknown context isn't shown as 0, and we
   assert.doesNotMatch(css, /top: 96px/, "mobile popover is anchored to the header, not to a guessed offset");
   assert.match(css, /\.harness-inspector \{\s*position: absolute;\s*top: 44px;/);
 });
+
+test("Token-budget folding (#304): budget gauge (0.80B -> 0.65B band, 1.00M model max) and recalls[].pending", async () => {
+  const ctxData = {
+    used_tokens: 52200,
+    estimated: true,
+    limit: 1000000,
+    budget: 400000,
+    fold_at_tokens: 320000,
+    fold_to_tokens: 260000,
+    sections: [
+      { key: "base", tokens: 132 },
+      { key: "house", tokens: 1600 },
+      { key: "project", tokens: 0 },
+      { key: "tools", tokens: 1700 },
+      { key: "recalls", tokens: 0 },
+      { key: "messages", tokens: 8000 },
+      { key: "tool_results", tokens: 40100 },
+      { key: "images", tokens: 0 },
+      { key: "notes", tokens: 0 },
+      { key: "other", tokens: 668 },
+    ],
+    recalls: [
+      {
+        id: "itm_rec_pend",
+        active: false,
+        pending: true,
+        level: 1,
+        from_seq: 1,
+        to_seq: 18,
+        from_turn: 1,
+        to_turn: 4,
+        tokens: 740,
+        text: "I remember setting up the budget band.",
+        sha: "pendsha123",
+        model: "deepseek-v4.1-flash",
+        edited: null,
+        edits: [],
+      },
+    ],
+    timeline: [{ from_seq: 1, to_seq: 40, from_turn: 1, to_turn: 10, fidelity: "raw", level: 0 }],
+    elided: [],
+    pins: [],
+    cache: { hit_rate: 0.96, cached_tokens: 50112, prompt_tokens: 52200 },
+    folding: true,
+    last_fold_error: null,
+  };
+
+  const layout = computeContextBarLayout(ctxData);
+  assert.equal(layout.cap, 400000);
+  assert.equal(layout.budget, 400000);
+  assert.equal(layout.limit, 1000000);
+  assert.ok(Math.abs(layout.usedPct - 13.05) < 0.01, `expected 13.05% of 400k budget, got ${layout.usedPct}`);
+  assert.equal(layout.foldPct, 80);
+  assert.equal(layout.foldToPct, 65);
+  assert.equal(layout.foldDue, false);
+
+  // Over fold_at_tokens keeps the 80% marker anchored instead of vanishing
+  const overLayout = computeContextBarLayout({ ...ctxData, used_tokens: 340000 });
+  assert.equal(overLayout.foldDue, true);
+  assert.equal(overLayout.foldPct, 80);
+  assert.equal(overLayout.usedPct, 85);
+
+  const session = { id: "ses_b1", state: "idle", model: "deepseek-v4.1-flash", placement: { kind: "tin", path: "/home/iodide" } };
+  const state = {
+    me: { id: "ptc_sylvia", kind: "human", handle: "sylvia" },
+    features: { sandboxes: true },
+    contextBySession: new Map([["ses_b1", ctxData]]),
+    contextLoadingBySession: new Set(),
+    contextNoticeBySession: new Map(),
+    openDetails: new Set(),
+    knownWikiSlugs: new Set(),
+  };
+
+  const ringHtml = renderHeaderContextRingHtml(session, state);
+  assert.match(ringHtml, /400,000 budget \(13% · 1,000,000 model max\)/);
+
+  const inspectorHtml = renderInspectorContextHtml(session, [], state);
+  assert.match(inspectorHtml, /~52\.2k \/ 400k/);
+  assert.match(inspectorHtml, /13% of 400k budget · 1\.00M max/);
+  assert.match(inspectorHtml, /ctx-fold-band/);
+  assert.match(inspectorHtml, /Folding → 260k/);
+  assert.match(inspectorHtml, /ready, takes effect when this pass finishes/);
+
+  // Idle non-folding readout shows Auto-folds @ 320k → 260k
+  const idleState = {
+    ...state,
+    contextBySession: new Map([["ses_b1", { ...ctxData, folding: false }]]),
+  };
+  assert.match(renderInspectorContextHtml(session, [], idleState), /Auto-folds @ 320k → 260k/);
+
+  // Stream `.recall-box` renders pending badge while pending: true
+  const streamItemHtml = renderSingleItemHtml(
+    {
+      id: "itm_rec_pend",
+      type: "recall",
+      seq: 19,
+      level: 1,
+      from_turn: 1,
+      to_turn: 4,
+      text: "I remember setting up the budget band.",
+      model: "deepseek-v4.1-flash",
+      at: "2026-12-15T17:10:00Z",
+    },
+    {
+      participantById: new Map(),
+      knownSlugs: new Set(),
+      toolResultsByCallId: new Map(),
+      openDetails: new Set(),
+      activeSession: session,
+      contextData: ctxData,
+    }
+  );
+  assert.match(streamItemHtml, /ready, takes effect when this pass finishes/);
+
+  // Demo API returns budget, fold_at_tokens = 0.80B, fold_to_tokens = 0.65B, and recalls[].pending boolean
+  const demoApi = new LigandApi();
+  demoApi.demoMode = true;
+  const demoCtx = await demoApi.getSessionContext("ses_01JFMOVE001");
+  assert.equal(demoCtx.budget, 400000);
+  assert.equal(demoCtx.fold_at_tokens, 320000);
+  assert.equal(demoCtx.fold_to_tokens, 260000);
+  assert.ok(demoCtx.recalls.every((r) => typeof r.pending === "boolean"));
+
+  // #305: long kind='info' notices ("not sent: ...", learned smaller budget < limit) wrap cleanly
+  const infoNoticeHtml = renderSingleItemHtml(
+    {
+      id: "itm_info_1",
+      type: "notice",
+      kind: "info",
+      seq: 20,
+      text: "not sent: tools 42,100 tok, house 18,400 tok, pinned 14,900 tok, notes 8,200 tok — unpin or shorten notes and retry",
+    },
+    { participantById: new Map(), knownSlugs: new Set(), toolResultsByCallId: new Map(), openDetails: new Set() }
+  );
+  assert.match(infoNoticeHtml, /info-notice/);
+  assert.match(infoNoticeHtml, /notice-row-text[^>]*>ℹ not sent:/);
+});
