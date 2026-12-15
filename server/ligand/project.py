@@ -263,7 +263,6 @@ class Project:
         note = sandbox_note(session.get("placement") or {})
         if note:
             parts.append(("base", note))
-        parts.append(("base", TB.prompt_note(session["id"])))
         for f in self.in_prompt(snap.get("files")):
             if f["kind"] == "house":
                 parts.append(("house", f'<house-rules path="{f["path"]}">\n(Shared by every agent on tin.)\n'
@@ -271,6 +270,8 @@ class Project:
             else:
                 parts.append(("project", f'<project-instructions path="{f["path"]}">\n{_cap(f["text"]).strip()}\n'
                                          '</project-instructions>'))
+        # last: it names the session, and what is above it is the same for every session in this folder (the provider's cache)
+        parts.append(("base", TB.prompt_note(session["id"])))
         if trace:
             for section, p in parts:
                 trace.add(section, p)
@@ -422,6 +423,7 @@ class StatePass:
         with self.lock:
             start = self.start_fp.get(sid, "?")
         wrote = any(it["type"] == "tool_call" and it.get("tool") in WRITE_TOOLS and it.get("status") == "done"
+                    and TB.ROOT.lstrip("~") not in str((it.get("args") or {}).get("path"))   # its own scripts
                     for it in new)
         moved = start != "?" and fp is not None and start != fp
         if not (wrote or moved or force):

@@ -111,11 +111,18 @@ def too_long(error: str) -> tuple[str | None, int | None, int | None]:
     return "context", first(_LIMIT), first(_SENT)
 
 
+_IMAGE = re.compile(r"(?<![a-z])(?:image|media|multimodal|vision)(?![a-z])|image_url|(?<![a-z])images(?![a-z])")
+
+
 def may_be_an_image(error: str) -> bool:
-    """Whether a request may have been refused for an image in it, going by the kind of error: the words vary too much."""
+    """Whether a request may have been refused for an image in it. Any plain refusal may be (the words vary too much:
+    "invalid params, 400"); a server's trouble only if it speaks of images, since being wrong costs the session its images."""
     text = error.lower()
-    return not _RATE.search(text) and bool(re.match(r"http (?:400|413)\b", text) or (
-        text.startswith("error in the stream:") and not re.search(r"overload|unavailable|timed? ?.?out|internal", text)))
+    if _RATE.search(text) or re.match(r"http (?:401|402|403|503|529)\b", text) or re.search(
+            r"overload|unavailable|billing|authentication|permission|credit balance", text):
+        return False
+    return bool(re.match(r"http (?:400|413|415|422)\b", text) or _IMAGE.search(text) or (
+        text.startswith("error in the stream:") and re.search(r"invalid_(?:request|param)|bad_request|\[400\]", text)))
 
 
 def text_size(s: str) -> int:
@@ -192,6 +199,7 @@ def _size(it: dict) -> int:
 
 
 STUB_CHARS = 300          # an elided tool output is sent as a pointer of about this size
+STUB_SHAPE = 400          # ... and at most this much of the description of what it was
 TEXT_CAP = 8_000          # message / tool-argument text shown to the folding model (the ledger keeps user words)
 
 
@@ -205,7 +213,8 @@ def sent_sizes(raw: list[dict], cut: int, offset: int, elide_min: int) -> list[i
         old = bool(cut and seen <= cut) and not it.get("restored")
         if it["type"] == "tool_result":
             text = it.get("text") or it.get("summary") or ""
-            out.append((STUB_CHARS if old and len(text) > elide_min else text_size(text)) + 40 + _images(it, old))
+            stub = STUB_CHARS + min(len(it.get("shape") or ""), STUB_SHAPE)
+            out.append((stub if old and len(text) > elide_min else text_size(text)) + 40 + _images(it, old))
         elif it["type"] == "message":
             out.append(text_size(it.get("text") or "") + _images(it, old))
         else:

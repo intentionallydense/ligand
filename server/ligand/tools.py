@@ -48,6 +48,17 @@ def _env(ctx: Ctx, more: dict | None = None) -> dict:
     return {**os.environ, **ctx.env, **(more or {}), **mine}   # in a sandbox, bwrap sets TOOLBOX
 
 
+def _toolbox_ready(ctx: Ctx, command: str, env: dict) -> None:
+    """Make the session's toolbox before a command that mentions it (by $TOOLBOX or by its path), so that the first
+    `cat > $TOOLBOX/x` works. In a sandbox it is always there."""
+    box = env.get("TOOLBOX")
+    if box and ctx.session and not ctx.sandbox and ("TOOLBOX" in command or os.path.basename(box) in command):
+        try:
+            os.makedirs(box, mode=0o700, exist_ok=True)
+        except OSError:
+            pass   # a file is in its place, say: the command will tell
+
+
 def _path(ctx: Ctx, p: str) -> str:
     return os.path.normpath(os.path.join(ctx.cwd, os.path.expanduser(p)))
 
@@ -57,13 +68,20 @@ def bash(ctx: Ctx, command: str, timeout: float | None = None, background: bool 
         return ToolResult(False, "background jobs are started by the ligand server", "error")
     t = min(float(timeout or ctx.timeout), ctx.timeout)
     env = _env(ctx)
-    if "TOOLBOX" in command and ctx.session and not ctx.sandbox:   # so that the first `cat > $TOOLBOX/x` works
-        os.makedirs(env["TOOLBOX"], mode=0o700, exist_ok=True)
+    _toolbox_ready(ctx, command, env)
     p = subprocess.Popen(["bash", "-lc", command], cwd=ctx.cwd, env=env, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     deadline = time.monotonic() + t
     chunks: list[bytes] = []
-    reader = threading.Thread(target=lambda: chunks.append(p.stdout.read()), daemon=True)
+
+    def read():   # bit by bit, and closing is up to this thread: what the command left running may hold the pipe open
+        with p.stdout:
+            while b := os.read(p.stdout.fileno(), 65536):
+                if done.is_set():
+                    continue   # (still read, so that it isn't stopped by a full pipe)
+                chunks.append(b)
+    done = threading.Event()
+    reader = threading.Thread(target=read, daemon=True)
     reader.start()
     note = ""
     while p.poll() is None:
@@ -76,8 +94,11 @@ def bash(ctx: Ctx, command: str, timeout: float | None = None, background: bool 
             p.wait()
             break
         time.sleep(0.1)
-    reader.join(5)
-    p.stdout.close()
+    reader.join(2)
+    done.set()
+    if reader.is_alive() and not note:
+        note = "\n[ligand: something this command started is still running; its later output isn't shown. For servers and " \
+               "the like use background=true]"
     out = b"".join(chunks) + note.encode()
     code = p.returncode
     text = out.decode("utf-8", errors="replace")
@@ -94,6 +115,9 @@ def read_file(ctx: Ctx, path: str, offset: int = 1, limit: int = 2000) -> ToolRe
         return ToolResult(False, str(e), "error")
     sel = lines[max(offset, 1) - 1: max(offset, 1) - 1 + limit]
     body = "".join(f"{i}\t{l}" for i, l in enumerate(sel, start=max(offset, 1)))
+    end = max(offset, 1) - 1 + len(sel)
+    if sel and end < len(lines):
+        body += f"[ligand: lines {end - len(sel) + 1}-{end} of {len(lines)}; offset={end + 1} reads on]"
     return ToolResult(True, body, f"{len(sel)} of {len(lines)} lines")
 
 
@@ -123,20 +147,26 @@ def edit_file(ctx: Ctx, path: str, old: str, new: str, replace_all: bool = False
     return ToolResult(True, f"replaced {n if replace_all else 1} occurrence(s) in {fp}", "edited")
 
 
+FETCH_MAX = 2_000_000     # bytes
+
+
 def web_fetch(ctx: Ctx, url: str) -> ToolResult:
     if not re.match(r"^https?://", url):
         return ToolResult(False, "only http(s) URLs", "error")
     req = urllib.request.Request(url, headers={"User-Agent": "ligand/0.1"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
-            data = r.read(2_000_000)
+            data = r.read(FETCH_MAX + 1)
             ctype = r.headers.get("content-type", "")
     except Exception as e:  # noqa: BLE001 - report any fetch failure to the model
         return ToolResult(False, f"fetch failed: {e}", "error", taints=True)
+    cut, data = len(data) > FETCH_MAX, data[:FETCH_MAX]
     text = data.decode("utf-8", errors="replace")
     if "html" in ctype:
         # full markdown, no truncation here: loop.py caps inline output and spills the rest to a file
         text = html_to_markdown(text, url)
+    if cut:
+        text += f"\n[ligand: only the first {FETCH_MAX} bytes of this page were fetched; curl gets all of it]"
     return ToolResult(True, text, f"{len(data)} bytes, {ctype}", taints=True)
 
 
@@ -502,6 +532,7 @@ def job_start(ctx: Ctx, dir: str, job: str, command: str) -> ToolResult:
     except OSError as e:
         return ToolResult(False, f"can't use the job dir: {e}", "error")
     env = _env(ctx)
+    _toolbox_ready(ctx, command, env)
     argv = ["bash", "-c", JOB_WRAP, "ligand-job", command, log, exit_p, *prefix]
     unit = None
     if job_systemd():   # systemd-run --scope execs argv itself, so the pid below is still the wrapper's

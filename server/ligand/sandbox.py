@@ -116,6 +116,7 @@ def hidden_overlap(path: str, cache: str, home: str | None = None, uid: int | No
     uid = os.getuid() if uid is None else uid
     places = [os.path.join(glob.escape(home), p) for p in HIDE_HOME] + [p.format(uid=uid) for p in HIDE_SYSTEM]
     places += [glob.escape(p) for p, _ in secret_paths(home, uid)] + [glob.escape(cache), "/proc", "/sys", "/dev"]
+    places.append(os.path.join(glob.escape(home), ".local/share/ligand"))   # every session's toolbox (toolbox.py)
     mine = [x for x in path.split("/") if x]
     for place in places:
         theirs = [x for x in place.split("/") if x]
@@ -385,7 +386,8 @@ def dispatch(name: str, args: dict, ctx: T.Ctx) -> T.ToolResult:
     return fn(ctx, **args)
 
 
-def run_sandboxed(name: str, args: dict, ctx: T.Ctx) -> T.ToolResult:
+def run_sandboxed(name: str, args: dict, ctx: T.Ctx, tries: int = 5) -> T.ToolResult:
+    asked = args
     err = RUNNER.unavailable()
     if err:
         return T.ToolResult(False, err, "no sandbox")
@@ -451,6 +453,11 @@ def run_sandboxed(name: str, args: dict, ctx: T.Ctx) -> T.ToolResult:
         if ctx.cancelled():
             return T.ToolResult(False, "[ligand: interrupted]", "interrupted")
         err = bufs.get("e", b"").decode("utf-8", errors="replace").strip()[-2000:]
+        # two calls that mount the same overlay at the same moment (a job and the next command, hooks side by side): one can
+        # lose that race. bwrap says so before it runs anything, so the call can simply be made again
+        if tries > 1 and p.returncode and not out and err.startswith("bwrap: Can't make overlay mount"):
+            time.sleep(0.05 * (6 - tries))
+            return run_sandboxed(name, asked, ctx, tries - 1)
         return T.ToolResult(False, f"the sandbox failed (exit {p.returncode}): {err or 'no output'}", "sandbox error")
 
 

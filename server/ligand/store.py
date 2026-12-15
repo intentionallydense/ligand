@@ -31,8 +31,18 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def clean(s: str) -> str:
+    """`s` as it can be stored and sent: halves of a surrogate pair (from JSON like "\\ud83d", or a file name that isn't
+    UTF-8) are put together if both are there, else become U+FFFD."""
+    try:
+        s.encode()
+        return s
+    except UnicodeEncodeError:
+        return s.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
 def canon(obj) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return clean(json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
 
 
 def key_hash(key: str) -> str:

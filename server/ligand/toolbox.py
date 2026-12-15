@@ -26,8 +26,9 @@ def prompt_note(sid: str) -> str:
 
 def about(text: str) -> str:
     """The comment a script starts with (or its docstring), without comment marks."""
+    text = re.sub(r"^# /// \w+\n(?:#.*\n)*?# ///[ \t]*(?:\n|\Z)", "", text.lstrip("\ufeff"), flags=re.M)   # uv's dependencies
     lines = text.splitlines()
-    while lines and (not lines[0].strip() or lines[0].startswith("#!") or re.match(r"#.*coding[:=]", lines[0])):
+    while lines and (not lines[0].strip() or lines[0].startswith("#!") or re.match(r"#\s*(?:-\*-|vim?:|coding[:=])", lines[0])):
         lines.pop(0)
     body = "\n".join(lines)
     m = re.match(r'[rRuU]?("""|\'\'\')(.*?)(?:\1|\Z)', body, re.S) or re.match(r"(/\*)(.*?)(?:\*/|\Z)", body, re.S)
@@ -59,6 +60,8 @@ def look(dir: str) -> list[dict]:
                 raw = f.read(READ_MAX)
         except OSError:   # a folder, a symlink, a pipe, or gone
             continue
+        # the name in this list is for reading: one that isn't UTF-8 couldn't be stored, a line break would look like text
+        name = re.sub(r"[\x00-\x1f\x7f\u2028\u2029]", "?", os.fsencode(name).decode("utf-8", "replace"))
         out.append({"name": name, "about": "" if b"\0" in raw else about(raw.decode("utf-8", "replace"))})
         if len(out) >= FILES_MAX:
             break
@@ -71,15 +74,23 @@ def toolbox_look(ctx, dir: str):
     return ToolResult(True, json.dumps(look(dir), ensure_ascii=False), "toolbox")
 
 
+def _plain(s: str) -> str:
+    """Scripts can be copied from anywhere: their text can't close this block or open one of ligand's. `<file>` stays."""
+    return re.sub(r"<(?=\s*/|\s*(?:session|system|project|house|toolbox|ligand)\b)", "\u2039", s, flags=re.I)
+
+
 def shown(session: dict) -> str:
     """The block for the model, or "" if the toolbox was empty when last looked at."""
     files, out, room = session.get("toolbox") or [], [], TOTAL_MAX
     for i, f in enumerate(files):
-        s = f"- {f['name']}: " + (f["about"].replace("\n", "\n  ") if f.get("about") else "(no comment at its top yet)")
+        s = f"- {_plain(f['name'])}: " + (_plain(f["about"]).replace("\n", "\n  ") if f.get("about") else "(no comment at its top yet)")
         room -= len(s)
         if room < 0:
             out.append(f"- and {len(files) - i} more: ls $TOOLBOX")
             break
         out.append(s)
+    else:
+        if len(files) >= FILES_MAX:
+            out.append(f"- (only {FILES_MAX} are listed: ls $TOOLBOX)")
     return ("<session-toolbox>\n" + "\n".join(out) + "\n</session-toolbox>\n(Scripts you wrote in "
             f"{folder(session['id'])}, $TOOLBOX in bash.)") if out else ""

@@ -27,7 +27,7 @@ from . import toolbox as TB
 from . import tools as T
 from . import usage as U
 from .provider import ProviderError, RateLimited
-from .store import Store, now
+from .store import Store, clean, now
 
 MAX_STEPS = 60
 RETRIES = 3       # rate-limited turns in a row after which nothing but a person starts another one
@@ -101,7 +101,7 @@ SPILL_MIN = 2048        # tool outputs larger than this are also saved to a file
 KEEP_TURNS = 3          # outputs from the last N user turns aren't set aside (by "Fold now", or over the rail)
 ELIDE_MIN = 1024        # outputs shorter than this are never elided
 SPILL_DIR = "~/.cache/ligand/sessions"
-RECALL_BLOB_MAX = 4_000_000   # chars of one stored output that session_recall will read
+RECALL_BLOB_MAX = 4_000_000   # chars of one stored output that a session_recall search looks at
 
 
 def _join(a, b):
@@ -153,18 +153,18 @@ def _session_recall(runner, session: dict, query: str = "", call_id: str = "", o
     items = [it for it in runner.store.items(session["id"]) if not (it.get("queued") or it.get("cancelled"))]
     recall_ids = {it.get("call_id") for it in items if it["type"] == "tool_call" and it.get("tool") == "session_recall"}
 
-    def full_text(it) -> str:
+    def full_text(it, most: int = RECALL_BLOB_MAX) -> str:
         ref = it.get("body_ref") or {}
         bp = runner.store.blob_path(ref["blob_id"]) if ref.get("blob_id") else None
         if bp:
             with open(bp, encoding="utf-8", errors="replace") as f:
-                return f.read(RECALL_BLOB_MAX)
+                return f.read(most)
         return it.get("text") or ""
     offset, limit = max(int(offset or 0), 0), min(max(int(limit or 8000), 200), 20000)
     if call_id:
         for it in items:
             if it["type"] == "tool_result" and it.get("call_id") == call_id:
-                text = full_text(it)
+                text = full_text(it, -1)
                 part = text[offset:offset + limit]
                 more = f"\n[... {len(text) - offset - len(part)} more chars; call again with offset={offset + len(part)}]" \
                     if offset + len(part) < len(text) else ""
@@ -389,7 +389,8 @@ class Runner:
         the provider's cache, and the agent knows what it has just written."""
         sid = session["id"]
         mem = session.get("memory") or {}
-        key = repr((mem.get("rail"), mem.get("elide_to"), [it["seq"] for it in items if it["type"] == "recall"][-1:]))
+        upto = (mem.get("pass") or {}).get("after", float("inf"))   # later memories aren't in the requests yet
+        key = repr((mem.get("rail"), mem.get("elide_to"), [it["seq"] for it in items if it["type"] == "recall" and it["seq"] <= upto][-1:]))
         if self.toolbox_seen.get(sid) == key:
             return
         self.toolbox_seen[sid] = key
@@ -399,8 +400,7 @@ class Runner:
         except Exception:  # noqa: BLE001 - the list as it was will do
             files = None
         if files is not None and files != (session.get("toolbox") or []):
-            self.store.update_session(sid, {"toolbox": files})
-            session["toolbox"] = files
+            session["toolbox"] = self.store.update_session(sid, {"toolbox": files})["toolbox"]
 
     def _window(self, model_id: str) -> tuple[int | None, int | None]:
         """(context window, longest reply) of a model, if known. Config `limit: {context, output}` of the model wins;
@@ -427,7 +427,8 @@ class Runner:
             window = learned.get("context") if learned.get("model") == model else None
         return M.Limits(self.fold_budget, window, self._window(model)[1], last, model)
 
-    def shorter(self, session: dict, items: list[dict], error: Exception, msgs: list, tools: list) -> tuple[list, dict] | None:
+    def shorter(self, session: dict, items: list[dict], error: Exception, msgs: list, tools: list,
+                images_to: list | None = None) -> tuple[list, dict] | None:
         """For a request that the provider refused twice as too long: (its messages with less of the history, what to keep
         in session.memory if that goes through). None if there's nothing to leave out. Only this one request is shortened:
         one error, or one backend with a smaller window, is no reason to fold. Its token count then corrects the estimate.
@@ -450,7 +451,7 @@ class Runner:
                 else:
                     self.store.update_memory(session["id"], {"learned": {
                         "model": session["model"], "context": max(M.GUESS_MIN, int(took * 0.8)), "guess": True}})
-        new, _, mem = self._fitted(session, items=items, lim=short)
+        new, _, mem = self._fitted(session, items=items, lim=short, images_to=images_to)
         if kind == "body":
             keep["images_to"] = mem.get("images_to")      # (what was refused for its bytes would be again)
         return (new, keep) if self.chars(new) < self.chars(msgs) else None
@@ -585,26 +586,36 @@ class Runner:
         `to` is where "Fold now" put the cut (session.memory.elide_to), or the rail (fit); nothing else moves it."""
         return to or 0, sum(map(M.is_user, items)) - sum(map(M.is_user, raw))
 
+    REFUSED = 99   # more than a message has images
+
     def image_parts(self, it: dict, images: bool | None, old: bool, images_to: list | None = None,
                     pics: list | None = None) -> tuple[list, str]:
         """(image_url parts, placeholder text) for an item's attachments. images=None: stubs only (memory folding);
         False: the model can't see images; old: elided like old tool outputs, so they aren't resent forever.
-        images_to: [seq, n], the newest image dropped for the size of the request (fit), unless it was restored since.
+        images_to: [seq, n], the newest image dropped for the size of the request (fit), unless it was restored since; n is
+        REFUSED if the model refused one of them. A message that waited in the queue counts from when it was sent (`live_from`).
         Each image sent is added to `pics` as ([seq, n], its size in bytes)."""
         parts, notes = [], []
         gone = images_to if images_to and ((it.get("restored") or {}).get("images_to") or [0, 0]) < images_to else [0, 0]
+        seq = it.get("live_from") or it["seq"]
         for i, a in enumerate(it.get("attachments") or []):
             name = a.get("name") or a.get("blob_id")
             if images is None or old:
                 notes.append(f"[image: {name}]")
-            elif images and [it["seq"], i] <= gone:
+            elif images and [seq, i] <= gone:
                 what = "".join([f", {a['width']}x{a['height']} px" if a.get("width") else "",
                                 f", {max(1, round(a['size'] / 1000))} KB" if a.get("size") else ""])
+                refused = gone[1] >= self.REFUSED
                 again = f"view_image(path={json.dumps(a['path'], ensure_ascii=False)}) sends it again; if it was refused, " \
                         "make a smaller or converted copy first" if a.get("path") \
                     else "If you need it, ask for it again"
-                notes.append(f"[image: {name}{what}: no longer sent (too much for one request, or the "
-                             f"model refused an image). {again}]")
+                if refused:   # don't invite it to try the same thing again
+                    again = "The same file may well be refused again. If you need it, " + (
+                        f"make a smaller or converted copy (the original: {a['path']}) and view_image that"
+                        if a.get("path") else "ask for a smaller or converted copy")
+                notes.append(f"[image: {name}{what}: no longer sent (" + (
+                    "you were sent it, but the model's provider refused it or another image" if refused else
+                    "too much for one request, or the model refused an image") + f"). {again}]")
             elif not images:
                 notes.append(f"[image: {name} — this model can't see images]")
             elif media.too_big((a.get("width"), a.get("height")) if a.get("width") else None):
@@ -617,7 +628,7 @@ class Runner:
                 else:
                     parts.append({"type": "image_url", "image_url": {"url": media.data_url(data, mime)}})
                     if pics is not None:
-                        pics.append(([it["seq"], i], len(parts[-1]["image_url"]["url"])))
+                        pics.append(([seq, i], len(parts[-1]["image_url"]["url"])))
         return parts, " ".join(notes)
 
     def render(self, items: list[dict], cut: int | None, result_cap: int | None = None, offset: int = 0,
@@ -690,7 +701,7 @@ class Runner:
                     where = f"full output in {it['spill']} (read_file / grep it) or " \
                         if it.get("spill") and not it.get("spill_missing") else ""
                     content = (f"[ligand: older output elided to save context: {it.get('summary') or 'output'}, "
-                               f"{it.get('bytes') or len(content)} bytes{', ' + it['shape'] if it.get('shape') else ''}. {where}session_recall(call_id={it['call_id']!r})]")
+                               f"{it.get('bytes') or len(content)} bytes{', ' + SH.short(it['shape'], M.STUB_SHAPE) if it.get('shape') else ''}. {where}session_recall(call_id={it['call_id']!r})]")
                 elif result_cap and len(content) > result_cap:
                     content = content[:result_cap] + f"\n[... {len(content) - result_cap} more chars{more}]"
                 elif it.get("restored") and it.get("spill_missing") and it.get("body_ref"):
@@ -965,7 +976,8 @@ class Runner:
                     # all queued messages go to the model together, as one turn (the first one's)
                     nxt = queued[0][0]
                     for t, iid in queued:
-                        st.update_item(sid, iid, patch={"queued": False})
+                        # after everything so far: an image in it wasn't among those dropped or refused meanwhile
+                        st.update_item(sid, iid, patch={"queued": False, "live_from": st.items(sid)[-1]["seq"] + .5})
                         if t["id"] != nxt["id"]:
                             st.end_turn(t["id"])
                     live = history()
@@ -1049,6 +1061,7 @@ class Runner:
         items = st.items(sid)
         self.saw[sid] = items[-1]["seq"] if items else 0
         self.see_toolbox(session, items)
+        self._other_model(sid, model)
         try:
             msgs, rail, mem = self._fitted(session, items=items)
             heavy = self._too_heavy(session, items, msgs, schemas)
@@ -1084,9 +1097,11 @@ class Runner:
                 except ProviderError as e:
                     # refused for its size, or for an image? The same again (it may be a hiccup), then with less of the
                     # history or fewer images, then with no images at all: each at most once
+                    if answered:      # that one went through, then broke off: its own error
+                        raise
                     first = first or e
                     why, pics = M.too_long(str(e))[0], len(self.image_sizes(msgs))
-                    if answered or cancel.is_set() or why != "context" and not (pics and M.may_be_an_image(str(e))):
+                    if cancel.is_set() or why != "context" and not (pics and M.may_be_an_image(str(e))):
                         raise first
                     if not tried:
                         tried = "same"
@@ -1095,9 +1110,18 @@ class Runner:
                         why == "body" and pics > 1 and tried == "same") else None
                     if short and tried == "same":
                         tried, less = "less", short
-                    elif why != "context" and tried != "no images":
-                        cut = [items[-1]["seq"], 99]      # past every image there is
-                        tried, less = "no images", (self._fitted(session, items=items, images_to=cut)[0], {"images_to": cut})
+                    elif pics and tried != "no images":
+                        cut = [items[-1]["seq"], self.REFUSED]      # past every image there is
+                        short = self.shorter(session, items, e, msgs, schemas, cut) if why == "context" else (
+                            self._fitted(session, items=items, images_to=cut)[0], {})
+                        if not short:
+                            raise first
+                        now_ = st.session(sid).get("memory") or {}
+                        no, before = now_.get("images_refused"), now_.get("images_to")
+                        if no and no["to"] == before:      # the second one refused: back to before the first
+                            before = no["before"]
+                        tried, less = "no images", (short[0], {**short[1], "images_to": cut, "images_refused": {
+                            "model": model, "to": cut, "before": before}})
                     else:
                         raise first
                     msgs = less[0]
@@ -1133,6 +1157,14 @@ class Runner:
                 return False   # a hook returned continue: false
         return True
 
+    def _other_model(self, sid: str, model: str) -> None:
+        """Images that one model refused are sent to the next one again (those dropped for their size before that aren't)."""
+        mem = self.store.session(sid).get("memory") or {}
+        no = mem.get("images_refused")
+        if no and no["model"] != model:
+            self.store.update_memory(sid, {"images_refused": None, **(
+                {"images_to": no["before"]} if mem.get("images_to") == no["to"] else {})})
+
     def _sent_less(self, sid: str, turn: dict, model: str, keep: dict, no_images: bool) -> None:
         """A request that was shortened after two refusals went through: say so, and keep what goes for the next ones."""
         if no_images:
@@ -1146,6 +1178,7 @@ class Runner:
         new = (self.store.session(sid).get("memory") or {}).get("learned")
         self.store.add_item(sid, turn["id"], self.store.session(sid)["agent"], "notice", {
             "kind": "info", "text": f"{model} refused a request as too large, so it was sent with less of the history"
+                                    + (" and fewer images" if keep.get("images_to") else "")
                                     + (f". Its context window counts as {new['context']} tokens in this session from now on"
                                        + (" (a guess)" if new.get("guess") else "") if new else "")})
 
@@ -1309,6 +1342,7 @@ class Runner:
             res = T.ToolResult(False, f"bad arguments: {e}", "bad arguments")
         except Exception as e:  # noqa: BLE001 - every tool failure goes back to the model
             res = T.ToolResult(False, f"{type(e).__name__}: {e}", "error")
+        res.text, res.summary = clean(res.text), clean(res.summary)
         body_ref, text, spill = None, res.text, None
         raw = res.text.encode()
         if SPILL_MIN < len(raw) < 3_500_000 and name not in SESSION_TOOLS and name not in WIKI_TOOLS:  # worker line cap 4 MB
@@ -1319,13 +1353,15 @@ class Runner:
                 spill = w.text if w.ok else None
             except Exception:  # noqa: BLE001 - a failed spill only costs the file pointer
                 spill = None
-        shape = SH.describe(res.text) if len(raw) > SPILL_MIN and name not in SESSION_TOOLS and name not in WIKI_TOOLS else None
+        numbered = name == "read_file" and res.ok
+        shape = SH.describe(res.text, numbered) if len(raw) > SPILL_MIN and name not in SESSION_TOOLS and name not in WIKI_TOOLS else None
         limit = T.BASH_INLINE if name == "bash" else T.INLINE_LIMIT
         if len(raw) > limit:
-            body_ref = st.put_blob(raw)
             where = f"the file {spill}" if spill else f"session_recall(call_id={call_id!r}, offset=...)"
             # more of the start than of the end, but always both: test summaries and tracebacks end at the bottom
-            text = SH.preview(res.text, where, *((4000, 4000) if name == "bash" else (limit * 3 // 8, limit // 8)))
+            short = SH.preview(res.text, where, *((4000, 4000) if name == "bash" else (limit * 3 // 8, limit // 8)), numbered)
+            if len(short.encode()) < len(raw):
+                text, body_ref = short, st.put_blob(raw)
         extra, stop = [], bool(pre and pre.stop)
         if pre:
             extra += [H.reminder(f"PreToolUse:{H.cc_name(name)}", c) for c in pre.context]

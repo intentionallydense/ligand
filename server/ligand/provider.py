@@ -30,9 +30,11 @@ def stream_error(error) -> Exception:
     """The exception for an `error` sent as an event of a 200 stream: as if it had been an HTTP error, if that can be told."""
     e = error if isinstance(error, dict) else {"message": error}
     code, text = str(e.get("code") or ""), str(e.get("message") or e)[:500]
+    kind = ", ".join(str(v)[:80] for v in (e.get("type"), e.get("code")) if v and str(v) not in text)
     if code == "429" or re.search(r"rate.?limit|too many requests|tokens per (?:minute|day)", f"{e.get('type')} {code} {text}", re.I):
         return RateLimited(60.0)
-    return ProviderError(f"HTTP {code}: {text}" if re.fullmatch(r"[45]\d\d", code) else f"error in the stream: {text}")
+    return ProviderError(f"HTTP {code}: {text}" if re.fullmatch(r"[45]\d\d", code) else
+                         f"error in the stream: {text}" + (f" ({kind})" if kind else ""))
 
 
 def _read_key(spec: str) -> str:

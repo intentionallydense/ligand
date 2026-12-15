@@ -11,6 +11,7 @@ from ligand import tools as T  # noqa: E402
 from ligand.loop import Runner  # noqa: E402
 from ligand.provider import ProviderError  # noqa: E402
 from ligand.server import Api  # noqa: E402
+from ligand.store import new_id, now  # noqa: E402
 from tests import test_context as TC  # noqa: E402
 from tests.test_images import png  # noqa: E402
 
@@ -606,6 +607,76 @@ class Budget(TC.Context):
                     self.shots(1)      # a later one is sent
                     self.go()
                     self.assertEqual(len(self.shown(self.sent[-1])), 1)
+
+    def test_an_image_in_the_queue_isnt_dropped_with_a_refused_one(self):
+        self.go()
+        self.shots(1)
+        good, late = self.model.stream, []
+
+        def stream(model, messages, tools, session_id=None):
+            if tools and not late:      # someone writes while this request runs, with an image
+                att = next(i for i in self.store.items(self.sid) if i.get("attachments"))["attachments"]
+                turn = self.store.create_turn({"id": new_id("trn"), "session": self.sid, "actor": self.human["id"],
+                                               "client_id": new_id("cli"), "started": now(), "ended": None})
+                it = self.store.add_item(self.sid, turn["id"], self.human["id"], "message",
+                                         {"role": "user", "text": "late", "attachments": att, "queued": True})
+                self.runner.queue.setdefault(self.sid, []).append((turn, it["id"]))
+                late.append(it["id"])
+            if tools and self.shown(messages) and "late" not in json.dumps(messages):
+                raise ProviderError(self.REFUSED[1])
+            yield from good(model, messages, tools, session_id)
+        self.model.stream = stream
+        self.go(steps=1)
+        self.assertEqual((self.said(), self.memory()["images_refused"]["model"]), ("fine " * 20, "m"))
+        self.assertEqual(len(self.shown(self.sent[-1])), 1)
+        self.assertIn("The same file may well be refused again", json.dumps(self.sent[-1]))
+
+    def test_another_model_gets_the_images_again(self):
+        self.go()
+        self.shots(2)
+        good = self.model.stream
+        self.picky(self.REFUSED[1])
+        self.go()
+        self.model.stream = good
+        self.runner._other_model(self.sid, "m")
+        self.assertTrue(self.memory()["images_to"])
+        self.runner._other_model(self.sid, "another")
+        self.assertEqual((self.memory()["images_to"], self.memory()["images_refused"]), (None, None))
+
+    def test_a_context_error_that_is_really_the_images(self):
+        self.go()
+        self.shots(2)
+        asked = self.picky("HTTP 400: prompt is too long")
+        self.go()
+        self.assertEqual((self.said(), asked[-1]), ("fine " * 20, 0))
+        self.assertLessEqual(len(asked), 4)
+
+    def test_the_error_of_a_stream_that_broke_off_is_its_own(self):
+        self.go()
+        n = []
+
+        def stream(*a, **k):
+            n.append(1)
+            if len(n) == 1:
+                raise ProviderError("HTTP 400: prompt is too long")
+            yield ("text", "half")
+            raise ProviderError("error in the stream: overloaded")
+        self.model.stream = stream
+        self.go()
+        self.assertEqual(len(n), 2)
+        self.assertIn("overloaded", self.said())
+
+    def test_a_servers_trouble_isnt_an_image(self):
+        for text, want in (
+                ("error in the stream: The server had an error while processing your request (server_error)", False),
+                ("error in the stream: An error occurred while processing your request", False),
+                ("error in the stream: Upstream request failed (upstream_error)", False),
+                ("error in the stream: Please try again later (overloaded_error)", False),
+                ("error in the stream: no (authentication_error)", False), ("HTTP 500: no", False),
+                ("HTTP 400: Your credit balance is too low", False), ("HTTP 429: image", False),
+                ("error in the stream: Internal error: failed to decode image", True), ("HTTP 422: no", True),
+                ("HTTP 404: No endpoints found that support image input", True), *((t, True) for t in self.REFUSED)):
+            self.assertEqual(M.may_be_an_image(text), want, text)
 
     def test_an_error_that_wasnt_about_the_images(self):
         self.go()

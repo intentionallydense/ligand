@@ -64,7 +64,7 @@ Items are an ordered, append-only list; the UI renders by `type`:
 - `tool_call`: `{ "call_id": "...", "tool": "bash" | "edit" | "web_fetch" | "wiki_patch" | ...,
   "args": {...}, "args_canonical": "...", "risk": ["outward", "spend", ...],
   "status": "pending" | "running" | "done" | "error" | "denied" }`
-- `tool_result`: `{ "call_id": "...", "ok": true, "summary": "...", "text": "inline if <= 64 KB",
+- `tool_result`: `{ "call_id": "...", "ok": true, "summary": "...", "text": "inline if <= 64 KB (bash: 16 KB)",
   "body_ref": null | { "blob_id": "blob_...", "sha256": "...", "size": 291044, "mime": "text/plain" },
   "spill": null | "/home/iodide/.cache/ligand/sessions/<sid>/spill/<call_id>-<hash>.txt", "bytes": 291044 }`. `spill` is a copy of
   outputs > 2 KB in the session user's home that agents can reopen; older outputs can be elided from the model's
@@ -419,8 +419,9 @@ Sylvia's principle: give the model the material and what it needs to know about 
 
 **Long outputs.** A tool output over 64 KB (bash: 16 KB) goes to the model as a description, plus its first and last lines
 (bash: up to 4 + 4 KB; others 24 + 8 KB); the whole text is in `spill`, as before. The description (`shape.py`, plain
-rules, no model) says what it is: JSON with its keys, JSON Lines, CSV/TSV with its columns, the headings of a page, or text
-with the lines that mention an error. `tool_result` items over 2 KB carry it as `shape` (string, optional). It is also in the pointer
+rules, no model) says what it is: JSON with its keys, JSON Lines (and which lines aren't), CSV/TSV with its first line, the headings
+of a page, the lines that mention an error; at most 1000 characters. Tools that cut their own output (`read_file` after 2000 lines,
+`web_fetch` after 2 MB) say so at its end. `tool_result` items over 2 KB carry it as `shape` (string, optional). It is also in the pointer
 that stands in for an old output.
 
 **Toolbox.** Every session has a folder for scripts it writes for itself: `~/.local/share/ligand/toolboxes/<sid>`, `$TOOLBOX` in
@@ -429,7 +430,7 @@ doesn't see the others; what it put there is still there if a person later takes
 - The comment at the top of each script is shown to the model on the latest user message, after the notes: read at
   the start of each turn, and again if history is condensed during one. At most 40 files, 500 characters each, 5000 in all.
 - `session.toolbox`: `[{ "name": "rows.sh", "about": "Counts rows..." }]`, absent or `[]` when there is nothing; `session.updated` as usual
-  when it changes. It is text written by the agent: escape it. In the context view it counts under `notes`.
+  when it changes. It is text written by the agent: escape it. Names are for reading (a control character shows as `?`). In the context view it counts under `notes`.
 - Nothing runs by itself, and nothing is shared between sessions. Sharing a script would need a person's approval (not built).
 
 ## System prompt & project state (12-15; draft — pending Mica's confirmation)
@@ -458,7 +459,7 @@ GET  /api/sessions/:id/project-files
          (every candidate is listed, existing or not, so the UI can offer "create")
 PUT  /api/sessions/:id/project-files   {path (one of files[].path), text, base_sha} -> {path, exists, text, sha}; humans only
 GET  /api/sessions/:id/prompt    exactly what the model sees: during a turn, that turn's snapshot; between turns, a
-     fresh read (= what the next turn will see)
+     fresh read (= what the next turn will see, but for `toolbox`, which is as it was when that turn began)
      -> {session, live_turn, system: "...", messages: [...provider messages...], tools: [...schemas...],
          context: {loaded, error, base: {is_default, sha}, files: [{kind: "house"|"project", path, sha, truncated}],
                    root, cwd}}
@@ -601,7 +602,7 @@ tests). Exactly:
 - `/tmp` = the session's own dir (`~/.cache/ligand/sessions/<sid>/tmp`, bound rw): private to the session, not the
   host's /tmp, and kept between calls (a fresh tmpfs per call would lose files between two bash calls). ligand never
   reads or writes anything in it.
-- Writable: the workspace only. Worktree: the clone, its `.git` included (objects, refs, packed-refs, config:
+- Writable: the workspace, a private /tmp and the session's own toolbox. Worktree: the clone, its `.git` included (objects, refs, packed-refs, config:
   all its own). The canonical repo's `.git` is bound back read-only with nothing writable in it (it holds the
   objects the clone borrows and is its `origin`: `git fetch origin` works inside); its work tree isn't visible: an empty
   read-only tmpfs is there, so writing to an old path fails. So
@@ -990,9 +991,9 @@ all of them. Errors are `{error, reason}`. Nothing needs migrating: every stored
   This shortens that one request only: nothing is folded for it, the next request is whole again, and an `info` notice says it
   happened. The exception is "body too large" (413): the images it left out stay out. Rate limits that mention tokens aren't taken for it.
   What the shortened request took corrects the estimate where the text was denser than assumed, but doesn't make the rest count for more.
-- **An image the model refuses**: if a request with images gets a 400 or 413 (or an error inside the stream) that isn't about the
-  context length, it is sent again unchanged, then, if it was too large, with fewer images, then with none: at most 4 sends. If it works
-  without, the images so far are no longer sent (they can be restored one by one) and an `info` notice says so; else the turn ends with the
+- **An image the model refuses**: if a request with images gets a 400, 413, 415 or 422, or any error that speaks of images (or an error inside the stream) that could be about
+  them, it is sent again unchanged, then, if it was too large, with fewer images, then with none: at most 4 sends. If it works
+  without, the images so far are no longer sent (`images_refused` in session.memory, internal; the next model gets them again; those from tools can also be restored one by one) and an `info` notice says so; else the turn ends with the
   first error and nothing changes.
 - An error event inside a 200 stream ends the turn like an HTTP error (it used to be ignored), or like a rate limit if it is one.
   Only if the model's window is **unknown** (`limit: null`) does the session keep what it learned (`session.memory.learned`, internal):
@@ -1037,7 +1038,7 @@ limits: 413 `{reason: "pins_full", limit_chars, used_chars, item_chars}` past 40
 cancelled, blocked), `running` (a reply of the running turn). The item carries `pinned: null | {by, handle, at}`.
 
 **`POST /api/sessions/:id/elided/:call_id/restore`** (URL-encode the id) -> `200 {call_id, restored: true, path, path_missing, truncated}`:
-sends the output in full again, as it was first sent (`truncated`: it was over 64 KB, so that was a shortened copy), until the
+sends the output in full again, as it was first sent (`truncated`: it was over 64 KB, or 16 KB from bash, so that was a shortened copy), until the
 next Fold now or until that part of the conversation is folded. It comes from ligand's store, so a missing file doesn't
 matter (`path_missing: true`, and the model is no longer pointed at it). 404 unknown id; 409 `not_set_aside`, `folded`, `folding`;
 413 `no_room` (the request would be over the rail). **`DELETE`** on the same path undoes it -> `200 {call_id, restored: false}`, fine to repeat.

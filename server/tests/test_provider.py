@@ -102,6 +102,8 @@ class T(unittest.TestCase):
                 (gpt, ProviderError, "error in the stream: Upstream request failed: [invalid_request_error] input_image"),
                 ({"message": "late"}, ProviderError, "error in the stream: late"), ("plain", ProviderError, "plain"),
                 ({"message": "prompt is too long", "code": 400}, ProviderError, "HTTP 400: prompt is too long"),
+                ({"message": "Please reduce the length", "code": "context_length_exceeded"}, ProviderError,
+                 "error in the stream: Please reduce the length (context_length_exceeded)"),
                 ({"message": "slow down", "code": 429}, RateLimited, ""),
                 ({"message": "x", "type": "rate_limit_exceeded"}, RateLimited, ""),
                 ({"message": "Too many requests"}, RateLimited, "")):
