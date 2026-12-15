@@ -246,6 +246,29 @@ class Budget(TC.Context):
         self.go()
         self.assertEqual((self.covered(), self.fold_calls), (["raw"], 1))
 
+    def test_what_cant_be_shortened_isnt_sent(self):
+        self.due_at(60_000)
+        u, _ = self.turn(size=1500)
+        self.assertEqual(self.api.post_pin(self.human, {}, {}, self.sid, u["id"])[0], 200)
+        big = self.runner.fold_budget
+        with open(os.path.join(self.work, "AGENTS.md"), "w") as f:
+            f.write("Project fact. " * 2000)
+        self.model.model_info["m"] = {"limit": {"context": 8000, "output": 1000}}
+        self.go("what now?")
+        self.assertEqual((self.sent, self.fold_calls), ([], 0))
+        said = self.store.items(self.sid)[-1]
+        self.assertEqual(said["type"], "notice")
+        for part in ("not sent", "project instructions (AGENTS.md) ~9", "pinned messages ~", "8000", "unpin", "shorten"):
+            self.assertIn(part, said["text"])
+        self.assertLess(said["text"].index("project instructions"), said["text"].index("pinned"))      # the largest first
+        self.assertEqual(self.store.session(self.sid)["state"], "idle")
+        self.assertFalse(self.memory().get("rail"))
+        self.ctx()
+        # the same message is answered once there's room
+        self.model.model_info["m"] = {"limit": {"context": big, "output": 1000}}
+        self.go("and now?")
+        self.assertIn("what now?", json.dumps(self.sent[-1]))
+
     # ---- images
     def shots(self, n, size=30_000):
         """n more view_image calls, each with an image of its own. Returns their call ids."""

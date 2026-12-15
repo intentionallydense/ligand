@@ -550,6 +550,8 @@ class Folder:
                                     or (mem.get("rail") or {}).get("budget") == lim.budget)
         if not (auto or manual):
             return None
+        if self._room(s) < 2 * min(NOW_MIN_CHARS, CHUNK_CHARS):
+            return None   # what every request carries leaves no room for a fold call either (Runner._too_heavy)
         sel, raw = split(items)
         unit = {"items": items, "sel": sel, "auto": auto}
         group = self._mergeable(sel, FANOUT)

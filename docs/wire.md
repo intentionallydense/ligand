@@ -962,6 +962,8 @@ all of them. Errors are `{error, reason}`. Nothing needs migrating: every stored
   memories, then the oldest raw turns (`cut`), and last shortens the newest step's outputs. It stays that way until the next
   pass is over, or the budget changes; nothing is lost, and what fits again is sent again. `used_tokens` is what is sent, so it
   can then be below `fold_at_tokens` while folding is due.
+- If the parts that can't be left out (prompt, tools, pins, notes) are over the rail by themselves, nothing is sent: the turn ends with an
+  `info` notice ("not sent: ...") that lists them by size and says what to do.
 - **A request the provider refuses as too long** is sent once more in the same turn, with less. If that works, what it taught is kept
   for this session and model (`session.memory.learned`, internal): a smaller window (the one stated in the error, or else 80% of
   the failed request's estimate), or, if the window is known and fits the error, a higher token estimate. For "body too large"

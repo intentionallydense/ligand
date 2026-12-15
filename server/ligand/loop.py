@@ -273,6 +273,10 @@ SESSION_TOOLS.update(J.tools())
 SYSTEM = P.BASE_DEFAULT   # the default base prompt; the live one is editable (project.Project.base)
 
 
+class TooHeavy(Exception):
+    """What can't be left out of a request is over the rail already."""
+
+
 class Runner:
     def __init__(self, store: Store, providers: dict, models: dict, executor=None, wiki=None,
                  model_meta: list | None = None, auto_models: dict | None = None, house_rules: str | None = None,
@@ -808,6 +812,25 @@ class Runner:
             cap //= 2
         return rail, msgs, mem
 
+    def _too_heavy(self, session: dict, items: list[dict], msgs: list, tools: list) -> str | None:
+        """If a fitted request is still over the rail: what to tell people, the largest of its fixed parts first."""
+        lim = self.limits(session)
+        total = lim.tokens(self.chars(msgs) + CX.tools_size(tools))
+        if total <= lim.rail:
+            return None
+        tr = CX.Trace()
+        self.system_message(session, tr)
+        pins = M.pin_messages(M.pinned(M.live(items)), M.turn_numbers(items))
+        parts = {"ligand's own prompt": tr.sections["base"], "the house rules": tr.sections["house"],
+                 "the project instructions (AGENTS.md)": tr.sections["project"], "the tools": CX.tools_size(tools),
+                 "the pinned messages": self.chars(pins), "the session notes": M.text_size(session.get("notes") or "")}
+        rate = total / (self.chars(msgs) + CX.tools_size(tools))
+        sizes = ", ".join(f"{k} ~{round(n * rate)}" for k, n in sorted(parts.items(), key=lambda p: -p[1]) if n)
+        return (f"not sent: the parts that every request carries leave no room for the conversation. It would be ~{total} "
+                f"tokens, and at most {lim.rail} fit a budget of {lim.budget}. In tokens: {sizes}. To go on, unpin messages, "
+                "shorten the instructions or the notes, or choose a model with a larger window (or a larger "
+                "fold_budget_tokens).")
+
     @staticmethod
     def unstaged(items: list[dict], mem: dict, rail: dict) -> list[dict]:
         """The items without the memories of a pass that isn't over: a request gets them all at once, so its prefix
@@ -1010,8 +1033,11 @@ class Runner:
             while True:
                 msgs, rail, mem = self._fitted(session, items=items)
                 size = self.chars(msgs)
-                if refused and size >= refused[1]:
+                heavy = self._too_heavy(session, items, msgs, schemas)
+                if refused and (heavy or size >= refused[1]):
                     raise refused[0]   # nothing more to leave out
+                if heavy:
+                    raise TooHeavy(heavy)
                 # the next requests start from what this one needed, so the prefix stays put
                 was = st.session(sid).get("memory") or {}
                 new = {k: v for k, v in (("rail", rail or None), ("images_to", mem.get("images_to"))) if v != was.get(k)}
@@ -1044,6 +1070,10 @@ class Runner:
                         raise
                     refused, undo = (e, size), {k: was.get(k) for k in ("rail", "images_to")}
                     self.trying[sid] = learned
+        except TooHeavy as e:
+            self.failed[sid] = "error"
+            st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text": str(e)})
+            return False
         except RateLimited as e:
             self.failed[sid] = "rate_limited"
             flush(force=True)
