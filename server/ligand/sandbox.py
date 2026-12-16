@@ -46,7 +46,7 @@ HIDE_SYSTEM = ("/run/secrets", "/run/secrets.d", "/run/secrets-for-users", "/run
                # sockets that would let the sandbox act outside it: the user's session bus, gpg/ssh agents
                # (/run/user/<uid>), system dbus, container daemons, screen/tmux, ligand's own worker
                "/run/user/{uid}", "/run/dbus", "/run/docker.sock", "/run/docker", "/run/podman", "/run/containerd",
-               "/run/screen", "/run/tmux", "/run/ligand-worker", "/var/run/docker.sock")
+               "/run/screen", "/run/tmux", "/run/ligand-worker", "/run/ligand-board", "/var/run/docker.sock")
 # $HOME is an empty tmpfs inside the sandbox; only these come back, read-only (shell + git + nix config).
 # Secrets below them (e.g. ~/.config/git/credentials) are covered again.
 KEEP_HOME = (".gitconfig", ".config/git", ".profile", ".bash_profile", ".bashrc", ".nix-profile",

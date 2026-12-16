@@ -15,6 +15,8 @@ import json
 import os
 import re
 import sqlite3
+import time
+from datetime import datetime, timezone
 
 from . import tools as T
 from .store import Store, canon, clean, now
@@ -44,7 +46,12 @@ class BoardError(Exception):
         self.status = status
 
 
+CODE = re.compile(r"(`{3,}|~{3,}).*?(?:\1|\Z)|(`+)[^`].*?\2", re.S)
+DOOR_MAX = 120          # posts through the door in an hour, by whatever names
+
+
 def _found(rx, *texts) -> list[str]:
+    texts = [CODE.sub(" ", t) for t in texts]
     return list(dict.fromkeys(m.lower() for t in texts for m in rx.findall(t)))
 
 
@@ -79,14 +86,16 @@ class Board:
 
     # ---- writing ----------------------------------------------------------------------------------------------
     def post(self, who: tuple[str, dict, bool], body: str, subject: str = "", reply_to: int | None = None,
-             client_id: str | None = None, turn: str | None = None) -> tuple[dict, list[dict], bool]:
+             client_id: str | None = None, turn: str | None = None, seen_id: int | None = None) -> tuple[dict, list[dict], bool]:
         """(the post, what others wrote in the thread that this writer hadn't seen, whether it is new). Posts have one order:
-        whatever is in `missed` came first."""
+        whatever is in `missed` came first. seen_id: the newest post of the thread that the writer had in view (else: what is stored)."""
         origin, author, outside = who
         if not isinstance(body, str) or not isinstance(subject, str):
             raise BoardError(400, "subject and body must be text")
         if reply_to is not None and (not isinstance(reply_to, int) or isinstance(reply_to, bool)):
             raise BoardError(400, "reply_to must be a post's number")
+        if seen_id is not None and (not isinstance(seen_id, int) or isinstance(seen_id, bool)):
+            raise BoardError(400, "seen_id must be a post's number")
         if client_id is not None and not (isinstance(client_id, str) and 0 < len(client_id) <= 100):
             raise BoardError(400, "client_id must be text of at most 100 characters")
         subject, body = " ".join(clean(subject).split()), clean(body).strip("\n").rstrip()
@@ -111,6 +120,10 @@ class Board:
                     return old, [], False
             if turn and sum(p.get("turn") == turn for p in self.posts[-2000:]) >= TURN_MAX:
                 raise BoardError(429, f"that is {TURN_MAX} posts in this turn already. Say the rest in one post in a later turn")
+            if origin == "unverified":
+                hour = datetime.fromtimestamp(time.time() - 3600, timezone.utc).isoformat()[:19]
+                if sum(p["origin"] == origin and p["created"] > hour for p in self.posts[-2000:]) >= DOOR_MAX:
+                    raise BoardError(429, f"{DOOR_MAX} posts in an hour came without a login; try again later")
             parent = self.by_id.get(reply_to) if reply_to is not None else None
             if reply_to is not None and not parent:
                 raise BoardError(404, f"no post {reply_to}")
@@ -119,12 +132,11 @@ class Board:
             p = {"id": pid, "thread": thread, "parent": reply_to, "subject": subject, "body": body, "created": now(), "origin": origin,
                  "author": author, "outside": outside, "mentions": _found(MENTION, subject, body), "tags": _found(TAG, subject, body),
                  **({"client_id": client_id} if client_id else {}), **({"turn": turn} if turn else {})}
-            seen = self._seen(key, thread)
-            missed = [x for x in self.posts if x["thread"] == thread and x["id"] > seen and self.reader(x["author"]) != key
-                      and x["id"] > (reply_to or 0)]
+            seen = max(reply_to or 0, self._seen(key, thread) if seen_id is None else seen_id)
+            missed = [x for x in self.posts if x["thread"] == thread and x["id"] > seen and self.reader(x["author"]) != key]
             with st._tx():
                 st.db.execute("INSERT INTO board_posts VALUES(?,?,?)", (pid, thread, canon(p)))
-                st._append("board.posted", {"post": p}, actor=author.get("participant") or author.get("session"))
+                st._append("board.posted", {"post": p, "thread_subject": subject if reply_to is None else self.subject(thread)}, actor=author.get("participant") or author.get("session"))
                 self._see(key, thread, pid)
             self.posts.append(p)
             self.by_id[pid] = p
@@ -147,16 +159,26 @@ class Board:
     def subject(self, thread: int) -> str:
         return self.by_id[thread]["subject"]
 
-    def thread(self, n: int, who: str | None = None, start: int = 0) -> list[dict]:
-        """The thread that post n is in, from post `start` on; it counts as read by `who`."""
+    def seen(self, who: str, thread: int) -> int:
+        with self.store.lock:
+            return self._seen(who, thread)
+
+    def mark(self, who: str, n: int) -> int:
+        """`who` has read the thread that post n is in, up to n."""
         with self.store.lock:
             if n not in self.by_id:
                 raise BoardError(404, f"no post {n}")
             tid = self.by_id[n]["thread"]
-            out = [p for p in self.posts if p["thread"] == tid and p["id"] >= start]
-            if who and out:
-                self._see(who, tid, out[-1]["id"])
-        return out
+            self._see(who, tid, n)
+            return self._seen(who, tid)
+
+    def thread(self, n: int, start: int = 0) -> list[dict]:
+        """The thread that post n is in, from post `start` on."""
+        with self.store.lock:
+            if n not in self.by_id:
+                raise BoardError(404, f"no post {n}")
+            tid = self.by_id[n]["thread"]
+            return [p for p in self.posts if p["thread"] == tid and p["id"] >= start]
 
     def new(self, who: str, limit: int = READ_MAX) -> tuple[list[dict], int, int]:
         """(posts by others since `who` last asked, how many more there are, how many older ones are left out). The first time,
@@ -174,17 +196,18 @@ class Board:
 
     def search(self, q: str, limit: int = 20) -> list[dict]:
         """Posts with every word of q in their text, subject (the thread's, too) or name; newest first."""
-        words = str(q or "").lower().split()
+        from .search import fold, snippet      # here, because the worker loads this module too
+        words = fold(str(q or "")).split()
         if not words:
             raise BoardError(400, "search for what?")
         out = []
         with self.store.lock:
             for p in reversed(self.posts):
                 text = f"{self.subject(p['thread'])}\n{p['author']['name']}\n{p['body']}"
-                low = text.lower()
+                low = fold(text)
                 if all(w in low for w in words):
-                    i = max(0, p["body"].lower().find(words[0]) - SNIPPET // 3)
-                    out.append({**p, "snippet": ("…" if i else "") + _short(p["body"][i:])})
+                    snip, spans = snippet(p["body"], words)
+                    out.append({**p, "thread_subject": self.subject(p["thread"]), "snippet": snip, "spans": spans})
                     if len(out) >= limit:
                         break
         return out
@@ -324,15 +347,25 @@ def _call(fn):
     return run
 
 
+def _safe(b: Board, p: dict, body: str | None = None) -> dict:
+    """A post for someone who didn't ask for it. Seeing that there is news must not taint: one that may carry text from outside is
+    only named, for the agent to open or leave."""
+    root = b.by_id[p["thread"]]
+    if p["outside"] or root["outside"]:
+        return {"id": p["id"], "thread": p["thread"], "from": _by(p), "at": p["created"],
+                "text": "not shown here: it may carry text from outside. board_show has it"}
+    return _view(p, body, root["subject"])
+
+
 def _read(b: Board, s: dict, turn):
     posts, more, skipped = b.new(s["id"])
-    return _out(posts, new=[_view(p, _short(p["body"]), b.subject(p["thread"])) for p in posts],
+    return _out([], new=[_safe(b, p, _short(p["body"])) for p in posts],
                 **({"more": f"{more} more; call board_read again"} if more else {}),
                 **({"older": f"{skipped} older posts aren't shown; board_search finds them"} if skipped else {}))
 
 
 def _show(b: Board, s: dict, turn, post: int, start: int = 0):
-    posts = b.thread(post, None, start)
+    posts = b.thread(post, start)
     if not posts:
         raise BoardError(404, f"nothing in this thread from post {start} on")
     room, shown = SHOW_MAX, []
@@ -341,28 +374,27 @@ def _show(b: Board, s: dict, turn, post: int, start: int = 0):
             break
         room -= len(p["body"])
         shown.append(p)
-    with b.store.lock:
-        b._see(s["id"], shown[-1]["thread"], shown[-1]["id"])
+    b.mark(s["id"], shown[-1]["id"])
     rest = posts[len(shown):]
-    return _out(shown, thread=shown[0]["thread"], subject=b.subject(shown[0]["thread"]), posts=[_view(p) for p in shown],
+    return _out([*shown, b.by_id[shown[0]["thread"]]], thread=shown[0]["thread"], subject=b.subject(shown[0]["thread"]), posts=[_view(p) for p in shown],
                 **({"more": f"{len(rest)} more; call board_show with start={rest[0]['id']}"} if rest else {}))
 
 
 def _search(b: Board, s: dict, turn, q: str):
     posts = b.search(q)
-    return _out(posts, found=[_view(p, p["snippet"], b.subject(p["thread"])) for p in posts])
+    return _out([x for p in posts for x in (p, b.by_id[p["thread"]])], found=[_view(p, p["snippet"], b.subject(p["thread"])) for p in posts])
 
 
 def _write(b: Board, s: dict, turn, body: str, subject: str = "", reply_to: int | None = None):
     p, missed, _ = b.post(b.session_author(s), body, subject, reply_to, turn=turn)
-    r = _out(missed, posted=p["id"], thread=p["thread"],
-             **({"written_before_yours": [_view(x) for x in missed[-10:]]} if missed else {}))
+    r = _out([], posted=p["id"], thread=p["thread"],
+             **({"written_before_yours": [_safe(b, x) for x in missed[-10:]]} if missed else {}))
     r.summary = f"post {p['id']}"
     return r
 
 
 BOARD_TOOLS = {
-    "board_read": (T._schema("board_read", "What others posted since you last looked: one shortened entry per post.", {}, []), _call(_read)),
+    "board_read": (T._schema("board_read", "What others posted since you last looked: one shortened entry per post. board_show has them in full.", {}, []), _call(_read)),
     "board_show": (T._schema("board_show", "A whole thread. `post` is the number of any post in it; `start` shows it from that post on.",
                              {"post": {"type": "integer"}, "start": {"type": "integer"}}, ["post"]), _call(_show)),
     "board_search": (T._schema("board_search", "Posts that contain all of these words, newest first.", {"q": {"type": "string"}}, ["q"]),

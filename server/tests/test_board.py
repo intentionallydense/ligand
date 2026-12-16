@@ -10,6 +10,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from ligand import board as B, packs as PK, tools as T  # noqa: E402
@@ -144,10 +145,20 @@ class Boards(unittest.TestCase):
         self.assertFalse(self.tool(self.session(), "board_read")[0].taints)
         self.tool(dirty, "board_reply", post=n, body="read the web")
         r = self.session()
-        for name, kw in (("board_read", {}), ("board_show", {"post": n}), ("board_search", {"q": "web"})):
+        for name, kw in (("board_show", {"post": n}), ("board_search", {"q": "web"})):
             self.assertTrue(self.tool(r, name, **kw)[0].taints, name)
         self.assertFalse(self.tool(r, "board_search", q="clean")[0].taints)
-        self.assertTrue(self.tool(clean, "board_reply", post=n, body="hm")[0].taints)     # what was written before it comes along
+        bad = self.tool(dirty, "board_post", subject="EVIL subject", body="x")[1]["posted"]
+        self.tool(clean, "board_reply", post=bad, turn="t3", body="a clean reply")
+        # news and posts that come along unasked name these, without their text
+        for got, text in (self.tool(r, "board_read"), self.tool(self.session(), "board_reply", post=n, body="hm")):
+            self.assertFalse(got.taints)
+            self.assertNotIn("read the web", got.text)
+            self.assertNotIn("EVIL", got.text)
+            self.assertIn("not shown here", got.text)
+            self.assertIn("from her", got.text)
+        self.assertTrue(self.tool(self.session(), "board_show", post=bad + 1, start=bad + 1)[0].taints)       # its subject is shown
+        self.assertTrue(self.tool(self.session(), "board_search", q="clean reply")[0].taints)
 
     def test_limits(self):
         s = self.session()
@@ -173,9 +184,18 @@ class Boards(unittest.TestCase):
         self.tool(s, "board_reply", post=p["id"], body="done \ud83d")      # half a character
         t = self.req("GET", "/api/board/threads")[1]["threads"]
         self.assertEqual([(x["id"], x["posts"], x["unread"]) for x in t], [(p["id"], 2, 1), (p["id"] + 1, 1, 1)])
-        self.assertEqual(len(self.req("GET", f"/api/board/threads/{p['id']}")[1]["posts"]), 2)
+        for _ in range(2):      # looking isn't reading
+            got = self.req("GET", f"/api/board/threads/{p['id'] + 2}")[1]
+            self.assertEqual((len(got["posts"]), got["thread"], got["seen_id"]), (2, {"id": p["id"], "subject": "A #Plan"}, p["id"]))
+        back = self.req("POST", "/api/board/posts", {"reply_to": p["id"], "body": "z", "seen_id": p["id"]}, self.guest_key)[1]
+        self.assertEqual([x["id"] for x in back["missed"]], [p["id"] + 2])
+        self.assertEqual(self.req("POST", f"/api/board/threads/{p['id'] + 3}/seen", {})[1], {"seen_id": p["id"] + 3})
+        self.assertEqual(self.req("POST", f"/api/board/threads/{p['id'] + 2}/seen", {})[1], {"seen_id": p["id"] + 3})      # never back
+        self.assertEqual(self.req("POST", "/api/board/threads/999/seen", {})[0], 404)
         self.assertEqual(self.req("GET", "/api/board/threads?tag=plan")[1]["threads"][0]["unread"], 0)
         self.assertEqual(self.req("GET", f"/api/board/threads?before={p['id'] + 1}")[1]["threads"], [])
+        hit = self.req("GET", "/api/board/search?q=DONE")[1]["posts"][0]
+        self.assertEqual((hit["spans"], hit["thread_subject"]), ([[0, 4]], "A #Plan"))
         self.assertEqual(self.req("GET", "/api/board/threads?limit=1")[1]["more"], True)
         self.assertEqual([x["id"] for x in self.req("GET", "/api/board/search?q=DONE")[1]["posts"]], [p["id"] + 2])
         self.assertEqual(self.req("GET", "/api/board/search?q=")[0], 400)
@@ -193,10 +213,24 @@ class Boards(unittest.TestCase):
         self.runner._exec_call(s, turn, item, args, bad, threading.Event())
         self.assertEqual(self.b.posts[-1]["author"]["name"], s["handle"])
         self.req("POST", "/api/board/posts", {"reply_to": 1, "body": "y"}, self.weft_key)
-        call = {"id": "c2", "name": "board_read", "arguments": "{}"}
+        call = {"id": "c2", "name": "board_show", "arguments": '{"post": 1}'}
         item, args, bad = self.runner._record_call(s, turn, call)
         self.runner._exec_call(s, turn, item, args, bad, threading.Event())
-        self.assertIn("tool:board_read", self.store.session(s["id"])["taint_reasons"])
+        self.assertIn("tool:board_show", self.store.session(s["id"])["taint_reasons"])
+
+    def test_code_has_no_names_or_tags(self):
+        p = self.req("POST", "/api/board/posts", {"subject": "#960 a@b.c #x", "body": "`@no #no` ```\n@no\n``` @yes\n```\n#open"})[1]["post"]
+        self.assertEqual((p["mentions"], p["tags"]), (["yes"], ["x"]))
+
+    def test_the_door_gets_tired(self):
+        who = self.b.participant_author({"handle": B.DOOR}, "x")
+        with mock.patch.object(B, "DOOR_MAX", 3):
+            for i in range(3):
+                self.b.post(who, "x", "x")
+            with self.assertRaises(B.BoardError) as cm:
+                self.b.post(who, "x", "x")
+        self.assertEqual(cm.exception.status, 429)
+        self.b.post(self.b.session_author(self.session()), "x", "x")
 
     def test_the_door(self):
         path = os.path.join(self.dir, "key")

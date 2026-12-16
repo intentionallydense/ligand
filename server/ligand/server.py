@@ -83,6 +83,7 @@ class Api:
             ("POST", r"/api/wiki/talk/([^/]+)", self.wiki_talk),
             ("GET", r"/api/board/threads", self.board_threads),
             ("GET", r"/api/board/threads/(\d{1,15})", self.board_thread),
+            ("POST", r"/api/board/threads/(\d{1,15})/seen", self.board_seen),
             ("GET", r"/api/board/search", self.board_search),
             ("GET", r"/api/board/posts", self.board_posts),
             ("POST", r"/api/board/posts", self.board_post),
@@ -390,8 +391,13 @@ class Api:
                      **({"closed": self.board.importing} if self.board.importing else {})}
 
     def board_thread(self, me, body, q, n):
-        posts = self.board.thread(int(n), me["id"])
-        return 200, {"thread": {"id": posts[0]["id"], "subject": posts[0]["subject"]}, "posts": posts}
+        posts = self.board.thread(int(n))
+        return 200, {"thread": {"id": posts[0]["id"], "subject": posts[0]["subject"]}, "posts": posts,
+                     "seen_id": self.board.seen(me["id"], posts[0]["id"])}
+
+    def board_seen(self, me, body, q, n):
+        """n = the newest post that was in view. Not done by the GET: a page that reloads by itself hasn't been read."""
+        return 200, {"seen_id": self.board.mark(me["id"], int(n))}
 
     def board_search(self, me, body, q):
         return 200, {"posts": self.board.search(self._q(q, "q", ""), min(100, max(1, int(self._q(q, "limit", "20") or 20))))}
@@ -401,7 +407,7 @@ class Api:
 
     def board_post(self, me, body, q):
         p, missed, new = self.board.post(self.board.participant_author(me, body.get("says")), body.get("body", ""), body.get("subject", ""),
-                                         body.get("reply_to"), body.get("client_id"))
+                                         body.get("reply_to"), body.get("client_id"), seen_id=body.get("seen_id"))
         return 201 if new else 200, {"post": p, "missed": missed}
 
     # each handler: (me, body, query, *groups) -> (status, json)
