@@ -23,6 +23,7 @@ from . import switch as SW
 from . import search as S
 from .loop import Runner
 from .wiki import WikiError
+from . import skills as SK
 from .project import ProjectError
 from .loop import NOTES_MAX
 from .store import Store, clean, new_id, now
@@ -84,6 +85,10 @@ class Api:
             ("PUT", r"/api/prompt/base", self.put_base_prompt),
             ("GET", r"/api/prompt/house", self.get_house_rules),
             ("PUT", r"/api/prompt/house", self.put_house_rules),
+            ("GET", r"/api/skills", self.get_skills),
+            ("GET", r"/api/skills/file", self.get_skill_file),
+            ("POST", r"/api/skills/approve", self.approve_skill),
+            ("POST", r"/api/skills/revoke", self.revoke_skill),
             ("GET", r"/api/sessions/(ses_\w+)/prompt", self.get_assembled),
             ("GET", r"/api/sessions/(ses_\w+)/project-files", self.get_project_files),
             ("PUT", r"/api/sessions/(ses_\w+)/project-files", self.put_project_file),
@@ -154,6 +159,41 @@ class Api:
             return err
         self.store.emit("prompt.updated", {"kind": "house", "path": self.project.house_path, "sha": sha}, actor=me["id"])
         return 200, {**self.project.call("read_text", {"path": self.project.house_path}), "editable_by_viewer": True}
+
+    def _skills_for(self, me, sid):
+        """(session or None, error): the skills of a session's project are for those who can see the session."""
+        s = self._session_for(me, sid) if sid else None
+        return s, (404, {"error": "no such session"}) if sid and not s else None
+
+    def get_skills(self, me, body, q):
+        s, err = self._skills_for(me, self._q(q, "session"))
+        if err:
+            return err
+        packs = [{"name": p.name, "about": p.about, "tools": [{"name": n, "description": t[0]["function"]["description"]}
+                                                                for n, t in p.tools.items()]} for p in self.runner.packs.values()]
+        return 200, {"skills": self.project.skills(s), "packs": packs, "home": SK.HOME, "editable_by_viewer": self._is_owner(me)}
+
+    def get_skill_file(self, me, body, q):
+        s, err = self._skills_for(me, self._q(q, "session"))
+        if err:
+            return err
+        d, path = self._q(q, "dir"), self._q(q, "path")
+        k = next((x for x in self.project.skills(s) if x["dir"] == d), None)
+        if not k or path not in {f["path"] for f in k["files"]}:
+            return 404, {"error": "no such file in a skill"}
+        return 200, {**self.project.call("skill_file", {"dir": d, "path": path}), "path": path}
+
+    def approve_skill(self, me, body, q):
+        """{dir, sha, session?}: the skill may be in prompts, as it is now. Owner only; 409 if it is no longer as `sha` says."""
+        if not self._is_owner(me):
+            return 403, {"error": "only the owner of this ligand can approve skills"}
+        s, err = self._skills_for(me, body.get("session"))
+        return err or self.project.approve_skill(s, body.get("dir"), body.get("sha"), me)
+
+    def revoke_skill(self, me, body, q):
+        if not self._is_owner(me):
+            return 403, {"error": "only the owner of this ligand can revoke skills"}
+        return self.project.revoke_skill(body.get("dir"), me)
 
     def get_assembled(self, me, body, q, sid):
         """Exactly what the model sees: during a turn, that turn's snapshot; between turns, a fresh read

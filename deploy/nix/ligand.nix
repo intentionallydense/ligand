@@ -35,6 +35,7 @@ let
     inherit port;
     worker_socket = "/run/ligand-worker/worker.sock";
     owner = "sylvia";  # participant handle allowed to edit the base prompt and house rules (CLAUDE.md)
+    sandbox_ro_paths = [ "~/.agents/skills" ];  # skills (docs/wire.md) are readable in sandboxes too
     sandboxes = true;  # opt-in bwrap sessions with reviewed merge (enabled 2026-12-15 after six review rounds)
     providers.go = {
       type = "openai";

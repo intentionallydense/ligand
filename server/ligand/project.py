@@ -24,6 +24,7 @@ import threading
 import time
 
 from . import memory as M
+from . import skills as SK
 from . import toolbox as TB
 from . import transcript as TR
 from .store import new_id, now
@@ -219,9 +220,44 @@ class Project:
             prev = self.snap.get(sid)
             if prev and prev.get("files"):   # keep the last good files: an outage shouldn't change the prompt
                 snap["files"] = prev["files"]
+        try:
+            snap["skills"] = self.skills(session)
+        except (ProjectError, ValueError) as e:
+            snap["error"] = snap["error"] or str(e)[:300]
+            snap["skills"] = (self.snap.get(sid) or {}).get("skills") or []
         with self.lock:
             self.snap[sid] = snap
         return snap
+
+    # ---- skills (skills.py) -----------------------------------------------------------------------------------
+    def skills(self, session: dict | None = None) -> list[dict]:
+        """Every skill that a session could have (without one: those in the home folder), each with its status. Like the
+        instruction files, a sandboxed session's come from the canonical folder, which it can't write."""
+        path = files_args(session, "")["path"] if session else "/"
+        return SK.with_status(self.call("skills_scan", {"path": path}), self.store.setting(SK.KEY) or {})
+
+    def approve_skill(self, session: dict | None, dir: str, sha: str, actor: dict) -> tuple[int, dict]:
+        """Approve what the owner looked at: `sha` must still be what is there."""
+        s = next((x for x in self.skills(session) if x["dir"] == dir), None)
+        if not s:
+            return 404, {"error": "no such skill"}
+        if s["status"] == "invalid":
+            return 400, {"error": f"it can't be approved: {s['error']}"}
+        if s["sha"] != sha:
+            return 409, {"error": "the skill changed since you loaded it; look at it again", "current": s}
+        with self.store.lock:
+            self.store.set_setting(SK.KEY, {**(self.store.setting(SK.KEY) or {}), dir: SK.approval(s, actor["handle"], now())},
+                                   actor=actor["id"], event={"kind": "skills", "path": dir, "sha": sha}, event_type="prompt.updated")
+        return 200, SK.with_status([s], self.store.setting(SK.KEY))[0]
+
+    def revoke_skill(self, dir: str, actor: dict) -> tuple[int, dict]:
+        with self.store.lock:
+            have = self.store.setting(SK.KEY) or {}
+            if dir not in have:
+                return 404, {"error": "that skill isn't approved"}
+            self.store.set_setting(SK.KEY, {k: v for k, v in have.items() if k != dir} or None, actor=actor["id"],
+                                   event={"kind": "skills", "path": dir, "sha": None}, event_type="prompt.updated")
+        return 200, {"ok": True}
 
     def snapshot(self, session: dict) -> dict:
         with self.lock:
@@ -278,6 +314,7 @@ class Project:
             else:
                 parts.append(("project", f'<project-instructions path="{f["path"]}">\n{_cap(f["text"]).strip()}\n'
                                          '</project-instructions>'))
+        parts.append(("base", SK.prompt_note(snap.get("skills"), session.get("placement") or {})))
         # last: these differ per session, and what is above them is the same for every session in this folder (the provider's cache)
         parts.append(("base", f"You run on the model {session['model']}. This session started {(session.get('created') or '?')[:10]}. "
                               "Each message from a person starts with the time it was sent; `date` gives the time now. "
@@ -298,6 +335,7 @@ class Project:
                 "files": [{"kind": f["kind"], "path": f["path"], "sha": f["sha"], "truncated":
                            len(f["text"]) > FILE_PROMPT_MAX or bool(f.get("truncated"))}
                           for f in self.in_prompt(files)],
+                "skills": [{k: s[k] for k in ("name", "path", "sha")} for s in SK.in_prompt(snap.get("skills"))],
                 "root": files.get("root"), "cwd": files.get("cwd")}
 
     # ---- the project-state file -------------------------------------------------------------------------------

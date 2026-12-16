@@ -460,6 +460,31 @@ calls one. The `tool_call` item has `tool: "pack_call"` and the args as sent (`a
 name and arguments (`wiki_patch {slug, ...}`), and `hook_args` has the form of `args`. Old items with `tool: "wiki_*"` stay as they are.
 Config `"tool_packs": false` sends all tools in full.
 
+## Skills (12-16; server side, waits for Mica's confirmation)
+Folders of instructions and scripts for one kind of work, in the format other agents use: `<skill>/SKILL.md`, which starts with `name`
+and `description` between `---` lines. They are in `~/.agents/skills` (for every session) and in `.agents/skills` or `.claude/skills`
+of each folder from the git root down to the session's. The system prompt has one line for each **approved** one (`<skills>`,
+below the instruction files and above what differs per session); the agent reads the rest with its ordinary tools. A sandboxed session
+gets the project's skills from the canonical folder, as with instruction files, and its paths are those of its clone.
+
+**Approval.** Sessions that aren't sandboxed, and `git pull`, can write these folders. A skill is in no prompt until the owner approved it
+as it is: the approval holds `sha`, a hash over the path, content and x-bit of every file in the folder (not `__pycache__`, `*.pyc`, `.git`),
+and is in ligand's database. After any change the status is `changed` and the skill is left out until it is approved again. A folder with a
+symlink in it, over 300 files or 10 MB, or without a name and description is `invalid`. This decides what ligand recommends; it doesn't
+stop an agent from reading a folder it finds.
+```
+GET  /api/skills[?session=:id]   -> {skills: [{name, description, dir, path (of SKILL.md), scope: "home"|"project", text (SKILL.md), sha,
+       files: [{path, size, sha, exec}], status: "approved"|"changed"|"new"|"invalid", error?,
+       approved: null | {sha, by (handle), at, name, description, text, files: {path: [sha, exec]}}}],   // as approved: for a diff
+       packs: [{name, about, tools: [{name, description}]}], home, editable_by_viewer}
+       without session: only those in the home folder
+GET  /api/skills/file?dir=&path=[&session=]   -> {path, exists, text, sha, truncated?}; only files that the list names
+POST /api/skills/approve {dir, sha, session?} -> the skill; owner only; 409 {error, current} if it changed since; 400 if invalid
+POST /api/skills/revoke  {dir}                -> {ok}; owner only
+```
+Both emit `prompt.updated {kind: "skills", path, sha}` (`sha: null` = revoked) and take effect at each session's next turn. `GET
+/api/sessions/:id/prompt` has `context.skills: [{name, path, sha}]`.
+
 ## System prompt & project state (12-15; draft — pending Mica's confirmation)
 What the model sees as `messages[0]`: ligand's **base prompt** (editable, stored in the DB; `{display}` and `{cwd}`
 are substituted, other braces are literal) + **house rules** (`<house-rules path=...>`: iodide's `~/.claude/CLAUDE.md`,
