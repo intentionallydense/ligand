@@ -1510,6 +1510,74 @@ export function createDemoState() {
     truncated: false,
   };
 
+  const skillsFolders = [
+    {
+      dir: "/home/iodide/.agents/skills/audiostat",
+      scope: "home",
+      repoRoot: null,
+      filesMap: {
+        "SKILL.md": {
+          text: [
+            "---",
+            "name: audiostat",
+            "description: Measure loudness, spectrum, clipping, and silence windows on audio renders.",
+            "---",
+            "# audiostat",
+            "",
+            "Run `./measure.py <path.flac>` before sharing an audio render.",
+            "",
+          ].join("\n"),
+          exec: false,
+        },
+        "measure.py": {
+          text: "#!/usr/bin/env python3\nimport sys\nprint('LUFS: -14.2', sys.argv[1:])\n",
+          exec: true,
+        },
+      },
+      preApprove: true,
+    },
+    {
+      dir: "/home/iodide/ligand/.agents/skills/deploy",
+      scope: "project",
+      repoRoot: "/home/iodide/ligand",
+      filesMap: {
+        "SKILL.md": {
+          text: [
+            "---",
+            "name: deploy",
+            "description: Verify tests and bump the pinned rev + SRI hash in deploy/nix/ligand.nix.",
+            "---",
+            "# deploy",
+            "",
+            "1. Run `python3 -m unittest discover -s server/tests` and `node --test web/test_web.mjs`.",
+            "2. Run `./bump-rev.sh` and inspect the diff.",
+            "",
+          ].join("\n"),
+          exec: false,
+        },
+        "bump-rev.sh": {
+          text: "#!/usr/bin/env bash\nset -euo pipefail\ngit rev-parse HEAD\n",
+          exec: true,
+        },
+      },
+      preApprove: false,
+    },
+  ];
+
+  const demoPacks = [
+    {
+      name: "wiki",
+      about: "shared markdown wiki in /var/lib/ligand/wiki (read, search, write, patch, history)",
+      tools: [
+        { name: "wiki_list", description: "List pages in the shared wiki." },
+        { name: "wiki_read", description: "Read a wiki page (optionally a line range)." },
+        { name: "wiki_search", description: "Search titles and content across the wiki." },
+        { name: "wiki_write", description: "Create or replace a wiki page." },
+        { name: "wiki_patch", description: "Replace a span of text in an existing wiki page." },
+      ],
+    },
+  ];
+
   const notesAgentsPrevText = [
     "# Research Notes",
     "",
@@ -1692,6 +1760,9 @@ export function createDemoState() {
     usageCalls,
     basePrompt,
     housePrompt,
+    skillsFolders,
+    skillsApproved: {},
+    demoPacks,
     projectFiles,
     projectProposals,
     promptsInitialized: false,
@@ -2259,6 +2330,27 @@ export class LigandApi {
 
   putHousePrompt({ text, base_sha }) {
     return this.request("PUT", "/api/prompt/house", { text, base_sha });
+  }
+
+  getSkills({ sessionId = "" } = {}) {
+    const qs = sessionId ? `?session=${encodeURIComponent(sessionId)}` : "";
+    return this.request("GET", `/api/skills${qs}`);
+  }
+
+  getSkillFile({ dir, path, sessionId = "" }) {
+    const params = new URLSearchParams({ dir: String(dir || ""), path: String(path || "") });
+    if (sessionId) params.set("session", sessionId);
+    return this.request("GET", `/api/skills/file?${params.toString()}`);
+  }
+
+  approveSkill({ dir, sha, sessionId = "" }) {
+    const payload = { dir, sha };
+    if (sessionId) payload.session = sessionId;
+    return this.request("POST", "/api/skills/approve", payload);
+  }
+
+  revokeSkill({ dir }) {
+    return this.request("POST", "/api/skills/revoke", { dir });
   }
 
   getSessionProjectFiles(sessionId) {
@@ -4182,6 +4274,10 @@ export class LigandApi {
     if (
       p === "/api/prompt/base" ||
       p === "/api/prompt/house" ||
+      p === "/api/skills" ||
+      p === "/api/skills/file" ||
+      p === "/api/skills/approve" ||
+      p === "/api/skills/revoke" ||
       p === "/api/project-proposals" ||
       p.startsWith("/api/project-proposals/") ||
       /^\/api\/sessions\/[^/]+\/(prompt|project-files|project-stale|project-proposals|project-state)$/.test(p)
@@ -4220,7 +4316,110 @@ export class LigandApi {
         prp.applied_sha = prp.proposed_sha;
       }
     }
+
+    for (const sf of this.demo.skillsFolders || []) {
+      const inspected = await this._demoInspectSkillFolder(sf);
+      if (sf.preApprove && inspected.sha && !inspected.error) {
+        const filesSnap = {};
+        for (const f of inspected.files) {
+          filesSnap[f.path] = [f.sha, Boolean(f.exec)];
+        }
+        this.demo.skillsApproved[sf.dir] = {
+          sha: inspected.sha,
+          by: "sylvia",
+          at: "2026-12-16T21:45:00Z",
+          name: inspected.name,
+          description: inspected.description,
+          text: inspected.text,
+          files: filesSnap,
+        };
+      }
+    }
     this.demo.promptsInitialized = true;
+  }
+
+  async _demoInspectSkillFolder(sf) {
+    const out = {
+      dir: sf.dir,
+      path: `${sf.dir}/SKILL.md`,
+      scope: sf.scope || "home",
+      name: sf.dir.split("/").pop() || "skill",
+      description: "",
+      sha: null,
+      files: [],
+      text: "",
+    };
+    if (sf.invalidError) {
+      out.error = sf.invalidError;
+      return out;
+    }
+    const relPaths = Object.keys(sf.filesMap || {}).sort();
+    for (const rel of relPaths) {
+      const rec = sf.filesMap[rel];
+      const txt = String(rec?.text ?? "");
+      const fSha = await this._demoTextSha(txt);
+      out.files.push({
+        path: rel,
+        size: encoder.encode(txt).length,
+        sha: fSha,
+        exec: Boolean(rec?.exec),
+      });
+    }
+    out.sha = await this._demoTextSha(JSON.stringify(out.files.map((f) => [f.path, f.sha, f.exec])));
+    const mdRec = sf.filesMap?.["SKILL.md"];
+    if (!mdRec) {
+      out.error = "SKILL.md couldn't be read, or changed meanwhile";
+      return out;
+    }
+    out.text = String(mdRec.text ?? "");
+    const lines = out.text.split("\n");
+    if (!lines.length || lines[0].trim() !== "---") {
+      out.error = "SKILL.md doesn't start with a `---` line";
+      return out;
+    }
+    const endIdx = lines.slice(1).findIndex((l) => l.trim() === "---");
+    if (endIdx < 0) {
+      out.error = "SKILL.md has no second `---` line";
+      return out;
+    }
+    const meta = {};
+    for (const ln of lines.slice(1, endIdx + 1)) {
+      const m = ln.match(/^([A-Za-z][\w-]*):(?:\s+(.*))?$/);
+      if (m) meta[m[1]] = (m[2] || "").trim().replace(/^["']|["']$/g, "");
+    }
+    out.name = meta.name || out.name;
+    out.description = (meta.description || "").replace(/\s+/g, " ").trim();
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(out.name)) {
+      out.error = "its name must be lowercase letters, digits, - and _ (at most 64)";
+    } else if (!out.description) {
+      out.error = "it has no description";
+    }
+    return out;
+  }
+
+  async _demoSkillsForSession(ses = null) {
+    const pf = ses ? this._demoSessionProjectFiles(ses) : null;
+    const root = pf?.root || null;
+    const cwd = pf?.cwd || null;
+    const list = [];
+    for (const sf of this.demo.skillsFolders || []) {
+      if (sf.scope === "project") {
+        if (!ses) continue;
+        const matchRoot = sf.repoRoot && (root === sf.repoRoot || cwd === sf.repoRoot || (cwd && cwd.startsWith(`${sf.repoRoot}/`)));
+        if (!matchRoot) continue;
+      }
+      const inspected = await this._demoInspectSkillFolder(sf);
+      const appr = this.demo.skillsApproved?.[sf.dir] || null;
+      const status = inspected.error
+        ? "invalid"
+        : !appr
+          ? "new"
+          : appr.sha === inspected.sha
+            ? "approved"
+            : "changed";
+      list.push({ ...inspected, status, approved: appr });
+    }
+    return list;
   }
 
   _demoIsOwner() {
@@ -4419,6 +4618,109 @@ export class LigandApi {
       }
     }
 
+    // GET /api/skills[?session=:id]
+    if (p === "/api/skills" && method === "GET") {
+      const sid = u.searchParams.get("session") || "";
+      let ses = null;
+      if (sid) {
+        ses = this.demo.sessions.find((s) => s.id === sid) || null;
+        if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
+      }
+      const skills = await this._demoSkillsForSession(ses);
+      return {
+        skills,
+        packs: (this.demo.demoPacks || []).map((pk) => ({
+          name: pk.name,
+          about: pk.about,
+          tools: (pk.tools || []).map((t) => ({ ...t })),
+        })),
+        home: "~/.agents/skills",
+        editable_by_viewer: this._demoIsOwner(),
+      };
+    }
+
+    // GET /api/skills/file?dir=&path=[&session=]
+    if (p === "/api/skills/file" && method === "GET") {
+      const sid = u.searchParams.get("session") || "";
+      let ses = null;
+      if (sid) {
+        ses = this.demo.sessions.find((s) => s.id === sid) || null;
+        if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
+      }
+      const dir = u.searchParams.get("dir") || "";
+      const relPath = u.searchParams.get("path") || "";
+      const visible = await this._demoSkillsForSession(ses);
+      const found = visible.find((x) => x.dir === dir);
+      if (!found || !(found.files || []).some((f) => f.path === relPath)) {
+        throw Object.assign(new Error("no such file in a skill"), { status: 404 });
+      }
+      const sf = (this.demo.skillsFolders || []).find((x) => x.dir === dir);
+      const rec = sf?.filesMap?.[relPath];
+      const text = String(rec?.text ?? "");
+      return {
+        path: relPath,
+        exists: Boolean(rec),
+        text,
+        sha: rec ? await this._demoTextSha(text) : null,
+      };
+    }
+
+    // POST /api/skills/approve
+    if (p === "/api/skills/approve" && method === "POST") {
+      if (!this._demoIsOwner()) {
+        throw Object.assign(new Error("only the owner of this ligand can approve skills"), { status: 403 });
+      }
+      const sid = body?.session || "";
+      let ses = null;
+      if (sid) {
+        ses = this.demo.sessions.find((s) => s.id === sid) || null;
+        if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
+      }
+      const visible = await this._demoSkillsForSession(ses);
+      const found = visible.find((x) => x.dir === body?.dir);
+      if (!found) {
+        throw Object.assign(new Error("no such skill"), { status: 404 });
+      }
+      if (found.status === "invalid") {
+        throw Object.assign(new Error(`it can't be approved: ${found.error}`), { status: 400 });
+      }
+      if (found.sha !== body?.sha) {
+        throw Object.assign(new Error("the skill changed since you loaded it; look at it again"), {
+          status: 409,
+          current: found,
+          data: { error: "the skill changed since you loaded it; look at it again", current: found },
+        });
+      }
+      const filesSnap = {};
+      for (const f of found.files) {
+        filesSnap[f.path] = [f.sha, Boolean(f.exec)];
+      }
+      const approval = {
+        sha: found.sha,
+        by: "sylvia",
+        at: new Date().toISOString(),
+        name: found.name,
+        description: found.description,
+        text: found.text,
+        files: filesSnap,
+      };
+      this.demo.skillsApproved[found.dir] = approval;
+      return { ...found, status: "approved", approved: approval };
+    }
+
+    // POST /api/skills/revoke
+    if (p === "/api/skills/revoke" && method === "POST") {
+      if (!this._demoIsOwner()) {
+        throw Object.assign(new Error("only the owner of this ligand can revoke skills"), { status: 403 });
+      }
+      const dir = body?.dir || "";
+      if (!this.demo.skillsApproved?.[dir]) {
+        throw Object.assign(new Error("that skill isn't approved"), { status: 404 });
+      }
+      delete this.demo.skillsApproved[dir];
+      return { ok: true };
+    }
+
     // GET/PUT /api/sessions/:id/project-files
     const pfMatch = p.match(/^\/api\/sessions\/([^/]+)\/project-files$/);
     if (pfMatch) {
@@ -4528,6 +4830,16 @@ export class LigandApi {
           ctxFiles.push({ kind: "project", path: f.path, sha: f.sha, truncated: f.text.length > 32000 });
         }
       }
+      const sesSkills = (await this._demoSkillsForSession(ses))
+        .filter((s) => s.status === "approved")
+        .sort((a, b) => a.name.localeCompare(b.name) || a.dir.localeCompare(b.dir));
+      if (sesSkills.length) {
+        const skillLines = sesSkills.map((s) => `- ${s.name}: ${s.description.slice(0, 500)} (${s.path})`);
+        parts.push(
+          `<skills>\nInstructions, often with scripts, for particular kinds of work. When one fits what you're doing, read its file first. Paths in it are relative to its own folder.\n${skillLines.join("\n")}\n</skills>`
+        );
+      }
+      const ctxSkills = sesSkills.map((s) => ({ name: s.name, path: s.path, sha: s.sha }));
       const system = parts.join("\n\n");
       const demoHugeB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB" + "A".repeat(4096);
       const sesItems = this.demo.itemsBySession[sid] || [];
@@ -4593,6 +4905,7 @@ export class LigandApi {
           error: null,
           base: { is_default: isDef, sha: bp.sha },
           files: ctxFiles,
+          skills: ctxSkills,
           root: pf.root,
           cwd: pf.cwd,
         },

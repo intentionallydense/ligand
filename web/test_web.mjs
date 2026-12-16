@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, chmodSync, symlinkSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -114,6 +114,10 @@ import {
   patchSessionProposal,
   renderProposalReasonHtml,
   renderSymlinkedProjectFileHtml,
+  buildSimpleUnifiedDiff,
+  computeSkillChanges,
+  pickDefaultSkillSelectionKey,
+  renderSkillsTabViewHtml,
 } from "./prompts.js";
 import {
   CONTEXT_SECTION_ORDER,
@@ -5940,4 +5944,358 @@ test("Tool packs (open_pack + pack_call): unwrapping, hook_args, stream cards, A
     { cwd: join(here, ".."), encoding: "utf8" }
   );
   assert.equal(demoBase.default, pyBase);
+});
+
+test("Skills & Tool Packs UI: unified list, SKILL.md + script/+x diffs, sibling file viewer, non-owner view, and demo API parity", async () => {
+  // 1. Unified diff & computeSkillChanges (SKILL.md diff, sibling script content diff, +x mode diff, added/removed files)
+  const udiff = buildSimpleUnifiedDiff(
+    "a/SKILL.md",
+    "b/SKILL.md",
+    "---\nname: sound\ndescription: old\n---\nRun ./go.sh\n",
+    "---\nname: sound\ndescription: new\n---\nRun ./go.sh --loud\n"
+  );
+  assert.match(udiff, /--- a\/SKILL\.md/);
+  assert.match(udiff, /\+\+\+ b\/SKILL\.md/);
+  assert.match(udiff, /-description: old/);
+  assert.match(udiff, /\+description: new/);
+  assert.match(udiff, /\+Run \.\/go\.sh --loud/);
+
+  const changedScriptOnly = {
+    name: "sound",
+    description: "measure audio",
+    dir: "/home/iodide/.agents/skills/sound",
+    path: "/home/iodide/.agents/skills/sound/SKILL.md",
+    scope: "home",
+    status: "changed",
+    sha: "bbbb2222cccc3333",
+    text: "---\nname: sound\ndescription: measure audio\n---\nRun ./go.sh\n",
+    files: [
+      { path: "SKILL.md", size: 62, sha: "md111111", exec: false },
+      { path: "go.sh", size: 19, sha: "go999999", exec: true },
+      { path: "extra.py", size: 12, sha: "ex111111", exec: false },
+    ],
+    approved: {
+      sha: "aaaa1111bbbb2222",
+      by: "sylvia",
+      at: "2026-12-16T21:00:00Z",
+      name: "sound",
+      description: "measure audio",
+      text: "---\nname: sound\ndescription: measure audio\n---\nRun ./go.sh\n",
+      files: {
+        "SKILL.md": ["md111111", false],
+        "go.sh": ["go111111", false],
+        "old.sh": ["old11111", true],
+      },
+    },
+  };
+  const chg = computeSkillChanges(changedScriptOnly);
+  assert.equal(chg.hasTextDiff, false);
+  assert.equal(chg.fileChanges.length, 3);
+  const goDiff = chg.fileChanges.find((f) => f.path === "go.sh");
+  assert.equal(goDiff.kind, "modified");
+  assert.equal(goDiff.contentChanged, true);
+  assert.equal(goDiff.execChanged, true);
+  assert.equal(chg.fileChanges.find((f) => f.path === "extra.py")?.kind, "added");
+  assert.equal(chg.fileChanges.find((f) => f.path === "old.sh")?.kind, "removed");
+
+  // 2. renderSkillsTabViewHtml: prioritizes changed/new skill, renders unified list (skills + packs), diff tags, sibling script view, and built-in pack card
+  const sampleData = {
+    home: "~/.agents/skills",
+    editable_by_viewer: true,
+    skills: [
+      {
+        name: "board",
+        description: "shared message board",
+        dir: "/home/iodide/.agents/skills/board",
+        path: "/home/iodide/.agents/skills/board/SKILL.md",
+        scope: "home",
+        status: "approved",
+        sha: "1111222233334444",
+        text: "---\nname: board\ndescription: shared message board\n---\nBoard docs\n",
+        files: [{ path: "SKILL.md", size: 65, sha: "bmd11111", exec: false }],
+        approved: {
+          sha: "1111222233334444",
+          by: "sylvia",
+          at: "2026-12-16T20:00:00Z",
+          name: "board",
+          description: "shared message board",
+          text: "---\nname: board\ndescription: shared message board\n---\nBoard docs\n",
+          files: { "SKILL.md": ["bmd11111", false] },
+        },
+      },
+      changedScriptOnly,
+      {
+        name: "broken",
+        description: "",
+        dir: "/home/iodide/.agents/skills/broken",
+        path: "/home/iodide/.agents/skills/broken/SKILL.md",
+        scope: "home",
+        status: "invalid",
+        error: "notes.txt is a symlink: what it points to can change unseen",
+        sha: null,
+        text: "",
+        files: [],
+        approved: null,
+      },
+    ],
+    packs: [
+      {
+        name: "wiki",
+        about: "shared markdown wiki",
+        tools: [{ name: "wiki_read", description: "Read a wiki page." }],
+      },
+    ],
+  };
+
+  assert.equal(pickDefaultSkillSelectionKey(sampleData, ""), "skill:/home/iodide/.agents/skills/sound");
+
+  const changedHtml = renderSkillsTabViewHtml(sampleData, {
+    hasSession: true,
+    selectedFilePath: "go.sh",
+    fileView: { path: "go.sh", exists: true, text: "#!/bin/sh\necho changed\n", sha: "go999999" },
+  });
+  assert.match(changedHtml, /1 approved/);
+  assert.match(changedHtml, /1 awaiting approval/);
+  assert.match(changedHtml, /1 built-in pack/);
+  assert.match(changedHtml, /changed · paused/);
+  assert.match(changedHtml, /content go111111 → go999999/);
+  assert.match(changedHtml, /mode −x → \+x/);
+  assert.match(changedHtml, /\+ added/);
+  assert.match(changedHtml, /− removed/);
+  assert.match(changedHtml, /echo changed/);
+  assert.match(changedHtml, /Re-approve skill/);
+  assert.match(changedHtml, /id="pm-revoke-skill-btn"/);
+
+  const invalidHtml = renderSkillsTabViewHtml(sampleData, {
+    hasSession: true,
+    selectedKey: "skill:/home/iodide/.agents/skills/broken",
+  });
+  assert.match(invalidHtml, /Invalid skill — cannot be approved/);
+  assert.match(invalidHtml, /notes\.txt is a symlink/);
+  assert.doesNotMatch(invalidHtml, /id="pm-approve-skill-btn"/);
+
+  const nonOwnerHtml = renderSkillsTabViewHtml(
+    { ...sampleData, editable_by_viewer: false },
+    { hasSession: true, selectedKey: "skill:/home/iodide/.agents/skills/sound" }
+  );
+  assert.match(nonOwnerHtml, /Owner-only \(Sylvia\)/);
+  assert.doesNotMatch(nonOwnerHtml, /id="pm-approve-skill-btn"/);
+  assert.doesNotMatch(nonOwnerHtml, /id="pm-revoke-skill-btn"/);
+
+  const packHtml = renderSkillsTabViewHtml(sampleData, {
+    hasSession: true,
+    selectedKey: "pack:wiki",
+  });
+  assert.match(packHtml, /built-in tool pack/);
+  assert.match(packHtml, /wiki_read/);
+  assert.match(packHtml, /Read a wiki page\./);
+
+  // 3. Demo API parity (getSkills with & without session, getSkillFile, approveSkill 200/403/409, revokeSkill, context.skills)
+  const demoApi = new LigandApi();
+  demoApi.demoMode = true;
+  const homeOnly = await demoApi.getSkills();
+  assert.equal(homeOnly.skills.length, 1);
+  assert.equal(homeOnly.skills[0].name, "audiostat");
+  assert.equal(homeOnly.skills[0].status, "approved");
+  assert.equal(homeOnly.packs[0].name, "wiki");
+
+  const withSes = await demoApi.getSkills({ sessionId: "ses_01JFMOVE001" });
+  const deploySkill = withSes.skills.find((s) => s.name === "deploy");
+  assert.ok(deploySkill, "project skill deploy should appear for ligand session");
+  assert.equal(deploySkill.status, "new");
+
+  const scriptFile = await demoApi.getSkillFile({
+    dir: deploySkill.dir,
+    path: "bump-rev.sh",
+    sessionId: "ses_01JFMOVE001",
+  });
+  assert.match(scriptFile.text, /git rev-parse HEAD/);
+
+  await assert.rejects(
+    () => demoApi.approveSkill({ dir: deploySkill.dir, sha: "stale_sha", sessionId: "ses_01JFMOVE001" }),
+    (err) => err.status === 409 && err.current?.sha === deploySkill.sha
+  );
+
+  const approvedDeploy = await demoApi.approveSkill({
+    dir: deploySkill.dir,
+    sha: deploySkill.sha,
+    sessionId: "ses_01JFMOVE001",
+  });
+  assert.equal(approvedDeploy.status, "approved");
+
+  const assembled = await demoApi.getSessionAssembledPrompt("ses_01JFMOVE001");
+  assert.match(assembled.system, /<skills>/);
+  assert.match(assembled.system, /- deploy:/);
+  assert.ok(assembled.context.skills.some((s) => s.name === "deploy"));
+  const assembledHtml = renderAssembledPromptHtml(assembled);
+  assert.match(assembledHtml, /Approved skills in prompt \(2\)/);
+
+  await demoApi.revokeSkill({ dir: deploySkill.dir });
+  const afterRevoke = await demoApi.getSkills({ sessionId: "ses_01JFMOVE001" });
+  assert.equal(afterRevoke.skills.find((s) => s.name === "deploy")?.status, "new");
+});
+
+test("Live server: Skills E2E (/api/skills, /api/skills/file, approve 200/400/403/409, script/+x change detection, revoke, & assembled prompt)", async () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const serverDir = join(here, "..", "server");
+  const rootDir = mkdtempSync(join(tmpdir(), "ligand-ui-skills-"));
+  const dataDir = join(rootDir, "data");
+  const fakeHome = join(rootDir, "home");
+  const projDir = join(rootDir, "proj");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(join(fakeHome, ".agents", "skills", "audiostat"), { recursive: true });
+  mkdirSync(join(fakeHome, ".agents", "skills", "badlink"), { recursive: true });
+  mkdirSync(join(projDir, ".agents", "skills", "deploy"), { recursive: true });
+
+  const homeSkillDir = join(fakeHome, ".agents", "skills", "audiostat");
+  writeFileSync(
+    join(homeSkillDir, "SKILL.md"),
+    "---\nname: audiostat\ndescription: Measure audio renders\n---\n# Audio\nRun ./go.sh\n"
+  );
+  writeFileSync(join(homeSkillDir, "go.sh"), "echo loud\n");
+
+  const badSkillDir = join(fakeHome, ".agents", "skills", "badlink");
+  writeFileSync(join(badSkillDir, "SKILL.md"), "---\nname: badlink\ndescription: Broken symlink skill\n---\n");
+  writeFileSync(join(rootDir, "secret.txt"), "secret");
+  symlinkSync(join(rootDir, "secret.txt"), join(badSkillDir, "leak.txt"));
+
+  const projSkillDir = join(projDir, ".agents", "skills", "deploy");
+  writeFileSync(
+    join(projSkillDir, "SKILL.md"),
+    "---\nname: deploy\ndescription: Ship ligand to tin\n---\n# Deploy\nRun ./ship.sh\n"
+  );
+  writeFileSync(join(projSkillDir, "ship.sh"), "echo ship\n");
+
+  const port = 24100 + Math.floor(Math.random() * 900);
+  const env = { ...process.env, HOME: fakeHome };
+  try {
+    execFileSync("python3", ["-m", "ligand", "init", dataDir], { cwd: serverDir, env });
+    const cfgPath = join(dataDir, "config.json");
+    const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+    cfg.port = port;
+    cfg.owner = "sylvia";
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+
+    const outOwner = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "sylvia", "--kind", "human", "--display", "Sylvia"],
+      { cwd: serverDir, encoding: "utf8", env }
+    );
+    const ownerKey = outOwner.match(/key \(shown once\): (lgk_\S+)/)[1];
+
+    const outGuest = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "guest", "--kind", "human", "--display", "Guest"],
+      { cwd: serverDir, encoding: "utf8", env }
+    );
+    const guestKey = outGuest.match(/key \(shown once\): (lgk_\S+)/)[1];
+
+    const proc = spawn("python3", ["-m", "ligand", "serve", dataDir], {
+      cwd: serverDir,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("server start timeout")), 5000);
+        proc.stdout.on("data", (chunk) => {
+          if (String(chunk).includes("ligand on http://")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      const ownerApi = new LigandApi(`http://127.0.0.1:${port}`);
+      await ownerApi.setToken(ownerKey);
+      const guestApi = new LigandApi(`http://127.0.0.1:${port}`);
+      await guestApi.setToken(guestKey);
+
+      const ses = await ownerApi.createSession({ model: "stub", placement: { kind: "tin", path: projDir } });
+
+      // 1. GET /api/skills (with and without session) + GET /api/skills/file
+      const homeList = await ownerApi.getSkills();
+      assert.equal(homeList.editable_by_viewer, true);
+      assert.ok(homeList.skills.some((s) => s.name === "audiostat" && s.status === "new"));
+      assert.ok(!homeList.skills.some((s) => s.name === "deploy"), "project skill excluded without ?session=");
+      assert.ok(homeList.packs.some((p) => p.name === "wiki"));
+
+      const guestList = await guestApi.getSkills({ sessionId: ses.id });
+      assert.equal(guestList.editable_by_viewer, false);
+
+      const fullList = await ownerApi.getSkills({ sessionId: ses.id });
+      const audio = fullList.skills.find((s) => s.name === "audiostat");
+      const deploy = fullList.skills.find((s) => s.name === "deploy");
+      const bad = fullList.skills.find((s) => s.name === "badlink");
+      assert.equal(audio.status, "new");
+      assert.equal(deploy.status, "new");
+      assert.equal(bad.status, "invalid");
+
+      const goFile = await ownerApi.getSkillFile({ dir: audio.dir, path: "go.sh", sessionId: ses.id });
+      assert.equal(goFile.text, "echo loud\n");
+
+      // 2. Non-owner 403, invalid 400, stale sha 409, and owner approve 200 (both home and project skills)
+      await assert.rejects(
+        () => guestApi.approveSkill({ dir: audio.dir, sha: audio.sha }),
+        (err) => err.status === 403
+      );
+      await assert.rejects(
+        () => ownerApi.approveSkill({ dir: bad.dir, sha: bad.sha, sessionId: ses.id }),
+        (err) => err.status === 400
+      );
+      await assert.rejects(
+        () => ownerApi.approveSkill({ dir: audio.dir, sha: "0".repeat(64) }),
+        (err) => err.status === 409 && err.current?.sha === audio.sha
+      );
+
+      const audioApproved = await ownerApi.approveSkill({ dir: audio.dir, sha: audio.sha });
+      assert.equal(audioApproved.status, "approved");
+
+      const deployApproved = await ownerApi.approveSkill({
+        dir: deploy.dir,
+        sha: deploy.sha,
+        sessionId: ses.id,
+      });
+      assert.equal(deployApproved.status, "approved");
+
+      // 3. Assembled prompt carries <skills> and context.skills
+      const assembled1 = await ownerApi.getSessionAssembledPrompt(ses.id);
+      assert.match(assembled1.system, /<skills>/);
+      assert.match(assembled1.system, /- audiostat: Measure audio renders/);
+      assert.match(assembled1.system, /- deploy: Ship ligand to tin/);
+      assert.equal(assembled1.context.skills.length, 2);
+      assert.match(renderAssembledPromptHtml(assembled1), /Approved skills in prompt \(2\)/);
+
+      // 4. Modifying go.sh + chmod +x flips status to "changed", removes it from <skills>, and computeSkillChanges surfaces both diffs
+      writeFileSync(join(homeSkillDir, "go.sh"), "echo tampered\n");
+      chmodSync(join(homeSkillDir, "go.sh"), 0o755);
+
+      const afterTamper = await ownerApi.getSkills({ sessionId: ses.id });
+      const audioTampered = afterTamper.skills.find((s) => s.name === "audiostat");
+      assert.equal(audioTampered.status, "changed");
+      const diffInfo = computeSkillChanges(audioTampered);
+      assert.equal(diffInfo.fileChanges.length, 1);
+      assert.equal(diffInfo.fileChanges[0].path, "go.sh");
+      assert.equal(diffInfo.fileChanges[0].contentChanged, true);
+      assert.equal(diffInfo.fileChanges[0].execChanged, true);
+
+      const tabHtml = renderSkillsTabViewHtml(afterTamper, { hasSession: true });
+      assert.match(tabHtml, /changed · paused/);
+      assert.match(tabHtml, /mode −x → \+x/);
+
+      const assembled2 = await ownerApi.getSessionAssembledPrompt(ses.id);
+      assert.doesNotMatch(assembled2.system, /- audiostat:/);
+      assert.match(assembled2.system, /- deploy:/);
+
+      // 5. Revoke deploy -> removed from <skills>
+      await ownerApi.revokeSkill({ dir: deploy.dir });
+      const assembled3 = await ownerApi.getSessionAssembledPrompt(ses.id);
+      assert.doesNotMatch(assembled3.system, /<skills>/);
+      assert.equal(assembled3.context.skills.length, 0);
+    } finally {
+      await stopServerProc(proc);
+    }
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
 });

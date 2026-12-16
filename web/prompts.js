@@ -117,6 +117,476 @@ export function renderUnifiedDiffHtml(diffText) {
 }
 
 // ============================================================================
+// Skills & Tool Packs Diff + Unified Tab Rendering (docs/wire.md, "Skills")
+// ============================================================================
+export function buildSimpleUnifiedDiff(oldLabel, newLabel, oldText, newText, contextLines = 3) {
+  const aAll = String(oldText ?? "").replace(/\r\n/g, "\n").split("\n");
+  const bAll = String(newText ?? "").replace(/\r\n/g, "\n").split("\n");
+  if (aAll.length && aAll[aAll.length - 1] === "" && String(oldText ?? "").endsWith("\n")) aAll.pop();
+  if (bAll.length && bAll[bAll.length - 1] === "" && String(newText ?? "").endsWith("\n")) bAll.pop();
+  if (aAll.length === bAll.length && aAll.every((v, i) => v === bAll[i])) return "";
+
+  // Peel common prefix and suffix so typical edits build a tiny LCS table.
+  let start = 0;
+  while (start < aAll.length && start < bAll.length && aAll[start] === bAll[start]) start++;
+  let endA = aAll.length;
+  let endB = bAll.length;
+  while (endA > start && endB > start && aAll[endA - 1] === bAll[endB - 1]) {
+    endA--;
+    endB--;
+  }
+
+  const aMid = aAll.slice(start, endA);
+  const bMid = bAll.slice(start, endB);
+  const ops = [];
+  for (let i = 0; i < start; i++) ops.push({ op: " ", line: aAll[i], ai: i, bi: i });
+
+  if (aMid.length * bMid.length <= 250000) {
+    const m = aMid.length;
+    const n = bMid.length;
+    const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i][j] = aMid[i] === bMid[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (aMid[i] === bMid[j]) {
+        ops.push({ op: " ", line: aMid[i], ai: start + i, bi: start + j });
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        ops.push({ op: "-", line: aMid[i], ai: start + i, bi: start + j });
+        i++;
+      } else {
+        ops.push({ op: "+", line: bMid[j], ai: start + i, bi: start + j });
+        j++;
+      }
+    }
+    while (i < m) {
+      ops.push({ op: "-", line: aMid[i], ai: start + i, bi: start + j });
+      i++;
+    }
+    while (j < n) {
+      ops.push({ op: "+", line: bMid[j], ai: start + i, bi: start + j });
+      j++;
+    }
+  } else {
+    aMid.forEach((ln, idx) => ops.push({ op: "-", line: ln, ai: start + idx, bi: start }));
+    bMid.forEach((ln, idx) => ops.push({ op: "+", line: ln, ai: endA, bi: start + idx }));
+  }
+
+  for (let k = 0; k < aAll.length - endA; k++) {
+    ops.push({ op: " ", line: aAll[endA + k], ai: endA + k, bi: endB + k });
+  }
+
+  // Group changed indices into hunks with `contextLines` context.
+  const changedIdxs = [];
+  ops.forEach((o, idx) => {
+    if (o.op !== " ") changedIdxs.push(idx);
+  });
+  if (!changedIdxs.length) return "";
+
+  const ranges = [];
+  for (const idx of changedIdxs) {
+    const lo = Math.max(0, idx - contextLines);
+    const hi = Math.min(ops.length - 1, idx + contextLines);
+    if (ranges.length && lo <= ranges[ranges.length - 1][1] + 1) {
+      ranges[ranges.length - 1][1] = Math.max(ranges[ranges.length - 1][1], hi);
+    } else {
+      ranges.push([lo, hi]);
+    }
+  }
+
+  const out = [`--- ${oldLabel}`, `+++ ${newLabel}`];
+  for (const [lo, hi] of ranges) {
+    const slice = ops.slice(lo, hi + 1);
+    const aCount = slice.filter((x) => x.op !== "+").length;
+    const bCount = slice.filter((x) => x.op !== "-").length;
+    const aStart = (slice[0]?.ai ?? 0) + (aCount === 0 ? 0 : 1);
+    const bStart = (slice[0]?.bi ?? 0) + (bCount === 0 ? 0 : 1);
+    out.push(`@@ -${aStart},${aCount} +${bStart},${bCount} @@`);
+    for (const item of slice) {
+      out.push(`${item.op}${item.line}`);
+    }
+  }
+  return out.join("\n");
+}
+
+export function computeSkillChanges(skill) {
+  if (!skill || skill.status !== "changed" || !skill.approved) {
+    return { hasTextDiff: false, textDiff: "", fileChanges: [] };
+  }
+  const appr = skill.approved;
+  const oldText = String(appr.text ?? "");
+  const newText = String(skill.text ?? "");
+  const hasTextDiff = oldText !== newText;
+  const textDiff = hasTextDiff ? buildSimpleUnifiedDiff("a/SKILL.md", "b/SKILL.md", oldText, newText) : "";
+
+  const oldMap = appr.files && typeof appr.files === "object" ? appr.files : {};
+  const curMap = new Map();
+  for (const f of Array.isArray(skill.files) ? skill.files : []) {
+    if (f && typeof f.path === "string") curMap.set(f.path, f);
+  }
+  const allPaths = Array.from(new Set([...Object.keys(oldMap), ...curMap.keys()])).sort();
+  const fileChanges = [];
+
+  for (const rel of allPaths) {
+    const oldPair = Array.isArray(oldMap[rel]) ? oldMap[rel] : null;
+    const curRec = curMap.get(rel) || null;
+    if (!oldPair && curRec) {
+      fileChanges.push({
+        path: rel,
+        kind: "added",
+        contentChanged: true,
+        execChanged: false,
+        oldSha: null,
+        newSha: curRec.sha || null,
+        oldExec: false,
+        newExec: Boolean(curRec.exec),
+        size: curRec.size ?? 0,
+        inspectable: true,
+      });
+    } else if (oldPair && !curRec) {
+      fileChanges.push({
+        path: rel,
+        kind: "removed",
+        contentChanged: true,
+        execChanged: false,
+        oldSha: oldPair[0] || null,
+        newSha: null,
+        oldExec: Boolean(oldPair[1]),
+        newExec: false,
+        size: 0,
+        inspectable: false,
+      });
+    } else if (oldPair && curRec) {
+      const oldSha = oldPair[0] || null;
+      const oldExec = Boolean(oldPair[1]);
+      const newSha = curRec.sha || null;
+      const newExec = Boolean(curRec.exec);
+      const contentChanged = oldSha !== newSha;
+      const execChanged = oldExec !== newExec;
+      if (!contentChanged && !execChanged) continue;
+      // If SKILL.md only changed text and its text diff is already rendered, skip duplicate row unless +x changed too.
+      if (rel === "SKILL.md" && hasTextDiff && !execChanged) continue;
+      fileChanges.push({
+        path: rel,
+        kind: "modified",
+        contentChanged,
+        execChanged,
+        oldSha,
+        newSha,
+        oldExec,
+        newExec,
+        size: curRec.size ?? 0,
+        inspectable: true,
+      });
+    }
+  }
+  return { hasTextDiff, textDiff, fileChanges };
+}
+
+export function pickDefaultSkillSelectionKey(skillsData, currentKey = "") {
+  const skills = Array.isArray(skillsData?.skills) ? skillsData.skills : [];
+  const packs = Array.isArray(skillsData?.packs) ? skillsData.packs : [];
+  const validKeys = new Set([
+    ...skills.map((s) => `skill:${s.dir}`),
+    ...packs.map((p) => `pack:${p.name}`),
+  ]);
+  if (currentKey && validKeys.has(currentKey)) return currentKey;
+  const needsReview = skills.find((s) => s.status === "changed" || s.status === "new");
+  if (needsReview) return `skill:${needsReview.dir}`;
+  if (skills.length) return `skill:${skills[0].dir}`;
+  if (packs.length) return `pack:${packs[0].name}`;
+  return "";
+}
+
+export function renderSkillsTabViewHtml(
+  skillsData,
+  {
+    hasSession = false,
+    selectedKey = "",
+    selectedFilePath = "SKILL.md",
+    fileView = null,
+    fileLoading = false,
+    fileError = "",
+    statusNotice = "",
+    statusTone = "",
+    externalBannerHtml = "",
+  } = {}
+) {
+  if (!skillsData || typeof skillsData !== "object") {
+    return `<div class="prompts-loading">Loading skills &amp; tool packs…</div>`;
+  }
+  const skills = Array.isArray(skillsData.skills) ? skillsData.skills : [];
+  const packs = Array.isArray(skillsData.packs) ? skillsData.packs : [];
+  const editable = Boolean(skillsData.editable_by_viewer);
+  const homeDir = skillsData.home || "~/.agents/skills";
+  const effectiveKey = pickDefaultSkillSelectionKey(skillsData, selectedKey);
+
+  const approvedCount = skills.filter((s) => s.status === "approved").length;
+  const pendingCount = skills.filter((s) => s.status === "new" || s.status === "changed").length;
+
+  const statusBadgeForSkill = (s) => {
+    if (s.status === "approved") return `<span class="chip good">in prompt</span>`;
+    if (s.status === "changed") return `<span class="chip warn">changed · paused</span>`;
+    if (s.status === "new") return `<span class="chip accent">new · unapproved</span>`;
+    return `<span class="chip bad">invalid</span>`;
+  };
+
+  const listItemsHtml =
+    skills.length || packs.length
+      ? [
+          ...skills.map((s) => {
+            const key = `skill:${s.dir}`;
+            const isSel = key === effectiveKey;
+            const summary = s.description || s.error || "";
+            return `
+              <button type="button" class="prompts-file-pill skills-item-pill ${isSel ? "active" : ""}" data-select-skill-item="${escapeHtml(key)}" title="${escapeHtml(s.dir || "")}">
+                <span class="prompts-file-pill-name"><code>${escapeHtml(s.name || baseName(s.dir))}</code></span>
+                <span class="skills-pill-summary">${escapeHtml(summary)}</span>
+                <span class="prompts-file-pill-badges">
+                  <span class="chip muted-chip">${escapeHtml(s.scope === "project" ? "project" : "home")}</span>
+                  ${statusBadgeForSkill(s)}
+                </span>
+              </button>
+            `;
+          }),
+          ...packs.map((p) => {
+            const key = `pack:${p.name}`;
+            const isSel = key === effectiveKey;
+            const toolCount = Array.isArray(p.tools) ? p.tools.length : 0;
+            return `
+              <button type="button" class="prompts-file-pill skills-item-pill ${isSel ? "active" : ""}" data-select-skill-item="${escapeHtml(key)}" title="Built-in tool pack: ${escapeHtml(p.name)}">
+                <span class="prompts-file-pill-name"><code>${escapeHtml(p.name)}</code></span>
+                <span class="skills-pill-summary">${escapeHtml(p.about || "")}</span>
+                <span class="prompts-file-pill-badges">
+                  <span class="chip">built-in pack</span>
+                  <span class="chip good">${toolCount} tool${toolCount === 1 ? "" : "s"}</span>
+                </span>
+              </button>
+            `;
+          }),
+        ].join("")
+      : `<div class="inspector-muted">No skills in <code>${escapeHtml(homeDir)}</code>${hasSession ? " or this project" : ""} and no tool packs enabled.</div>`;
+
+  let detailHtml = "";
+  if (effectiveKey.startsWith("pack:")) {
+    const packName = effectiveKey.slice("pack:".length);
+    const pack = packs.find((p) => p.name === packName);
+    if (pack) {
+      const tools = Array.isArray(pack.tools) ? pack.tools : [];
+      detailHtml = `
+        <div class="skills-detail-card">
+          <div class="prompts-meta-row">
+            <span class="prompts-file-pill-name"><code>${escapeHtml(pack.name)}</code></span>
+            <span class="chip">built-in tool pack</span>
+            <span class="chip good">always available</span>
+            <span class="chip">${tools.length} tool${tools.length === 1 ? "" : "s"}</span>
+          </div>
+          ${pack.about ? `<p class="prompts-hint">${escapeHtml(pack.about)}</p>` : ""}
+          <div class="prompts-meta-bar">
+            <span>Costs one line in <code>open_pack</code> until opened; agents call its tools via <code>pack_call(pack="${escapeHtml(pack.name)}", tool=..., args={...})</code>.</span>
+          </div>
+          <div class="skills-pack-tools">
+            ${
+              tools.length
+                ? tools
+                    .map(
+                      (t) => `
+                        <div class="skills-pack-tool-row">
+                          <code>${escapeHtml(t.name || "")}</code>
+                          <span>${escapeHtml(t.description || "")}</span>
+                        </div>
+                      `
+                    )
+                    .join("")
+                : `<div class="inspector-muted">No tools in pack.</div>`
+            }
+          </div>
+        </div>
+      `;
+    }
+  } else if (effectiveKey.startsWith("skill:")) {
+    const dir = effectiveKey.slice("skill:".length);
+    const skill = skills.find((s) => s.dir === dir);
+    if (skill) {
+      const files = Array.isArray(skill.files) ? skill.files : [];
+      const activeFile =
+        files.find((f) => f.path === selectedFilePath)?.path ||
+        (files.some((f) => f.path === "SKILL.md") ? "SKILL.md" : files[0]?.path || "SKILL.md");
+
+      const changes = computeSkillChanges(skill);
+      const changedPathsSet = new Set(changes.fileChanges.map((fc) => fc.path));
+      if (changes.hasTextDiff) changedPathsSet.add("SKILL.md");
+
+      let statusBannerHtml = "";
+      if (skill.status === "invalid") {
+        statusBannerHtml = `<div class="notice-row warn">⚠ Invalid skill — cannot be approved: ${escapeHtml(skill.error || "invalid skill folder")}</div>`;
+      } else if (skill.status === "new") {
+        statusBannerHtml = `<div class="notice-row">Not in any session's prompt yet. Review <code>SKILL.md</code> and every file in this folder before approving.</div>`;
+      } else if (skill.status === "changed") {
+        const who = skill.approved?.by || "owner";
+        const when = skill.approved?.at ? ` on ${String(skill.approved.at).slice(0, 10)}` : "";
+        statusBannerHtml = `<div class="notice-row warn">⚠ Changed on disk since <code>${escapeHtml(who)}</code> approved it${escapeHtml(when)} — withheld from prompts until re-approved.</div>`;
+      } else if (skill.status === "approved") {
+        const who = skill.approved?.by || "owner";
+        const when = skill.approved?.at ? ` on ${String(skill.approved.at).slice(0, 10)}` : "";
+        statusBannerHtml = `<div class="prompts-meta-bar"><span>Approved by <code>${escapeHtml(who)}</code>${escapeHtml(when)} · 1 line in <code>&lt;skills&gt;</code></span></div>`;
+      }
+
+      const changesHtml =
+        skill.status === "changed" && (changes.hasTextDiff || changes.fileChanges.length)
+          ? `
+            <div class="skills-changes-box">
+              <div class="assembled-box-label">Changes since approved (${formatShortSha(skill.approved?.sha)} → ${formatShortSha(skill.sha)})</div>
+              ${
+                changes.fileChanges.length
+                  ? `
+                    <ul class="skills-file-diff-list">
+                      ${changes.fileChanges
+                        .map((fc) => {
+                          const tags = [];
+                          if (fc.kind === "added") tags.push(`<span class="chip accent">+ added</span>`);
+                          else if (fc.kind === "removed") tags.push(`<span class="chip bad">− removed</span>`);
+                          else {
+                            if (fc.contentChanged) {
+                              tags.push(
+                                `<span class="chip warn">content ${escapeHtml(formatShortSha(fc.oldSha))} → ${escapeHtml(formatShortSha(fc.newSha))}</span>`
+                              );
+                            }
+                            if (fc.execChanged) {
+                              tags.push(
+                                `<span class="chip warn">mode ${fc.oldExec ? "+x" : "−x"} → ${fc.newExec ? "+x" : "−x"}</span>`
+                              );
+                            }
+                          }
+                          return `
+                            <li class="skills-file-diff-row">
+                              <code>${escapeHtml(fc.path)}</code>
+                              <span class="skills-file-diff-tags">${tags.join(" ")}</span>
+                              ${
+                                fc.inspectable
+                                  ? `<button type="button" class="secondary-btn compact-btn" data-select-skill-file="${escapeHtml(fc.path)}">Inspect</button>`
+                                  : ""
+                              }
+                            </li>
+                          `;
+                        })
+                        .join("")}
+                    </ul>
+                  `
+                  : ""
+              }
+              ${changes.hasTextDiff ? renderUnifiedDiffHtml(changes.textDiff) : ""}
+            </div>
+          `
+          : "";
+
+      const filesPillsHtml = files.length
+        ? `
+          <div class="skills-files-bar" role="tablist" aria-label="Files in skill folder">
+            ${files
+              .map((f) => {
+                const isFileSel = f.path === activeFile;
+                const isModified = changedPathsSet.has(f.path);
+                return `
+                  <button
+                    type="button"
+                    class="skills-subfile-btn ${isFileSel ? "active" : ""} ${isModified ? "modified" : ""}"
+                    data-select-skill-file="${escapeHtml(f.path)}"
+                    title="${escapeHtml(f.path)} (${formatByteSize(f.size)}, sha ${formatShortSha(f.sha)})"
+                  >
+                    <code>${escapeHtml(f.path)}</code>
+                    <span class="skills-subfile-meta">${escapeHtml(formatByteSize(f.size))}${f.exec ? " · +x" : ""}</span>
+                  </button>
+                `;
+              })
+              .join("")}
+          </div>
+        `
+        : "";
+
+      let fileContentHtml = "";
+      if (activeFile === "SKILL.md" && (skill.text || !files.length)) {
+        fileContentHtml = `<pre class="assembled-pre skills-file-pre">${escapeHtml(skill.text || "")}</pre>`;
+      } else if (fileLoading) {
+        fileContentHtml = `<div class="prompts-loading">Loading <code>${escapeHtml(activeFile)}</code>…</div>`;
+      } else if (fileError) {
+        fileContentHtml = `<div class="notice-row warn">⚠ ${escapeHtml(fileError)}</div>`;
+      } else if (fileView && fileView.path === activeFile) {
+        fileContentHtml = `
+          ${fileView.truncated ? `<div class="notice-row warn">⚠ File preview truncated at 256 KB.</div>` : ""}
+          <pre class="assembled-pre skills-file-pre">${escapeHtml(fileView.text || "")}</pre>
+        `;
+      } else {
+        fileContentHtml = `<div class="prompts-loading">Select a file above to inspect its contents.</div>`;
+      }
+
+      const canApprove = editable && (skill.status === "new" || skill.status === "changed");
+      const canRevoke =
+        editable && (skill.status === "approved" || skill.status === "changed" || Boolean(skill.approved));
+
+      detailHtml = `
+        <div class="skills-detail-card">
+          <div class="prompts-meta-row">
+            <span class="prompts-file-pill-name"><code>${escapeHtml(skill.name || baseName(skill.dir))}</code></span>
+            <span class="chip muted-chip">${escapeHtml(skill.scope === "project" ? "project skill" : "home skill")}</span>
+            ${statusBadgeForSkill(skill)}
+            <code class="prompts-path-code" title="${escapeHtml(skill.dir || "")}">${escapeHtml(skill.dir || "")}</code>
+            ${skill.sha ? `<span class="chip" title="Tree SHA-256 (all files &amp; +x bits): ${escapeHtml(skill.sha)}">tree ${escapeHtml(formatShortSha(skill.sha))}</span>` : ""}
+            ${!editable ? `<span class="chip warn">Owner-only (Sylvia)</span>` : `<span class="chip good">owner</span>`}
+          </div>
+          ${skill.description ? `<p class="prompts-hint">${escapeHtml(skill.description)}</p>` : ""}
+          ${externalBannerHtml}
+          ${statusBannerHtml}
+          ${changesHtml}
+          ${filesPillsHtml}
+          ${fileContentHtml}
+          <div id="pm-status-row" class="notice-row ${statusTone} ${statusNotice ? "" : "hidden"}">${escapeHtml(statusNotice)}</div>
+          <div class="prompts-foot">
+            <span class="prompts-shortcut-hint">${
+              editable
+                ? "Approval hashes every file path, content & +x bit in the folder"
+                : "Owner-only (Sylvia) — read-only inspection"
+            }</span>
+            <div style="display:inline-flex;gap:8px;flex-wrap:wrap;">
+              ${
+                canRevoke
+                  ? `<button type="button" class="danger-btn" id="pm-revoke-skill-btn" data-skill-dir="${escapeHtml(skill.dir)}">Revoke</button>`
+                  : ""
+              }
+              ${
+                canApprove
+                  ? `<button type="button" class="primary-btn" id="pm-approve-skill-btn" data-skill-dir="${escapeHtml(skill.dir)}" data-skill-sha="${escapeHtml(skill.sha || "")}">${
+                      skill.status === "changed" ? "Re-approve skill" : "Approve skill"
+                    }</button>`
+                  : ""
+              }
+            </div>
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  return `
+    <div class="prompts-meta-bar">
+      <span>home: <code>${escapeHtml(homeDir)}</code></span>
+      <span>${hasSession ? "project: <code>.agents/skills</code>, <code>.claude/skills</code>" : "(open a session to also inspect project skills)"}</span>
+      <span class="chip good">${approvedCount} approved</span>
+      ${pendingCount > 0 ? `<span class="chip warn">${pendingCount} awaiting approval</span>` : ""}
+      ${packs.length > 0 ? `<span class="chip">${packs.length} built-in pack${packs.length === 1 ? "" : "s"}</span>` : ""}
+    </div>
+    <div class="prompts-file-list">${listItemsHtml}</div>
+    ${detailHtml}
+  `;
+}
+
+// ============================================================================
 // Vision Base64 Collapsing for Assembled Prompt Viewer (#261)
 // ============================================================================
 const DATA_IMAGE_B64_RE = /data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\r\n]+)/g;
@@ -226,6 +696,7 @@ export function renderAssembledPromptHtml(data) {
   const live = Boolean(data.live_turn);
   const ctx = data.context || {};
   const ctxFiles = Array.isArray(ctx.files) ? ctx.files : [];
+  const ctxSkills = Array.isArray(ctx.skills) ? ctx.skills : [];
   const tools = Array.isArray(data.tools) ? data.tools : [];
   const messages = Array.isArray(data.messages) ? data.messages : [];
   const systemText = collapseDataImageUrl(String(data.system || ""));
@@ -308,6 +779,27 @@ export function renderAssembledPromptHtml(data) {
       <div class="assembled-files-box">
         <div class="assembled-box-label">Loaded context files (${ctxFiles.length})</div>
         ${filesHtml}
+        ${
+          ctxSkills.length
+            ? `
+              <div class="assembled-box-label" style="margin-top:8px;">Approved skills in prompt (${ctxSkills.length})</div>
+              <ul class="assembled-files-list">
+                ${ctxSkills
+                  .map(
+                    (sk) => `
+                      <li class="assembled-file-row">
+                        <span class="chip good">skill</span>
+                        <code>${escapeHtml(sk.name || "")}</code>
+                        <code class="assembled-file-path" title="${escapeHtml(sk.path || "")}">${escapeHtml(sk.path || "")}</code>
+                        <span class="chip" title="Tree SHA-256: ${escapeHtml(sk.sha || "")}">${escapeHtml(formatShortSha(sk.sha))}</span>
+                      </li>
+                    `
+                  )
+                  .join("")}
+              </ul>
+            `
+            : ""
+        }
       </div>
       <details class="assembled-section" open>
         <summary>
@@ -485,7 +977,7 @@ export function renderInspectorProjectStateHtml(active, state) {
           ${statusChips}
         </span>
         <span class="project-state-head-actions">
-          <button type="button" class="secondary-btn compact-btn" id="btn-open-prompts" title="System prompt, house rules, AGENTS.md &amp; exact model view">Prompts…<span id="prompts-btn-badge-slot">${badgeHtml}</span></button>
+          <button type="button" class="secondary-btn compact-btn" id="btn-open-prompts" title="System prompt, skills, house rules, AGENTS.md &amp; exact model view">Prompts…<span id="prompts-btn-badge-slot">${badgeHtml}</span></button>
           <button type="button" class="secondary-btn compact-btn job-mini-btn" id="btn-run-project-state" ${runDisabled ? "disabled" : ""} title="${escapeHtml(runTitle)}">↻ Update state</button>
         </span>
       </div>
@@ -648,6 +1140,12 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
   let projectStaleData = null;
   let houseData = null;
   let baseData = null;
+  let skillsData = null;
+  let selectedSkillKey = "";
+  let selectedSkillFilePath = "SKILL.md";
+  const skillFilesCache = new Map();
+  let skillFileLoading = false;
+  let skillFileError = "";
   let assembledData = null;
 
   let loadedSha = null;
@@ -680,6 +1178,7 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
     let matchesCurrent = false;
     if (currentTab === "base" && evt.kind === "base" && (!evt.sha || evt.sha !== loadedSha)) matchesCurrent = true;
     if (currentTab === "house" && evt.kind === "house" && (!evt.sha || evt.sha !== loadedSha)) matchesCurrent = true;
+    if (currentTab === "skills" && evt.kind === "skills") matchesCurrent = true;
     if (
       currentTab === "project" &&
       evt.kind === "project" &&
@@ -697,8 +1196,16 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
   };
 
   const renderTabsHtml = () => {
+    const pendingSkillsCount = Array.isArray(skillsData?.skills)
+      ? skillsData.skills.filter((s) => s.status === "new" || s.status === "changed").length
+      : 0;
     const tabs = [
       { id: "project", label: "Project Files", disabled: !hasSession },
+      {
+        id: "skills",
+        label: pendingSkillsCount > 0 ? `Skills (${pendingSkillsCount})` : "Skills",
+        disabled: false,
+      },
       { id: "house", label: "House Rules", disabled: false },
       { id: "base", label: "Base Prompt", disabled: false },
       { id: "assembled", label: "Assembled Prompt", disabled: !hasSession },
@@ -924,6 +1431,30 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
     `;
   };
 
+  const renderSkillsTabHtml = () => {
+    selectedSkillKey = pickDefaultSkillSelectionKey(skillsData, selectedSkillKey);
+    let activeFileView = null;
+    if (selectedSkillKey.startsWith("skill:")) {
+      const dir = selectedSkillKey.slice("skill:".length);
+      const sk = (skillsData?.skills || []).find((s) => s.dir === dir);
+      const fRec = (sk?.files || []).find((f) => f.path === selectedSkillFilePath);
+      if (sk && fRec && selectedSkillFilePath !== "SKILL.md") {
+        activeFileView = skillFilesCache.get(`${sk.dir}::${fRec.sha}::${fRec.path}`) || null;
+      }
+    }
+    return renderSkillsTabViewHtml(skillsData, {
+      hasSession,
+      selectedKey: selectedSkillKey,
+      selectedFilePath: selectedSkillFilePath,
+      fileView: activeFileView,
+      fileLoading: skillFileLoading,
+      fileError: skillFileError,
+      statusNotice,
+      statusTone,
+      externalBannerHtml: renderExternalBannerHtml(),
+    });
+  };
+
   const renderAssembledTabHtml = () => {
     if (!assembledData) {
       return `<div class="prompts-loading">Loading exact assembled prompt…</div>`;
@@ -937,6 +1468,8 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
       tabBody = `<div class="prompts-loading">Loading…</div>`;
     } else if (currentTab === "project") {
       tabBody = renderProjectTabHtml();
+    } else if (currentTab === "skills") {
+      tabBody = renderSkillsTabHtml();
     } else if (currentTab === "house") {
       tabBody = renderHouseTabHtml();
     } else if (currentTab === "base") {
@@ -989,6 +1522,37 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
             .catch(() => null);
         } else {
           projectStaleData = null;
+        }
+      } else if (tab === "skills") {
+        if (!skillsData || force) {
+          skillsData = await api.getSkills({ sessionId: hasSession ? session.id : "" });
+        }
+        selectedSkillKey = pickDefaultSkillSelectionKey(skillsData, selectedSkillKey);
+        skillFileError = "";
+        skillFileLoading = false;
+        loadedSha = null;
+        if (selectedSkillKey.startsWith("skill:") && selectedSkillFilePath !== "SKILL.md") {
+          const dir = selectedSkillKey.slice("skill:".length);
+          const sk = (skillsData?.skills || []).find((s) => s.dir === dir);
+          const fRec = (sk?.files || []).find((f) => f.path === selectedSkillFilePath);
+          if (sk && fRec) {
+            const cacheKey = `${sk.dir}::${fRec.sha || ""}::${selectedSkillFilePath}`;
+            if (!skillFilesCache.has(cacheKey)) {
+              const fetched = await api
+                .getSkillFile({
+                  dir: sk.dir,
+                  path: selectedSkillFilePath,
+                  sessionId: hasSession ? session.id : "",
+                })
+                .catch((e) => {
+                  skillFileError = e?.message || `Failed to read ${selectedSkillFilePath}.`;
+                  return null;
+                });
+              if (fetched) skillFilesCache.set(cacheKey, fetched);
+            }
+          } else {
+            selectedSkillFilePath = "SKILL.md";
+          }
         }
       } else if (tab === "house") {
         if (!houseData || force) {
@@ -1129,6 +1693,104 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
     }
   };
 
+  const ensureSelectedSkillFileLoaded = async (skill, relPath) => {
+    selectedSkillFilePath = relPath;
+    skillFileError = "";
+    if (!skill || relPath === "SKILL.md") {
+      skillFileLoading = false;
+      renderModalBody();
+      return;
+    }
+    const fRec = (skill.files || []).find((f) => f.path === relPath);
+    const cacheKey = `${skill.dir}::${fRec?.sha || ""}::${relPath}`;
+    if (skillFilesCache.has(cacheKey)) {
+      skillFileLoading = false;
+      renderModalBody();
+      return;
+    }
+    skillFileLoading = true;
+    renderModalBody();
+    try {
+      const fetched = await api.getSkillFile({
+        dir: skill.dir,
+        path: relPath,
+        sessionId: hasSession ? session.id : "",
+      });
+      skillFilesCache.set(cacheKey, fetched);
+      skillFileLoading = false;
+      if (isModalStillOpen() && currentTab === "skills") renderModalBody();
+    } catch (err) {
+      skillFileLoading = false;
+      skillFileError = err?.message || `Failed to read ${relPath}.`;
+      if (isModalStillOpen() && currentTab === "skills") renderModalBody();
+    }
+  };
+
+  const doApproveSkill = async (dir, sha) => {
+    const btn = document.getElementById("pm-approve-skill-btn");
+    if (btn) btn.disabled = true;
+    statusNotice = "";
+    statusTone = "";
+    try {
+      const updated = await api.approveSkill({
+        dir,
+        sha,
+        sessionId: hasSession ? session.id : "",
+      });
+      lastLocalSave = { kind: "skills", at: Date.now() };
+      loadedSha = updated?.sha ?? null;
+      if (skillsData && Array.isArray(skillsData.skills)) {
+        skillsData.skills = skillsData.skills.map((s) => (s.dir === dir ? updated : s));
+      } else {
+        skillsData = await api.getSkills({ sessionId: hasSession ? session.id : "" });
+      }
+      externalUpdateBanner = "";
+      statusNotice = `Approved ${updated?.name || baseName(dir)} (tree ${formatShortSha(updated?.sha)}). Takes effect on next turn.`;
+      statusTone = "good";
+      renderModalBody();
+    } catch (err) {
+      if (err?.status === 409 && (err.current || err.data?.current)) {
+        const cur = err.current || err.data.current;
+        if (skillsData && Array.isArray(skillsData.skills)) {
+          skillsData.skills = skillsData.skills.map((s) => (s.dir === dir ? cur : s));
+        }
+        statusNotice = `⚠ The skill changed on disk since you opened it — refreshed to current files (tree ${formatShortSha(cur?.sha)}). Review the updated files before approving.`;
+        statusTone = "warn";
+        if (selectedSkillFilePath !== "SKILL.md") {
+          await ensureSelectedSkillFileLoaded(cur, selectedSkillFilePath);
+        } else {
+          renderModalBody();
+        }
+      } else {
+        statusNotice = `⚠ ${err?.message || "Skill approval failed."}`;
+        statusTone = "warn";
+        renderModalBody();
+      }
+    }
+  };
+
+  const doRevokeSkill = async (dir) => {
+    const btn = document.getElementById("pm-revoke-skill-btn");
+    if (btn) btn.disabled = true;
+    statusNotice = "";
+    statusTone = "";
+    try {
+      await api.revokeSkill({ dir });
+      lastLocalSave = { kind: "skills", at: Date.now() };
+      loadedSha = null;
+      skillsData = await api.getSkills({ sessionId: hasSession ? session.id : "" });
+      externalUpdateBanner = "";
+      const rec = (skillsData?.skills || []).find((s) => s.dir === dir);
+      statusNotice = `Revoked approval for ${rec?.name || baseName(dir)}. Left out of prompts starting next turn.`;
+      statusTone = "";
+      renderModalBody();
+    } catch (err) {
+      statusNotice = `⚠ ${err?.message || "Revoke failed."}`;
+      statusTone = "warn";
+      renderModalBody();
+    }
+  };
+
   const wireModalEvents = () => {
     document.querySelectorAll("[data-prompts-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1137,6 +1799,43 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
         creatingProjectPath = "";
         loadTabData(nextTab, { force: nextTab === "assembled" });
       });
+    });
+
+    document.querySelectorAll("[data-select-skill-item]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextKey = btn.getAttribute("data-select-skill-item");
+        if (!nextKey || nextKey === selectedSkillKey) return;
+        selectedSkillKey = nextKey;
+        selectedSkillFilePath = "SKILL.md";
+        skillFileError = "";
+        skillFileLoading = false;
+        statusNotice = "";
+        statusTone = "";
+        renderModalBody();
+      });
+    });
+
+    document.querySelectorAll("[data-select-skill-file]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const relPath = btn.getAttribute("data-select-skill-file");
+        if (!relPath || !selectedSkillKey.startsWith("skill:")) return;
+        const dir = selectedSkillKey.slice("skill:".length);
+        const sk = (skillsData?.skills || []).find((s) => s.dir === dir);
+        ensureSelectedSkillFileLoaded(sk, relPath);
+      });
+    });
+
+    document.getElementById("pm-approve-skill-btn")?.addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      const dir = btn?.getAttribute("data-skill-dir") || "";
+      const sha = btn?.getAttribute("data-skill-sha") || "";
+      if (dir) doApproveSkill(dir, sha);
+    });
+
+    document.getElementById("pm-revoke-skill-btn")?.addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      const dir = btn?.getAttribute("data-skill-dir") || "";
+      if (dir) doRevokeSkill(dir);
     });
 
     document.querySelectorAll("[data-select-proj-file]").forEach((btn) => {

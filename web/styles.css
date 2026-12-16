@@ -3860,6 +3860,136 @@ button:disabled {
   color: var(--muted);
 }
 
+/* Skills & Built-In Tool Packs Tab */
+.skills-pill-summary {
+  flex: 1;
+  min-width: 140px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skills-detail-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-1);
+}
+
+.skills-changes-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(154, 91, 12, 0.32);
+  background: var(--surface-2);
+}
+
+.skills-file-diff-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.skills-file-diff-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-1);
+  font-size: 12px;
+}
+
+.skills-file-diff-tags {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-right: auto;
+}
+
+.skills-files-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.skills-subfile-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.skills-subfile-btn:hover {
+  background: var(--surface-1);
+  border-color: var(--line-strong);
+}
+
+.skills-subfile-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.skills-subfile-btn.modified:not(.active) {
+  border-color: rgba(154, 91, 12, 0.45);
+}
+
+.skills-subfile-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.skills-file-pre {
+  max-height: 290px;
+  overflow: auto;
+  margin: 0;
+}
+
+.skills-pack-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.skills-pack-tool-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 12.5px;
+}
+
+.skills-pack-tool-row > code {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 /* Assembled Prompt Viewer */
 .assembled-wrap {
   display: flex;
