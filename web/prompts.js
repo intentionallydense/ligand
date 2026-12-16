@@ -339,10 +339,11 @@ export function renderSkillsTabViewHtml(
   const homeDir = skillsData.home || "~/.agents/skills";
   const effectiveKey = pickDefaultSkillSelectionKey(skillsData, selectedKey);
 
-  const approvedCount = skills.filter((s) => s.status === "approved").length;
+  const approvedCount = skills.filter((s) => s.status === "approved" && !s.differs).length;
   const pendingCount = skills.filter((s) => s.status === "new" || s.status === "changed").length;
 
   const statusBadgeForSkill = (s) => {
+    if (s.status === "approved" && s.differs) return `<span class="chip warn">clone differs · omitted</span>`;
     if (s.status === "approved") return `<span class="chip good">in prompt</span>`;
     if (s.status === "changed") return `<span class="chip warn">changed · paused</span>`;
     if (s.status === "new") return `<span class="chip accent">new · unapproved</span>`;
@@ -444,6 +445,10 @@ export function renderSkillsTabViewHtml(
         const who = skill.approved?.by || "owner";
         const when = skill.approved?.at ? ` on ${String(skill.approved.at).slice(0, 10)}` : "";
         statusBannerHtml = `<div class="notice-row warn">⚠ Changed on disk since <code>${escapeHtml(who)}</code> approved it${escapeHtml(when)} — withheld from prompts until re-approved.</div>`;
+      } else if (skill.status === "approved" && skill.differs) {
+        const who = skill.approved?.by || "owner";
+        const when = skill.approved?.at ? ` on ${String(skill.approved.at).slice(0, 10)}` : "";
+        statusBannerHtml = `<div class="notice-row warn">⚠ Not in this session's prompt: its own copy differs from the approved skill (approved by <code>${escapeHtml(who)}</code>${escapeHtml(when)}).</div>`;
       } else if (skill.status === "approved") {
         const who = skill.approved?.by || "owner";
         const when = skill.approved?.at ? ` on ${String(skill.approved.at).slice(0, 10)}` : "";

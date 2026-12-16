@@ -5,6 +5,7 @@ import { openPromptsModal, notifyPromptUpdated, upsertSessionProposal, patchSess
 import { ensureSessionContext, invalidateSessionContext } from "./context.js";
 import { openSearchModal, toggleSearchModal } from "./search.js";
 import { renderWikiView } from "./wiki.js";
+import { renderBoardView, handleBoardSseEvent, totalBoardUnread } from "./board.js";
 import { renderCalendarView } from "./calendar.js";
 import { renderUsageView } from "./usage.js";
 
@@ -86,6 +87,14 @@ const state = {
   knownWikiSlugs: new Set(),
   wikiSummaryCache: new Map(),
   currentWikiPage: null,
+  boardAvailable: null,
+  boardThreads: [],
+  boardMore: false,
+  boardClosed: "",
+  boardComposingNew: false,
+  boardNewDraft: { subject: "", body: "", clientId: "" },
+  boardReplyDrafts: new Map(),
+  boardOpenThread: null,
   presence: new Map(),
   composerContext: null,
   composerDraft: "",
@@ -508,6 +517,23 @@ function updateApprovalBadges() {
   }
 }
 
+function updateBoardBadges() {
+  if (!hasDom) return;
+  const disabled = state.boardAvailable === false;
+  document.querySelectorAll('[data-nav="board"]').forEach((el) => {
+    el.classList.toggle("hidden", disabled);
+  });
+  const unread = disabled ? 0 : totalBoardUnread(state);
+  const tip = `${unread} unread board post${unread === 1 ? "" : "s"}`;
+  for (const id of ["nav-board-badge", "mob-board-badge"]) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.textContent = String(unread);
+    el.title = tip;
+    el.classList.toggle("hidden", unread === 0);
+  }
+}
+
 function updateConnPill(mode) {
   if (!connPill) return;
   if (mode === "live") {
@@ -544,6 +570,27 @@ export function parseHashRoute(hashStr) {
   const [pathPart, qsPart = ""] = raw.split("?");
   const params = new URLSearchParams(qsPart);
 
+  if (pathPart.startsWith("/board:new")) {
+    return {
+      tab: "board",
+      postId: null,
+      composeNew: true,
+      query: params.get("q") || "",
+      tag: params.get("tag") || "",
+    };
+  }
+  if (pathPart.startsWith("/board")) {
+    const segs = pathPart.split("/").filter(Boolean); // ["board", postId?]
+    const rawNum = segs[1] ? safeDecode(segs[1]).trim() : "";
+    const postId = /^\d{1,15}$/.test(rawNum) ? Number(rawNum) : null;
+    return {
+      tab: "board",
+      postId,
+      composeNew: false,
+      query: params.get("q") || "",
+      tag: params.get("tag") || "",
+    };
+  }
   if (pathPart.startsWith("/calendar")) {
     return { tab: "calendar" };
   }
@@ -668,15 +715,30 @@ async function refreshSession(sessionId) {
 }
 
 async function fullSync() {
-  const [sessions, wikiIdx, projects, pendingRes] = await Promise.all([
+  const [sessions, wikiIdx, projects, pendingRes, boardRes] = await Promise.all([
     api.listSessions().catch(() => []),
     api.listWikiIndex().catch(() => []),
     api.listProjects().catch(() => []),
     api.getPendingMerges().catch(() => ({ count: 0, pending: [] })),
+    api
+      .listBoardThreads({ limit: 30 })
+      .then((res) => ({ ok: true, res }))
+      .catch((err) => ({ ok: false, status: err?.status || 0 })),
   ]);
   state.sessions = Array.isArray(sessions) ? sessions : sessions?.sessions || [];
   state.projects = Array.isArray(projects) ? projects : projects?.projects || [];
   state.pendingMerges = Array.isArray(pendingRes?.pending) ? pendingRes.pending : [];
+  if (boardRes?.ok) {
+    state.boardAvailable = true;
+    state.boardThreads = Array.isArray(boardRes.res?.threads) ? boardRes.res.threads : [];
+    state.boardMore = Boolean(boardRes.res?.more);
+    state.boardClosed = boardRes.res?.closed ? String(boardRes.res.closed) : "";
+  } else if (boardRes?.status === 404) {
+    state.boardAvailable = false;
+    state.boardThreads = [];
+    state.boardMore = false;
+    state.boardClosed = "";
+  }
   for (const pg of Array.isArray(wikiIdx) ? wikiIdx : wikiIdx?.pages || []) {
     if (pg.slug) state.knownWikiSlugs.add(pg.slug);
     const summary = pg.summary ?? pg.frontmatter?.summary ?? "";
@@ -691,6 +753,7 @@ async function fullSync() {
   }
   updateApprovalBadges();
   updateMergeBadges();
+  updateBoardBadges();
 }
 
 async function selectSession(sessionId, { pinToBottom = true } = {}) {
@@ -732,6 +795,7 @@ function buildCtx() {
     setInspectorOpen,
     syncPendingMerges,
     updateMergeBadges,
+    updateBoardBadges,
     pinProject,
     openRedlinkSheet,
     askHarnessToDraft,
@@ -757,7 +821,9 @@ async function renderCurrentRoute() {
   }
 
   const ctx = buildCtx();
-  if (route.tab === "wiki") {
+  if (route.tab === "board") {
+    await renderBoardView(mainView, ctx, route);
+  } else if (route.tab === "wiki") {
     await renderWikiView(mainView, ctx, route);
   } else if (route.tab === "calendar") {
     await renderCalendarView(mainView, ctx);
@@ -928,6 +994,11 @@ function handleSseEvent(type, data) {
 
   if (type === "prompt.updated") {
     notifyPromptUpdated(data);
+    return;
+  }
+
+  if (type === "board.posted" || type === "board.imported") {
+    handleBoardSseEvent(mainView, buildCtx(), type, data);
     return;
   }
 

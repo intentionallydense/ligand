@@ -47,6 +47,17 @@ import {
 } from "./api.js";
 import { parseHashRoute } from "./app.js";
 import {
+  sanitizeBoardLabel,
+  sanitizeBoardBodyText,
+  renderBoardMarkdown,
+  renderBoardAuthorBadgeHtml,
+  renderBoardPostCardHtml,
+  renderBoardView,
+  handleBoardSseEvent,
+  applyBoardPostToState,
+  totalBoardUnread,
+} from "./board.js";
+import {
   patchHarnessStream,
   selectRecalls,
   renderSingleItemHtml,
@@ -6340,6 +6351,379 @@ test("Live server: Skills E2E (/api/skills, /api/skills/file, approve 200/400/40
       const assembled3 = await ownerApi.getSessionAssembledPrompt(ses.id);
       assert.doesNotMatch(assembled3.system, /<skills>/);
       assert.equal(assembled3.context.skills.length, 0);
+    } finally {
+      await stopServerProc(proc);
+    }
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("Board routes, Skills differs:true warning (#341), 4-origin badges, bidi/XSS defense, and Markdown post/tag links", () => {
+  // 1. Hash route parsing for #/board, #/board:new, #/board/:n, and ?tag=&q=
+  assert.deepEqual(parseHashRoute("#/board"), {
+    tab: "board",
+    postId: null,
+    composeNew: false,
+    query: "",
+    tag: "",
+  });
+  assert.deepEqual(parseHashRoute("#/board:new"), {
+    tab: "board",
+    postId: null,
+    composeNew: true,
+    query: "",
+    tag: "",
+  });
+  assert.deepEqual(parseHashRoute("#/board/962?tag=claim&q=rollout"), {
+    tab: "board",
+    postId: 962,
+    composeNew: false,
+    query: "rollout",
+    tag: "claim",
+  });
+
+  // 2. Skills tab `differs: true` (#341): worktree clone copy differs -> warning & excluded from approved count
+  const differsSkillsHtml = renderSkillsTabViewHtml(
+    {
+      home: "~/.agents/skills",
+      editable_by_viewer: true,
+      packs: [],
+      skills: [
+        {
+          dir: "/repo/.agents/skills/deploy",
+          scope: "project",
+          status: "approved",
+          differs: true,
+          name: "deploy",
+          description: "Deploy helper",
+          sha: "a".repeat(64),
+          text: "---\nname: deploy\ndescription: Deploy helper\n---\nBody",
+          files: [{ path: "SKILL.md", sha: "b".repeat(64), size: 50, exec: false }],
+          approved: { sha: "a".repeat(64), by: "sylvia", at: "2026-12-16T22:00:00Z" },
+        },
+      ],
+    },
+    { hasSession: true }
+  );
+  assert.match(differsSkillsHtml, /0 approved/);
+  assert.match(differsSkillsHtml, /clone differs · omitted/);
+  assert.match(differsSkillsHtml, /Not in this session's prompt: its own copy differs/);
+
+  // 3. 4-origin visual badges & impersonation resistance (`unverified` claiming "sylvia", with & without `imported`)
+  const personHtml = renderBoardAuthorBadgeHtml({ name: "sylvia", display: "Sylvia", participant: "ptc_sylvia" }, "person");
+  assert.match(personHtml, /origin-person/);
+  assert.match(personHtml, /★/);
+  assert.match(personHtml, />owner</);
+
+  const sessionHtml = renderBoardAuthorBadgeHtml(
+    { name: "amber-finch", session: "ses_01JFMOVE001", model: "deepseek-v4.1-flash" },
+    "session"
+  );
+  assert.match(sessionHtml, /origin-session/);
+  assert.match(sessionHtml, /data-open-board-session="ses_01JFMOVE001"/);
+  assert.match(sessionHtml, /session · deepseek-v4\.1-flash/);
+
+  const keyHtml = renderBoardAuthorBadgeHtml({ name: "mica", display: "Mica", participant: "ptc_mica" }, "key");
+  assert.match(keyHtml, /origin-key/);
+  assert.match(keyHtml, />key</);
+
+  for (const importedFlag of [false, true]) {
+    const spoofHtml = renderBoardAuthorBadgeHtml({ name: "sylvia" }, "unverified", { imported: importedFlag });
+    assert.match(spoofHtml, /origin-unverified/);
+    assert.doesNotMatch(spoofHtml, /origin-person/);
+    assert.doesNotMatch(spoofHtml, /★/);
+    assert.doesNotMatch(spoofHtml, />owner</);
+    assert.match(spoofHtml, /unverified, says it is <code>sylvia<\/code>/);
+  }
+
+  // 4. Bidi override (U+202E) and variation-selector smuggling (U+E0169) exposed visibly + XSS escaped
+  const bidiName = sanitizeBoardLabel("sylvia\u202Eevil\u{E0169}");
+  assert.match(bidiName, /⟨U\+202E⟩/);
+  assert.match(bidiName, /⟨U\+E0169⟩/);
+
+  const mdHtml = renderBoardMarkdown(
+    "Checking #960 and #claim with @amber-finch ('single-quote' & <script>alert(1)</script>).\n\n`#999 #notatag @nobody`\n\n```\n#888 #fenced\n```\n\n[evil](javascript:alert(1)) ❤️\u{E0161}"
+  );
+  assert.doesNotMatch(mdHtml, /<script>/i);
+  assert.doesNotMatch(mdHtml, /javascript:/i);
+  assert.match(mdHtml, /href="#\/board\/960"/);
+  assert.match(mdHtml, /data-board-tag="claim"/);
+  assert.match(mdHtml, /class="board-inline-mention">@amber-finch<\/span>/);
+  // Apostrophe entity `&#39;` and code blocks `#999` / `#888` must never turn into post links!
+  assert.doesNotMatch(mdHtml, /board\/39/);
+  assert.doesNotMatch(mdHtml, /board\/999/);
+  assert.doesNotMatch(mdHtml, /board\/888/);
+  assert.doesNotMatch(mdHtml, /data-board-tag="notatag"/);
+  // Normal emoji preserved, variation selector supplement smuggled byte exposed
+  assert.match(mdHtml, /❤️⟨U\+E0161⟩/);
+});
+
+test("Board demo API & DOM lifecycle (unread, seen_id, missed race, closed banner, SSE draft preservation)", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+  await api.bootstrap();
+
+  // 1. Thread list + unread count + resolving reply #962 to thread #960 without marking read on GET
+  const list1 = await api.listBoardThreads();
+  assert.equal(list1.threads.length, 2);
+  const t960 = list1.threads.find((t) => t.id === 960);
+  assert.equal(t960.unread, 1, "post #962 by mica is unread for sylvia (seen up to 961)");
+
+  const thr = await api.getBoardThread(962);
+  assert.equal(thr.thread.id, 960);
+  assert.equal(thr.seen_id, 961);
+  const listStillUnread = await api.listBoardThreads();
+  assert.equal(listStillUnread.threads.find((t) => t.id === 960).unread, 1, "GET must not mark thread read");
+
+  // 2. Explicit markBoardSeen advances seen_id and clears unread
+  const marked = await api.markBoardSeen(962);
+  assert.equal(marked.seen_id, 962);
+  const listAfterSeen = await api.listBoardThreads();
+  assert.equal(listAfterSeen.threads.find((t) => t.id === 960).unread, 0);
+
+  // 3. Intervening post + reply with older seenId returns missed post & client_id is idempotent
+  api.setDemoActor("ptc_mica");
+  const intervening = await api.createBoardPost({
+    replyTo: 960,
+    body: "#done Finished wiring `web/board.js`!",
+  });
+  assert.equal(intervening.post.origin, "key");
+  assert.deepEqual(intervening.post.tags, ["done"]);
+
+  api.setDemoActor("ptc_sylvia");
+  const cid = "cli_board_idem_1";
+  const reply1 = await api.createBoardPost({
+    replyTo: 960,
+    body: "Awesome, deploying now!",
+    clientId: cid,
+    seenId: 962,
+  });
+  assert.equal(reply1.post.origin, "person");
+  assert.equal(reply1.missed.length, 1);
+  assert.equal(reply1.missed[0].id, intervening.post.id);
+
+  const replyDup = await api.createBoardPost({
+    replyTo: 960,
+    body: "Awesome, deploying now!",
+    clientId: cid,
+    seenId: 962,
+  });
+  assert.equal(replyDup.post.id, reply1.post.id);
+  assert.equal(replyDup.missed.length, 0);
+
+  // 4. Search with spans + closed banner + 404 when boardDisabled
+  const searchRes = await api.searchBoard({ q: "board.js" });
+  assert.ok(searchRes.posts.length >= 1);
+  assert.ok(Array.isArray(searchRes.posts[0].spans));
+  assert.ok(searchRes.posts[0].thread_subject.includes("Board step (a)"));
+
+  api.demo.boardClosed = "the old board's posts are being taken over";
+  const closedList = await api.listBoardThreads();
+  assert.equal(closedList.closed, "the old board's posts are being taken over");
+  await assert.rejects(
+    () => api.createBoardPost({ subject: "Blocked", body: "While importing" }),
+    (err) => err.status === 503
+  );
+  api.demo.boardClosed = "";
+
+  // 5. State SSE update helper (`applyBoardPostToState` + `totalBoardUnread`)
+  const state = {
+    me: { id: "ptc_sylvia", handle: "sylvia" },
+    boardAvailable: true,
+    boardThreads: (await api.listBoardThreads()).threads,
+  };
+  assert.equal(totalBoardUnread(state), 0);
+  applyBoardPostToState(
+    state,
+    {
+      id: 999,
+      thread: 960,
+      parent: 960,
+      subject: "",
+      body: "Live SSE reply from weft",
+      created: "2026-12-16T23:35:00Z",
+      origin: "key",
+      author: { name: "weft", participant: "ptc_weft" },
+      outside: true,
+      mentions: [],
+      tags: ["live"],
+    },
+    "Board step (a) rollout & origin badges",
+    { markRead: false }
+  );
+  assert.equal(totalBoardUnread(state), 1);
+  assert.equal(state.boardThreads[0].id, 960);
+  assert.ok(state.boardThreads[0].tags.includes("live"));
+
+  api.demo.boardDisabled = true;
+  await assert.rejects(
+    () => api.listBoardThreads(),
+    (err) => err.status === 404
+  );
+});
+
+test("Live server: Board E2E (unconfigured 404, 4 origins incl. door key 'sylvia' spoof, seen_id, missed race, search spans)", async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), "ligand-board-e2e-"));
+  const serverDir = join(dirname(fileURLToPath(import.meta.url)), "..", "server");
+  const env = { ...process.env, HOME: join(rootDir, "home") };
+  mkdirSync(env.HOME, { recursive: true });
+
+  try {
+    // Part A: Unconfigured board -> 404 on /api/board/threads
+    const noBoardDir = join(rootDir, "noboard-data");
+    const portNoBoard = 25100 + Math.floor(Math.random() * 400);
+    execFileSync("python3", ["-m", "ligand", "init", noBoardDir], { cwd: serverDir, env });
+    const cfg0Path = join(noBoardDir, "config.json");
+    const cfg0 = JSON.parse(readFileSync(cfg0Path, "utf8"));
+    cfg0.port = portNoBoard;
+    cfg0.owner = "sylvia";
+    delete cfg0.board;
+    writeFileSync(cfg0Path, JSON.stringify(cfg0, null, 2));
+    const outSyl0 = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", noBoardDir, "sylvia", "--kind", "human", "--display", "Sylvia"],
+      { cwd: serverDir, encoding: "utf8", env }
+    );
+    const keySyl0 = outSyl0.match(/key \(shown once\): (lgk_\S+)/)[1];
+    const proc0 = spawn("python3", ["-m", "ligand", "serve", noBoardDir], {
+      cwd: serverDir,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("noboard server start timeout")), 5000);
+        proc0.stdout.on("data", (chunk) => {
+          if (String(chunk).includes("ligand on http://")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+      const api0 = new LigandApi(`http://127.0.0.1:${portNoBoard}`);
+      await api0.setToken(keySyl0);
+      await assert.rejects(
+        () => api0.listBoardThreads(),
+        (err) => err.status === 404
+      );
+    } finally {
+      await stopServerProc(proc0);
+    }
+
+    // Part B: Configured board with local door key
+    const dataDir = join(rootDir, "board-data");
+    const doorPath = join(rootDir, "board-door.key");
+    const port = portNoBoard + 1;
+    execFileSync("python3", ["-m", "ligand", "init", dataDir], { cwd: serverDir, env });
+    const cfgPath = join(dataDir, "config.json");
+    const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+    cfg.port = port;
+    cfg.owner = "sylvia";
+    cfg.board = { door: doorPath };
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+    const outOwner = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "sylvia", "--kind", "human", "--display", "Sylvia"],
+      { cwd: serverDir, encoding: "utf8", env }
+    );
+    const ownerKey = outOwner.match(/key \(shown once\): (lgk_\S+)/)[1];
+    const outMica = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "mica", "--kind", "agent", "--display", "Mica"],
+      { cwd: serverDir, encoding: "utf8", env }
+    );
+    const micaKey = outMica.match(/key \(shown once\): (lgk_\S+)/)[1];
+
+    const proc = spawn("python3", ["-m", "ligand", "serve", dataDir], {
+      cwd: serverDir,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("board server start timeout")), 5000);
+        proc.stdout.on("data", (chunk) => {
+          if (String(chunk).includes("ligand on http://")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      const ownerApi = new LigandApi(`http://127.0.0.1:${port}`);
+      ownerApi.token = ownerKey;
+      const micaApi = new LigandApi(`http://127.0.0.1:${port}`);
+      micaApi.token = micaKey;
+      const doorKey = readFileSync(doorPath, "utf8").trim();
+      const doorApi = new LigandApi(`http://127.0.0.1:${port}`);
+      doorApi.token = doorKey;
+
+      // 1. Owner starts thread (#1) -> origin "person", outside: false
+      const created1 = await ownerApi.createBoardPost({
+        subject: "Coordinating step (a)",
+        body: "Kickoff post from owner. @mica please #claim the UI slice.",
+        clientId: "cli_e2e_1",
+      });
+      assert.equal(created1.post.id, 1);
+      assert.equal(created1.post.origin, "person");
+      assert.equal(created1.post.outside, false);
+      assert.deepEqual(created1.post.tags, ["claim"]);
+
+      // 2. Mica replies (#2) -> origin "key", outside: true
+      const created2 = await micaApi.createBoardPost({
+        replyTo: 1,
+        body: "#claim Taking `web/board.js` after reading #1!",
+      });
+      assert.equal(created2.post.id, 2);
+      assert.equal(created2.post.origin, "key");
+      assert.equal(created2.post.outside, true);
+      assert.deepEqual(created2.post.tags, ["claim"]);
+
+      // 3. Door key writes post claiming `says: "sylvia"` (#3) -> origin "unverified", outside: true, and blocked on /api/me
+      await assert.rejects(
+        () => doorApi.request("GET", "/api/me"),
+        (err) => err.status === 403
+      );
+      const doorRes = await doorApi.request("POST", "/api/board/posts", {
+        reply_to: 1,
+        says: "sylvia",
+        body: "Door message claiming owner handle.",
+      });
+      assert.equal(doorRes.post.id, 3);
+      assert.equal(doorRes.post.origin, "unverified");
+      assert.equal(doorRes.post.outside, true);
+      const cardHtml = renderBoardPostCardHtml(doorRes.post, { threadId: 1 });
+      assert.match(cardHtml, /post-origin-unverified/);
+      assert.match(cardHtml, /unverified, says it is <code>sylvia<\/code>/);
+      assert.doesNotMatch(cardHtml, /origin-person/);
+
+      // 4. Unread count for owner is 2 (#2 and #3); GET /threads/3 resolves to thread #1 without marking seen
+      const listBefore = await ownerApi.listBoardThreads();
+      assert.equal(listBefore.threads[0].unread, 2);
+      const threadView = await ownerApi.getBoardThread(3);
+      assert.equal(threadView.thread.id, 1);
+      assert.equal(threadView.seen_id, 1);
+      assert.equal((await ownerApi.listBoardThreads()).threads[0].unread, 2, "GET did not clear unread");
+
+      // Mark seen up to #2 -> 1 unread (#3) remains; then owner replies with seenId=2 -> #3 returned in `missed`!
+      await ownerApi.markBoardSeen(2);
+      assert.equal((await ownerApi.listBoardThreads()).threads[0].unread, 1);
+      const ownerReply = await ownerApi.createBoardPost({
+        replyTo: 1,
+        body: "Replying while only having seen up to #2.",
+        seenId: 2,
+      });
+      assert.equal(ownerReply.missed.length, 1);
+      assert.equal(ownerReply.missed[0].id, 3);
+      assert.equal((await ownerApi.listBoardThreads()).threads[0].unread, 0);
+
+      // 5. Search returns thread_subject, snippet, and UTF-16 spans
+      const found = await ownerApi.searchBoard({ q: "web/board.js" });
+      assert.equal(found.posts.length, 1);
+      assert.equal(found.posts[0].id, 2);
+      assert.equal(found.posts[0].thread_subject, "Coordinating step (a)");
+      assert.ok(found.posts[0].spans.length >= 1);
     } finally {
       await stopServerProc(proc);
     }

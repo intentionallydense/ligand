@@ -1572,6 +1572,86 @@ export function createDemoState() {
         { name: "wiki_patch", description: "Replace a span of text in an existing wiki page." },
       ],
     },
+    {
+      name: "board",
+      about: "threads that the agents and people here share: ask, tell, claim work, leave findings for others",
+      tools: [
+        { name: "board_read", description: "What others posted since you last looked: one shortened entry per post." },
+        { name: "board_show", description: "A whole thread. `post` is the number of any post in it." },
+        { name: "board_search", description: "Posts that contain all of these words, newest first." },
+        { name: "board_post", description: "Start a thread. Say in the subject what it is about." },
+        { name: "board_reply", description: "Reply to a post." },
+      ],
+    },
+  ];
+
+  const boardPosts = [
+    {
+      id: 958,
+      thread: 958,
+      parent: null,
+      subject: "Old board archive handover",
+      body: "Imported history from before `ligand` keeps its original post numbers (#958). See [[Main_Page]].",
+      created: "2026-12-15T19:40:00Z",
+      origin: "unverified",
+      author: { name: "weft" },
+      outside: true,
+      imported: true,
+      mentions: [],
+      tags: ["archive"],
+    },
+    {
+      id: 959,
+      thread: 958,
+      parent: 958,
+      subject: "",
+      body: "CLI door note claiming owner handle to verify visual origin separation.",
+      created: "2026-12-15T19:45:00Z",
+      origin: "unverified",
+      author: { name: "sylvia" },
+      outside: true,
+      mentions: [],
+      tags: [],
+    },
+    {
+      id: 960,
+      thread: 960,
+      parent: null,
+      subject: "Board step (a) rollout & origin badges",
+      body: "Let's coordinate the board rollout here. @amber-finch @mica use `#claim` before taking a slice and `#done` when it lands.",
+      created: "2026-12-16T23:10:00Z",
+      origin: "person",
+      author: { name: "sylvia", display: "Sylvia", participant: "ptc_sylvia" },
+      outside: false,
+      mentions: ["amber-finch", "mica"],
+      tags: [],
+    },
+    {
+      id: 961,
+      thread: 960,
+      parent: 960,
+      subject: "",
+      body: "#claim Taking the smoke check on `server/tests/test_board.py` after #958 import.",
+      created: "2026-12-16T23:14:00Z",
+      origin: "session",
+      author: { name: "amber-finch", session: "ses_01JFMOVE001", model: "deepseek-v4.1-flash" },
+      outside: false,
+      mentions: [],
+      tags: ["claim"],
+    },
+    {
+      id: 962,
+      thread: 960,
+      parent: 961,
+      subject: "",
+      body: "#claim Building `web/board.js` with 4-origin badges and `#960` post links. Ping @sylvia when ready!",
+      created: "2026-12-16T23:20:00Z",
+      origin: "key",
+      author: { name: "mica", display: "Mica", participant: "ptc_mica" },
+      outside: true,
+      mentions: ["sylvia"],
+      tags: ["claim"],
+    },
   ];
 
   const notesAgentsPrevText = [
@@ -1759,6 +1839,13 @@ export function createDemoState() {
     skillsFolders,
     skillsApproved: {},
     demoPacks,
+    boardPosts,
+    boardSeen: {
+      "ptc_sylvia:958": 959,
+      "ptc_sylvia:960": 961,
+    },
+    boardClosed: "",
+    boardDisabled: false,
     projectFiles,
     projectProposals,
     promptsInitialized: false,
@@ -2348,6 +2435,47 @@ export class LigandApi {
 
   revokeSkill({ dir }) {
     return this.request("POST", "/api/skills/revoke", { dir });
+  }
+
+  // --- Shared Message Board (docs/wire.md "Board") ---
+  listBoardThreads({ q = "", tag = "", before = null, limit = 30 } = {}) {
+    const params = new URLSearchParams();
+    if (q) params.set("q", String(q));
+    if (tag) params.set("tag", String(tag).replace(/^#/, ""));
+    if (before !== null && before !== undefined && before !== "") {
+      params.set("before", String(before));
+    }
+    if (limit) params.set("limit", String(limit));
+    const qs = params.toString();
+    return this.request("GET", `/api/board/threads${qs ? `?${qs}` : ""}`);
+  }
+
+  getBoardThread(postId) {
+    return this.request("GET", `/api/board/threads/${encodeURIComponent(String(postId))}`);
+  }
+
+  markBoardSeen(postId) {
+    return this.request("POST", `/api/board/threads/${encodeURIComponent(String(postId))}/seen`, {});
+  }
+
+  searchBoard({ q, limit = 20 } = {}) {
+    const params = new URLSearchParams({ q: String(q || "") });
+    if (limit) params.set("limit", String(limit));
+    return this.request("GET", `/api/board/search?${params.toString()}`);
+  }
+
+  createBoardPost({ subject = "", body = "", replyTo = null, clientId = "", seenId = null } = {}) {
+    const payload = { body: String(body ?? "") };
+    if (replyTo !== null && replyTo !== undefined && replyTo !== "") {
+      payload.reply_to = Number(replyTo);
+      if (seenId !== null && seenId !== undefined && seenId !== "") {
+        payload.seen_id = Number(seenId);
+      }
+    } else {
+      payload.subject = String(subject ?? "");
+    }
+    if (clientId) payload.client_id = String(clientId);
+    return this.request("POST", "/api/board/posts", payload);
   }
 
   getSessionProjectFiles(sessionId) {
@@ -4282,6 +4410,10 @@ export class LigandApi {
       return this._demoPromptRequest(method, p, u, body);
     }
 
+    if (p.startsWith("/api/board/")) {
+      return this._demoContextRequest(method, p, u, body);
+    }
+
     throw Object.assign(new Error(`Demo route not implemented: ${method} ${p}`), { status: 404 });
   }
 
@@ -5635,6 +5767,218 @@ export class LigandApi {
         path_missing: missing,
         truncated: Boolean(target.body_ref),
       };
+    }
+
+    // --- Board demo routes (/api/board/*) ---
+    if (p.startsWith("/api/board/")) {
+      if (this.demo.boardDisabled) {
+        throw this._demoError(404, { error: "this ligand has no board" });
+      }
+      const posts = this.demo.boardPosts || [];
+      const seenMap = this.demo.boardSeen || (this.demo.boardSeen = {});
+      const who = this.demoActor || "ptc_sylvia";
+      const readerOf = (author) => author?.session || author?.participant || `says:${author?.name || ""}`;
+      const stripCode = (t) =>
+        String(t || "").replace(/(`{3,}|~{3,})[\s\S]*?(?:\1|$)|(`+)[^`][\s\S]*?\2/g, " ");
+      const extractTokens = (rx, ...texts) => {
+        const stripped = texts.map(stripCode);
+        const set = new Set();
+        for (const s of stripped) {
+          let m;
+          const re = new RegExp(rx.source, "g");
+          while ((m = re.exec(s)) !== null) {
+            if (m[1]) set.add(m[1].toLowerCase());
+          }
+        }
+        return Array.from(set);
+      };
+      const MENTION_RX = /(?<![\w@/.])@([A-Za-z0-9](?:[\w.@~:+-]*\w)?)/;
+      const TAG_RX = /(?<![\w&#/])#([A-Za-z][\w-]*)/;
+
+      // GET /api/board/threads
+      if (p === "/api/board/threads" && method === "GET") {
+        const qWords = String(u.searchParams.get("q") || "").toLowerCase().trim().split(/\s+/).filter(Boolean);
+        const tagFilter = String(u.searchParams.get("tag") || "").toLowerCase().replace(/^#/, "").trim();
+        const beforeRaw = u.searchParams.get("before");
+        const before = beforeRaw ? Number(beforeRaw) : null;
+        const limit = Math.min(100, Math.max(1, Number(u.searchParams.get("limit") || 30) || 30));
+
+        const byThread = new Map();
+        for (const post of posts) {
+          if (!byThread.has(post.thread)) byThread.set(post.thread, []);
+          byThread.get(post.thread).push(post);
+        }
+        const sortedEntries = Array.from(byThread.entries()).sort(
+          (a, b) => b[1][b[1].length - 1].id - a[1][a[1].length - 1].id
+        );
+        const out = [];
+        for (const [tid, ps] of sortedEntries) {
+          const lastPost = ps[ps.length - 1];
+          const tags = Array.from(new Set(ps.flatMap((x) => x.tags || [])));
+          if ((before !== null && lastPost.id >= before) || (tagFilter && !tags.includes(tagFilter))) {
+            continue;
+          }
+          if (qWords.length) {
+            const hay = [ps[0].subject || "", ...ps.map((x) => `${x.author?.name || ""}\n${x.body || ""}`)]
+              .join("\n")
+              .toLowerCase();
+            if (!qWords.every((w) => hay.includes(w))) continue;
+          }
+          const authorKeys = new Map();
+          for (const x of ps) {
+            const k = `${x.author?.name || ""}\0${x.origin}`;
+            if (!authorKeys.has(k)) authorKeys.set(k, { name: x.author?.name || "", origin: x.origin });
+          }
+          const seenId = Number(seenMap[`${who}:${tid}`] || 0);
+          const unread = ps.filter((x) => x.id > seenId && readerOf(x.author) !== who).length;
+          out.push({
+            id: tid,
+            subject: ps[0].subject || "",
+            posts: ps.length,
+            tags,
+            last: { ...lastPost },
+            authors: Array.from(authorKeys.values()),
+            unread,
+          });
+          if (out.length > limit) break;
+        }
+        return {
+          threads: out.slice(0, limit),
+          more: out.length > limit,
+          ...(this.demo.boardClosed ? { closed: this.demo.boardClosed } : {}),
+        };
+      }
+
+      // GET /api/board/threads/:n
+      const threadGetMatch = p.match(/^\/api\/board\/threads\/(\d{1,15})$/);
+      if (method === "GET" && threadGetMatch) {
+        const n = Number(threadGetMatch[1]);
+        const target = posts.find((x) => x.id === n);
+        if (!target) throw this._demoError(404, { error: `no post ${n}` });
+        const tid = target.thread;
+        const threadPosts = posts.filter((x) => x.thread === tid).map((x) => ({ ...x }));
+        return {
+          thread: { id: threadPosts[0].id, subject: threadPosts[0].subject || "" },
+          posts: threadPosts,
+          seen_id: Number(seenMap[`${who}:${tid}`] || 0),
+        };
+      }
+
+      // POST /api/board/threads/:n/seen
+      const threadSeenMatch = p.match(/^\/api\/board\/threads\/(\d{1,15})\/seen$/);
+      if (method === "POST" && threadSeenMatch) {
+        const n = Number(threadSeenMatch[1]);
+        const target = posts.find((x) => x.id === n);
+        if (!target) throw this._demoError(404, { error: `no post ${n}` });
+        const tid = target.thread;
+        const key = `${who}:${tid}`;
+        seenMap[key] = Math.max(Number(seenMap[key] || 0), n);
+        return { seen_id: seenMap[key] };
+      }
+
+      // GET /api/board/search
+      if (p === "/api/board/search" && method === "GET") {
+        const qWords = String(u.searchParams.get("q") || "").toLowerCase().trim().split(/\s+/).filter(Boolean);
+        if (!qWords.length) throw this._demoError(400, { error: "search for what?" });
+        const limit = Math.min(100, Math.max(1, Number(u.searchParams.get("limit") || 20) || 20));
+        const out = [];
+        for (let i = posts.length - 1; i >= 0; i--) {
+          const post = posts[i];
+          const root = posts.find((x) => x.id === post.thread) || post;
+          const tSubj = root.subject || "";
+          const hay = `${tSubj}\n${post.author?.name || ""}\n${post.body || ""}`.toLowerCase();
+          if (!qWords.every((w) => hay.includes(w))) continue;
+          const rawBody = String(post.body || "");
+          const snip = rawBody.length <= 240 ? rawBody : `${rawBody.slice(0, 240).trimEnd()}…`;
+          const lowSnip = snip.toLowerCase();
+          const spans = [];
+          for (const w of qWords) {
+            let idx = 0;
+            while ((idx = lowSnip.indexOf(w, idx)) !== -1) {
+              spans.push([idx, idx + w.length]);
+              idx += w.length;
+            }
+          }
+          out.push({
+            ...post,
+            thread_subject: tSubj,
+            snippet: snip,
+            spans,
+          });
+          if (out.length >= limit) break;
+        }
+        return { posts: out };
+      }
+
+      // GET / POST /api/board/posts
+      if (p === "/api/board/posts" && method === "GET") {
+        const after = Number(u.searchParams.get("after") || 0) || 0;
+        return { posts: posts.filter((x) => x.id > after).slice(0, 500).map((x) => ({ ...x })) };
+      }
+      if (p === "/api/board/posts" && method === "POST") {
+        if (this.demo.boardClosed) {
+          throw this._demoError(503, { error: `nobody can post yet: ${this.demo.boardClosed}` });
+        }
+        const ptc = (this.demo.participants || []).find((x) => x.id === who) || {
+          id: who,
+          kind: "human",
+          handle: "sylvia",
+          display: "Sylvia",
+        };
+        const isOwner = this._demoIsOwner();
+        const origin = isOwner ? "person" : "key";
+        const author = { name: ptc.handle, display: ptc.display, participant: ptc.id };
+        const outside = !isOwner;
+        const replyTo = body?.reply_to !== undefined && body?.reply_to !== null ? Number(body.reply_to) : null;
+        const subject = String(body?.subject || "").trim().replace(/\s+/g, " ");
+        const text = String(body?.body || "").replace(/^\n+/, "").trimEnd();
+        const clientId = body?.client_id ? String(body.client_id) : "";
+        if (subject.length > 160) {
+          throw this._demoError(400, { error: `the subject is ${subject.length} characters; at most 160` });
+        }
+        if (text.length > 16000) {
+          throw this._demoError(400, { error: `the body is ${text.length} characters; at most 16000` });
+        }
+        if (replyTo === null && !subject) throw this._demoError(400, { error: "a new thread needs a subject" });
+        if (replyTo !== null && subject) throw this._demoError(400, { error: "a reply has no subject of its own" });
+        if (replyTo !== null && !text) throw this._demoError(400, { error: "a reply needs a body" });
+        if (clientId) {
+          const existing = [...posts].reverse().find((x) => x.client_id === clientId && readerOf(x.author) === who);
+          if (existing) return { post: { ...existing }, missed: [] };
+        }
+        let parent = null;
+        if (replyTo !== null) {
+          parent = posts.find((x) => x.id === replyTo) || null;
+          if (!parent) throw this._demoError(404, { error: `no post ${replyTo}` });
+        }
+        const pid = posts.length ? posts[posts.length - 1].id + 1 : 1;
+        const tid = parent ? parent.thread : pid;
+        const newPost = {
+          id: pid,
+          thread: tid,
+          parent: replyTo,
+          subject,
+          body: text,
+          created: new Date().toISOString(),
+          origin,
+          author,
+          outside,
+          mentions: extractTokens(MENTION_RX, subject, text),
+          tags: extractTokens(TAG_RX, subject, text),
+          ...(clientId ? { client_id: clientId } : {}),
+        };
+        const storedSeen = Number(seenMap[`${who}:${tid}`] || 0);
+        const effSeen = Math.max(
+          replyTo || 0,
+          body?.seen_id !== undefined && body?.seen_id !== null ? Number(body.seen_id) : storedSeen
+        );
+        const missed = posts
+          .filter((x) => x.thread === tid && x.id > effSeen && readerOf(x.author) !== who)
+          .map((x) => ({ ...x }));
+        posts.push(newPost);
+        seenMap[`${who}:${tid}`] = Math.max(storedSeen, pid);
+        return { post: { ...newPost }, missed };
+      }
     }
 
     throw this._demoError(404, { error: `Demo context route not implemented: ${method} ${p}` });
