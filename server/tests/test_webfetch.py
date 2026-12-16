@@ -4,9 +4,10 @@ import sys
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from ligand import tools as T  # noqa: E402
+from ligand import pdf, tools as T  # noqa: E402
 from ligand.htmlmd import html_to_markdown as md  # noqa: E402
 
 BASE = "https://docs.example.com/v2/guide/page.html"
@@ -116,6 +117,34 @@ class Malformed(unittest.TestCase):
         self.assertEqual(md('<head><base href="https://cdn.x/"/></head><a href="y">y</a>'), "[y](https://cdn.x/y)")
 
 
+def make_pdf(*texts, pad=0):
+    """A small valid PDF, one page per text."""
+    n = len(texts)
+    objs = [b"<</Type/Catalog/Pages 2 0 R>>",
+            b"<</Type/Pages/Count %d/Kids[%s]>>" % (n, b" ".join(b"%d 0 R" % (4 + 2 * i) for i in range(n))),
+            b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+    for i, t in enumerate(texts):
+        s = b"BT /F1 12 Tf 72 720 Td (%s) Tj ET" % t.encode()
+        objs += [b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 3 0 R>>>>/Contents %d 0 R>>" % (5 + 2 * i),
+                 b"<</Length %d>>stream\n%s\nendstream" % (len(s), s)]
+    if pad:
+        objs.append(b"<</Length %d>>stream\n%s\nendstream" % (pad, b"\0" * pad))
+    out, at = b"%PDF-1.4\n", []
+    for i, o in enumerate(objs, 1):
+        at.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (i, o)
+    x = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1) + b"".join(b"%010d 00000 n \n" % a for a in at)
+    return out + b"trailer<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, x)
+
+
+def can_read_pdfs():
+    try:
+        return pdf.to_text(make_pdf("x"))[1] == 1
+    except (pdf.PdfError, OSError):
+        return False
+
+
 class WebFetchTool(unittest.TestCase):
     """web_fetch end to end against a loopback server: HTML converted, other types untouched, tainted."""
 
@@ -123,6 +152,15 @@ class WebFetchTool(unittest.TestCase):
         pages = {"/p.html": ("text/html; charset=utf-8", b"<nav>menu</nav><main><h1>Hi</h1><a href='x'>x</a></main>"),
                  "/t.txt": ("text/plain", b"<b>raw</b>  text\n\n\n\nkept"),
                  "/j": ("application/json", b'{"a": "<p>"}')}
+
+        pages.update({"/a.pdf": ("application/pdf", make_pdf("Hello page one", "Second page")),
+                      "/unmarked": ("application/octet-stream", make_pdf("Served as bytes")),
+                      "/empty.pdf": ("application/pdf", make_pdf("")),
+                      "/broken.pdf": ("application/pdf", b"%PDF-1.4\nnothing else"),
+                      "/big.pdf": ("application/pdf", make_pdf("Behind the padding", pad=T.FETCH_MAX)),
+                      "/about-pdf.txt": ("text/plain", b"x" * 2000 + b"%PDF-1.4 is the first line of a PDF"),
+                      "/pic": ("image/png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"),
+                      "/wide": ("text/plain; charset=utf-16", "hi".encode("utf-16"))})
 
         class H(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -154,6 +192,41 @@ class WebFetchTool(unittest.TestCase):
         self.assertFalse(r.ok)
         self.assertTrue(r.text.startswith("fetch failed:") and r.taints)
         self.assertFalse(T.web_fetch(ctx, "ftp://x").ok)
+
+    def test_not_text(self):
+        ctx = T.Ctx(cwd="/tmp")
+        r = T.web_fetch(ctx, self.base + "/pic")
+        self.assertFalse(r.ok)
+        self.assertIn("not text (image/png)", r.text)
+        self.assertTrue(r.taints)
+        self.assertTrue(T.web_fetch(ctx, self.base + "/wide").ok)
+        self.assertTrue(T.web_fetch(ctx, self.base + "/about-pdf.txt").text.endswith("first line of a PDF"))
+
+    def test_pdf_without_the_tools(self):
+        with mock.patch.object(pdf.shutil, "which", lambda n: None):
+            r = T.web_fetch(T.Ctx(cwd="/tmp"), self.base + "/a.pdf")
+        self.assertFalse(r.ok)
+        self.assertIn("pdftotext isn't installed", r.text)
+        with mock.patch.object(pdf.shutil, "which", lambda n: None if n == "bwrap" else "/usr/bin/" + n):
+            r = T.web_fetch(T.Ctx(cwd="/tmp"), self.base + "/a.pdf")
+        self.assertIn("bubblewrap isn't installed", r.text)     # never parsed outside it
+
+    @unittest.skipUnless(can_read_pdfs(), "needs pdftotext and a working bwrap")
+    def test_pdf(self):
+        ctx = T.Ctx(cwd="/tmp")
+        r = T.web_fetch(ctx, self.base + "/a.pdf")
+        self.assertEqual((r.ok, r.taints, r.text), (True, True, "[page 1]\nHello page one\n\n[page 2]\nSecond page"))
+        self.assertTrue(r.summary.startswith("PDF, 2 pages"))
+        self.assertIn("Served as bytes", T.web_fetch(ctx, self.base + "/unmarked").text)
+        self.assertIn("Behind the padding", T.web_fetch(ctx, self.base + "/big.pdf").text)
+        r = T.web_fetch(ctx, self.base + "/empty.pdf")
+        self.assertFalse(r.ok)
+        self.assertIn("scanned", r.text)
+        r = T.web_fetch(ctx, self.base + "/broken.pdf")
+        self.assertFalse(r.ok)
+        self.assertNotIn("%PDF", r.text)
+        with mock.patch.object(T, "PDF_MAX", 100):
+            self.assertIn("over", T.web_fetch(ctx, self.base + "/a.pdf").text)
 
 
 if __name__ == "__main__":

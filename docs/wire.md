@@ -421,7 +421,8 @@ Sylvia's principle: give the model the material and what it needs to know about 
 (bash: up to 4 + 4 KB; others 24 + 8 KB); the whole text is in `spill`, as before. The description (`shape.py`, plain
 rules, no model) says what it is: JSON with its keys, JSON Lines (and which lines aren't), CSV/TSV with its first line, the headings
 of a page, the lines that mention an error; at most 1000 characters. Tools that cut their own output (`read_file` after 2000 lines,
-`web_fetch` after 2 MB) say so at its end. `tool_result` items over 2 KB carry it as `shape` (string, optional). It is also in the pointer
+`web_fetch` after 2 MB) say so at its end. `web_fetch` gives a PDF (up to 50 MB) as its text, with a `[page N]` line before each page (`pdf.py`:
+pdftotext, in a bwrap without network or files). `tool_result` items over 2 KB carry it as `shape` (string, optional). It is also in the pointer
 that stands in for an old output.
 
 **Toolbox.** Every session has a folder for scripts it writes for itself: `~/.local/share/ligand/toolboxes/<sid>`, `$TOOLBOX` in

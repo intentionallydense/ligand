@@ -16,6 +16,7 @@ import time
 import urllib.request
 from dataclasses import dataclass, field
 
+from . import pdf
 from .htmlmd import html_to_markdown
 
 INLINE_LIMIT = 64 * 1024      # longer outputs are shown as their shape and both ends (shape.py); the rest is in a file
@@ -173,6 +174,7 @@ def edit_file(ctx: Ctx, path: str, old: str, new: str, replace_all: bool = False
 
 
 FETCH_MAX = 2_000_000     # bytes
+PDF_MAX = 50_000_000      # of a PDF, which is no use in part
 
 
 def web_fetch(ctx: Ctx, url: str) -> ToolResult:
@@ -183,8 +185,21 @@ def web_fetch(ctx: Ctx, url: str) -> ToolResult:
         with urllib.request.urlopen(req, timeout=30) as r:
             data = r.read(FETCH_MAX + 1)
             ctype = r.headers.get("content-type", "")
+            if pdf.is_pdf(data):
+                data += r.read(PDF_MAX + 1 - len(data))
     except Exception as e:  # noqa: BLE001 - report any fetch failure to the model
         return ToolResult(False, f"fetch failed: {e}", "error", taints=True)
+    if pdf.is_pdf(data):
+        if len(data) > PDF_MAX:
+            return ToolResult(False, f"this PDF is over {PDF_MAX // 1_000_000} MB; get it with curl and read it with pdftotext", "too large", taints=True)
+        try:
+            text, pages = pdf.to_text(data, IN_SANDBOX)
+        except pdf.PdfError as e:
+            return ToolResult(False, f"this is a PDF ({len(data)} bytes), and its text can't be read: {e}. curl gets the file itself.",
+                              "unreadable PDF", taints=True)
+        return ToolResult(True, text, f"PDF, {pages} page{'s' * (pages != 1)}, {len(data)} bytes", taints=True)
+    if b"\0" in data[:8192] and not re.search(r"utf-?(16|32)", ctype, re.I):
+        return ToolResult(False, f"this is not text ({ctype or 'no content type'}); curl gets the file itself", "not text", taints=True)
     cut, data = len(data) > FETCH_MAX, data[:FETCH_MAX]
     text = data.decode("utf-8", errors="replace")
     if "html" in ctype:
@@ -700,7 +715,7 @@ TOOLS = {
     "edit_file": (_schema("edit_file", "Replace exact text in a file. `old` must be unique unless replace_all.",
                           {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"},
                            "replace_all": {"type": "boolean"}}, ["path", "old", "new"]), edit_file),
-    "web_fetch": (_schema("web_fetch", "Fetch a URL and return its text (HTML pages as Markdown of the main content). Marks the session as tainted.",
+    "web_fetch": (_schema("web_fetch", "Fetch a URL and return its text (HTML pages as Markdown of the main content, PDFs as plain text by page). Marks the session as tainted.",
                           {"url": {"type": "string"}}, ["url"]), web_fetch),
 }
 
