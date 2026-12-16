@@ -47,7 +47,7 @@ class Scripted:
             line = c[c.index("[ligand job notice]"):].splitlines()[0]
             if "loop-me" in line:   # an agent that keeps itself busy with short jobs
                 yield ("tool_call", {"id": f"call_{time.time_ns()}", "name": "bash",
-                                     "arguments": json.dumps({"command": "echo loop-me", "background": True})})
+                                     "arguments": json.dumps({"command": "sleep 0.7; echo loop-me", "background": True})})
             else:
                 yield ("text", "saw: " + line)
         elif last["role"] == "user" and ":" in c:
@@ -421,9 +421,9 @@ if "rewrite-me" in cmd:
         from ligand import jobs as J
         self.runner.transcript.sync = lambda s: None   # it takes a moment, in which a job can end in the turn that started it
         s = self.session()
-        self.say(s["id"], "bg: echo loop-me")
+        self.say(s["id"], "bg: sleep 0.7; echo loop-me")     # longer than the turn that starts it, or it wakes nobody
         paused = self.until(lambda: [i for i in self.store.items(s["id"]) if i.get("kind") == "job_wake_paused"],
-                            timeout=20, msg="wake cap")
+                            timeout=40, msg="wake cap")
         self.assertEqual(paused[0]["reason"], "cap")
         self.until(lambda: not self.runner.busy(s["id"]) and all(
             j["state"] != "running" for j in self.jobs(s["id"])))
@@ -436,7 +436,7 @@ if "rewrite-me" in cmd:
         time.sleep(0.4)
         self.assertEqual(self.prov.calls, calls)
         # a human message resets the count: the next job wakes the agent again
-        self.say(s["id"], "bg: echo after-human")
+        self.say(s["id"], "bg: sleep 0.7; echo after-human")
         self.until(lambda: any("saw:" in (i.get("text") or "") and "after-human" in i["text"]
                                for i in self.store.items(s["id"]) if i["type"] == "message"), msg="wake after reset")
 
