@@ -151,6 +151,25 @@ def read_text(ctx: Ctx, path: str, within: str | None = None) -> ToolResult:
     return ToolResult(True, json.dumps(_read(path, within), ensure_ascii=False), "ok")
 
 
+NEWS_MAX = 64 * 1024     # bytes of the digest file that are read
+
+
+def read_news(ctx: Ctx, path: str) -> ToolResult:
+    """Internal: the news digest (project.py). Someone else writes that folder, so: only a regular file that really is at
+    this path, never a link (its target would go into every prompt), and never more than NEWS_MAX of it."""
+    import stat as _st
+    fp = os.path.abspath(os.path.expanduser(path))
+    try:
+        fd = os.open(fp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as e:
+        return ToolResult(False, f"{path}: {e.strerror}", "error")
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not _st.S_ISREG(st.st_mode) or st.st_nlink != 1 or os.path.realpath(fp) != fp:
+            return ToolResult(False, f"{path} is not a plain file at that path", "error")
+        return ToolResult(True, json.dumps({"text": f.read(NEWS_MAX).decode("utf-8", "replace")}), "ok")
+
+
 def write_text(ctx: Ctx, path: str, content: str | None, base_sha: str | None,
                allow_symlink: bool = False) -> ToolResult:
     """Internal: write `content` only if the file's current sha is `base_sha` (None = must not exist yet);
@@ -271,5 +290,5 @@ def stale_refs(ctx: Ctx, path: str, cwd: str | None = None) -> ToolResult:
                                        ensure_ascii=False), f"{len(missing)} missing")
 
 
-INTERNAL = {"context_files": context_files, "read_text": read_text, "write_text": write_text,
+INTERNAL = {"context_files": context_files, "read_text": read_text, "read_news": read_news, "write_text": write_text,
             "stale_refs": stale_refs}

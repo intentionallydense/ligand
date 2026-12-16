@@ -93,11 +93,12 @@ export function renderProposalReasonHtml(p) {
   `;
 }
 
-// Render control (`Cc`) and format (`Cf`, e.g. bidi overrides U+202E, zero-width U+200B, Unicode tags U+E0061)
+// Render control (`Cc`), format (`Cf`, e.g. bidi overrides U+202E, zero-width U+200B, Unicode tags U+E0061), private-use and
+// default-ignorable (`DI`, e.g. variation selectors, which can spell out whole hidden sentences)
 // characters—except ordinary `\n` and `\t`—as visible `⟨U+XXXX⟩` escapes so file views and diffs never hide them.
 export function revealInvisibleChars(text) {
   const norm = String(text ?? "").replace(/\r\n/g, "\n");
-  return norm.replace(/[\p{Cc}\p{Cf}]/gu, (ch) => {
+  return norm.replace(/[\p{Cc}\p{Cf}\p{Co}\p{Zl}\p{Zp}\p{DI}\u2800]/gu, (ch) => {
     const cp = ch.codePointAt(0);
     if (cp === 0x0a || cp === 0x09) return ch;
     return `⟨U+${cp.toString(16).toUpperCase().padStart(4, "0")}⟩`;
@@ -1563,7 +1564,7 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
                 .catch(async (e) => {
                   if (e?.status === 409) {
                     skillsData = await api.getSkills({ sessionId: hasSession ? session.id : "" }).catch(() => skillsData);
-                    statusNotice = `⚠ ${selectedSkillFilePath} changed since the skill list was loaded — reloaded latest files.`;
+                    statusNotice = `⚠ ${selectedSkillFilePath} changed since the skill list was loaded — reloaded. Other files may have changed too: look at all of them again before approving.`;
                     statusTone = "warn";
                   } else {
                     skillFileError = e?.message || `Failed to read ${selectedSkillFilePath}.`;
@@ -1573,7 +1574,7 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
               if (fetched) {
                 if (fetched.exists !== false && !fetched.error && fRec.sha && fetched.sha !== fRec.sha) {
                   skillsData = await api.getSkills({ sessionId: hasSession ? session.id : "" }).catch(() => skillsData);
-                  statusNotice = `⚠ ${selectedSkillFilePath} changed since the skill list was loaded — reloaded latest files.`;
+                  statusNotice = `⚠ ${selectedSkillFilePath} changed since the skill list was loaded — reloaded. Other files may have changed too: look at all of them again before approving.`;
                   statusTone = "warn";
                 } else {
                   skillFilesCache.set(cacheKey, fetched);

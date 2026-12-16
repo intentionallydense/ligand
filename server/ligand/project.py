@@ -230,7 +230,7 @@ class Project:
             snap["skills"] = (self.snap.get(sid) or {}).get("skills") or []
         if self.digest:
             try:
-                snap["digest"] = self.call("read_text", {"path": self.digest["path"]})["text"]
+                snap["digest"] = self.call("read_news", {"path": self.digest["path"]})["text"]
             except (ProjectError, ValueError):      # nobody's session depends on the news
                 snap["digest"] = (self.snap.get(sid) or {}).get("digest") or ""
         with self.lock:
@@ -242,7 +242,7 @@ class Project:
         if not (text or "").strip():
             return ""
         most = self.digest.get("max_chars") or DIGEST_MAX
-        text = re.sub(r"</?\s*news-digest[^>]*>", "", text, flags=re.I)
+        text = "".join(c for c in text.replace("<", "‹") if c in "\n\t" or not SK.unseen(c))     # no tag of any kind, nothing invisible
         more = f"\n(Cut after {most} characters; the rest is in the file.)" if len(text) > most else ""
         return f"<news-digest path=\"{self.digest['path']}\">\n{self.digest.get('intro') or DIGEST_INTRO}\n\n{text[:most].strip()}{more}\n</news-digest>"
 

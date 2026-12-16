@@ -56,9 +56,19 @@ def frontmatter(text: str) -> dict[str, str]:
     return out
 
 
+# Unicode's Default_Ignorable_Code_Point, which Python doesn't know, and the blank braille pattern
+IGNORABLE = [(0xAD, 0xAD), (0x34F, 0x34F), (0x61C, 0x61C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x200B, 0x200F),
+             (0x202A, 0x202E), (0x2060, 0x206F), (0x2800, 0x2800), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0),
+             (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF)]
+
+
+def unseen(c: str) -> bool:
+    """A character that a person reading the text wouldn't see, or that breaks its lines."""
+    return unicodedata.category(c) in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or any(a <= ord(c) <= b for a, b in IGNORABLE)
+
+
 def _plain(text: str, what: str) -> None:
-    """Refuse characters that a person approving it wouldn't see: control, format, private and unassigned ones, broken names."""
-    odd = next((c for c in text if unicodedata.category(c)[0] == "C"), None)
+    odd = next((c for c in text if unseen(c)), None)
     if odd:
         raise SkillError(f"{what} has an invisible character (U+{ord(odd):04X}) in it")
 
@@ -102,6 +112,7 @@ def look(folder: str, scope: str, within: str | None) -> dict:
     out = {"dir": folder, "path": os.path.join(folder, "SKILL.md"), "scope": scope, "name": os.path.basename(folder),
            "description": "", "sha": None, "files": [], "text": ""}
     try:
+        _plain(folder, "the folder's path")       # it is in the prompt, too
         real = os.path.realpath(folder)
         if within is not None and not _inside(real, os.path.realpath(within)):
             raise SkillError(f"it resolves to {real}, outside the project")
