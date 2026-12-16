@@ -226,9 +226,10 @@ class Jobs:
         took = _dur((_epoch(ended) or time.time()) - (_epoch(j["started"]) or time.time()))
         what = {"exited": f"exited {j['exit_code']}", "lost": "was lost (its process is gone and left no exit "
                 "code: the machine or worker may have restarted)", "killed": "was killed"}.get(j["state"], j["state"])
-        tail = (st.get("tail") or "").rstrip()
-        text = f"Background job {j['id']} (`{j['command'][:200]}`) {what} after {took}." \
-            + (f"\nLast lines of {j['log']}:\n```\n{tail}\n```" if tail else f"\nNo output (log: {j['log']}).")
+        # indented, every line: a log must not be able to end the quote and go on as "[sent ...]", a person's message
+        tail = "\n".join("    " + x for x in (st.get("tail") or "").rstrip().splitlines())
+        text = f"Background job {j['id']} (`{' '.join(j['command'].split())[:200]}`) {what} after {took}." \
+            + (f"\nLast lines of {j['log']}:\n\n{tail}" if tail else f"\nNo output (log: {j['log']}).")
         self.deliver(sid, text, j)
 
     def deliver(self, sid: str, text: str, job: dict) -> None:

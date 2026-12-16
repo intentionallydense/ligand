@@ -55,14 +55,19 @@ def _env(ctx: Ctx, more: dict | None = None) -> dict:
 
 def _own_tmp(sid: str) -> dict:
     """{TMPDIR: a folder only this session uses}, so that two sessions' temporary files don't meet. (A sandbox has a /tmp of
-    its own.) Short, because sockets go in there and their paths may have 107 characters. {} if it can't be had."""
-    d = os.path.join(tempfile.gettempdir(), "ligand-" + re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:40])
-    try:
-        os.makedirs(d, mode=0o700, exist_ok=True)
-        st = os.lstat(d)      # /tmp is for everyone: someone else may have put something there under that name
-        return {"TMPDIR": d} if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077 else {}
-    except OSError:
-        return {}
+    its own.) Short, because sockets go in there and their paths may have 107 characters. If it can't be had, one in ~/.cache. Never
+    unset: `rm -rf "$TMPDIR"/*` would then mean /*."""
+    name = "ligand-" + re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:40]
+    for parent in (tempfile.gettempdir, lambda: os.path.expanduser("~/.cache/ligand-tmp")):
+        try:
+            d = os.path.join(parent(), name)   # gettempdir() itself fails when no folder can be written to (a full disk)
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            st = os.lstat(d)      # /tmp is for everyone: someone else may have put something there under that name
+            if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077:
+                return {"TMPDIR": d}
+        except OSError:
+            pass
+    return {"TMPDIR": "/nonexistent/" + name}   # commands that need it say so; the others run
 
 
 def _toolbox_ready(ctx: Ctx, command: str, env: dict) -> None:

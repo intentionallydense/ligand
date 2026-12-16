@@ -263,6 +263,7 @@ class E2E(unittest.TestCase):
         new = next(i for i in items if i.get("recovered"))
         self.assertEqual((new["text"], new["queued"], new["actor"]), ("was queued", False, self.human["id"]))
         was = st.item(sid, old["id"])
+        self.assertEqual(new["sent_at"], was["at"])      # when it was written, not when ligand came back
         self.assertEqual((was["cancelled"], was["queued"], was["moved_to"]), (True, False, new["id"]))
         self.assertNotIn("moved_to", st.item(sid, gone["id"]))
         notes = [i["text"] for i in items if i["type"] == "notice" and i["turn"] == q["id"]]

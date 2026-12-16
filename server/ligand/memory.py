@@ -191,7 +191,7 @@ def _images(it: dict, old: bool = False) -> int:
 
 def _size(it: dict) -> int:
     if it["type"] == "message":
-        return text_size(it.get("text") or "") + _images(it) + (STAMP_CHARS if is_user(it) else 0)
+        return text_size(it.get("text") or "") + _images(it) + (STAMP_CHARS if is_user(it) and not it.get("hook_feedback") else 0)
     if it["type"] == "tool_call":
         return text_size(json.dumps(it.get("args"), ensure_ascii=False)) + 40
     if it["type"] == "tool_result":
@@ -218,7 +218,7 @@ def sent_sizes(raw: list[dict], cut: int, offset: int, elide_min: int) -> list[i
             stub = STUB_CHARS + min(len(it.get("shape") or ""), STUB_SHAPE)
             out.append((stub if old and len(text) > elide_min else text_size(text)) + 40 + _images(it, old))
         elif it["type"] == "message":
-            out.append(text_size(it.get("text") or "") + _images(it, old) + (STAMP_CHARS if is_user(it) else 0))
+            out.append(text_size(it.get("text") or "") + _images(it, old) + (STAMP_CHARS if is_user(it) and not it.get("hook_feedback") else 0))
         else:
             out.append(_size(it))
     return out
@@ -245,9 +245,12 @@ def turns(a: int, b: int) -> str:
 
 
 def stamp(it: dict) -> str:
-    """When a person's message was sent, put before it. It never changes, so it costs the provider's cache nothing."""
+    """When a person's message was sent, put before it. It never changes, so it costs the provider's cache nothing.
+    Not on a Stop hook's feedback: no person sent that. `sent_at`: it waited in the queue over a restart."""
+    if it.get("hook_feedback"):
+        return ""
     try:
-        at = datetime.fromisoformat(str(it.get("at")).replace("Z", "+00:00")).astimezone(timezone.utc)
+        at = datetime.fromisoformat(str(it.get("sent_at") or it.get("at")).replace("Z", "+00:00")).astimezone(timezone.utc)
     except ValueError:
         return ""
     return f"[sent {at:%a %Y-%m-%d %H:%M} UTC]\n"
@@ -376,7 +379,7 @@ def ledger(r: dict, items: list[dict]) -> str:
             lines.append(f"- (turn {tn[it['seq']]}) [pinned: in full below]")
             continue
         t = " ".join([it.get("text") or ""] + [f"[image: {a.get('name')}]" for a in it.get("attachments") or []]).strip()
-        lines.append(f"- (turn {tn[it['seq']]}) " + (t if len(t) <= LEDGER_ITEM else t[:LEDGER_ITEM] + " [...]"))
+        lines.append(f"- (turn {tn[it['seq']]}) " + "(a Stop hook, not the user:) " * bool(it.get("hook_feedback")) + (t if len(t) <= LEDGER_ITEM else t[:LEDGER_ITEM] + " [...]"))
     out = "\n".join(lines)
     if len(out) <= LEDGER_PER_RECALL:
         return out
@@ -428,8 +431,10 @@ def continuing(items: list[dict], first: dict, tn: dict, before: list[dict]) -> 
     text = (u or {}).get("text", "")
     if len(text) > LEDGER_ITEM * 2:
         text = text[:LEDGER_ITEM * 2] + " [...]"
+    text = " ".join([text] * bool(text) + [f"[image: {a.get('name')}]" for a in (u or {}).get("attachments") or []])
+    whose = "what a Stop hook said, not the user" if (u or {}).get("hook_feedback") else "the user's message from its start"
     return {"role": "user", "content": f"[ligand memory] (From ligand: you are continuing user turn {tn.get(first['seq'], '?')}. "
-                                       f"This is the user's message from its start, repeated, not a new one:)\n{text}"}
+                                       f"This is {whose}, repeated, not a new one:)\n{text}"}
 
 
 def split(items: list[dict]) -> tuple[list[dict], list[dict]]:

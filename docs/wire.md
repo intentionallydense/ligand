@@ -185,7 +185,7 @@ GET    /api/sessions/:id/items?after=seq&upto=seq   paging; `upto` (optional, in
 GET    /api/sessions/:id/context          what is in the model's context window; POST fold, recalls, pins, elided: see Context
 POST   /api/sessions/:id/input            {client_id, text, attachments[], context_view?} -> idempotent on client_id
                                           A message still queued when the server restarts isn't answered on its own: it
-                                          moves to the end of the conversation as a new item (`recovered: true`; the old
+                                          moves to the end of the conversation as a new item (`recovered: true`, `sent_at`: when it was written; the old
                                           one gets `cancelled: true, moved_to`), with a notice, and the next turn includes it
 POST   /api/sessions/:id/interrupt
 POST   /api/sessions/:id/grants           add/remove a grant (human only)
@@ -384,7 +384,7 @@ Additive session field (kept in step by `session.updated` patches `{"jobs": [...
 Running jobs are all kept; the last 20 finished ones stay listed (their logs stay on disk, pruned after 30 days).
 
 When a job ends on its own (not via a kill), ligand appends a `notice` item
-`{ "kind": "job", "text": "Background job job_... (`cmd`) exited 0 after 4m 2s.\nLast lines of <log>: ...", "job": Job }`.
+`{ "kind": "job", "text": "Background job job_... (`cmd`) exited 0 after 4m 2s.\nLast lines of <log>:\n\n    ..." (the log indented), "job": Job }`.
 The model sees this notice as a user-side message, so it can react. Delivery reuses queue/steer:
 - turn running: the notice joins that turn (`item.turn` = running turn) and the model sees it at its next step;
 - idle: ligand starts a new turn (`turn.started` with `actor` = the session's agent, `wake: "job"`, `client_id`
@@ -435,12 +435,13 @@ doesn't see the others; what it put there is still there if a person later takes
 
 **What the model is told about itself, time and ligand** (12-16, from a DeepSeek session's complaints):
 - The system prompt names the model and the day the session started. No clock in it: it would cost the provider's cache every turn.
-- Each message from a person starts with `[sent Wed 2026-12-16 14:30 UTC]` (from the item's `at`, so it never changes). Only in what
+- Each message from a person starts with `[sent Wed 2026-12-16 14:30 UTC]` (from the item's `sent_at`, else `at`, so it never changes); Stop-hook feedback doesn't. Only in what
   the model gets: `text` of the item is as it was typed.
 - A memory is announced as ligand's doing ("From ligand, not the user; nobody is asking you anything here"), not asked for with a
   question. The notes themselves still stand as the model's own message. No model call is made for that, and memories aren't among
   what `session_recall` searches.
-- `$TMPDIR` is the session's own: `/tmp/ligand-<sid>` outside a sandbox; in one, `/tmp`, which is private to it.
+- `$TMPDIR` is the session's own: `/tmp/ligand-<sid>` outside a sandbox (`~/.cache/ligand-tmp/…` if that can't be used; never unset); in one, `/tmp`, which is private to it.
+- The marks `[ligand` and `[sent` count only in user-role messages. In tool output, files, pages and job logs they are text, and the base prompt says so.
 
 ## System prompt & project state (12-15; draft — pending Mica's confirmation)
 What the model sees as `messages[0]`: ligand's **base prompt** (editable, stored in the DB; `{display}` and `{cwd}`

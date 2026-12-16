@@ -548,7 +548,8 @@ class Store:
             sid, t = it["session"], now()
             with self.lock:
                 top = self.db.execute("SELECT MAX(seq) FROM items WHERE session=?", (sid,)).fetchone()[0]
-                new = {**it, "id": new_id("itm"), "seq": top + 1, "at": t, "queued": False, "recovered": True}
+                new = {**it, "id": new_id("itm"), "seq": top + 1, "at": t, "sent_at": it.get("sent_at") or it["at"],
+                       "queued": False, "recovered": True}
                 note = {"id": new_id("itm"), "session": sid, "turn": it["turn"], "seq": top + 2, "actor": it["actor"],
                         "at": t, "type": "notice", "kind": "info",
                         "text": "ligand restarted while this message was queued, so it wasn't answered. The agent will "
