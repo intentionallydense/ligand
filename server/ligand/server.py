@@ -23,6 +23,7 @@ from . import switch as SW
 from . import search as S
 from .loop import Runner
 from .wiki import WikiError
+from .board import BoardError
 from . import skills as SK
 from .project import ProjectError
 from .loop import NOTES_MAX
@@ -80,6 +81,11 @@ class Api:
             ("PATCH", r"/api/wiki/pages/([^/]+)", self.wiki_patch),
             ("POST", r"/api/wiki/pages/([^/]+)/move", self.wiki_move),
             ("POST", r"/api/wiki/talk/([^/]+)", self.wiki_talk),
+            ("GET", r"/api/board/threads", self.board_threads),
+            ("GET", r"/api/board/threads/(\d{1,15})", self.board_thread),
+            ("GET", r"/api/board/search", self.board_search),
+            ("GET", r"/api/board/posts", self.board_posts),
+            ("POST", r"/api/board/posts", self.board_post),
             # system prompt: base text (DB), house rules + project instructions (real files, via the worker)
             ("GET", r"/api/prompt/base", self.get_base_prompt),
             ("PUT", r"/api/prompt/base", self.put_base_prompt),
@@ -370,6 +376,33 @@ class Api:
     def wiki_talk(self, me, body, q, slug):
         return 200, self.wiki.talk(me, unquote(slug), body.get("text", ""), body.get("heading", ""),
                                    body.get("client_id", ""))
+
+    # ---- board (board.py) --------------------------------------------------------------------------------------
+    @property
+    def board(self):
+        if not self.runner.board:
+            raise BoardError(404, "this ligand has no board")
+        return self.runner.board
+
+    def board_threads(self, me, body, q):
+        limit, before = min(100, max(1, int(self._q(q, "limit", "30") or 30))), self._q(q, "before")
+        return 200, {**self.board.threads(me["id"], self._q(q, "q", ""), self._q(q, "tag", ""), int(before) if before else None, limit),
+                     **({"closed": self.board.importing} if self.board.importing else {})}
+
+    def board_thread(self, me, body, q, n):
+        posts = self.board.thread(int(n), me["id"])
+        return 200, {"thread": {"id": posts[0]["id"], "subject": posts[0]["subject"]}, "posts": posts}
+
+    def board_search(self, me, body, q):
+        return 200, {"posts": self.board.search(self._q(q, "q", ""), min(100, max(1, int(self._q(q, "limit", "20") or 20))))}
+
+    def board_posts(self, me, body, q):
+        return 200, {"posts": self.board.after(int(self._q(q, "after", "0") or 0))}
+
+    def board_post(self, me, body, q):
+        p, missed, new = self.board.post(self.board.participant_author(me, body.get("says")), body.get("body", ""), body.get("subject", ""),
+                                         body.get("reply_to"), body.get("client_id"))
+        return 201 if new else 200, {"post": p, "missed": missed}
 
     # each handler: (me, body, query, *groups) -> (status, json)
     def get_models(self, me, body, q):
@@ -924,6 +957,8 @@ def make_handler(api: Api):
             me = store.participant_by_key(auth[7:].strip()) if auth.startswith("Bearer ") else None
             if not me or self.headers.get("X-Ligand") != "1":
                 return self._send(401, {"error": "need Bearer key and X-Ligand: 1"})
+            if me.get("trust") == "door":
+                return self._send(403, {"error": "this key is only for the board"})
             secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
             data = json.dumps({"participant": me}).encode()
             self.send_response(200)
@@ -943,6 +978,8 @@ def make_handler(api: Api):
             me = self._me()
             if not me:
                 return self._send(401, {"error": "unauthorized"})
+            if me.get("trust") == "door" and (method, u.path) not in (("GET", "/api/board/posts"), ("POST", "/api/board/posts")):
+                return self._send(403, {"error": "this key is only for the board"})     # every user of the machine has it
             if method != "GET" and self.headers.get("X-Ligand") != "1":
                 return self._send(403, {"error": "missing X-Ligand: 1"})
             q = parse_qs(u.query)
@@ -967,7 +1004,7 @@ def make_handler(api: Api):
                 if m == method and mt:
                     try:
                         code, obj = fn(me, body, q, *mt.groups())
-                    except WikiError as e:
+                    except (WikiError, BoardError) as e:
                         code, obj = e.status, {"error": str(e)}
                     except ProjectError as e:   # the worker couldn't read/write the file
                         code, obj = 502, {"error": str(e)}
@@ -1066,7 +1103,7 @@ def make_handler(api: Api):
                                 visible[ses] = bool(s and api._visible(me, s))
                             if not visible[ses]:
                                 continue
-                        if not ses and typ not in ("participant.created", "wiki.edited", "prompt.updated"):
+                        if not ses and typ not in ("participant.created", "wiki.edited", "prompt.updated", "board.posted", "board.imported"):
                             continue
                         self.wfile.write(f"id: {seq}\nevent: {typ}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
                                          .encode())

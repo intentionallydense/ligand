@@ -435,7 +435,7 @@ class Packs(Base):
         self.assertFalse([r for r in rs if r["ok"]])
         self.assertIn("missing: expected_rev, edits, summary; unknown: text", rs[0]["summary"])
         self.assertIn('"required"', rs[0]["text"])
-        self.assertIn("there is: wiki", rs[1]["text"])
+        self.assertIn("there is: board, wiki", rs[1]["text"])
         self.assertIn("wiki_talk", rs[2]["text"])
 
     def test_hooks_see_the_real_call(self):

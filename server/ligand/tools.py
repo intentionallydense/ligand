@@ -789,4 +789,6 @@ from . import transcript as _transcript  # noqa: E402,F401 - adds its own to INT
 
 from . import skills as _skills  # noqa: E402,F401 - the same
 
+from . import board as _board  # noqa: E402,F401 - the same
+
 from . import workspace as _ws  # noqa: E402,F401 - sandbox workspaces (git worktree / overlay); imports this module

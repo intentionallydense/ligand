@@ -93,7 +93,8 @@ def main(argv=None):
                     owner=cfg.get("owner"), sandboxes=cfg.get("sandboxes", False),
                     sandbox_ro_paths=cfg.get("sandbox_ro_paths"),
                     fold_budget_tokens=cfg.get("fold_budget_tokens"), tool_packs=cfg.get("tool_packs", True) is not False,
-                    max_steps=cfg.get("max_steps"), digest=cfg.get("digest"))
+                    max_steps=cfg.get("max_steps"), digest=cfg.get("digest"),
+                    board=bool(cfg.get("board")))
     runner.connection_meta = cfg["providers"]
     from .hooks import Hooks   # Claude-Code-compatible hooks: ligand's "hooks" + the session user's ~/.claude/settings.json
     runner.hooks = Hooks(runner.executor, cfg.get("hooks"), cfg.get("claude_settings_hooks", True),
@@ -104,6 +105,14 @@ def main(argv=None):
     n = runner.jobs.resume()   # background jobs left running: keep watching (the worker re-adopts them)
     if n:
         print(f"watching {n} background job(s) from a previous process", flush=True)
+    board = cfg["board"] if isinstance(cfg.get("board"), dict) else {}      # {import: the old board's database, door: a key file}
+    if board.get("door"):
+        runner.board.open_door(board["door"])
+    old = board.get("import")
+    if old:      # the board from before ligand; here, before the first request, so that nobody posts first
+        if not store.setting("board_import"):
+            runner.board.importing = "the old board's posts are being taken over"
+        store.spawn(runner.board.load_old, (old, runner.executor), name="board-import")
     from .switch import resume
     resume(runner)   # before the first request: finish switching off sandboxes that a crash cut short
     from .sandbox import check_interrupted

@@ -26,6 +26,7 @@ from . import shape as SH
 from . import toolbox as TB
 from . import transcript as TR
 from . import packs as PK
+from . import board as B
 from . import tools as T
 from . import usage as U
 from .provider import ProviderError, RateLimited
@@ -101,6 +102,7 @@ WIKI_TOOLS = {
 
 
 WIKI_PACK = PK.Pack("wiki", "read, search, write and discuss pages of the wiki that people and agents here share", WIKI_TOOLS)
+BOARD_PACK = PK.Pack("board", B.ABOUT, B.BOARD_TOOLS, B.NOTE)
 SPILL_MIN = 2048        # tool outputs larger than this are also saved to a file the agent can reopen
 KEEP_TURNS = 3          # outputs from the last N user turns aren't set aside (by "Fold now", or over the rail)
 ELIDE_MIN = 1024        # outputs shorter than this are never elided
@@ -291,10 +293,12 @@ class Runner:
                  model_meta: list | None = None, auto_models: dict | None = None, house_rules: str | None = None,
                  state_model: str | None = None, owner: str | None = None, sandboxes: bool = False,
                  sandbox_ro_paths: list | None = None, fold_budget_tokens: int | None = None, tool_packs: bool = True,
-                 max_steps: int | None = None, digest: dict | None = None):
+                 max_steps: int | None = None, digest: dict | None = None, board: bool = True):
         from .worker import local_executor
         self.wiki = wiki
-        self.packs = {"wiki": WIKI_PACK} if wiki and tool_packs else {}   # config `tool_packs`: false = every tool in full
+        self.board = B.Board(store, lambda: self.project.owner()) if board else None
+        self.packs = {**({"wiki": WIKI_PACK} if wiki else {}), **({"board": BOARD_PACK} if board else {})} \
+            if tool_packs else {}   # config `tool_packs`: false = every tool in full
         self.transcript = TR.Writer(self)
         self.max_steps = MAX_STEPS if max_steps is None else max_steps
         if not isinstance(self.max_steps, int) or isinstance(self.max_steps, bool) or self.max_steps <= 0:
@@ -589,7 +593,8 @@ class Runner:
 
     def tool_schemas(self) -> list:
         return [s for s, _ in T.TOOLS.values()] + [s for s, _ in SESSION_TOOLS.values()] \
-            + (PK.schemas(self.packs) if self.packs else [s for s, _ in WIKI_TOOLS.values()] if self.wiki else [])
+            + (PK.schemas(self.packs) if self.packs else [s for s, _ in [*(WIKI_TOOLS.values() if self.wiki else ()),
+                                                                         *(B.BOARD_TOOLS.values() if self.board else ())]])
 
     ELIDE_MIN, KEEP_TURNS = ELIDE_MIN, KEEP_TURNS
 
@@ -1315,6 +1320,7 @@ class Runner:
             args, bad = {"_raw": c["arguments"]}, f"invalid JSON arguments: {e}"
         else:
             bad = None if name in T.TOOLS or name in SESSION_TOOLS or (self.wiki and name in WIKI_TOOLS) \
+                or (self.board and name in B.BOARD_TOOLS) \
                 or (self.packs and name in ("open_pack", "pack_call")) \
                 else f"unknown tool {name!r}"
         # some providers reuse ids across turns (call_0, functions.x:0); history pairs results by id, so keep ours unique
@@ -1386,6 +1392,8 @@ class Runner:
                 res = PK.open_pack(self.packs, **args)
             elif name in WIKI_TOOLS:
                 res = WIKI_TOOLS[name][1](self.wiki, self._wiki_actor(session), **args)
+            elif name in B.BOARD_TOOLS:
+                res = B.BOARD_TOOLS[name][1](self.board, session, turn=turn["id"], **args)
             else:
                 res = self.executor(name, args, ctx)
         except TypeError as e:
@@ -1395,7 +1403,7 @@ class Runner:
         res.text, res.summary = clean(res.text), clean(res.summary)
         body_ref, text, spill = None, res.text, None
         raw = res.text.encode()
-        no_file = {*SESSION_TOOLS, *WIKI_TOOLS, "open_pack"}
+        no_file = {*SESSION_TOOLS, *WIKI_TOOLS, *B.BOARD_TOOLS, "open_pack"}
         if SPILL_MIN < len(raw) < 3_500_000 and name not in no_file:  # worker line cap 4 MB
             try:   # in the session's spill dir: ligand's own, read-only inside a sandbox (tools.spill_write)
                 w = self.executor("spill_write", {"dir": f"{self.jobs.root}/{_safe(sid)}/spill",
