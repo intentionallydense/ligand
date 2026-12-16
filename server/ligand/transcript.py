@@ -274,4 +274,4 @@ def _write(d: str, content: str, base: int, offset: int, state: dict | None) -> 
     return T.ToolResult(True, json.dumps({"size": size}), "ok")
 
 
-INTERNAL = {"transcript_state": transcript_state, "transcript_write": transcript_write}
+T.INTERNAL.update(transcript_state=transcript_state, transcript_write=transcript_write)

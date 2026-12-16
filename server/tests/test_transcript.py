@@ -375,6 +375,19 @@ class Transcript(Base):
         self.assertIn(f"{SPILL_DIR}/{self.sid}/spill/transcript.md ($TRANSCRIPT", self.model.seen[0][0]["content"])
 
 
+class Imports(unittest.TestCase):
+    def test_any_module_can_be_imported_first(self):
+        import subprocess
+        import sys
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for f in sorted(os.listdir(os.path.join(here, "ligand"))):
+            if f.endswith(".py") and not f.startswith("__"):
+                r = subprocess.run([sys.executable, "-c", f"import ligand.{f[:-3]}; from ligand import tools as T; "
+                                    "assert {'transcript_write', 'ws_create', 'read_text', 'toolbox_look'} <= set(T.INTERNAL)"],
+                                   cwd=here, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, (f, r.stderr[-300:]))
+
+
 class Steps(Base):
     def test_long_turns_and_circles(self):
         n = lambda items: sum(i["type"] == "tool_call" for i in items)      # noqa: E731

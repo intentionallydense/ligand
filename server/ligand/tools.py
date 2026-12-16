@@ -733,8 +733,6 @@ INTERNAL.update(_ctxfiles.INTERNAL)
 from . import toolbox as _toolbox  # noqa: E402
 INTERNAL["toolbox_look"] = _toolbox.toolbox_look
 
-from . import transcript as _transcript  # noqa: E402
-INTERNAL.update(_transcript.INTERNAL)
+from . import transcript as _transcript  # noqa: E402,F401 - adds its own to INTERNAL, so that either may be imported first
 
-from . import workspace as _ws  # noqa: E402 - sandbox workspaces (git worktree / overlay); imports this module
-INTERNAL.update(_ws.INTERNAL)
+from . import workspace as _ws  # noqa: E402,F401 - sandbox workspaces (git worktree / overlay); imports this module

@@ -2387,5 +2387,5 @@ def _locked(fn):
 ws_diff, ws_merge, ws_discard = _locked(_ws_diff), _locked(_ws_merge), _locked(_ws_discard)
 
 
-INTERNAL = {"ws_create": ws_create, "ws_status": ws_status, "ws_diff": ws_diff, "ws_merge": ws_merge,
-            "ws_discard": ws_discard, "ws_source": ws_source, "ws_interrupted": ws_interrupted}
+T.INTERNAL.update(ws_create=ws_create, ws_status=ws_status, ws_diff=ws_diff, ws_merge=ws_merge,
+                  ws_discard=ws_discard, ws_source=ws_source, ws_interrupted=ws_interrupted)
