@@ -30,14 +30,14 @@ class Script:
 
 
 class Silence(unittest.TestCase):
-    def go(self, *replies, notice=False):
+    def go(self, *replies, notice=False, prov=None):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         st = Store(os.path.join(d, "db"))
         self.addCleanup(st.close)
         me, _ = st.add_participant("sylvia", "human", "Sylvia")
-        prov = Script(*replies)
-        r = Runner(st, {"s": prov}, {"m": "s"}, house_rules=os.path.join(d, "none.md"))
+        prov = prov or Script(*replies)
+        r = self.r = Runner(st, {"s": prov}, {"m": "s"}, house_rules=os.path.join(d, "none.md"))
         r.jobs.root = os.path.join(d, "cache")
         r.project.state.delay = 3600
         s = st.create_session({"id": new_id("ses"), "title": "t", "owner": me["id"], "participants": [me["id"]], "agent": st.internal_agent()["id"],
@@ -68,7 +68,7 @@ class Silence(unittest.TestCase):
 
     def test_only_thinking(self):
         n, notes, _ = self.go([("reasoning", "hmm"), done("length")])
-        self.assertEqual(n, EMPTY_TRIES)
+        self.assertEqual(n, 2)
         self.assertIn("longest reply", notes[0])
 
     def test_the_filter_is_not_asked_again(self):
@@ -82,10 +82,31 @@ class Silence(unittest.TestCase):
             self.assertEqual((n, len(notes)), (1, 1))
             self.assertIn(word, notes[0])
 
+    def test_blanks_are_no_reply(self):
+        n, _, items = self.go([("text", " \n"), done()], [("text", "\n"), ("text", "ok"), done()])
+        self.assertEqual((n, [i["text"] for i in items if i["type"] == "message"]), (2, ["go", "\nok"]))
+
+    def test_a_steer_during_a_cut_off_reply_is_answered(self):
+        for last, tries in (([("text", "answer"), done()], 2), ([done()], 1 + EMPTY_TRIES)):
+            prov = Script([("text", "and then"), done("length")], last)
+            stream = prov.stream
+
+            def steer(model, messages, tools, session_id=None, prov=prov, stream=stream):
+                if prov.n == 0:
+                    s = self.r.store.sessions()[0]
+                    self.r.store.add_item(s["id"], self.r.active_turn[s["id"]], s["owner"], "message", {"role": "user", "text": "wait", "steered": True})
+                yield from stream(model, messages, tools, session_id)
+            prov.stream = steer
+            n, notes, items = self.go(prov=prov)
+            self.assertEqual(n, tries)
+            self.assertIn("isn't complete", notes[0])
+            self.assertTrue(items[-1].get("text") == "answer" or "empty" in notes[-1])
+
     def test_what_is_fine(self):
         self.assertEqual(self.go([("text", "hi"), done()])[:2], (1, []))
         self.assertEqual(self.go([("text", "hi"), done(None)])[:2], (1, []))        # a provider that never says why, but said it was over
         self.assertEqual(self.go([done()], notice=True)[:2], (1, []))               # woken, nothing to say
+        self.assertEqual(self.go([CALL, done("tool_calls")], [done()], notice=True)[:2], (2, []))
 
 
 if __name__ == "__main__":

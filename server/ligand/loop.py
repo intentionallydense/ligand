@@ -1090,7 +1090,7 @@ class Runner:
                 else:
                     st.update_item(sid, think_item["id"], append=("text", buf["thinking"]))
                 buf["thinking"] = ""
-            if buf["text"]:
+            if buf["text"] and (msg_item or buf["text"].strip()):      # a reply of nothing but blanks isn't one
                 if msg_item is None:
                     msg_item = st.add_item(sid, turn["id"], agent, "message", {"role": "assistant", "text": buf["text"],
                                                                                  "model": model})
@@ -1221,14 +1221,16 @@ class Runner:
             self.empty.pop(sid, None)
             if why:
                 self._say(session, turn, f"The reply above isn't complete: {why}. Send a message to go on.")
-                self.failed[sid] = "error"
-                return False
+                return False      # not `failed`: what came in meanwhile still gets its answer
             return None
-        asked = any(i["turn"] == turn["id"] and i["type"] == "message" and i.get("role") == "user" for i in self.store.items(sid))
+        # the newest thing that wanted an answer: a message, or only a job's notice?
+        cause = next((i for i in reversed(M.live(self.store.items(sid))) if i["type"] == "message" and i.get("role") == "user"
+                      or i["type"] == "notice" and i.get("kind") in ("job", "late")), None)
+        asked = not cause or not _is_job_notice(cause)
         if not why and not asked:      # woken by a notice, with nothing to say about it
             return None
         n = self.empty[sid] = self.empty.get(sid, 0) + 1
-        if finish != "content_filter" and n < EMPTY_TRIES:
+        if finish != "content_filter" and n < (2 if finish == "length" else EMPTY_TRIES):      # (that one costs a whole long reply each time)
             return True
         self.empty.pop(sid, None)
         self._say(session, turn, f"The model's reply was empty{f': {why}' if why else ''}{f' ({n} times in a row)' if n > 1 else ''}, so the turn "
