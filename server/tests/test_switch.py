@@ -145,7 +145,7 @@ class Git(SwitchBase):
         last = self.model.seen[-1]
         self.alternates(last)
         self.assertNotIn("<sandbox>", last[0]["content"])
-        self.assertIn(f"Session folder: {src}.", last[0]["content"])
+        self.assertIn(f"Your session folder is {src},", last[0]["content"])
         self.assertEqual(self.text(last).count("[ligand sandbox notice]"), 2)
         self.assertIsNone(self.store.session(sid)["workspace_status"])
         self.assertEqual(self.api.get_diff(self.human, {}, {}, sid)[0], 400)

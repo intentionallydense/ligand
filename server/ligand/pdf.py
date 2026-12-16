@@ -11,6 +11,8 @@ import re
 import resource
 import shutil
 import subprocess
+import tempfile
+import threading
 
 TIMEOUT = 60
 MEMORY = 2 * 1024 ** 3        # address space of the parser
@@ -21,8 +23,9 @@ class PdfError(Exception):
     pass
 
 
-def is_pdf(data: bytes) -> bool:
-    return b"%PDF-" in data[:1024]      # whatever the server calls it; some files have a few bytes before the mark
+def is_pdf(data: bytes, ctype: str = "") -> bool:
+    """Whatever the server calls it, but for a web page that speaks of PDFs. Some files have a few bytes before the mark."""
+    return data.startswith(b"%PDF-") or b"%PDF-" in data[:1024] and "html" not in ctype
 
 
 def _argv(tool: str, jail: str | None) -> list[str]:
@@ -50,18 +53,33 @@ def to_text(data: bytes, in_sandbox: bool = False) -> tuple[str, int]:
     jail = None if in_sandbox else shutil.which("bwrap")
     if not in_sandbox and not jail:
         raise PdfError("bubblewrap isn't installed for the ligand worker, and PDFs are only read inside it")
-    try:
-        p = subprocess.run(_argv(os.path.realpath(tool), jail), input=data, capture_output=True, timeout=TIMEOUT, preexec_fn=_limits)
-    except subprocess.TimeoutExpired:
-        raise PdfError(f"pdftotext took over {TIMEOUT} s") from None
-    if p.returncode:
-        why = p.stderr.decode("utf-8", "replace").strip()[-300:]
+    with tempfile.TemporaryFile() as src, tempfile.TemporaryFile() as err:
+        src.write(data)
+        src.seek(0)
+        p = subprocess.Popen(_argv(os.path.realpath(tool), jail), stdin=src, stdout=subprocess.PIPE, stderr=err, preexec_fn=_limits)
+        late = threading.Event()
+        timer = threading.Timer(TIMEOUT, lambda: (late.set(), p.kill()))
+        timer.start()
+        try:
+            out = p.stdout.read(TEXT_MAX + 1)      # no more than that is ever held: a small file can unpack to a huge text
+            cut = len(out) > TEXT_MAX
+            if cut:
+                p.kill()
+            p.wait()
+        finally:
+            timer.cancel()
+            p.stdout.close()
+        err.seek(0)
+        why = err.read(4000).decode("utf-8", "replace").strip()[-300:]
+    if late.is_set():
+        raise PdfError(f"pdftotext took over {TIMEOUT} s")
+    if p.returncode and not cut:
         raise PdfError("it needs a password" if "password" in why.lower() else f"pdftotext failed: {why or p.returncode}")
-    pages = p.stdout[:TEXT_MAX].decode("utf-8", "replace").split("\f")
+    pages = out[:TEXT_MAX].decode("utf-8", "replace").split("\f")
     if len(pages) > 1 and not pages[-1].strip():
         pages.pop()                     # every page ends with a form feed
     if not any(t.strip() for t in pages):
         raise PdfError("it has no text in it (probably scanned pages); `pdftoppm -png` makes images of them for view_image")
     pages = [re.sub(r"\n{3,}", "\n\n", t).strip() for t in pages]
     body = "\n\n".join(f"[page {i}]\n{t}" for i, t in enumerate(pages, 1))
-    return body + (f"\n\n[ligand: only the first {TEXT_MAX} bytes of text are here]" if len(p.stdout) > TEXT_MAX else ""), len(pages)
+    return body + (f"\n\n[ligand: only the first {TEXT_MAX} bytes of text are here]" if cut else ""), len(pages)

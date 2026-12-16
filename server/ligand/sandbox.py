@@ -263,12 +263,15 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
          "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
     if home:
         a += ["--tmpfs", home]
-    if sp.get("covered"):   # before every bind, so those win; made read-only below, once their mount points exist
-        a += ["--tmpfs", sp["covered"]]
-    if home:
-        for p in keep:
-            a += ["--ro-bind", os.path.realpath(p), p]
-        for src, dst in sp.get("ro") or []:
+    back_ro = [(os.path.realpath(p), p) for p in keep] + list(sp.get("ro") or []) if home else []
+    cov = sp.get("covered")
+    around = [m for m in back_ro if cov and _under(cov, m[1])]     # a kept folder with the canonical checkout in it: first
+    for src, dst in around:
+        a += ["--ro-bind", src, dst]
+    if cov:   # before every other bind, so those win; made read-only below, once their mount points exist
+        a += ["--tmpfs", cov]
+    for src, dst in back_ro:
+        if (src, dst) not in around:
             a += ["--ro-bind", src, dst]
     a += ["--bind", sp["tmp"], "/tmp", "--ro-bind", sp["spill"], sp["spill"],
           "--setenv", "TRANSCRIPT", sp["spill"] + "/transcript.md"]   # transcript.py

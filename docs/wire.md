@@ -468,9 +468,10 @@ below the instruction files and above what differs per session); the agent reads
 gets the project's skills from the canonical folder, as with instruction files, and its paths are those of its clone.
 
 **Approval.** Sessions that aren't sandboxed, and `git pull`, can write these folders. A skill is in no prompt until the owner approved it
-as it is: the approval holds `sha`, a hash over the path, content and x-bit of every file in the folder (not `__pycache__`, `*.pyc`, `.git`),
+as it is: the approval holds `sha`, a hash over the path, content and x-bit of every file in the folder, without exception,
 and is in ligand's database. After any change the status is `changed` and the skill is left out until it is approved again. A folder with a
-symlink in it, over 300 files or 10 MB, or without a name and description is `invalid`. This decides what ligand recommends; it doesn't
+symlink in it, over 300 files and folders or 10 MB, with an invisible character in a file name or the description, with a SKILL.md over 256 KB, or
+without a name and description is `invalid`. This decides what ligand recommends; it doesn't
 stop an agent from reading a folder it finds.
 ```
 GET  /api/skills[?session=:id]   -> {skills: [{name, description, dir, path (of SKILL.md), scope: "home"|"project", text (SKILL.md), sha,
@@ -478,7 +479,8 @@ GET  /api/skills[?session=:id]   -> {skills: [{name, description, dir, path (of 
        approved: null | {sha, by (handle), at, name, description, text, files: {path: [sha, exec]}}}],   // as approved: for a diff
        packs: [{name, about, tools: [{name, description}]}], home, editable_by_viewer}
        without session: only those in the home folder
-GET  /api/skills/file?dir=&path=[&session=]   -> {path, exists, text, sha, truncated?}; only files that the list names
+GET  /api/skills/file?dir=&path=[&session=][&sha=]   -> {path, exists, text, sha, error?, truncated?}; only files that the list names.
+       With `sha` (files[].sha from the list): 409 if the file is no longer that one. The UI always sends it.
 POST /api/skills/approve {dir, sha, session?} -> the skill; owner only; 409 {error, current} if it changed since; 400 if invalid
 POST /api/skills/revoke  {dir}                -> {ok}; owner only
 ```
@@ -486,11 +488,13 @@ Both emit `prompt.updated {kind: "skills", path, sha}` (`sha: null` = revoked) a
 /api/sessions/:id/prompt` has `context.skills: [{name, path, sha}]`.
 
 ## System prompt & project state (12-15; draft — pending Mica's confirmation)
-What the model sees as `messages[0]`: ligand's **base prompt** (editable, stored in the DB; `{display}` and `{cwd}`
-are substituted, other braces are literal) + **house rules** (`<house-rules path=...>`: iodide's `~/.claude/CLAUDE.md`,
+What the model sees as `messages[0]`: ligand's **base prompt** (editable, stored in the DB; `{display}`, `{model}` and `{cwd}`
+are substituted, other braces are literal) + **house rules** (`<house path=...>`: iodide's `~/.claude/CLAUDE.md`,
 read by every agent on tin; config `house_rules` overrides the path) + **project instructions**
 (`<project-instructions path=...>`: `AGENTS.md` then `CLAUDE.md` in each folder from the git root down to the session
-folder; a CLAUDE.md symlinked to AGENTS.md appears once; each file capped at 32 000 chars). Files are real files, read
+folder; a CLAUDE.md symlinked to AGENTS.md appears once; each file capped at 32 000 chars) + skills and what differs per session + at the
+very end the **news digest** (`<news-digest path=...>`), if config `digest: {path, intro?, max_chars? (8000)}` names a file: text from
+elsewhere, fenced and introduced as news. Files are real files, read
 and written by the worker as iodide. They are re-read at the **start of each turn** and held for the whole turn, so an
 edit takes effect at the next turn.
 

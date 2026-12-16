@@ -186,7 +186,7 @@ def _lang(node):
 
 
 class _Renderer:
-    def __init__(self, base_url, store=None):
+    def __init__(self, base_url, store=None, has_math=None):
         self.base = base_url
         self.lines = []           # finished output lines
         self.buf = []             # inline fragments of the block being built
@@ -194,6 +194,7 @@ class _Renderer:
         self.marker = None        # pending list marker for the next emitted line
         self.store = store if store is not None else []   # verbatim snippets (code), by placeholder
         self.list_depth = 0
+        self.has_math = has_math if has_math is not None else {}   # node -> whether there's a formula in it, looked up once
 
     # --- output plumbing ---
     def _keep(self, s):
@@ -290,8 +291,12 @@ class _Renderer:
             self.buf.append(self._keep(f"{mark}{tex}{mark}"))
 
     def _img(self, node):
-        if "mwe-math-fallback" in (node.attrs.get("class") or "") and _find_all(node.parent.parent or node.parent, {"math"}, []):
-            return      # Wikipedia: a picture of the formula beside it
+        if "mwe-math-fallback" in (node.attrs.get("class") or ""):      # Wikipedia: a picture of the formula beside it
+            near = node.parent.parent or node.parent
+            if near not in self.has_math:
+                self.has_math[near] = bool(_find_all(near, {"math"}, []))
+            if self.has_math[near]:
+                return
         alt = (node.attrs.get("alt") or "").strip()
         if alt:
             src = self.url(node.attrs.get("src"))
@@ -361,7 +366,7 @@ class _Renderer:
     _menu = _ul
 
     def _cell(self, node):
-        sub = _Renderer(self.base, self.store)
+        sub = _Renderer(self.base, self.store, self.has_math)
         sub.children(node)
         sub.flush()
         return " ".join(ln.strip() for ln in sub.lines if ln.strip()).replace("|", "\\|")

@@ -270,6 +270,13 @@ class BwrapArgv(unittest.TestCase):
                                            ("--ro-bind", home + "/repo/.git", home + "/repo/.git"),
                                            ("--bind", home + "/c", home + "/c"), ("--remount-ro", home + "/repo"))]
         self.assertEqual(order, sorted(order))
+        skills = home + "/.agents/skills"                       # the checkout is inside a folder that is shown: still covered
+        s["placement"].update(repo=skills + "/x", git_dir=skills + "/x/.git")
+        os.makedirs(skills + "/x/.git")
+        a = SB.bwrap_argv(SB.prepare(SB.spec(s, home + "/cache", [skills])), [], home=home)
+        order = [self.pos(a, *x) for x in (("--ro-bind", skills, skills), ("--tmpfs", skills + "/x"),
+                                           ("--ro-bind", skills + "/x/.git", skills + "/x/.git"), ("--remount-ro", skills + "/x"))]
+        self.assertEqual(order, sorted(order))
 
     def test_missing_bwrap_refuses(self):
         """No silent fallback: without bwrap a sandboxed call runs nothing, and no sandbox can be created."""

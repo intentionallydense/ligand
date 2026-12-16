@@ -53,6 +53,8 @@ def _env(ctx: Ctx, more: dict | None = None) -> dict:
         from .sandbox import cache_dir
         mine = {MARK: ctx.session, "TOOLBOX": os.path.expanduser(folder(ctx.session)), **_own_tmp(ctx.session),
                 "TRANSCRIPT": os.path.expanduser(cache_dir(ctx.session)) + "/spill/transcript.md"}
+        if mine.get("TMPDIR"):   # Python's caches next to an approved skill's scripts would change the skill (skills.py)
+            mine["PYTHONPYCACHEPREFIX"] = mine["TMPDIR"] + "/pycache"
     return {**os.environ, **ctx.env, **(more or {}), **mine}   # in a sandbox, bwrap sets TOOLBOX
 
 
@@ -184,9 +186,10 @@ def _get(url: str) -> tuple[bytes, str]:
     req = urllib.request.Request(url, headers={"User-Agent": "ligand/0.1"})
     with urllib.request.urlopen(req, timeout=30) as r:
         data = r.read(FETCH_MAX + 1)
-        if pdf.is_pdf(data):
+        ctype = r.headers.get("content-type", "")
+        if pdf.is_pdf(data, ctype):
             data += r.read(PDF_MAX + 1 - len(data))
-        return data, r.headers.get("content-type", "")
+        return data, ctype
 
 
 def _arxiv_html(url: str) -> ToolResult | None:
@@ -216,7 +219,7 @@ def web_fetch(ctx: Ctx, url: str) -> ToolResult:
         data, ctype = _get(url)
     except Exception as e:  # noqa: BLE001 - report any fetch failure to the model
         return ToolResult(False, f"fetch failed: {e}", "error", taints=True)
-    if pdf.is_pdf(data):
+    if pdf.is_pdf(data, ctype):
         if len(data) > PDF_MAX:
             return ToolResult(False, f"this PDF is over {PDF_MAX // 1_000_000} MB; get it with curl and read it with pdftotext", "too large", taints=True)
         try:

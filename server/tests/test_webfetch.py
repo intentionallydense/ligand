@@ -159,6 +159,14 @@ class Equations(unittest.TestCase):
                             "<msubsup><mo>∑</mo><mn>1</mn><mi>n</mi></msubsup></math>"), r"$\frac{a}{\sqrt{d_{k}}}∑_{1}^{n}$")
         self.assertEqual(md("<p><math><mfrac><mi>a</mi></mfrac></math> t</p>"), "$a$ t")      # malformed: still its text
 
+    def test_wikipedia_pictures_of_formulas(self):
+        img = "<img class='mwe-math-fallback-image-inline' alt='x^2' src='/x.svg'>"
+        self.assertEqual(md(f"<p>a <span><span><math alttext='x^2'></math></span>{img}</span> b</p>"), "a $x^2$ b")
+        self.assertIn("x^2", md(f"<p>a {img}</p>"))
+        t = time.monotonic()
+        md("<p>" + img * 10_000 + "</p>")
+        self.assertLess(time.monotonic() - t, 5)
+
     def test_deep_nesting_takes_no_longer(self):
         t = time.monotonic()
         self.assertEqual(md("<math>" + "<mrow>" * 5000 + "x"), "$x$")
@@ -176,6 +184,8 @@ class WebFetchTool(unittest.TestCase):
         pages.update({"/a.pdf": ("application/pdf", make_pdf("Hello page one", "Second page")),
                       "/unmarked": ("application/octet-stream", make_pdf("Served as bytes")),
                       "/empty.pdf": ("application/pdf", make_pdf("")),
+                      "/long.pdf": ("application/pdf", make_pdf(*["many words " * 50] * 40)),
+                      "/about.html": ("text/html", b"<!-- %PDF-1.4 --><p>On PDFs</p>"),
                       "/broken.pdf": ("application/pdf", b"%PDF-1.4\nnothing else"),
                       "/big.pdf": ("application/pdf", make_pdf("Behind the padding", pad=T.FETCH_MAX)),
                       "/about-pdf.txt": ("text/plain", b"x" * 2000 + b"%PDF-1.4 is the first line of a PDF"),
@@ -244,6 +254,7 @@ class WebFetchTool(unittest.TestCase):
         self.assertFalse(r.ok)
         self.assertIn("not text (image/png)", r.text)
         self.assertTrue(r.taints)
+        self.assertEqual(T.web_fetch(ctx, self.base + "/about.html").text, "On PDFs")
         self.assertTrue(T.web_fetch(ctx, self.base + "/wide").ok)
         self.assertTrue(T.web_fetch(ctx, self.base + "/about-pdf.txt").text.endswith("first line of a PDF"))
 
@@ -270,6 +281,12 @@ class WebFetchTool(unittest.TestCase):
         r = T.web_fetch(ctx, self.base + "/broken.pdf")
         self.assertFalse(r.ok)
         self.assertNotIn("%PDF", r.text)
+        with mock.patch.object(pdf, "TEXT_MAX", 2000):
+            r = T.web_fetch(ctx, self.base + "/long.pdf")
+        self.assertTrue(r.ok and r.text.endswith("only the first 2000 bytes of text are here]"), r.text[-200:])
+        self.assertLess(len(r.text), 2600)
+        with mock.patch.object(pdf, "TIMEOUT", 0.0001), mock.patch.object(pdf, "_limits", None):
+            self.assertIn("took over", T.web_fetch(ctx, self.base + "/long.pdf").text)
         with mock.patch.object(T, "PDF_MAX", 100):
             self.assertIn("over", T.web_fetch(ctx, self.base + "/a.pdf").text)
 

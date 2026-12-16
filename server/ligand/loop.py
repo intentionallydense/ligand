@@ -291,7 +291,7 @@ class Runner:
                  model_meta: list | None = None, auto_models: dict | None = None, house_rules: str | None = None,
                  state_model: str | None = None, owner: str | None = None, sandboxes: bool = False,
                  sandbox_ro_paths: list | None = None, fold_budget_tokens: int | None = None, tool_packs: bool = True,
-                 max_steps: int | None = None):
+                 max_steps: int | None = None, digest: dict | None = None):
         from .worker import local_executor
         self.wiki = wiki
         self.packs = {"wiki": WIKI_PACK} if wiki and tool_packs else {}   # config `tool_packs`: false = every tool in full
@@ -300,6 +300,8 @@ class Runner:
         if not isinstance(self.max_steps, int) or isinstance(self.max_steps, bool) or self.max_steps <= 0:
             raise ValueError("config max_steps must be a positive whole number")
         self.sandboxes = sandboxes is True   # config `sandboxes`: off unless it is exactly true
+        if digest is not None and not (isinstance(digest, dict) and isinstance(digest.get("path"), str) and digest["path"]):
+            raise ValueError("config digest must be {path, intro?, max_chars?}")
         if not isinstance(sandbox_ro_paths or [], list):
             raise ValueError("config sandbox_ro_paths must be a list of paths")
         self.sandbox_ro_paths = sandbox_ro_paths or []   # shown read-only in every sandbox (sandbox.ro_mounts)
@@ -308,7 +310,7 @@ class Runner:
             raise ValueError("config fold_budget_tokens must be a positive whole number")
         self.windows: dict[str, int | None] = {}      # model id -> its context window, as last known
         self.folder = M.Folder(self)
-        self.project = P.Project(self, house_rules, state_model, owner)   # system prompt files + AGENTS.md pass
+        self.project = P.Project(self, house_rules, state_model, owner, digest)   # system prompt files + AGENTS.md pass
         self.connection_meta: dict = {}
         self.model_meta = list(model_meta or [{"id": m, "provider": p, "label": m} for m, p in models.items()])
         self.auto_models = auto_models   # {"provider": "go", "exclude": [...]} -> list live from the provider

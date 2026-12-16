@@ -34,7 +34,9 @@ let
     host = "127.0.0.1";
     inherit port;
     worker_socket = "/run/ligand-worker/worker.sock";
-    owner = "sylvia";  # participant handle allowed to edit the base prompt and house rules (CLAUDE.md)
+    owner = "sylvia";  # participant handle allowed to edit the base prompt and house rules (LIGAND.md)
+    house_rules = "~/.agents/LIGAND.md";  # what every agent on tin should know, in every prompt
+    digest.path = "/srv/grokbot/share/ai-news-since-cutoff.md";  # grokbot's AI news, at the end of every prompt
     sandbox_ro_paths = [ "~/.agents/skills" ];  # skills (docs/wire.md) are readable in sandboxes too
     sandboxes = true;  # opt-in bwrap sessions with reviewed merge (enabled 2026-12-15 after six review rounds)
     providers.go = {

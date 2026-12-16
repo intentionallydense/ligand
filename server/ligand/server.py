@@ -181,7 +181,11 @@ class Api:
         k = next((x for x in self.project.skills(s) if x["dir"] == d), None)
         if not k or path not in {f["path"] for f in k["files"]}:
             return 404, {"error": "no such file in a skill"}
-        return 200, {**self.project.call("skill_file", {"dir": d, "path": path}), "path": path}
+        f = self.project.call("skill_file", {"dir": d, "path": path})
+        want = self._q(q, "sha")
+        if want and f["sha"] != want:      # else someone could look at one file and approve another
+            return 409, {"error": "the file changed since the list was read; load it again"}
+        return 200, {**f, "path": path}
 
     def approve_skill(self, me, body, q):
         """{dir, sha, session?}: the skill may be in prompts, as it is now. Owner only; 409 if it is no longer as `sha` says."""

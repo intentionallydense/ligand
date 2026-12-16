@@ -93,7 +93,7 @@ def main(argv=None):
                     owner=cfg.get("owner"), sandboxes=cfg.get("sandboxes", False),
                     sandbox_ro_paths=cfg.get("sandbox_ro_paths"),
                     fold_budget_tokens=cfg.get("fold_budget_tokens"), tool_packs=cfg.get("tool_packs", True) is not False,
-                    max_steps=cfg.get("max_steps"))
+                    max_steps=cfg.get("max_steps"), digest=cfg.get("digest"))
     runner.connection_meta = cfg["providers"]
     from .hooks import Hooks   # Claude-Code-compatible hooks: ligand's "hooks" + the session user's ~/.claude/settings.json
     runner.hooks = Hooks(runner.executor, cfg.get("hooks"), cfg.get("claude_settings_hooks", True),

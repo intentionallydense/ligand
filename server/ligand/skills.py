@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import unicodedata
 
 from . import tools as T
 from .ctxfiles import _inside, _read, chain, sha
@@ -26,7 +27,6 @@ NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 ABOUT_MAX = 500                  # chars of a description in the prompt
 PROMPT_MAX = 8_000               # chars of all the lines together
 SKILLS_MAX, FILES_MAX, BYTES_MAX = 100, 300, 10_000_000
-JUNK = {"__pycache__", ".git", ".DS_Store"}
 
 
 class SkillError(Exception):
@@ -56,28 +56,36 @@ def frontmatter(text: str) -> dict[str, str]:
     return out
 
 
+def _plain(text: str, what: str) -> None:
+    """Refuse characters that a person approving it wouldn't see: control, format, private and unassigned ones, broken names."""
+    odd = next((c for c in text if unicodedata.category(c)[0] == "C"), None)
+    if odd:
+        raise SkillError(f"{what} has an invisible character (U+{ord(odd):04X}) in it")
+
+
 def _files(real: str) -> list[dict]:
-    """[{path, size, sha, exec}] of every file of a skill, in order. All of it counts: a script can be swapped, too."""
-    out, total = [], 0
+    """[{path, size, sha, exec}] of every file of a skill, in order, without exception: Python runs what is in a __pycache__."""
+    out, total, seen = [], 0, 0
     for d, dirs, names in os.walk(real, onerror=_raise):
-        dirs[:] = sorted(x for x in dirs if x not in JUNK)
-        for x in dirs:
-            if os.path.islink(os.path.join(d, x)):
-                raise SkillError(f"{os.path.relpath(os.path.join(d, x), real)} is a symlink: what it points to can change unseen")
-        for n in sorted(names):
-            if n in JUNK or n.endswith(".pyc"):
-                continue
+        dirs.sort()
+        seen += len(dirs) + len(names)
+        if seen > FILES_MAX:
+            raise SkillError(f"it is too large to check (over {FILES_MAX} files and folders)")
+        for n in sorted(dirs + names):
             p = os.path.join(d, n)
             rel = os.path.relpath(p, real)
-            if os.path.islink(p) or not os.path.isfile(p):
+            _plain(rel, "a file name")
+            if os.path.islink(p) or n in names and not os.path.isfile(p):
                 raise SkillError(f"{rel} is a symlink or not a regular file: what it holds can change unseen")
+            if n in dirs:
+                continue
             fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
             with os.fdopen(fd, "rb") as f:
                 data, ex = f.read(BYTES_MAX + 1 - total), bool(os.fstat(f.fileno()).st_mode & 0o111)
             total += len(data)
             out.append({"path": rel, "size": len(data), "sha": sha(data), "exec": ex})
-            if len(out) > FILES_MAX or total > BYTES_MAX:
-                raise SkillError(f"it is too large to check (over {FILES_MAX} files or {BYTES_MAX // 1_000_000} MB)")
+            if total > BYTES_MAX:
+                raise SkillError(f"it is too large to check (over {BYTES_MAX // 1_000_000} MB)")
     return out
 
 
@@ -102,12 +110,15 @@ def look(folder: str, scope: str, within: str | None) -> dict:
         md = _read(os.path.join(real, "SKILL.md"), within=real)
         if not md["exists"] or md["sha"] not in {f["sha"] for f in out["files"] if f["path"] == "SKILL.md"}:
             raise SkillError("SKILL.md couldn't be read, or changed meanwhile")
+        if md.get("truncated"):
+            raise SkillError("SKILL.md is over 256 KB: too long to show in full")
         out["text"] = md["text"]
         meta = frontmatter(md["text"])
         out["name"] = meta.get("name") or out["name"]
         out["description"] = " ".join(meta.get("description", "").split())
         if not NAME.fullmatch(out["name"]):
             raise SkillError("its name must be lowercase letters, digits, - and _ (at most 64)")
+        _plain(out["description"], "its description")
         if not out["description"]:
             raise SkillError("it has no description")
     except (SkillError, OSError, UnicodeError) as e:
