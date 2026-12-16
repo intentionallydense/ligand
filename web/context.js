@@ -30,6 +30,65 @@ export const CONTEXT_SECTION_LABELS = {
 const RECALL_TEXT_MAX = 8000;
 const recallMaxChars = (rec) => Math.max(RECALL_TEXT_MAX, String(rec?.text || "").length);
 
+const PACK_SHORT_TOOLS = {
+  wiki: new Set(["read", "search", "create", "patch", "move", "talk"]),
+};
+
+export function unwrapPackArgs(toolName, rawArgs) {
+  const name = String(toolName || "tool");
+  const obj = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
+  if (name !== "pack_call") {
+    return { tool: name, args: obj, pack: "", viaPack: false };
+  }
+  const pack = typeof obj.pack === "string" ? obj.pack.trim() : "";
+  let innerTool = typeof obj.tool === "string" ? obj.tool.trim() : "";
+  if (pack && innerTool && PACK_SHORT_TOOLS[pack]?.has(innerTool)) {
+    innerTool = `${pack}_${innerTool}`;
+  }
+  if (!innerTool) {
+    return { tool: "pack_call", args: obj, pack, viaPack: false };
+  }
+  let inner = obj.args;
+  if (typeof inner === "string") {
+    try {
+      const parsed = JSON.parse(inner);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) inner = parsed;
+    } catch {
+      // Leave unparsed string ignored below if invalid JSON
+    }
+  }
+  const extra = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k !== "pack" && k !== "tool" && k !== "args" && v !== null && v !== undefined) {
+      extra[k] = v;
+    }
+  }
+  const innerObj = inner && typeof inner === "object" && !Array.isArray(inner) ? inner : {};
+  return {
+    tool: innerTool,
+    args: { ...extra, ...innerObj },
+    pack,
+    viaPack: true,
+  };
+}
+
+export function unwrapToolCall(it) {
+  const rawTool = String(it?.tool || "tool");
+  const orig = unwrapPackArgs(rawTool, it?.args);
+  const hasHookArgs = Boolean(it?.hook_args && typeof it.hook_args === "object" && !Array.isArray(it.hook_args));
+  const eff = hasHookArgs ? unwrapPackArgs(rawTool, it.hook_args) : orig;
+  return {
+    tool: eff.tool,
+    args: eff.args,
+    origTool: orig.tool,
+    origArgs: orig.args,
+    pack: eff.pack || orig.pack,
+    viaPack: eff.viaPack || orig.viaPack,
+    origViaPack: orig.viaPack,
+    hasHookArgs,
+  };
+}
+
 function formatClock(iso) {
   if (!iso) return "";
   try {
@@ -1526,9 +1585,11 @@ function renderVerbatimItemsHtml(items, { active, state, ctxData, participantByI
       const res = toolResultsByCall.get(it.call_id);
       const status = it.status === "denied" ? "denied" : res ? (res.ok ? "done" : "error") : it.status || "done";
       const statusCls = status === "done" ? "good" : status === "error" || status === "denied" ? "bad" : "warn";
-      const argsStr =
-        it.args_canonical ||
-        (it.args && typeof it.args === "object" ? JSON.stringify(it.args, null, 2) : "");
+      const resolved = unwrapToolCall(it);
+      const argsStr = resolved.viaPack
+        ? JSON.stringify(resolved.args, null, 2)
+        : it.args_canonical ||
+          (it.args && typeof it.args === "object" ? JSON.stringify(it.args, null, 2) : "");
       const shapeText = typeof res?.shape === "string" ? res.shape.trim() : "";
       const shapeHtml = shapeText
         ? `<span class="tool-shape" title="${escapeHtml(shapeText)}"><span class="tool-shape-label">Shape</span><span class="tool-shape-text">${escapeHtml(shapeText)}</span></span>`
@@ -1537,7 +1598,7 @@ function renderVerbatimItemsHtml(items, { active, state, ctxData, participantByI
         <details class="rr-item rr-tool" data-rr-detail="${escapeHtml(it.id)}">
           <summary>
             <span class="rr-tool-head">
-              <span class="rr-tool-title"><code>${escapeHtml(it.tool || "tool")}</code> ${seqBadge}${res?.summary ? ` — ${escapeHtml(res.summary)}` : ""}</span>
+              <span class="rr-tool-title"><code${resolved.viaPack && resolved.pack ? ` title="via pack_call (${escapeHtml(resolved.pack)})"` : ""}>${escapeHtml(resolved.tool || "tool")}</code> ${seqBadge}${res?.summary ? ` — ${escapeHtml(res.summary)}` : ""}</span>
               <span class="chip ${statusCls}">${escapeHtml(status)}</span>
             </span>
             ${shapeHtml}

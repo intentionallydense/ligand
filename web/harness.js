@@ -32,6 +32,7 @@ import {
   renderHeaderContextRingHtml,
   wireHeaderContextRing,
   syncHeaderContextRing,
+  unwrapToolCall,
 } from "./context.js";
 import { openSearchModal } from "./search.js";
 
@@ -1005,26 +1006,40 @@ export function renderSingleItemHtml(
     const blobHtml = res?.body_ref
       ? `<div style="margin-top:6px;"><a href="/api/blobs/${encodeURIComponent(res.body_ref.blob_id)}" target="_blank" rel="noopener noreferrer">Download full output (${Math.round((res.body_ref.size || 0) / 1024)} KB)</a></div>`
       : "";
-    const args = it.args && typeof it.args === "object" ? it.args : {};
-    const hasHookArgs = Boolean(it.hook_args && typeof it.hook_args === "object");
-    const effectiveArgs = hasHookArgs ? it.hook_args : args;
+    const {
+      tool,
+      args: effectiveArgs,
+      origTool,
+      origArgs,
+      pack,
+      viaPack,
+      origViaPack,
+      hasHookArgs,
+    } = unwrapToolCall(it);
     const cmdText = String(effectiveArgs.command || effectiveArgs.cmd || "").replace(/\s+/g, " ").trim();
-    const isBgBash = it.tool === "bash" && Boolean(effectiveArgs.background || effectiveArgs.run_in_background);
+    const isBgBash = tool === "bash" && Boolean(effectiveArgs.background || effectiveArgs.run_in_background);
     const recallQuery = typeof effectiveArgs.query === "string" ? effectiveArgs.query.trim() : "";
+    const wikiQuery = typeof effectiveArgs.q === "string" ? effectiveArgs.q.trim() : "";
     const targetHint = cmdText
       ? `${isBgBash ? "[bg] " : ""}$ ${cmdText.length > 78 ? cmdText.slice(0, 75) + "…" : cmdText}`
-      : it.tool === "job_status" || it.tool === "job_kill"
-      ? effectiveArgs.job || args.job || ""
-      : it.tool === "job_list"
+      : tool === "job_status" || tool === "job_kill"
+      ? effectiveArgs.job || origArgs.job || ""
+      : tool === "job_list"
       ? ""
-      : it.tool === "notes_update" && typeof effectiveArgs.notes === "string"
+      : tool === "open_pack"
+      ? String(effectiveArgs.pack || origArgs.pack || "")
+      : tool === "notes_update" && typeof effectiveArgs.notes === "string"
       ? `${effectiveArgs.notes.length} chars`
-      : it.tool === "session_recall"
+      : tool === "session_recall"
       ? recallQuery
         ? `"${recallQuery.length > 48 ? recallQuery.slice(0, 45) + "…" : recallQuery}"`
         : effectiveArgs.call_id || ""
-      : it.tool === "view_image"
-      ? effectiveArgs.path || args.path || ""
+      : tool === "wiki_search"
+      ? wikiQuery
+        ? `"${wikiQuery.length > 48 ? wikiQuery.slice(0, 45) + "…" : wikiQuery}"`
+        : ""
+      : tool === "view_image"
+      ? effectiveArgs.path || origArgs.path || ""
       : effectiveArgs.slug && effectiveArgs.new_slug
       ? `[[${effectiveArgs.slug}]] → [[${effectiveArgs.new_slug}]]`
       : effectiveArgs.slug
@@ -1055,8 +1070,8 @@ export function renderSingleItemHtml(
       ? `<div class="tool-hook-denied">${isDeniedByHook ? "⚙ Denied by hook: " : "Denied: "}${escapeHtml(denyReason)}</div>`
       : "";
     const toolBodyText = hasHookArgs
-      ? `--- effective args (hook-rewritten) ---\n${formatToolArgsText(it.tool, it.hook_args, "")}\n\n--- original args ---\n${formatToolArgsText(it.tool, args, it.args_canonical)}`
-      : formatToolArgsText(it.tool, args, it.args_canonical);
+      ? `--- effective args (hook-rewritten) ---\n${formatToolArgsText(tool, effectiveArgs, "")}\n\n--- original args ---\n${formatToolArgsText(origTool, origArgs, origViaPack ? "" : it.args_canonical)}`
+      : formatToolArgsText(origTool, origArgs, origViaPack ? "" : it.args_canonical);
     const summaryNote = denyReason
       ? ` — ${escapeHtml(denyReason.length > 120 ? denyReason.slice(0, 117) + "…" : denyReason)}`
       : res?.summary && !cmdText
@@ -1064,11 +1079,12 @@ export function renderSingleItemHtml(
       : "";
     const detailKey = `tool:${it.id}`;
     const isOpen = openDetails?.has(detailKey);
+    const toolTitleAttr = viaPack && pack ? ` title="via pack_call (${escapeHtml(pack)})"` : "";
     return `
       <details class="tool-box${isDenied ? " tool-denied" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr} data-call-id="${escapeHtml(it.call_id || "")}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
         <summary>
           <span class="tool-summary-head">
-            <span class="tool-summary-title"><code>${escapeHtml(it.tool || "tool")}</code>${targetHint ? ` <code style="color:var(--text-secondary);font-weight:400;">${escapeHtml(targetHint)}</code>` : ""}${summaryNote}</span>
+            <span class="tool-summary-title"><code${toolTitleAttr}>${escapeHtml(tool || "tool")}</code>${targetHint ? ` <code style="color:var(--text-secondary);font-weight:400;">${escapeHtml(targetHint)}</code>` : ""}${summaryNote}</span>
             <span class="tool-summary-chips">${riskHtml}${hookRewrittenChipHtml}${imgCountChipHtml}${bytesChipHtml}<span class="chip ${statusCls}">${escapeHtml(statusLabel)}</span></span>
           </span>
           ${shapeHtml}
@@ -1263,19 +1279,18 @@ function renderCompactStepsHtml(latestSteps, state) {
   `;
 }
 
-function extractActivityEntries(items, toolResultsByCallId) {
+export function extractActivityEntries(items, toolResultsByCallId) {
   const dedup = new Map();
   for (const it of items) {
     if (it.type !== "tool_call") continue;
-    const args = it.args && typeof it.args === "object" ? it.args : {};
-    const tool = String(it.tool || "tool");
+    const { tool, args, viaPack } = unwrapToolCall(it);
     const res = toolResultsByCallId.get(it.call_id);
     const status =
       it.status === "denied" ? "denied" : res ? (res.ok ? "done" : "error") : it.status || "running";
     let kind = "tool";
     let label = tool;
     let href = "";
-    let title = it.args_canonical || tool;
+    let title = viaPack ? tool : it.args_canonical || tool;
 
     const filePath = args.path || args.file || args.file_path || args.target;
     if (tool === "wiki_move" && args.slug && args.new_slug) {

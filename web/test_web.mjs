@@ -94,6 +94,7 @@ import {
   prefillComposer,
   makeSteppedModal,
   renderRateLimitBannerHtml,
+  extractActivityEntries,
 } from "./harness.js";
 import {
   formatTokenCount,
@@ -125,6 +126,8 @@ import {
   ensureSessionContext,
   invalidateSessionContext,
   openRecallReaderModal,
+  unwrapPackArgs,
+  unwrapToolCall,
 } from "./context.js";
 import {
   renderSearchSnippetHtml,
@@ -5750,4 +5753,191 @@ test("Tool Output Shape Descriptors (tool_result.shape): rendering, omission, XS
   });
   assert.match(demoToolHtml, /class="tool-shape"/);
   assert.match(demoToolHtml, /3 lines mention an error or failure/);
+});
+
+test("Tool packs (open_pack + pack_call): unwrapping, hook_args, stream cards, Activity wiki links, raw-range reader, and base_prompt sync", async () => {
+  // 1. unwrapPackArgs & unwrapToolCall cover full names, shorthand names, JSON-string args, sibling keys, hook_args, and malformed calls
+  assert.deepEqual(
+    unwrapPackArgs("pack_call", {
+      pack: "wiki",
+      tool: "wiki_patch",
+      args: { slug: "Move_Checklist", expected_rev: "41c08be" },
+    }),
+    {
+      tool: "wiki_patch",
+      args: { slug: "Move_Checklist", expected_rev: "41c08be" },
+      pack: "wiki",
+      viaPack: true,
+    }
+  );
+
+  assert.deepEqual(
+    unwrapPackArgs("pack_call", {
+      pack: "wiki",
+      tool: "read",
+      args: { slug: "Using_the_Wiki" },
+    }),
+    {
+      tool: "wiki_read",
+      args: { slug: "Using_the_Wiki" },
+      pack: "wiki",
+      viaPack: true,
+    }
+  );
+
+  assert.deepEqual(
+    unwrapPackArgs("pack_call", {
+      pack: "wiki",
+      tool: "move",
+      args: '{"slug":"Old_Slug"}',
+      new_slug: "New_Slug",
+      expected_rev: "r1",
+    }),
+    {
+      tool: "wiki_move",
+      args: { new_slug: "New_Slug", expected_rev: "r1", slug: "Old_Slug" },
+      pack: "wiki",
+      viaPack: true,
+    }
+  );
+
+  // Malformed pack_call with missing inner tool falls back cleanly to pack_call
+  const malformed = unwrapToolCall({
+    type: "tool_call",
+    tool: "pack_call",
+    args: { pack: "wiki" },
+  });
+  assert.equal(malformed.tool, "pack_call");
+  assert.equal(malformed.viaPack, false);
+
+  // Hook-rewritten pack_call preserves both effective and original unwrapped args
+  const hookItem = {
+    id: "itm_pk_hook",
+    seq: 10,
+    type: "tool_call",
+    call_id: "c_pk_hook",
+    tool: "pack_call",
+    args: { pack: "wiki", tool: "read", args: { slug: "Draft_Page" } },
+    hook_args: { pack: "wiki", tool: "wiki_read", args: { slug: "Final_Page" } },
+    args_canonical: '{"args":{"slug":"Draft_Page"},"pack":"wiki","tool":"read"}',
+    hooks_passed: true,
+    status: "done",
+  };
+  const resolvedHook = unwrapToolCall(hookItem);
+  assert.equal(resolvedHook.tool, "wiki_read");
+  assert.deepEqual(resolvedHook.args, { slug: "Final_Page" });
+  assert.equal(resolvedHook.origTool, "wiki_read");
+  assert.deepEqual(resolvedHook.origArgs, { slug: "Draft_Page" });
+  assert.equal(resolvedHook.hasHookArgs, true);
+
+  // 2. Stream card rendering for open_pack, pack_call (patch, move, search), hook-rewritten pack_call, and legacy wiki_patch
+  const baseOpts = {
+    participantById: new Map(),
+    knownSlugs: new Set(["Move_Checklist", "Final_Page", "New_Slug"]),
+    openDetails: new Set(),
+    activeSession: { id: "ses_pk", handle: "mica", model: "gemini" },
+  };
+
+  const openPackItem = {
+    id: "itm_op_1",
+    seq: 8,
+    type: "tool_call",
+    call_id: "c_op_1",
+    tool: "open_pack",
+    args: { pack: "wiki" },
+    status: "done",
+  };
+  const openPackRes = {
+    id: "itm_op_1r",
+    seq: 9,
+    type: "tool_result",
+    call_id: "c_op_1",
+    ok: true,
+    summary: "6 tools",
+    text: "Call these with pack_call...",
+  };
+  const openPackHtml = renderSingleItemHtml(openPackItem, {
+    ...baseOpts,
+    toolResultsByCallId: new Map([["c_op_1", openPackRes]]),
+  });
+  assert.match(openPackHtml, /<code>open_pack<\/code>/);
+  assert.match(openPackHtml, />wiki<\/code>/);
+  assert.match(openPackHtml, /— 6 tools/);
+
+  const hookHtml = renderSingleItemHtml(hookItem, {
+    ...baseOpts,
+    toolResultsByCallId: new Map([
+      ["c_pk_hook", { id: "itm_pk_hook_r", type: "tool_result", call_id: "c_pk_hook", ok: true, summary: "rev 7a", text: "ok" }],
+    ]),
+  });
+  assert.match(hookHtml, /<code title="via pack_call \(wiki\)">wiki_read<\/code>/);
+  assert.match(hookHtml, /\[\[Final_Page\]\]/);
+  assert.match(hookHtml, /hook-rewritten/);
+  assert.match(hookHtml, /--- effective args \(hook-rewritten\) ---[\s\S]*&quot;slug&quot;: &quot;Final_Page&quot;/);
+  assert.match(hookHtml, /--- original args ---[\s\S]*&quot;slug&quot;: &quot;Draft_Page&quot;/);
+  assert.doesNotMatch(hookHtml, /&quot;pack&quot;: &quot;wiki&quot;/);
+
+  const searchItem = {
+    id: "itm_pk_s",
+    seq: 12,
+    type: "tool_call",
+    call_id: "c_pk_s",
+    tool: "pack_call",
+    args: { pack: "wiki", tool: "search", args: { q: "flight checklist" } },
+    status: "done",
+  };
+  const searchHtml = renderSingleItemHtml(searchItem, {
+    ...baseOpts,
+    toolResultsByCallId: new Map(),
+  });
+  assert.match(searchHtml, /wiki_search<\/code>/);
+  assert.match(searchHtml, /&quot;flight checklist&quot;/);
+
+  const moveItem = {
+    id: "itm_pk_m",
+    seq: 14,
+    type: "tool_call",
+    call_id: "c_pk_m",
+    tool: "pack_call",
+    args: { pack: "wiki", tool: "wiki_move", args: { slug: "Old_Slug", new_slug: "New_Slug", expected_rev: "r1" } },
+    status: "done",
+  };
+  const moveHtml = renderSingleItemHtml(moveItem, {
+    ...baseOpts,
+    toolResultsByCallId: new Map(),
+  });
+  assert.match(moveHtml, /wiki_move<\/code>/);
+  assert.match(moveHtml, /\[\[Old_Slug\]\] → \[\[New_Slug\]\]/);
+
+  // 3. extractActivityEntries maps pack_call wiki calls (and hook_args) to clickable #/wiki/... entries
+  const acts = extractActivityEntries(
+    [openPackItem, hookItem, moveItem],
+    new Map([
+      ["c_op_1", openPackRes],
+      ["c_pk_hook", { ok: true }],
+      ["c_pk_m", { ok: true }],
+    ])
+  );
+  const moveAct = acts.find((a) => a.href === "#/wiki/New_Slug");
+  assert.ok(moveAct, "expected wiki_move activity entry");
+  assert.equal(moveAct.kind, "wiki");
+  assert.equal(moveAct.label, "Old Slug → New Slug");
+  assert.equal(moveAct.tool, "wiki_move");
+
+  const readAct = acts.find((a) => a.href === "#/wiki/Final_Page");
+  assert.ok(readAct, "expected hook-rewritten pack_call wiki_read activity entry");
+  assert.equal(readAct.kind, "wiki");
+  assert.equal(readAct.tool, "wiki_read");
+
+  // 4. Demo basePrompt.default matches server/ligand/project.py BASE_DEFAULT verbatim
+  const demoApi = new LigandApi();
+  demoApi.demoMode = true;
+  const demoBase = await demoApi.getBasePrompt();
+  const here = dirname(fileURLToPath(import.meta.url));
+  const pyBase = execFileSync(
+    "python3",
+    ["-c", "import sys; sys.path.insert(0, 'server'); import ligand.tools; from ligand.project import BASE_DEFAULT; sys.stdout.write(BASE_DEFAULT)"],
+    { cwd: join(here, ".."), encoding: "utf8" }
+  );
+  assert.equal(demoBase.default, pyBase);
 });
