@@ -114,6 +114,7 @@ import {
   patchSessionProposal,
   renderProposalReasonHtml,
   renderSymlinkedProjectFileHtml,
+  revealInvisibleChars,
   buildSimpleUnifiedDiff,
   computeSkillChanges,
   pickDefaultSkillSelectionKey,
@@ -2088,7 +2089,7 @@ test("Assembled Prompt base64 image collapsing (#261) prevents huge data:image p
   // and renderAssembledPromptHtml MUST collapse it completely
   const assembled = await api.getSessionAssembledPrompt("ses_01JFOODO002");
   assert.equal(assembled.live_turn, false);
-  assert.ok(assembled.system.includes("<house-rules"));
+  assert.ok(assembled.system.includes("<house"));
   assert.ok(assembled.system.includes("<project-instructions"));
   const rawJson = JSON.stringify(assembled.messages);
   assert.ok(rawJson.includes("data:image/png;base64,"), "demo fixture should include raw data:image/png;base64 payload");
@@ -6090,7 +6091,37 @@ test("Skills & Tool Packs UI: unified list, SKILL.md + script/+x diffs, sibling 
   assert.match(packHtml, /wiki_read/);
   assert.match(packHtml, /Read a wiki page\./);
 
-  // 3. Demo API parity (getSkills with & without session, getSkillFile, approveSkill 200/403/409, revokeSkill, context.skills)
+  // 2b. Audit fixes (8a482ae): visible escapes for invisible control/format chars + explicit exists:false/error file display
+  assert.equal(
+    revealInvisibleChars("safe\u202Eevil\u200Btag\u{E0061}\tok\nline2"),
+    "safe⟨U+202E⟩evil⟨U+200B⟩tag⟨U+E0061⟩\tok\nline2"
+  );
+  const bidiSkillData = {
+    ...sampleData,
+    skills: [
+      {
+        ...sampleData.skills[0],
+        status: "changed",
+        text: "---\nname: board\ndescription: shared message board\n---\nRun \u202Eevil\u200B\n",
+        approved: {
+          ...sampleData.skills[0].approved,
+          sha: "0000",
+        },
+      },
+    ],
+  };
+  const bidiHtml = renderSkillsTabViewHtml(bidiSkillData, { hasSession: true });
+  assert.match(bidiHtml, /⟨U\+202E⟩evil⟨U\+200B⟩/);
+
+  const readErrHtml = renderSkillsTabViewHtml(sampleData, {
+    hasSession: true,
+    selectedKey: "skill:/home/iodide/.agents/skills/sound",
+    selectedFilePath: "go.sh",
+    fileView: { path: "go.sh", exists: false, text: "", sha: null, error: "Permission denied" },
+  });
+  assert.match(readErrHtml, /Could not read <code>go\.sh<\/code>: Permission denied/);
+
+  // 3. Demo API parity (getSkills with & without session, getSkillFile with sha & 409, approveSkill 200/403/409, revokeSkill, context.skills)
   const demoApi = new LigandApi();
   demoApi.demoMode = true;
   const homeOnly = await demoApi.getSkills();
@@ -6104,12 +6135,24 @@ test("Skills & Tool Packs UI: unified list, SKILL.md + script/+x diffs, sibling 
   assert.ok(deploySkill, "project skill deploy should appear for ligand session");
   assert.equal(deploySkill.status, "new");
 
+  const bumpSha = deploySkill.files.find((f) => f.path === "bump-rev.sh").sha;
   const scriptFile = await demoApi.getSkillFile({
     dir: deploySkill.dir,
     path: "bump-rev.sh",
+    sha: bumpSha,
     sessionId: "ses_01JFMOVE001",
   });
   assert.match(scriptFile.text, /git rev-parse HEAD/);
+  await assert.rejects(
+    () =>
+      demoApi.getSkillFile({
+        dir: deploySkill.dir,
+        path: "bump-rev.sh",
+        sha: "0".repeat(64),
+        sessionId: "ses_01JFMOVE001",
+      }),
+    (err) => err.status === 409
+  );
 
   await assert.rejects(
     () => demoApi.approveSkill({ dir: deploySkill.dir, sha: "stale_sha", sessionId: "ses_01JFMOVE001" }),
@@ -6231,8 +6274,13 @@ test("Live server: Skills E2E (/api/skills, /api/skills/file, approve 200/400/40
       assert.equal(deploy.status, "new");
       assert.equal(bad.status, "invalid");
 
-      const goFile = await ownerApi.getSkillFile({ dir: audio.dir, path: "go.sh", sessionId: ses.id });
+      const goSha = audio.files.find((f) => f.path === "go.sh").sha;
+      const goFile = await ownerApi.getSkillFile({ dir: audio.dir, path: "go.sh", sha: goSha, sessionId: ses.id });
       assert.equal(goFile.text, "echo loud\n");
+      await assert.rejects(
+        () => ownerApi.getSkillFile({ dir: audio.dir, path: "go.sh", sha: "0".repeat(64), sessionId: ses.id }),
+        (err) => err.status === 409
+      );
 
       // 2. Non-owner 403, invalid 400, stale sha 409, and owner approve 200 (both home and project skills)
       await assert.rejects(

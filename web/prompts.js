@@ -93,8 +93,19 @@ export function renderProposalReasonHtml(p) {
   `;
 }
 
+// Render control (`Cc`) and format (`Cf`, e.g. bidi overrides U+202E, zero-width U+200B, Unicode tags U+E0061)
+// characters—except ordinary `\n` and `\t`—as visible `⟨U+XXXX⟩` escapes so file views and diffs never hide them.
+export function revealInvisibleChars(text) {
+  const norm = String(text ?? "").replace(/\r\n/g, "\n");
+  return norm.replace(/[\p{Cc}\p{Cf}]/gu, (ch) => {
+    const cp = ch.codePointAt(0);
+    if (cp === 0x0a || cp === 0x09) return ch;
+    return `⟨U+${cp.toString(16).toUpperCase().padStart(4, "0")}⟩`;
+  });
+}
+
 export function renderUnifiedDiffHtml(diffText) {
-  const text = String(diffText || "");
+  const text = revealInvisibleChars(String(diffText || ""));
   if (!text.trim()) {
     return `<div class="diff-empty-note">No diff lines.</div>`;
   }
@@ -512,16 +523,20 @@ export function renderSkillsTabViewHtml(
 
       let fileContentHtml = "";
       if (activeFile === "SKILL.md" && (skill.text || !files.length)) {
-        fileContentHtml = `<pre class="assembled-pre skills-file-pre">${escapeHtml(skill.text || "")}</pre>`;
+        fileContentHtml = `<pre class="assembled-pre skills-file-pre">${escapeHtml(revealInvisibleChars(skill.text || ""))}</pre>`;
       } else if (fileLoading) {
         fileContentHtml = `<div class="prompts-loading">Loading <code>${escapeHtml(activeFile)}</code>…</div>`;
       } else if (fileError) {
         fileContentHtml = `<div class="notice-row warn">⚠ ${escapeHtml(fileError)}</div>`;
       } else if (fileView && fileView.path === activeFile) {
-        fileContentHtml = `
-          ${fileView.truncated ? `<div class="notice-row warn">⚠ File preview truncated at 256 KB.</div>` : ""}
-          <pre class="assembled-pre skills-file-pre">${escapeHtml(fileView.text || "")}</pre>
-        `;
+        if (fileView.error || fileView.exists === false) {
+          fileContentHtml = `<div class="notice-row warn">⚠ Could not read <code>${escapeHtml(activeFile)}</code>: ${escapeHtml(fileView.error || "file could not be read")}</div>`;
+        } else {
+          fileContentHtml = `
+            ${fileView.truncated ? `<div class="notice-row warn">⚠ File preview truncated at 256 KB.</div>` : ""}
+            <pre class="assembled-pre skills-file-pre">${escapeHtml(revealInvisibleChars(fileView.text || ""))}</pre>
+          `;
+        }
       } else {
         fileContentHtml = `<div class="prompts-loading">Select a file above to inspect its contents.</div>`;
       }
@@ -1409,7 +1424,7 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
         ${!editable ? `<span class="chip warn">Owner-only (Sylvia)</span>` : `<span class="chip good">owner editable</span>`}
       </div>
       <div class="prompts-hint">
-        Placeholders: <code>{display}</code> (agent/session handle) and <code>{cwd}</code> (session folder). All other braces are literal.
+        Placeholders: <code>{display}</code> (agent/session handle), <code>{model}</code> (model id), and <code>{cwd}</code> (session folder). All other braces are literal.
       </div>
       ${renderExternalBannerHtml()}
       ${renderConflictBarHtml()}
@@ -1542,13 +1557,28 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
                 .getSkillFile({
                   dir: sk.dir,
                   path: selectedSkillFilePath,
+                  sha: fRec.sha || "",
                   sessionId: hasSession ? session.id : "",
                 })
-                .catch((e) => {
-                  skillFileError = e?.message || `Failed to read ${selectedSkillFilePath}.`;
+                .catch(async (e) => {
+                  if (e?.status === 409) {
+                    skillsData = await api.getSkills({ sessionId: hasSession ? session.id : "" }).catch(() => skillsData);
+                    statusNotice = `⚠ ${selectedSkillFilePath} changed since the skill list was loaded — reloaded latest files.`;
+                    statusTone = "warn";
+                  } else {
+                    skillFileError = e?.message || `Failed to read ${selectedSkillFilePath}.`;
+                  }
                   return null;
                 });
-              if (fetched) skillFilesCache.set(cacheKey, fetched);
+              if (fetched) {
+                if (fetched.exists !== false && !fetched.error && fRec.sha && fetched.sha !== fRec.sha) {
+                  skillsData = await api.getSkills({ sessionId: hasSession ? session.id : "" }).catch(() => skillsData);
+                  statusNotice = `⚠ ${selectedSkillFilePath} changed since the skill list was loaded — reloaded latest files.`;
+                  statusTone = "warn";
+                } else {
+                  skillFilesCache.set(cacheKey, fetched);
+                }
+              }
             }
           } else {
             selectedSkillFilePath = "SKILL.md";
@@ -1714,14 +1744,30 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
       const fetched = await api.getSkillFile({
         dir: skill.dir,
         path: relPath,
+        sha: fRec?.sha || "",
         sessionId: hasSession ? session.id : "",
       });
+      if (fetched && fetched.exists !== false && !fetched.error && fRec?.sha && fetched.sha !== fRec.sha) {
+        skillFileLoading = false;
+        skillsData = await api.getSkills({ sessionId: hasSession ? session.id : "" });
+        statusNotice = `⚠ ${relPath} changed on disk since the list was loaded — refreshed skill list.`;
+        statusTone = "warn";
+        if (isModalStillOpen() && currentTab === "skills") renderModalBody();
+        return;
+      }
       skillFilesCache.set(cacheKey, fetched);
       skillFileLoading = false;
       if (isModalStillOpen() && currentTab === "skills") renderModalBody();
     } catch (err) {
       skillFileLoading = false;
-      skillFileError = err?.message || `Failed to read ${relPath}.`;
+      if (err?.status === 409) {
+        skillsData = await api.getSkills({ sessionId: hasSession ? session.id : "" }).catch(() => skillsData);
+        statusNotice = `⚠ ${relPath} changed on disk since the list was loaded — refreshed skill list.`;
+        statusTone = "warn";
+        skillFileError = "";
+      } else {
+        skillFileError = err?.message || `Failed to read ${relPath}.`;
+      }
       if (isModalStillOpen() && currentTab === "skills") renderModalBody();
     }
   };
