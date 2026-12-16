@@ -42,7 +42,7 @@ def path(sid: str, root: str) -> str:
 
 def prompt_note(sid: str, root: str) -> str:
     return (f"<transcript>\n{path(sid, root)} ($TRANSCRIPT in bash) is this whole session up to your current step: every message, "
-            "your thinking, tool calls and outputs, also what has left your context. Read-only, one entry per `## ` line. grep it, "
+            "your thinking, tool calls and outputs, also what has left your context. Read-only; `grep -nE '^## [0-9]+ · '` lists its entries. grep it, "
             "or read it with a script when you need to count, compare or collect. Long outputs are files in the same folder.\n"
             "</transcript>")
 
