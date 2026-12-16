@@ -198,7 +198,7 @@ class Images(unittest.TestCase):
         user = self.stub.last_messages[-1]
         self.assertEqual(user["role"], "user")
         self.assertEqual(user["content"], [
-            {"type": "text", "text": "what is this?"},
+            {"type": "text", "text": M.stamp(self.store.items(s["id"])[0]) + "what is this?"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png()).decode()}}])
         self.assertIn("[saw 1 image(s)]", items[-1]["text"])
         # attachment-only message is allowed; unknown blobs are not
@@ -213,7 +213,7 @@ class Images(unittest.TestCase):
         s = self.session("stub")
         self.turn(s["id"], {"client_id": "c1", "text": "look",
                             "attachments": [{"blob_id": b["blob_id"], "name": "cat.png"}]})
-        self.assertEqual(self.stub.last_messages[-1]["content"], "look\n[image: cat.png — this model can't see images]")
+        self.assertEqual(self.stub.last_messages[-1]["content"], M.stamp(self.store.items(s["id"])[0]) + "look\n[image: cat.png — this model can't see images]")
         code, ms = self.req("GET", "/api/models")
         self.assertEqual({m["id"]: m["vision"] for m in ms["models"]}, {"stub-eyes": True, "stub": False})
 

@@ -38,7 +38,7 @@ class Scribe:
             yield ("done", {"finish": "stop", "usage": None})
             return
         if "[ligand memory]" in last:
-            seen = [m["content"] for m in messages if m["role"] == "user" and m["content"].startswith("fact ")]
+            seen = [m["content"] for m in messages if m["role"] == "user" and m["content"].split("]\n")[-1].startswith("fact ")]
             yield ("text", f"I remember: {'; '.join(seen) or 'merged'} ({last[:40]})")
         else:
             yield ("text", "ok")
@@ -103,7 +103,8 @@ class Memory(unittest.TestCase):
         self.assertTrue(all(c[0]["role"] == "system" for c in self.scribe.calls))
         msgs = self.runner.messages(self.store.session(self.sid))
         self.assertEqual(msgs[1]["role"], "user")
-        self.assertIn("What do you remember", msgs[1]["content"])
+        self.assertIn("From ligand, not the user", msgs[1]["content"])
+        self.assertNotIn("?", msgs[1]["content"].split("\n")[0])      # told, not asked: it isn't a question to answer
         self.assertTrue(msgs[2]["content"].startswith("I remember"))
         # recent turns stay verbatim; the folded ones are gone from what the model sees
         flat = json.dumps(msgs)

@@ -4,6 +4,7 @@ runner is injected: Passthrough (and a marking subclass) runs the real code path
 import errno
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,8 @@ class Scripted:
     def stream(self, model, messages, tools, session_id=None):
         last = messages[-1]
         c = last.get("content") or ""
+        if isinstance(c, str):
+            c = re.sub(r"\[sent [^\]]*\]\n", "", c)      # when it was sent (memory.stamp)
         if last["role"] == "user" and isinstance(c, str) and c.split(":", 1)[0].split()[-1:] in (["fg"], ["bg"]):
             kind, cmd = c.split(":", 1)
             args = {"command": cmd.strip(), "background": kind.split()[-1] == "bg"}

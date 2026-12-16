@@ -1,6 +1,7 @@
 """Background jobs: bash background=true, job_status/kill/list, exit notices that wake the session."""
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -38,6 +39,8 @@ class Scripted:
         self.calls += 1
         last = messages[-1]
         c = last.get("content") or ""
+        if isinstance(c, str):
+            c = re.sub(r"\[sent [^\]]*\]\n", "", c)      # when it was sent (memory.stamp)
         if isinstance(c, str):
             c = c.split("\n\n")[-1] if c.split("\n\n")[-1].split(":", 1)[0].strip() in ("bg", "fg", "tool") else c
         if last["role"] == "user" and "[ligand job notice]" in c:

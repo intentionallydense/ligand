@@ -125,7 +125,7 @@ class Budget(TC.Context):
         self.assertEqual(self.over, [])
 
     def test_a_pass_is_finished_after_a_restart(self):
-        self.due_at(12_000)
+        self.due_at(13_000)
         while self.unrailed() < self.runner.limits(self.store.session(self.sid)).high:
             self.turn(tool=True)
         self.assertTrue(self.runner.folder.fold_once(self.sid))

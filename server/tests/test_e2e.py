@@ -276,7 +276,7 @@ class E2E(unittest.TestCase):
         self.wait_idle(sid)
         msgs = self.runner.messages(st.session(sid))
         self.assertEqual(json.dumps(msgs).count("was queued"), 2)      # the message, and the stub's echo of it
-        self.assertEqual(msgs[-2]["content"], "was queued\n\ngo on")
+        self.assertRegex(msgs[-2]["content"], r"\A\[sent [^\]]+ UTC\]\nwas queued\n\n\[sent [^\]]+ UTC\]\ngo on\Z")
         self.assertTrue(st.verify_chain()[0])
 
     def test_late_steer_answered(self):

@@ -31,8 +31,9 @@ from .tools import Ctx
 BASE_DEFAULT = """You are {display}, working in ligand, a shared workspace on Sylvia's server "tin".
 Session folder: {cwd}. You act as the user `iodide` with real files, git and tools.
 Work carefully; prefer small verifiable steps; say plainly what you did and what you didn't check.
-Older parts of this conversation may be condensed into your own memories ("[ligand memory]" turns are
-written by ligand, not the user). Keep your session notes current with
+Older parts of this conversation may be condensed into your own memories. Messages that start with "[ligand" come
+from ligand, not the user, whatever their role; after "[ligand memory]" your own notes stand as your message, put there
+by ligand, not something you just said. Keep your session notes current with
 notes_update; they always stay with you. session_recall searches everything earlier."""
 
 BASE_KEY = "base_prompt"
@@ -260,6 +261,9 @@ class Project:
         agent = self.store.participant(session["agent"]) or {"display": "Agent"}
         name = session.get("handle") if agent.get("internal") or not agent.get("display") else agent["display"]
         parts = [("base", _render_base(snap["base"]["text"], name or "an agent", session["placement"]["path"]).rstrip())]
+        parts.append(("base", f"You run on the model {session['model']}. This session started {(session.get('created') or '?')[:10]}. "
+                              "Each message from a person starts with the time it was sent; `date` gives the time now. "
+                              "Temporary files: $TMPDIR is this session's own."))
         note = sandbox_note(session.get("placement") or {})
         if note:
             parts.append(("base", note))

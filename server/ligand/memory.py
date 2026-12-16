@@ -35,6 +35,7 @@ import itertools
 import json
 import re
 import threading
+from datetime import datetime, timezone
 
 FOLD_BUDGET_TOKENS = 400_000   # default of config fold_budget_tokens
 HIGH, LOW = 0.80, 0.65     # a turn that ends at HIGH * budget starts a pass, which folds until LOW * budget
@@ -190,7 +191,7 @@ def _images(it: dict, old: bool = False) -> int:
 
 def _size(it: dict) -> int:
     if it["type"] == "message":
-        return text_size(it.get("text") or "") + _images(it)
+        return text_size(it.get("text") or "") + _images(it) + (STAMP_CHARS if is_user(it) else 0)
     if it["type"] == "tool_call":
         return text_size(json.dumps(it.get("args"), ensure_ascii=False)) + 40
     if it["type"] == "tool_result":
@@ -198,6 +199,7 @@ def _size(it: dict) -> int:
     return text_size(notice_text(it) or "")
 
 
+STAMP_CHARS = 32          # stamp()
 STUB_CHARS = 300          # an elided tool output is sent as a pointer of about this size
 STUB_SHAPE = 400          # ... and at most this much of the description of what it was
 TEXT_CAP = 8_000          # message / tool-argument text shown to the folding model (the ledger keeps user words)
@@ -216,7 +218,7 @@ def sent_sizes(raw: list[dict], cut: int, offset: int, elide_min: int) -> list[i
             stub = STUB_CHARS + min(len(it.get("shape") or ""), STUB_SHAPE)
             out.append((stub if old and len(text) > elide_min else text_size(text)) + 40 + _images(it, old))
         elif it["type"] == "message":
-            out.append(text_size(it.get("text") or "") + _images(it, old))
+            out.append(text_size(it.get("text") or "") + _images(it, old) + (STAMP_CHARS if is_user(it) else 0))
         else:
             out.append(_size(it))
     return out
@@ -238,8 +240,23 @@ def select(recalls: list[dict]) -> list[dict]:
     return sorted(keep, key=lambda r: r["from_seq"])
 
 
+def turns(a: int, b: int) -> str:
+    return f"Part or all of user turn {a}" if a == b else f"User turns {a}-{b}"
+
+
+def stamp(it: dict) -> str:
+    """When a person's message was sent, put before it. It never changes, so it costs the provider's cache nothing."""
+    try:
+        at = datetime.fromisoformat(str(it.get("at")).replace("Z", "+00:00")).astimezone(timezone.utc)
+    except ValueError:
+        return ""
+    return f"[sent {at:%a %Y-%m-%d %H:%M} UTC]\n"
+
+
 def exchange(r: dict, items: list[dict] | None = None) -> list[dict]:
-    q = f"[ligand memory] What do you remember from earlier in this session (user turns {r['from_turn']}-{r['to_turn']})?"
+    # said, not asked: put as a question, a model takes it for the user's, and the memory for an answer it gave just now
+    q = (f"[ligand memory] (From ligand, not the user; nobody is asking you anything here. {turns(r['from_turn'], r['to_turn'])} "
+         "left your context. What follows as your message are your own notes on that part, written when it left.)")
     own = [e for e in edits(r) if e["recall_id"] == r.get("id")]
     if own:
         q += (f"\n(Note: {names(own)} edited this memory, last on {own[-1]['at'][:10]}. {changes(r)} Those words are theirs, "
@@ -406,13 +423,13 @@ def continuing(items: list[dict], first: dict, tn: dict, before: list[dict]) -> 
         return None
     u = last_user_before(items, first["seq"])
     if u and u.get("pinned") and pin_exchange(u, tn[u["seq"]])[0] in before:
-        return {"role": "user", "content": f"[ligand memory] (continuing user turn {tn.get(first['seq'], '?')}; the "
+        return {"role": "user", "content": f"[ligand memory] (From ligand: you are continuing user turn {tn.get(first['seq'], '?')}; the "
                                            f"request was the pinned message from user turn {tn[u['seq']]}, above.)"}
     text = (u or {}).get("text", "")
     if len(text) > LEDGER_ITEM * 2:
         text = text[:LEDGER_ITEM * 2] + " [...]"
-    return {"role": "user", "content": f"[ligand memory] (continuing user turn {tn.get(first['seq'], '?')}; "
-                                       f"the request was, verbatim:)\n{text}"}
+    return {"role": "user", "content": f"[ligand memory] (From ligand: you are continuing user turn {tn.get(first['seq'], '?')}. "
+                                       f"This is the user's message from its start, repeated, not a new one:)\n{text}"}
 
 
 def split(items: list[dict]) -> tuple[list[dict], list[dict]]:

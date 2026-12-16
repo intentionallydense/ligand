@@ -8,7 +8,9 @@ from __future__ import annotations
 import os
 import re
 import signal
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
@@ -45,8 +47,22 @@ IN_SANDBOX = False   # True in the process that runs a call inside bwrap (sandbo
 
 def _env(ctx: Ctx, more: dict | None = None) -> dict:
     from .toolbox import folder
-    mine = {MARK: ctx.session, "TOOLBOX": os.path.expanduser(folder(ctx.session))} if ctx.session and not ctx.sandbox else {}
+    mine = {}
+    if ctx.session and not ctx.sandbox:
+        mine = {MARK: ctx.session, "TOOLBOX": os.path.expanduser(folder(ctx.session)), **_own_tmp(ctx.session)}
     return {**os.environ, **ctx.env, **(more or {}), **mine}   # in a sandbox, bwrap sets TOOLBOX
+
+
+def _own_tmp(sid: str) -> dict:
+    """{TMPDIR: a folder only this session uses}, so that two sessions' temporary files don't meet. (A sandbox has a /tmp of
+    its own.) Short, because sockets go in there and their paths may have 107 characters. {} if it can't be had."""
+    d = os.path.join(tempfile.gettempdir(), "ligand-" + re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:40])
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        st = os.lstat(d)      # /tmp is for everyone: someone else may have put something there under that name
+        return {"TMPDIR": d} if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077 else {}
+    except OSError:
+        return {}
 
 
 def _toolbox_ready(ctx: Ctx, command: str, env: dict) -> None:

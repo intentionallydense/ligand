@@ -650,6 +650,7 @@ class Runner:
                 seen_user += 1
                 text = it["text"] if not text_cap or len(it["text"]) <= text_cap else \
                     it["text"][:text_cap] + f"\n[... {len(it['text']) - text_cap} more chars{more}]"
+                text = M.stamp(it) + text
                 trace.add("messages", text)
                 if it.get("hook_context"):   # SessionStart / UserPromptSubmit hook output, persisted at send time
                     trace.add("other", "\n".join(it["hook_context"]))

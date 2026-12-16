@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 
+from ligand import memory as M
 from ligand import sandbox as SB
 from ligand import shape as SH
 from ligand import toolbox as TB
@@ -227,6 +228,25 @@ class InSession(unittest.TestCase):
                  if i["type"] == "tool_result")
         self.assertGreater(r["bytes"], T.BASH_INLINE)
         self.assertLess(len(r["text"].encode()), r["bytes"] + 1)
+
+    def test_it_knows_its_model_and_the_time(self):
+        self.say("hi")
+        sys_, last = self.model.seen[0][0]["content"], self.model.seen[0][-1]["content"]
+        self.assertIn("You run on the model m. This session started " + now()[:10], sys_)
+        self.assertRegex(last, r"\A\[sent \w{3} \d{4}-\d\d-\d\d \d\d:\d\d UTC\]\nhi\Z")
+        self.say("again")
+        self.assertIn(last, [m["content"] for m in self.model.seen[0]])      # as it was: the provider's cache holds
+        self.assertEqual(M.stamp({"at": None}), "")
+
+    def test_a_session_has_its_own_tmpdir(self):
+        r = next(i for i in self.say("go", "echo $TMPDIR; mktemp") if i["type"] == "tool_result")
+        d, f = r["text"].split()
+        self.addCleanup(shutil.rmtree, d, True)
+        self.assertIn(self.sid, d)
+        self.assertTrue(f.startswith(d + "/"))
+        self.assertEqual(os.stat(d).st_mode & 0o777, 0o700)
+        os.chmod(d, 0o755)      # someone else's, or open to others: not used
+        self.assertNotIn("TMPDIR", T._own_tmp(self.sid))
 
     def test_toolboxes_are_hidden_from_sandboxes(self):
         for p in ("/home/u/.local/share/ligand", "/home/u/.local/share/ligand/toolboxes/x"):

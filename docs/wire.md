@@ -433,6 +433,15 @@ doesn't see the others; what it put there is still there if a person later takes
   when it changes. It is text written by the agent: escape it. Names are for reading (a control character shows as `?`). In the context view it counts under `notes`.
 - Nothing runs by itself, and nothing is shared between sessions. Sharing a script would need a person's approval (not built).
 
+**What the model is told about itself, time and ligand** (12-16, from a DeepSeek session's complaints):
+- The system prompt names the model and the day the session started. No clock in it: it would cost the provider's cache every turn.
+- Each message from a person starts with `[sent Wed 2026-12-16 14:30 UTC]` (from the item's `at`, so it never changes). Only in what
+  the model gets: `text` of the item is as it was typed.
+- A memory is announced as ligand's doing ("From ligand, not the user; nobody is asking you anything here"), not asked for with a
+  question. The notes themselves still stand as the model's own message. No model call is made for that, and memories aren't among
+  what `session_recall` searches.
+- `$TMPDIR` is the session's own: `/tmp/ligand-<sid>` outside a sandbox; in one, `/tmp`, which is private to it.
+
 ## System prompt & project state (12-15; draft — pending Mica's confirmation)
 What the model sees as `messages[0]`: ligand's **base prompt** (editable, stored in the DB; `{display}` and `{cwd}`
 are substituted, other braces are literal) + **house rules** (`<house-rules path=...>`: iodide's `~/.claude/CLAUDE.md`,

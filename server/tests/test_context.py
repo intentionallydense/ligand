@@ -205,12 +205,12 @@ class Context(unittest.TestCase):
         items = self.store.items(self.sid)
         _, raw = M.split(items)
         self.assertEqual(tr.sections["messages"],
-                         sum(len(i["text"]) for i in raw if i["type"] == "message")
+                         sum(len(i["text"]) + (len(M.stamp(i)) if M.is_user(i) else 0) for i in raw if i["type"] == "message")
                          + sum(CX.call_size(c) for m in traced for c in m.get("tool_calls") or [])
                          + sum(CX.content_size(m["content"]) for m in M.pin_exchange(items[0], 1)))
         results = [m for m in traced if m["role"] == "tool"]
         self.assertEqual(tr.sections["tool_results"], sum(len(m["content"]) for m in results))
-        self.assertEqual(tr.sections["base"] + tr.sections["house"] + tr.sections["project"] + 6,   # joins
+        self.assertEqual(tr.sections["base"] + tr.sections["house"] + tr.sections["project"] + 8,   # joins
                          len(traced[0]["content"]))
         self.ctx()
 
@@ -227,7 +227,7 @@ class Context(unittest.TestCase):
         self.assertEqual((v["used_tokens"], v["estimated"]), (real, False))
         self.assertEqual(v["used_tokens"], self.store.session(self.sid)["usage"]["context_tokens"])
         self.assertAlmostEqual(self.sec(v)["tools"], CX.tools_size(tools) / 3, delta=2)
-        self.assertAlmostEqual(self.sec(v)["messages"], 200, delta=3)
+        self.assertAlmostEqual(self.sec(v)["messages"], 200 + M.STAMP_CHARS / 3, delta=3)
         self.assertEqual(v["cache"], {"hit_rate": round((real // 2) / real, 4), "cached_tokens": real // 2,
                                       "prompt_tokens": real})
         calls = len(self.model.calls)
@@ -457,7 +457,7 @@ class Context(unittest.TestCase):
             self.assertEqual(json.dumps(msgs).count(u["text"].strip()), 1)
             self.assertIn("the pinned message from user turn 1, above", json.dumps(msgs))
         self.api.delete_pin(self.human, {}, {}, self.sid, u["id"])
-        self.assertIn("the request was, verbatim", json.dumps(self.msgs()))
+        self.assertIn("This is the user's message from its start, repeated", json.dumps(self.msgs()))
         # pinned, but the request it's in doesn't hold the pin: restated
         items = M.live(self.store.items(self.sid))
         items[0]["pinned"] = {"by": "x"}
