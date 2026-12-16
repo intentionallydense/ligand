@@ -465,7 +465,8 @@ Folders of instructions and scripts for one kind of work, in the format other ag
 and `description` between `---` lines. They are in `~/.agents/skills` (for every session) and in `.agents/skills` or `.claude/skills`
 of each folder from the git root down to the session's. The system prompt has one line for each **approved** one (`<skills>`,
 below the instruction files and above what differs per session); the agent reads the rest with its ordinary tools. A sandboxed session
-gets the project's skills from the canonical folder, as with instruction files, and its paths are those of its clone.
+gets the project's skills from the canonical folder, as with instruction files, and its paths are those of its clone. If the clone's copy differs
+from the canonical one, the skill has `differs: true` and stays out of the prompt: what was approved isn't what the agent would read.
 
 **Approval.** Sessions that aren't sandboxed, and `git pull`, can write these folders. A skill is in no prompt until the owner approved it
 as it is: the approval holds `sha`, a hash over the path, content and x-bit of every file in the folder, without exception,

@@ -34,7 +34,7 @@ class Skills(TP.Project):
         os.makedirs(self.home)
         self.store.set_setting(SK.KEY, None)
         real = SK.skills_scan
-        p = mock.patch.dict(T.INTERNAL, skills_scan=lambda ctx, path: real(ctx, path, self.home))
+        p = mock.patch.dict(T.INTERNAL, skills_scan=lambda ctx, path, clone=None: real(ctx, path, self.home, clone))
         p.start()
         self.addCleanup(p.stop)
 
@@ -147,6 +147,27 @@ class Skills(TP.Project):
         self.assertEqual(self.req("GET", f"{q}go.sh&sha={listed}")[0], 409)
         for p in ("../../home/.claude/CLAUDE.md", "/etc/passwd", "nope"):
             self.assertEqual(self.req("GET", q + p)[0], 404)
+
+    def test_a_clone_with_another_version(self):
+        repo, clone = self.repo()[0], self.repo()[0]
+        for r, text in ((repo, "echo hi\n"), (clone, "echo old\n")):
+            d = self.skill(os.path.join(r, ".agents", "skills"), script=text)
+        scan = lambda: json.loads(SK.skills_scan(T.Ctx("/"), repo, self.home, [repo, clone]).text)[0]  # noqa: E731
+        use = lambda s: SK.in_prompt(SK.with_status([s], {s["dir"]: {"sha": s["sha"]}}))  # noqa: E731
+        self.assertEqual((scan()["differs"], use(scan())), (True, []))
+        self.write(os.path.join(d, "go.sh"), "echo hi\n")
+        self.assertEqual((scan()["differs"], len(use(scan()))), (False, 1))
+        shutil.rmtree(d)
+        self.assertTrue(scan()["differs"])
+
+    def test_bytecode_goes_elsewhere_for_commands_but_never_for_hooks(self):
+        for sb in (False, True):
+            with mock.patch.object(T, "IN_SANDBOX", sb):
+                ctx = T.Ctx("/", session="" if sb else "ses_pyc")
+                self.assertIn("/pycache", T.bash(ctx, "echo $PYTHONPYCACHEPREFIX").text)
+                self.assertEqual(json.loads(T.run_hook(ctx, "echo -n $PYTHONPYCACHEPREFIX").text)["stdout"], "")
+        from ligand import sandbox
+        self.assertNotIn("PYTHONPYCACHEPREFIX", open(sandbox.__file__).read())
 
     def test_a_sandbox_gets_its_own_path_and_a_long_list_is_cut(self):
         s = {"name": "a", "dir": "/r/.agents/skills/a", "path": "/r/.agents/skills/a/SKILL.md", "scope": "project", "status": "approved", "description": "d" * 600}

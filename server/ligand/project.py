@@ -231,7 +231,7 @@ class Project:
         if self.digest:
             try:
                 snap["digest"] = self.call("read_news", {"path": self.digest["path"]})["text"]
-            except (ProjectError, ValueError):      # nobody's session depends on the news
+            except (ProjectError, ValueError):      # the worker didn't answer; nobody's session depends on the news
                 snap["digest"] = (self.snap.get(sid) or {}).get("digest") or ""
         with self.lock:
             self.snap[sid] = snap
@@ -251,7 +251,9 @@ class Project:
         """Every skill that a session could have (without one: those in the home folder), each with its status. Like the
         instruction files, a sandboxed session's come from the canonical folder, which it can't write."""
         path = files_args(session, "")["path"] if session else "/"
-        return SK.with_status(self.call("skills_scan", {"path": path}), self.store.setting(SK.KEY) or {})
+        pl = (session or {}).get("placement") or {}
+        clone = {"clone": [pl["repo"], pl["root"]]} if pl.get("kind") == "sandbox" and pl.get("workspace") == "worktree" else {}
+        return SK.with_status(self.call("skills_scan", {"path": path, **clone}), self.store.setting(SK.KEY) or {})
 
     def approve_skill(self, session: dict | None, dir: str, sha: str, actor: dict) -> tuple[int, dict]:
         """Approve what the owner looked at: `sha` must still be what is there."""

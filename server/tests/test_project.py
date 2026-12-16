@@ -119,6 +119,23 @@ class Project(unittest.TestCase):
             os.unlink(news)
             make(os.path.join(d, "key"), news)
             self.assertNotIn("PRIVATE", read())
+        os.unlink(news)
+        self.write(news, "Back.")
+        self.assertIn("Back.", read())
+        os.unlink(news)
+        os.mkdir(news)
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(20):
+            self.assertNotIn("<news-digest", read())       # gone there, gone here
+        self.assertLess(len(os.listdir("/proc/self/fd")), before + 10)
+
+    def test_a_folder_in_a_files_place_leaks_nothing(self):
+        d, _ = self.repo()
+        before = len(os.listdir("/proc/self/fd"))
+        for fn in (C._read, lambda p: json.loads(C.read_news(None, p).text)):
+            for _ in range(30):
+                self.assertEqual(fn(d)["text"], "")
+        self.assertLess(len(os.listdir("/proc/self/fd")), before + 10)
 
     def session(self, path):
         code, s = self.req("POST", "/api/sessions", {"title": "t", "model": "stub",

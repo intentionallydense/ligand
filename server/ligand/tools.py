@@ -53,9 +53,14 @@ def _env(ctx: Ctx, more: dict | None = None) -> dict:
         from .sandbox import cache_dir
         mine = {MARK: ctx.session, "TOOLBOX": os.path.expanduser(folder(ctx.session)), **_own_tmp(ctx.session),
                 "TRANSCRIPT": os.path.expanduser(cache_dir(ctx.session)) + "/spill/transcript.md"}
-        if mine.get("TMPDIR"):   # Python's caches next to an approved skill's scripts would change the skill (skills.py)
-            mine["PYTHONPYCACHEPREFIX"] = mine["TMPDIR"] + "/pycache"
     return {**os.environ, **ctx.env, **(more or {}), **mine}   # in a sandbox, bwrap sets TOOLBOX
+
+
+def _shell_env(ctx: Ctx) -> dict:
+    """For the agent's own commands: Python's caches go to its temporary folder, because next to an approved skill's scripts they
+    would change the skill (skills.py). Never for hooks or ligand itself: they would run bytecode that the agent can write."""
+    env = _env(ctx)
+    return {**env, "PYTHONPYCACHEPREFIX": ("/tmp" if IN_SANDBOX or ctx.sandbox else env.get("TMPDIR") or "/tmp") + "/pycache"}
 
 
 def _own_tmp(sid: str) -> dict:
@@ -94,7 +99,7 @@ def bash(ctx: Ctx, command: str, timeout: float | None = None, background: bool 
     if background:   # the server turns these into jobs (loop.py -> jobs.py); a bare worker can't track them
         return ToolResult(False, "background jobs are started by the ligand server", "error")
     t = min(float(timeout or ctx.timeout), ctx.timeout)
-    env = _env(ctx)
+    env = _shell_env(ctx)
     _toolbox_ready(ctx, command, env)
     p = subprocess.Popen(["bash", "-lc", command], cwd=ctx.cwd, env=env, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
@@ -603,7 +608,7 @@ def job_start(ctx: Ctx, dir: str, job: str, command: str) -> ToolResult:
         _write_new(log, b"")   # ours, a regular file: the wrapper only appends to it
     except OSError as e:
         return ToolResult(False, f"can't use the job dir: {e}", "error")
-    env = _env(ctx)
+    env = _shell_env(ctx)
     _toolbox_ready(ctx, command, env)
     argv = ["bash", "-c", JOB_WRAP, "ligand-job", command, log, exit_p, *prefix]
     unit = None

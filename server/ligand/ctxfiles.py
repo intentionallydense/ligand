@@ -38,7 +38,11 @@ def _read(path: str, within: str | None = None) -> dict:
     fp = os.path.expanduser(path)
     try:
         fd = os.open(fp, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
-        f = os.fdopen(fd, "rb")
+        try:
+            f = os.fdopen(fd, "rb")
+        except BaseException:      # a folder: refused, but the descriptor stays open
+            os.close(fd)
+            raise
     except FileNotFoundError:
         return {"path": path, "exists": False, "text": "", "sha": None}
     except IsADirectoryError:
@@ -156,18 +160,25 @@ NEWS_MAX = 64 * 1024     # bytes of the digest file that are read
 
 def read_news(ctx: Ctx, path: str) -> ToolResult:
     """Internal: the news digest (project.py). Someone else writes that folder, so: only a regular file that really is at
-    this path, never a link (its target would go into every prompt), and never more than NEWS_MAX of it."""
+    this path, never a link (its target would go into every prompt), and never more than NEWS_MAX of it. No such file: no
+    news, which is an answer, not an error (after an error the prompt keeps the old text)."""
     import stat as _st
-    fp = os.path.abspath(os.path.expanduser(path))
+    fp, text, why = os.path.abspath(os.path.expanduser(path)), "", None
     try:
         fd = os.open(fp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            st, at = os.fstat(fd), f"/proc/self/fd/{fd}"
+            real = os.readlink(at) if os.path.islink(at) else os.path.realpath(fp)     # of what is open, not of what is there now
+            if _st.S_ISREG(st.st_mode) and st.st_nlink == 1 and real == fp:
+                with os.fdopen(os.dup(fd), "rb") as f:
+                    text = f.read(NEWS_MAX).decode("utf-8", "replace")
+            else:
+                why = "not a plain file at that path"
+        finally:
+            os.close(fd)
     except OSError as e:
-        return ToolResult(False, f"{path}: {e.strerror}", "error")
-    with os.fdopen(fd, "rb") as f:
-        st = os.fstat(f.fileno())
-        if not _st.S_ISREG(st.st_mode) or st.st_nlink != 1 or os.path.realpath(fp) != fp:
-            return ToolResult(False, f"{path} is not a plain file at that path", "error")
-        return ToolResult(True, json.dumps({"text": f.read(NEWS_MAX).decode("utf-8", "replace")}), "ok")
+        why = e.strerror or str(e)
+    return ToolResult(True, json.dumps({"text": text, "error": why}), "ok")
 
 
 def write_text(ctx: Ctx, path: str, content: str | None, base_sha: str | None,

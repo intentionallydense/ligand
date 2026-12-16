@@ -143,8 +143,9 @@ def places(cwd: str, home: str = HOME) -> list[tuple[str, str, str | None]]:
     return [(os.path.expanduser(home), "home", None)] + [(os.path.join(d, p), "project", dirs[0]) for d in dirs for p in PROJECT]
 
 
-def skills_scan(ctx: T.Ctx, path: str, home: str = HOME) -> T.ToolResult:
-    """Internal: every skill a session in `path` could have, approved or not."""
+def skills_scan(ctx: T.Ctx, path: str, home: str = HOME, clone: list | None = None) -> T.ToolResult:
+    """Internal: every skill a session in `path` could have, approved or not. clone = [repo, root]: the session works in a
+    clone of the repo. It reads the project's skills there, so `differs` says that they aren't the same there."""
     out, seen = [], set()
     for folder, scope, within in places(path, home):
         try:
@@ -157,7 +158,9 @@ def skills_scan(ctx: T.Ctx, path: str, home: str = HOME) -> T.ToolResult:
                 continue
             seen.add(os.path.realpath(d))
             if len(out) < SKILLS_MAX:
-                out.append(look(d, scope, within))
+                out.append(s := look(d, scope, within))
+                if clone and scope == "project" and _inside(d, clone[0]):
+                    s["differs"] = look(os.path.join(clone[1], os.path.relpath(d, clone[0])), scope, clone[1])["sha"] != s["sha"]
     return T.ToolResult(True, json.dumps(out, ensure_ascii=True), "ok")
 
 
@@ -182,7 +185,7 @@ def with_status(found: list[dict], approved: dict) -> list[dict]:
 
 
 def in_prompt(skills: list[dict] | None) -> list[dict]:
-    return sorted((s for s in skills or [] if s["status"] == "approved"), key=lambda s: (s["name"], s["dir"]))
+    return sorted((s for s in skills or [] if s["status"] == "approved" and not s.get("differs")), key=lambda s: (s["name"], s["dir"]))
 
 
 def _path(s: dict, pl: dict) -> str:

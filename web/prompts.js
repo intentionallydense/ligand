@@ -1751,7 +1751,7 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
       if (fetched && fetched.exists !== false && !fetched.error && fRec?.sha && fetched.sha !== fRec.sha) {
         skillFileLoading = false;
         skillsData = await api.getSkills({ sessionId: hasSession ? session.id : "" });
-        statusNotice = `⚠ ${relPath} changed on disk since the list was loaded — refreshed skill list.`;
+        statusNotice = `⚠ ${relPath} changed on disk since the list was loaded — refreshed. Other files may have changed too: look at all of them again before approving.`;
         statusTone = "warn";
         if (isModalStillOpen() && currentTab === "skills") renderModalBody();
         return;
@@ -1763,7 +1763,7 @@ export function openPromptsModal(ctx, { session = null, initialTab = "project", 
       skillFileLoading = false;
       if (err?.status === 409) {
         skillsData = await api.getSkills({ sessionId: hasSession ? session.id : "" }).catch(() => skillsData);
-        statusNotice = `⚠ ${relPath} changed on disk since the list was loaded — refreshed skill list.`;
+        statusNotice = `⚠ ${relPath} changed on disk since the list was loaded — refreshed. Other files may have changed too: look at all of them again before approving.`;
         statusTone = "warn";
         skillFileError = "";
       } else {
