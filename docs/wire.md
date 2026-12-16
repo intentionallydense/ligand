@@ -555,7 +555,9 @@ read, diffed and discarded, and their background jobs killed.
   (the repo's objects are the clone's alternates, read-only; the repo's .git is the clone's `origin`), branch
   `ligand/<session handle>` checked out at the repo's current HEAD; the session's folder is the matching
   subdirectory of the clone. `user.name`/`user.email` (as the canonical repo sees them) are copied into the
-  clone's config. Plus a ligand-owned **shadow** repo `~/.cache/ligand/shadows/<handle>` (bare, ligand's config,
+  clone's config. Branches that the canonical repo only fetched (its `refs/remotes/<remote>/*`, e.g. a colleague's on GitHub) aren't
+  in the clone; the system prompt says how to get one (`git fetch origin refs/remotes/origin/<branch>`). Not a second fetch refspec: a
+  branch that is later deleted there and garbage-collected would leave a broken ref, and every fetch after it fails. `.git/info/` exists, empty. Plus a ligand-owned **shadow** repo `~/.cache/ligand/shadows/<handle>` (bare, ligand's config,
   never mounted in a sandbox; its only alternate is the canonical repo's objects, never the clone's) through which
   ligand looks at the clone's files (below). Nothing of a sandbox is in the canonical repo: no branch, no worktree registration. (Repos with
   no commits are refused. Submodules aren't initialised in the clone. If the canonical repo rewrites history and
@@ -597,7 +599,8 @@ tests). Exactly:
 - `--ro-bind / /`, fresh `--dev /dev`, `--proc /proc`; `--unshare-pid` (no `/proc/<pid>/root` of outside
   processes), `--unshare-ipc`, `--new-session`, `--die-with-parent`. **Network stays on** (Sylvia's choice); this
   also leaves *abstract* unix sockets (net-namespace scoped, e.g. `@/tmp/.X11-unix`) reachable.
-- `--tmpfs $HOME`: the home dir is empty. Bound back read-only: `~/.gitconfig`, `~/.config/git`, `~/.profile`,
+- `--tmpfs $HOME`: the home dir is empty, and what is written there is gone after the call, without an error (the system prompt
+  says so). `UV_PYTHON_INSTALL_DIR=/tmp/uv-python`, because uv deletes a `.venv` whose Python has gone. Bound back read-only: `~/.gitconfig`, `~/.config/git`, `~/.profile`,
   `~/.bash_profile`, `~/.bashrc`, `~/.nix-profile`, `~/.local/state/nix`, `~/.config/nix`, `~/.nix-defexpr` (those
   that exist, symlinks resolved), and the session's spill dir `~/.cache/ligand/sessions/<sid>/spill`.
 - Hook scripts: while a hook runs (not for the agent's own calls), the regular files in `$HOME` that its command line

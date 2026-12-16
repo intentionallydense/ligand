@@ -14,6 +14,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from ligand import project as PJ  # noqa: E402
 from ligand import sandbox as SB  # noqa: E402
 from ligand import tools as T  # noqa: E402
 from ligand import workspace as W  # noqa: E402
@@ -155,6 +156,7 @@ class BwrapArgv(unittest.TestCase):
         gd, root = self.WT["git_dir"], self.WT["root"]
         # writable: the session's /tmp and its own clone; nothing at all in the canonical repo's .git
         self.assertEqual(sorted(binds), sorted([self.WT["tmp"], root]))
+        self.assertIn("--setenv UV_PYTHON_INSTALL_DIR /tmp/uv-python", s)     # not in $HOME, which is gone after each call
         # never mounted: the session cache dir itself (job files live there), ligand's cache, other sessions
         self.assertNotIn(self.WT["cache"], [a[i + 2] for i, x in enumerate(a) if x in ("--bind", "--ro-bind")])
         self.assertNotIn(self.WT["cache"] + "/jobs", s)
@@ -571,6 +573,24 @@ def real_bwrap():
     b = shutil.which("bwrap")
     ok = b and subprocess.run([b, "--ro-bind", "/", "/", "--unshare-pid", "true"], capture_output=True).returncode == 0
     return b if ok else None
+
+
+class ColleaguesBranches(Base):
+    def test_branches_the_real_repo_only_fetched(self):
+        hub, repo = os.path.join(self.tmp, "hub"), os.path.join(self.tmp, "checkout")
+        os.makedirs(hub)
+        git(hub, "init", "-q", "-b", "main")
+        git(hub, "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-q", "--allow-empty", "-m", "one")
+        git(hub, "branch", "add-x=y")
+        git(self.tmp, "clone", "-q", hub, repo)
+        pl = self.create(repo)[1]["placement"]
+        self.assertTrue(os.path.isdir(os.path.join(pl["root"], ".git", "info")))
+        note = PJ.sandbox_note(pl)      # what it tells the agent to do works
+        self.assertIn("`git ls-remote origin 'refs/remotes/*'`", note)
+        self.assertIn("`git fetch origin refs/remotes/origin/<branch>`", note)
+        self.assertIn("refs/remotes/origin/add-x=y", git(pl["root"], "ls-remote", "origin", "refs/remotes/*"))
+        git(pl["root"], "fetch", "-q", "origin", "refs/remotes/origin/add-x=y")
+        self.assertEqual(git(pl["root"], "rev-parse", "FETCH_HEAD"), git(hub, "rev-parse", "add-x=y"))
 
 
 class HooksInTheSandbox(Base):

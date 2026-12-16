@@ -310,6 +310,9 @@ def _create_worktree(src: str, top: str, handle: str, cache: str, session: str =
             v = _git(["config", "--get", k], cwd=top, check=False, env={"GIT_CONFIG_GLOBAL": _global()}).stdout.strip()
             if v:
                 _git(["config", k, v], gd=cgd)
+        os.makedirs(os.path.join(cgd, "info"), exist_ok=True)   # no template, so none; `echo x >> .git/info/exclude` is common
+        # Branches the canonical repo only fetched (a colleague's) aren't given refs here: one deleted or force-pushed there
+        # and collected later would leave a ref to nothing, and then every fetch fails. sandbox_note says how to get one.
         _git(["init", "-q", "--bare", "--template=", shadow])
         with open(os.path.join(shadow, "objects", "info", "alternates"), "w") as f:
             f.write(os.path.join(common, "objects") + "\n")   # never the clone's: they're the sandbox's to forge

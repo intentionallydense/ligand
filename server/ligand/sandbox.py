@@ -55,7 +55,10 @@ UNSET_ENV = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO", "XDG_RUNTIME_DI
              "CREDENTIALS_DIRECTORY")
 # git inside the sandbox can't write the common .git (except objects and refs/heads/ligand): keep gc from trying
 SET_ENV = (("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "gc.auto"), ("GIT_CONFIG_VALUE_0", "0"),
-           ("GIT_CONFIG_KEY_1", "maintenance.auto"), ("GIT_CONFIG_VALUE_1", "false"))
+           ("GIT_CONFIG_KEY_1", "maintenance.auto"), ("GIT_CONFIG_VALUE_1", "false"),
+           # uv's Pythons go in $HOME, which is gone after each call: the .venv made with one would point at nothing in the
+           # next, and uv deletes such a .venv and starts over. /tmp is the session's own and stays.
+           ("UV_PYTHON_INSTALL_DIR", "/tmp/uv-python"))
 # what runs inside the sandbox (internal tools not listed here are ligand's own bookkeeping and never are)
 SANDBOXED = set(T.TOOLS) | {"read_image", "run_hook"}
 

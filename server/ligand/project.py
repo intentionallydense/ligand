@@ -132,7 +132,9 @@ def sandbox_note(pl: dict) -> str | None:
                  + (f" (made from {tb})" if tb else "")
                  + ". Commit your work on that branch; the canonical repo is the clone's `origin` (read-only), so "
                    "if a merge conflicts you may be asked to `git fetch origin` and rebase onto "
-                   f"{'origin/' + tb if tb else 'the canonical branch'}. The canonical checkout isn't visible to your tools "
+                   f"{'origin/' + tb if tb else 'the canonical branch'}. Branches that the canonical repo only fetched "
+                   "(a colleague's on GitHub, say) aren't in the clone: `git ls-remote origin 'refs/remotes/*'` lists them, and "
+                   "`git fetch origin refs/remotes/origin/<branch>` gets one, as FETCH_HEAD. The canonical checkout isn't visible to your tools "
                    f"(only its .git, read-only): {pl.get('repo')}/... is {pl.get('root')}/... here."
                  + (" Submodules are empty folders in the clone." if pl.get("submodules") else ""))
     else:
@@ -140,7 +142,9 @@ def sandbox_note(pl: dict) -> str | None:
                  "until merged.")
     return ("<sandbox>\nThis session is sandboxed. Your workspace is " + f"{pl.get('path')}, " + where
             + f"\nYour changes don't reach the canonical copy ({pl.get('source')}) until a human reviews and "
-              "merges them; everything outside your workspace, the session cache, your toolbox and /tmp is read-only. Secrets "
+              "merges them; everything outside your workspace, the session cache, your toolbox and /tmp is read-only, "
+              "and what you write to the rest of your home folder is gone after each tool call, without an error. What should "
+              "stay (an installed tool, a cache) goes in /tmp, which is this session's own. Secrets "
               "(SSH and GPG keys, sops, credential files, the ssh-agent) aren't available here; the network is."
               "\n</sandbox>")
 
