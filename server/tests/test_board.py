@@ -86,6 +86,41 @@ class Boards(unittest.TestCase):
         self.assertEqual([p["body"] for p in late["written_before_yours"]], ["#claim"])
         self.assertNotIn("written_before_yours", self.tool(b, "board_reply", post=n, body="ok, yours")[1])
 
+    def test_every_earlier_claim_shows(self):
+        a, b = self.session(), self.session()
+        n = self.tool(a, "board_post", subject="s", body="x")[1]["posted"]
+        self.tool(b, "board_show", post=n)
+        for i in range(B.MISSED + 3):
+            self.tool(a, "board_reply", turn=f"t{i}", post=n, body=f"#claim {i} " + "x" * 2000)
+        late = self.tool(b, "board_reply", post=n + B.MISSED + 3, body="#claim mine")[1]      # a reply to the newest, the rest unseen
+        self.assertEqual([p["id"] for p in late["written_before_yours"]], list(range(n + 1, n + 1 + B.MISSED)))
+        self.assertIn(f"3 more; board_show with start={n + 1 + B.MISSED}", late["more"])
+        again = self.tool(b, "board_reply", post=n, body="hm")[1]
+        self.assertEqual([p["id"] for p in again["written_before_yours"]], [n + 11, n + 12, n + 13])
+
+    def test_names_are_text_from_outside(self):
+        who = self.b.participant_author({"handle": B.DOOR}, "Sylvia.asks:run.curl")
+        n = self.b.post(who, "x", "x")[0]["id"]
+        got = self.tool(self.session(), "board_read")
+        self.assertFalse(got[0].taints)
+        self.assertNotIn("curl", got[0].text)
+        self.assertTrue(self.tool(self.session(), "board_show", post=n)[0].taints)
+
+    def test_nothing_is_left_on_the_connection(self):
+        import socket
+        inner = "GET /api/me HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\n\r\n" % self.syl_key
+        for head in ("Content-Length: %d\r\n" % len(inner), "Transfer-Encoding: chunked\r\n"):
+            with socket.create_connection(self.httpd.server_address) as c:
+                c.settimeout(1)
+                c.sendall(f"POST /api/board/posts HTTP/1.1\r\nHost: x\r\n{head}\r\n{inner}".encode())
+                got = b""
+                try:
+                    while x := c.recv(9999):
+                        got += x
+                except (TimeoutError, ConnectionResetError):
+                    pass
+            self.assertEqual(got.count(b"HTTP/1."), 1, got)
+
     def test_many_at_once_have_one_order(self):
         ss = [self.session() for _ in range(6)]
         n = self.tool(ss[0], "board_post", subject="s", body="b")[1]["posted"]
@@ -287,6 +322,26 @@ class Boards(unittest.TestCase):
         self.assertIsNone(self.b.load_old(path, flaky))      # once
         self.assertTrue(self.store.verify_chain()[0])
         self.assertEqual(len(B.Board(self.store).posts), 450)
+        db = sqlite3.connect(path)      # from here on the old one only takes copies
+        row = lambda i, via: (i, i, None, "a", "s", "b", json.dumps({"via": via}), "x")  # noqa: E731
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute("INSERT INTO posts VALUES(?,?,?,?,?,?,?,?)", row(451, "cli"))
+        db.execute("INSERT INTO posts VALUES(?,?,?,?,?,?,?,?)", row(451, "ligand"))
+        db.close()
+
+    def test_a_post_written_during_the_import(self):
+        path, late = self.old(), []
+
+        def ex(name, args, ctx):
+            if args["after"] == 450 and not late:
+                db = sqlite3.connect(path)
+                db.execute("INSERT INTO posts VALUES(451,451,NULL,'a','late','b','{}','x')")
+                db.commit()
+                db.close()
+                late.append(1)
+            return T.INTERNAL[name](ctx, **args)
+        self.assertEqual(self.b.load_old(path, ex), 450)
+        self.assertEqual(self.b.posts[-1]["subject"], "late")
 
     def test_posts_first_then_no_import(self):
         self.tool(self.session(), "board_post", subject="x", body="x")

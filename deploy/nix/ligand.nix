@@ -90,6 +90,7 @@ in
       StateDirectory = "ligand";
       RuntimeDirectory = "ligand-board"; # only the board's door key, readable by every user here; hidden from sandboxes
       RuntimeDirectoryMode = "0755";
+      RuntimeDirectoryPreserve = "yes"; # or a sandbox that is running during a restart would see the new one
       StateDirectoryMode = "0700";
       UMask = "0077";
       Restart = "on-failure";

@@ -403,7 +403,7 @@ class Api:
         return 200, {"posts": self.board.search(self._q(q, "q", ""), min(100, max(1, int(self._q(q, "limit", "20") or 20))))}
 
     def board_posts(self, me, body, q):
-        return 200, {"posts": self.board.after(int(self._q(q, "after", "0") or 0))}
+        return 200, {"posts": self.board.after(int(self._q(q, "after", "0") or 0)), **({"closed": self.board.importing} if self.board.importing else {})}
 
     def board_post(self, me, body, q):
         p, missed, new = self.board.post(self.board.participant_author(me, body.get("says")), body.get("body", ""), body.get("subject", ""),
@@ -1002,6 +1002,7 @@ def make_handler(api: Api):
                 if n > 2_000_000:
                     return self._send(413, {"error": "body too large"})
                 try:
+                    self.unread = 0
                     body = json.loads(self.rfile.read(n))
                 except ValueError:
                     return self._send(400, {"error": "invalid JSON"})
@@ -1029,6 +1030,7 @@ def make_handler(api: Api):
             if n > media.UPLOAD_MAX + 64 * 1024:
                 self.close_connection = True   # don't read 100s of MB just to refuse them
                 return self._send(413, {"error": f"too large: the limit is {media.UPLOAD_MAX // 2**20} MB"})
+            self.unread = 0
             raw = self.rfile.read(n)
             ctype = self.headers.get("Content-Type", "")
             name = (q.get("name") or [""])[0]
@@ -1062,20 +1064,35 @@ def make_handler(api: Api):
             self.end_headers()
             self.wfile.write(data)
 
+        def _handle(self, method):
+            """_dispatch, and nothing of this request is left for the next one on the same connection to be read as a request."""
+            n = self.headers.get("Content-Length") or "0"
+            if "Transfer-Encoding" in self.headers or not (n.isascii() and n.isdigit()) or len(self.headers.get_all("Content-Length") or []) > 1:
+                self.close_connection = True
+                return self._send(411, {"error": "need a plain Content-Length"})
+            self.unread = int(n)
+            try:
+                self._dispatch(method)
+            finally:
+                if 0 < self.unread <= 2_000_000 and not self.close_connection:      # it was refused before its body was read
+                    self.rfile.read(self.unread)
+                elif self.unread:
+                    self.close_connection = True
+
         def do_GET(self):
-            self._dispatch("GET")
+            self._handle("GET")
 
         def do_POST(self):
-            self._dispatch("POST")
+            self._handle("POST")
 
         def do_PATCH(self):
-            self._dispatch("PATCH")
+            self._handle("PATCH")
 
         def do_PUT(self):
-            self._dispatch("PUT")
+            self._handle("PUT")
 
         def do_DELETE(self):
-            self._dispatch("DELETE")
+            self._handle("DELETE")
 
         def _sse(self, me, q):
             sid = (q.get("session") or [None])[0]

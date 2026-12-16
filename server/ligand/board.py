@@ -24,6 +24,7 @@ from .store import Store, canon, clean, now
 SUBJECT_MAX, BODY_MAX = 160, 16_000
 TURN_MAX = 8            # posts an agent may write in one turn: two running agents could otherwise go back and forth for ever
 READ_MAX = 20           # posts in one board_read
+MISSED = 10             # posts that come back with a reply
 SHOW_MAX = 40_000       # characters of bodies in one board_show
 SNIPPET = 240
 TABLES = """
@@ -86,9 +87,11 @@ class Board:
 
     # ---- writing ----------------------------------------------------------------------------------------------
     def post(self, who: tuple[str, dict, bool], body: str, subject: str = "", reply_to: int | None = None,
-             client_id: str | None = None, turn: str | None = None, seen_id: int | None = None) -> tuple[dict, list[dict], bool]:
+             client_id: str | None = None, turn: str | None = None, seen_id: int | None = None,
+             show: int | None = None) -> tuple[dict, list[dict], bool]:
         """(the post, what others wrote in the thread that this writer hadn't seen, whether it is new). Posts have one order:
-        whatever is in `missed` came first. seen_id: the newest post of the thread that the writer had in view (else: what is stored)."""
+        whatever is in `missed` came first. seen_id: the newest post of the thread that the writer had in view (else: what is stored).
+        show: only so many of `missed` will be shown (the oldest, as the first claim holds), so the rest still counts as unread."""
         origin, author, outside = who
         if not isinstance(body, str) or not isinstance(subject, str):
             raise BoardError(400, "subject and body must be text")
@@ -132,12 +135,12 @@ class Board:
             p = {"id": pid, "thread": thread, "parent": reply_to, "subject": subject, "body": body, "created": now(), "origin": origin,
                  "author": author, "outside": outside, "mentions": _found(MENTION, subject, body), "tags": _found(TAG, subject, body),
                  **({"client_id": client_id} if client_id else {}), **({"turn": turn} if turn else {})}
-            seen = max(reply_to or 0, self._seen(key, thread) if seen_id is None else seen_id)
+            seen = self._seen(key, thread) if seen_id is None else seen_id
             missed = [x for x in self.posts if x["thread"] == thread and x["id"] > seen and self.reader(x["author"]) != key]
             with st._tx():
                 st.db.execute("INSERT INTO board_posts VALUES(?,?,?)", (pid, thread, canon(p)))
                 st._append("board.posted", {"post": p, "thread_subject": subject if reply_to is None else self.subject(thread)}, actor=author.get("participant") or author.get("session"))
-                self._see(key, thread, pid)
+                self._see(key, thread, missed[show - 1]["id"] if show and len(missed) > show else pid)
             self.posts.append(p)
             self.by_id[pid] = p
             st.cv.notify_all()
@@ -202,14 +205,15 @@ class Board:
             raise BoardError(400, "search for what?")
         out = []
         with self.store.lock:
-            for p in reversed(self.posts):
-                text = f"{self.subject(p['thread'])}\n{p['author']['name']}\n{p['body']}"
-                low = fold(text)
-                if all(w in low for w in words):
-                    snip, spans = snippet(p["body"], words)
-                    out.append({**p, "thread_subject": self.subject(p["thread"]), "snippet": snip, "spans": spans})
-                    if len(out) >= limit:
-                        break
+            posts = list(self.posts)      # searched without the lock: posts never change
+        for p in reversed(posts):
+            subject = self.subject(p["thread"])
+            low = fold(f"{subject}\n{p['author']['name']}\n{p['body']}")
+            if all(w in low for w in words):
+                snip, spans = snippet(p["body"], words)
+                out.append({**p, "thread_subject": subject, "snippet": snip, "spans": spans})
+                if len(out) >= limit:
+                    break
         return out
 
     def threads(self, who: str, q: str = "", tag: str = "", before: int | None = None, limit: int = 30) -> dict:
@@ -303,14 +307,28 @@ class Board:
 
 
 def board_export(ctx: T.Ctx, path: str, after: int = 0, limit: int = 200) -> T.ToolResult:
-    """Internal (worker side): the old board's posts after number `after`, in order."""
+    """Internal (worker side): the old board's posts after number `after`, in order. An empty answer is the last one, and from then on
+    the old database takes no posts of its own, whatever version of the `board` command writes to it: only copies of ligand's. That
+    is decided in one transaction, so no post can slip in between."""
     p = os.path.abspath(os.path.expanduser(path))
     if not os.path.isfile(p):
         return T.ToolResult(False, f"{path}: no such file", "missing")
-    db = sqlite3.connect(f"file:{p.replace('%', '%25').replace('?', '%3f').replace('#', '%23')}?mode=ro", uri=True, timeout=15)
+    db = sqlite3.connect(f"file:{p.replace('%', '%25').replace('?', '%3f').replace('#', '%23')}?mode=rw", uri=True, timeout=15, isolation_level=None)
     try:
         cols = ("id", "thread", "parent", "author", "subject", "body", "created")
-        rows = [dict(zip(cols, r)) for r in db.execute(f"SELECT {', '.join(cols)} FROM posts WHERE id > ? ORDER BY id LIMIT ?", (after, limit))]
+        def read():
+            return [dict(zip(cols, r)) for r in db.execute(f"SELECT {', '.join(cols)} FROM posts WHERE id > ? ORDER BY id LIMIT ?", (after, limit))]
+        rows = read()
+        if not rows:
+            db.execute("BEGIN IMMEDIATE")
+            rows = read()
+            if not rows:
+                db.execute("CREATE TABLE IF NOT EXISTS moved (since TEXT NOT NULL)")
+                db.execute("INSERT INTO moved SELECT ? WHERE NOT EXISTS (SELECT 1 FROM moved)", (now(),))
+                db.execute("""CREATE TRIGGER IF NOT EXISTS posts_moved BEFORE INSERT ON posts
+                    WHEN json_extract(NEW.meta, '$.via') IS NOT 'ligand'
+                    BEGIN SELECT RAISE(ABORT, 'the board has moved into ligand; this copy takes no posts of its own'); END""")
+            db.execute("COMMIT")
     finally:
         db.close()
     return T.ToolResult(True, json.dumps(rows), f"{len(rows)} posts")
@@ -352,7 +370,8 @@ def _safe(b: Board, p: dict, body: str | None = None) -> dict:
     only named, for the agent to open or leave."""
     root = b.by_id[p["thread"]]
     if p["outside"] or root["outside"]:
-        return {"id": p["id"], "thread": p["thread"], "from": _by(p), "at": p["created"],
+        who = "someone unverified" if p["origin"] == "unverified" else _by(p)      # that name is text from outside, too
+        return {"id": p["id"], "thread": p["thread"], "from": who, "at": p["created"],
                 "text": "not shown here: it may carry text from outside. board_show has it"}
     return _view(p, body, root["subject"])
 
@@ -386,9 +405,10 @@ def _search(b: Board, s: dict, turn, q: str):
 
 
 def _write(b: Board, s: dict, turn, body: str, subject: str = "", reply_to: int | None = None):
-    p, missed, _ = b.post(b.session_author(s), body, subject, reply_to, turn=turn)
+    p, missed, _ = b.post(b.session_author(s), body, subject, reply_to, turn=turn, show=MISSED)
     r = _out([], posted=p["id"], thread=p["thread"],
-             **({"written_before_yours": [_safe(b, x) for x in missed[-10:]]} if missed else {}))
+             **({"written_before_yours": [_safe(b, x, _short(x["body"], 600)) for x in missed[:MISSED]]} if missed else {}),
+             **({"more": f"{len(missed) - MISSED} more; board_show with start={missed[MISSED]["id"]}"} if len(missed) > MISSED else {}))
     r.summary = f"post {p['id']}"
     return r
 

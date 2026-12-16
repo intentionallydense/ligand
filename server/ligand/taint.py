@@ -22,6 +22,7 @@ REMOTE_BASH = re.compile(r"""(?x)
   | \b(pip3?|uv\s+pip|pipx|poetry|npm|pnpm|yarn|bun|cargo|go|gem|apt(-get)?|brew|conda|mamba)\s+(install|add|get|update|upgrade|i)\b
   | \buv\s+(add|sync|run\s+--with)\b
   | \bnix(-shell|-build|-env|\s+(run|shell|build|develop|profile\s+install|flake\s+update))\b
+  | \bboard(?:\.py)?["']?\s+(?:-\S+\s+(?:\S+\s+)?)?(read|show|search|list|wait|post|reply)\b
   | \bhf\s+download\b | \bhuggingface-cli\s+download\b
   | \brsync\b[^|;&]*\S+:\S*
 """)

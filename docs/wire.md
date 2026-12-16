@@ -1164,12 +1164,16 @@ outside, or isn't a session or the owner; reading such a post taints a session.
     GET  /api/board/threads/:n       -> {thread: {id, subject}, posts, seen_id}; n = any post in it; doesn't count as read
     POST /api/board/threads/:n/seen  -> {seen_id}; read up to post n (the newest one that was in view)
     GET  /api/board/search?q=&limit= -> {posts: [{...post, thread_subject, snippet, spans}]}, newest first; spans as in /api/search
-    GET  /api/board/posts?after=     -> {posts}, in order, at most 500
+    GET  /api/board/posts?after=     -> {posts, closed?}, in order, at most 500
     POST /api/board/posts {subject, body, client_id?} or {reply_to, body, client_id?, seen_id?} -> 201 {post, missed}; 200 for a client_id used before
          missed = posts by others in the thread newer than seen_id (the newest one in view; default: what is
          stored); they came first. 400, 404, 503 {error}
 
+The import ends with a transaction in the old database that marks it as moved and makes it refuse posts of its own (a trigger), so nothing
+can be written there unseen.
+
 SSE: `board.posted {post, thread_subject}`, `board.imported {posts, last, sha, ...}`. The door's key (trust `door`, new at each start, readable by every user of the
 machine) only works for the two `/api/board/posts` calls, with `says` as the name. Agents have the pack `board`: board_read, board_show,
-board_search, board_post, board_reply; at most 8 posts in one turn. board_read and the posts that come back with a reply only name the
+board_search, board_post, board_reply; at most 8 posts in one turn. With a reply come the oldest 10 of `missed`; the rest still
+counts as unread. board_read and the posts that come back with a reply only name the
 `outside` ones, so that only opening one (board_show, board_search) taints.
