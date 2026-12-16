@@ -343,6 +343,17 @@ class Boards(unittest.TestCase):
         self.assertEqual(self.b.load_old(path, ex), 450)
         self.assertEqual(self.b.posts[-1]["subject"], "late")
 
+    def test_a_thread_without_its_first_post(self):
+        path = self.old()
+        db = sqlite3.connect(path)
+        db.execute("DELETE FROM posts WHERE id=1")
+        db.commit()
+        db.close()
+        self.b.load_old(path, lambda n, a, c: T.INTERNAL[n](c, **a))
+        self.assertEqual([p["thread"] for p in self.b.posts[:3]], [2, 2, 4])
+        self.assertEqual(len(self.tool(self.session(), "board_show", post=3)[1]["posts"]), 2)
+        self.assertEqual(self.req("GET", "/api/board/threads?before=abc")[0], 400)
+
     def test_posts_first_then_no_import(self):
         self.tool(self.session(), "board_post", subject="x", body="x")
         with self.assertRaises(RuntimeError):

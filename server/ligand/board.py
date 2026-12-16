@@ -281,6 +281,9 @@ class Board:
             if page:
                 rows += page
                 continue
+            first: dict = {}      # of each thread the oldest post that is still there, should its first one have been deleted
+            for r in rows:
+                r["thread"] = first.setdefault(r["thread"], r["id"])
             posts = [self._old(r) for r in rows]
             with self.store.lock:
                 if self.posts:
