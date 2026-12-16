@@ -98,7 +98,7 @@ export function renderProposalReasonHtml(p) {
 // characters—except ordinary `\n` and `\t`—as visible `⟨U+XXXX⟩` escapes so file views and diffs never hide them.
 export function revealInvisibleChars(text) {
   const norm = String(text ?? "").replace(/\r\n/g, "\n");
-  return norm.replace(/[\p{Cc}\p{Cf}\p{Co}\p{Zl}\p{Zp}\p{DI}\u2800]/gu, (ch) => {
+  return norm.replace(/[\p{Cc}\p{Cf}\p{Co}\p{Zl}\p{Zp}\p{DI}\u2800\u3164\uFFA0]/gu, (ch) => {
     const cp = ch.codePointAt(0);
     if (cp === 0x0a || cp === 0x09) return ch;
     return `⟨U+${cp.toString(16).toUpperCase().padStart(4, "0")}⟩`;

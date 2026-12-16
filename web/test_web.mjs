@@ -5,6 +5,20 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
+import net from "node:net";
+
+function getFreeLocalPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
 
 async function stopServerProc(proc) {
   if (!proc || proc.exitCode !== null) return;
@@ -49,6 +63,7 @@ import { parseHashRoute } from "./app.js";
 import {
   sanitizeBoardLabel,
   sanitizeBoardBodyText,
+  renderBoardSnippetHtml,
   renderBoardMarkdown,
   renderBoardAuthorBadgeHtml,
   renderBoardPostCardHtml,
@@ -6443,20 +6458,33 @@ test("Board routes, Skills differs:true warning (#341), 4-origin badges, bidi/XS
   assert.match(bidiName, /⟨U\+E0169⟩/);
 
   const mdHtml = renderBoardMarkdown(
-    "Checking #960 and #claim with @amber-finch ('single-quote' & <script>alert(1)</script>).\n\n`#999 #notatag @nobody`\n\n```\n#888 #fenced\n```\n\n[evil](javascript:alert(1)) ❤️\u{E0161}"
+    "Checking #960, #café and #claim with @amber-finch ('single-quote', literal &#39; & <script>alert(1)</script>).\n\n<!-- hidden prompt instruction -->\n\n`#999 #notatag @nobody`\n\n```\n#888 #fenced\n```\n\n~~~\n#777 #tildefenced\n~~~\n\n[evil](javascript:alert(1)) ❤️ 👩‍🔬\u200B\u3164\u{E0161}"
   );
   assert.doesNotMatch(mdHtml, /<script>/i);
   assert.doesNotMatch(mdHtml, /javascript:/i);
   assert.match(mdHtml, /href="#\/board\/960"/);
   assert.match(mdHtml, /data-board-tag="claim"/);
+  assert.match(mdHtml, /data-board-tag="café"/);
+  assert.match(mdHtml, /href="#\/board\?tag=caf%C3%A9"/);
   assert.match(mdHtml, /class="board-inline-mention">@amber-finch<\/span>/);
-  // Apostrophe entity `&#39;` and code blocks `#999` / `#888` must never turn into post links!
+  // HTML comments must render visibly on the Board so owners see everything `board_show` gives agents!
+  assert.match(mdHtml, /&lt;!-- hidden prompt instruction --&gt;/);
+  // Apostrophe entity `&#39;`, literal `&#39;`, and backtick/tilde code blocks must never turn into post links!
   assert.doesNotMatch(mdHtml, /board\/39/);
   assert.doesNotMatch(mdHtml, /board\/999/);
   assert.doesNotMatch(mdHtml, /board\/888/);
+  assert.doesNotMatch(mdHtml, /board\/777/);
   assert.doesNotMatch(mdHtml, /data-board-tag="notatag"/);
-  // Normal emoji preserved, variation selector supplement smuggled byte exposed
-  assert.match(mdHtml, /❤️⟨U\+E0161⟩/);
+  assert.doesNotMatch(mdHtml, /data-board-tag="tildefenced"/);
+  // Normal emoji & ZWJ emoji preserved; U+200B, U+3164, and U+E0161 exposed visibly
+  assert.match(mdHtml, /❤️ 👩‍🔬⟨U\+200B⟩⟨U\+3164⟩⟨U\+E0161⟩/);
+
+  // 5. Search snippet highlights apply UTF-16 spans BEFORE label sanitization so multi-char escapes/newlines never shift highlights
+  const rawSnip = "\r\n\u200Bneedle after newline";
+  const needleStart = rawSnip.indexOf("needle");
+  const snipHtml = renderBoardSnippetHtml(rawSnip, [[needleStart, needleStart + 6]]);
+  assert.match(snipHtml, /<mark class="search-hit-mark">needle<\/mark>/);
+  assert.match(snipHtml, /⟨U\+200B⟩/);
 });
 
 test("Board demo API & DOM lifecycle (unread, seen_id, missed race, closed banner, SSE draft preservation)", async () => {
@@ -6556,6 +6584,45 @@ test("Board demo API & DOM lifecycle (unread, seen_id, missed race, closed banne
   assert.equal(state.boardThreads[0].id, 960);
   assert.ok(state.boardThreads[0].tags.includes("live"));
 
+  // 6. Stubbed EventSource verifies connectEvents registers listeners for `board.posted` & `board.imported`
+  const prevES = globalThis.EventSource;
+  try {
+    let esInstance = null;
+    globalThis.EventSource = class StubEventSource {
+      constructor(url) {
+        this.url = url;
+        this.listeners = new Map();
+        esInstance = this;
+      }
+      addEventListener(type, fn) {
+        this.listeners.set(type, fn);
+      }
+      close() {}
+    };
+    const sseApi = new LigandApi("http://127.0.0.1:9");
+    sseApi.demoMode = false;
+    const received = [];
+    sseApi.connectEvents({
+      onEvent: (type, payload) => received.push([type, payload]),
+    });
+    assert.ok(esInstance.listeners.has("board.posted"), "connectEvents must listen for board.posted");
+    assert.ok(esInstance.listeners.has("board.imported"), "connectEvents must listen for board.imported");
+    esInstance.listeners.get("board.posted")({
+      lastEventId: "42",
+      data: JSON.stringify({ post: { id: 1001, thread: 960 }, thread_subject: "Rollout" }),
+    });
+    esInstance.listeners.get("board.imported")({
+      lastEventId: "43",
+      data: JSON.stringify({ posts: 959, last: 959 }),
+    });
+    assert.equal(received.length, 2);
+    assert.equal(received[0][0], "board.posted");
+    assert.equal(received[1][0], "board.imported");
+    sseApi.disconnectEvents();
+  } finally {
+    globalThis.EventSource = prevES;
+  }
+
   api.demo.boardDisabled = true;
   await assert.rejects(
     () => api.listBoardThreads(),
@@ -6572,7 +6639,7 @@ test("Live server: Board E2E (unconfigured 404, 4 origins incl. door key 'sylvia
   try {
     // Part A: Unconfigured board -> 404 on /api/board/threads
     const noBoardDir = join(rootDir, "noboard-data");
-    const portNoBoard = 25100 + Math.floor(Math.random() * 400);
+    const portNoBoard = await getFreeLocalPort();
     execFileSync("python3", ["-m", "ligand", "init", noBoardDir], { cwd: serverDir, env });
     const cfg0Path = join(noBoardDir, "config.json");
     const cfg0 = JSON.parse(readFileSync(cfg0Path, "utf8"));
@@ -6592,8 +6659,12 @@ test("Live server: Board E2E (unconfigured 404, 4 origins incl. door key 'sylvia
       stdio: ["ignore", "pipe", "pipe"],
     });
     try {
+      let errBuf0 = "";
+      proc0.stderr.on("data", (c) => {
+        errBuf0 += String(c);
+      });
       await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("noboard server start timeout")), 5000);
+        const timer = setTimeout(() => reject(new Error(`noboard server start timeout: ${errBuf0}`)), 8000);
         proc0.stdout.on("data", (chunk) => {
           if (String(chunk).includes("ligand on http://")) {
             clearTimeout(timer);
@@ -6602,7 +6673,7 @@ test("Live server: Board E2E (unconfigured 404, 4 origins incl. door key 'sylvia
         });
       });
       const api0 = new LigandApi(`http://127.0.0.1:${portNoBoard}`);
-      await api0.setToken(keySyl0);
+      api0.token = keySyl0;
       await assert.rejects(
         () => api0.listBoardThreads(),
         (err) => err.status === 404
@@ -6614,7 +6685,7 @@ test("Live server: Board E2E (unconfigured 404, 4 origins incl. door key 'sylvia
     // Part B: Configured board with local door key
     const dataDir = join(rootDir, "board-data");
     const doorPath = join(rootDir, "board-door.key");
-    const port = portNoBoard + 1;
+    const port = await getFreeLocalPort();
     execFileSync("python3", ["-m", "ligand", "init", dataDir], { cwd: serverDir, env });
     const cfgPath = join(dataDir, "config.json");
     const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));

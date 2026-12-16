@@ -2560,6 +2560,8 @@ export class LigandApi {
       "project.proposal.updated",
       "project.error",
       "prompt.updated",
+      "board.posted",
+      "board.imported",
       "context.updated",
       "presence",
       "stream.resync",

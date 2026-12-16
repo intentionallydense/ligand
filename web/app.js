@@ -90,8 +90,10 @@ const state = {
   boardAvailable: null,
   boardThreads: [],
   boardMore: false,
+  boardActiveTag: "",
+  boardTagThreads: [],
+  boardTagMore: false,
   boardClosed: "",
-  boardComposingNew: false,
   boardNewDraft: { subject: "", body: "", clientId: "" },
   boardReplyDrafts: new Map(),
   boardOpenThread: null,
@@ -730,7 +732,22 @@ async function fullSync() {
   state.pendingMerges = Array.isArray(pendingRes?.pending) ? pendingRes.pending : [];
   if (boardRes?.ok) {
     state.boardAvailable = true;
-    state.boardThreads = Array.isArray(boardRes.res?.threads) ? boardRes.res.threads : [];
+    const incoming = Array.isArray(boardRes.res?.threads) ? boardRes.res.threads : [];
+    const prevById = new Map((state.boardThreads || []).map((t) => [Number(t.id), t]));
+    const merged = incoming.map((t) => {
+      const prev = prevById.get(Number(t.id));
+      if (prev?.last?.id && t?.last?.id && Number(prev.last.id) > Number(t.last.id)) {
+        return prev;
+      }
+      return t;
+    });
+    for (const prev of state.boardThreads || []) {
+      if (!merged.some((t) => Number(t.id) === Number(prev.id)) && prev?.last?.id && incoming[0]?.last?.id && Number(prev.last.id) > Number(incoming[0].last.id)) {
+        merged.unshift(prev);
+      }
+    }
+    merged.sort((a, b) => Number(b.last?.id || b.id || 0) - Number(a.last?.id || a.id || 0));
+    state.boardThreads = merged;
     state.boardMore = Boolean(boardRes.res?.more);
     state.boardClosed = boardRes.res?.closed ? String(boardRes.res.closed) : "";
   } else if (boardRes?.status === 404) {

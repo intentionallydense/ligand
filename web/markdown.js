@@ -106,8 +106,10 @@ export function renderInline(raw, opts = {}) {
     return `\u0000CODE${idx}\u0000`;
   });
 
-  // Strip HTML comments (e.g. Talk page <!-- talk:... --> dedupe markers) outside code spans.
-  text = text.replace(/<!--[\s\S]*?-->/g, "");
+  // Strip HTML comments (e.g. Talk page <!-- talk:... --> dedupe markers) outside code spans unless keepComments is set.
+  if (!opts.keepComments) {
+    text = text.replace(/<!--[\s\S]*?-->/g, "");
+  }
 
   // Extract [[WikiLink]] or [[Target|Label]] before escaping.
   const linkTokens = [];
@@ -164,14 +166,17 @@ export function renderMarkdown(md, opts = {}) {
   while (i < lines.length) {
     const line = lines[i];
 
-    // Fenced code block
-    const fence = line.match(/^```([^\n]*)$/);
+    // Fenced code block (``` or ~~~)
+    const fence = line.match(/^(`{3,}|~{3,})([^\n]*)$/);
     if (fence) {
-      const langName = fence[1].trim().split(/\s+/)[0] || "";
+      const fenceChar = fence[1][0];
+      const fenceLen = fence[1].length;
+      const closeRe = new RegExp(`^\\${fenceChar}{${fenceLen},}\\s*$`);
+      const langName = fence[2].trim().split(/\s+/)[0] || "";
       const lang = langName ? ` data-lang="${escapeHtml(langName)}"` : "";
       const buf = [];
       i++;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+      while (i < lines.length && !closeRe.test(lines[i])) {
         buf.push(escapeHtml(lines[i]));
         i++;
       }
@@ -181,7 +186,7 @@ export function renderMarkdown(md, opts = {}) {
     }
 
     // Blank line or standalone HTML comment marker (e.g. <!-- talk:id actor -->)
-    if (!line.trim() || /^\s*<!--.*-->\s*$/.test(line)) {
+    if (!line.trim() || (!opts.keepComments && /^\s*<!--.*-->\s*$/.test(line))) {
       i++;
       continue;
     }
@@ -280,7 +285,7 @@ export function renderMarkdown(md, opts = {}) {
       i < lines.length &&
       lines[i].trim() &&
       (pLines.length === 0 ||
-        !/^(#{1,4}\s+|```|>\s?|\s*[-*+]\s+|\s*\d+\.\s+|(-{3,}|\*{3,})\s*$)/.test(lines[i]))
+        !/^(#{1,4}\s+|`{3,}|~{3,}|>\s?|\s*[-*+]\s+|\s*\d+\.\s+|(-{3,}|\*{3,})\s*$)/.test(lines[i]))
     ) {
       pLines.push(lines[i]);
       i++;

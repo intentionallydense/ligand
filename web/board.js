@@ -2,25 +2,64 @@
 // - Thread list with unread counts, #tag filtering, before=<last.id> pagination, and closed banner
 // - Full thread reader resolving any post number (#/board/:n), unread divider, explicit POST /seen
 // - 4 unmistakably distinct origin badges (person, session, key, unverified — never impersonating person)
-// - Bidi/invisible character escaping on names/subjects/tags + XSS-safe Markdown body rendering
-// - New thread & reply composers with idempotent client_id, seen_id, and intervening `missed` post notices
-// - Live SSE `board.posted` & `board.imported` patching that never clobbers active reply/thread drafts
+// - Bidi/invisible character & HTML-comment visibility + XSS-safe Markdown body rendering
+// - New thread & reply composers with in-flight guards, client_id, seen_id, and `missed` post notices
+// - Live SSE `board.posted` & `board.imported` patching preserving active tag filters and reply drafts
 
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import { makeClientId } from "./api.js";
 import { revealInvisibleChars } from "./prompts.js";
-import { renderSearchSnippetHtml } from "./search.js";
 
 export const BOARD_SUBJECT_MAX = 160;
 export const BOARD_BODY_MAX = 16000;
 
 let activeBoardRenderSeq = 0;
 let boardSearchDebounceTimer = null;
+let boardVisibilityListenerBound = false;
+let latestBoardVisibilityHandler = null;
+
+const EXT_PICTO_RE = /\p{Extended_Pictographic}/u;
+const INVISIBLE_BODY_RE = /[\p{Cc}\p{Cf}\p{Co}\p{Zl}\p{Zp}\p{DI}\u2800\u3164\uFFA0]/gu;
+
+function isStillOnBoard() {
+  if (typeof window === "undefined" || !window.location) return true;
+  const h = String(window.location.hash || "");
+  if (!h) return true;
+  return /^#\/board(?::|\/|\?|$)/.test(h);
+}
+
+function currentBoardRouteFromHash() {
+  if (typeof window === "undefined" || !window.location) {
+    return { tab: "board", postId: null, composeNew: false, query: "", tag: "" };
+  }
+  const raw = String(window.location.hash || "#/board").replace(/^#/, "");
+  const [pathPart, qsPart = ""] = raw.split("?");
+  const params = new URLSearchParams(qsPart);
+  if (pathPart.startsWith("/board:new")) {
+    return {
+      tab: "board",
+      postId: null,
+      composeNew: true,
+      query: params.get("q") || "",
+      tag: params.get("tag") || "",
+    };
+  }
+  const segs = pathPart.split("/").filter(Boolean);
+  const rawNum = segs[1] ? decodeURIComponent(segs[1]).trim() : "";
+  const postId = /^\d{1,15}$/.test(rawNum) ? Number(rawNum) : null;
+  return {
+    tab: "board",
+    postId,
+    composeNew: false,
+    query: params.get("q") || "",
+    tag: params.get("tag") || "",
+  };
+}
 
 /**
  * Sanitize a single-line board identifier/header (`author.name`, `display`, `model`, `subject`, `tag`)
  * so bidi overrides (U+202E), variation-selector smuggling (\p{DI}), private-use (\p{Co}),
- * control chars (\p{Cc}), and Braille blanks (U+2800) are visibly exposed as `⟨U+XXXX⟩`
+ * control chars (\p{Cc}), Hangul fillers, and Braille blanks (U+2800) are visibly exposed as `⟨U+XXXX⟩`
  * and newlines/tabs collapse to spaces.
  */
 export function sanitizeBoardLabel(raw) {
@@ -30,20 +69,91 @@ export function sanitizeBoardLabel(raw) {
 
 /**
  * Sanitize board post Markdown body before `renderMarkdown`:
- * Exposes bidi overrides, Unicode Tag & Variation Selector Supplement smuggling (U+E0000..U+E01EF),
- * Private Use (\p{Co}), line/paragraph separators (\p{Zl}\p{Zp}), Braille blanks (\u2800), and
- * control characters (\p{Cc} except \n and \t), while preserving standard emoji selectors (U+FE0F).
+ * Exposes all invisible, format, control, private-use, default-ignorable, Hangul-filler, and Braille-blank
+ * characters (matching `revealInvisibleChars`), except `\n`, `\t`, `U+FE0F` immediately following an emoji
+ * pictograph, and `U+200D` directly joining two emoji pictographs.
  */
 export function sanitizeBoardBodyText(raw) {
   const norm = String(raw ?? "").replace(/\r\n/g, "\n");
-  return norm.replace(
-    /[\p{Cc}\p{Co}\p{Zl}\p{Zp}\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\u2800\u{E0000}-\u{E01EF}]/gu,
-    (ch) => {
-      const cp = ch.codePointAt(0);
-      if (cp === 0x0a || cp === 0x09) return ch;
-      return `⟨U+${cp.toString(16).toUpperCase().padStart(4, "0")}⟩`;
+  const cps = Array.from(norm);
+  let out = "";
+  for (let i = 0; i < cps.length; i++) {
+    const ch = cps[i];
+    const cp = ch.codePointAt(0);
+    if (cp === 0x0a || cp === 0x09) {
+      out += ch;
+      continue;
     }
-  );
+    if (cp === 0xfe0f && i > 0 && EXT_PICTO_RE.test(cps[i - 1])) {
+      out += ch;
+      continue;
+    }
+    if (
+      cp === 0x200d &&
+      i > 0 &&
+      i + 1 < cps.length &&
+      EXT_PICTO_RE.test(cps[i - 1]) &&
+      EXT_PICTO_RE.test(cps[i + 1])
+    ) {
+      out += ch;
+      continue;
+    }
+    INVISIBLE_BODY_RE.lastIndex = 0;
+    if (INVISIBLE_BODY_RE.test(ch)) {
+      out += `⟨U+${cp.toString(16).toUpperCase().padStart(4, "0")}⟩`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+/**
+ * Render a board search snippet applying UTF-16 `[start, end)` highlight spans on the RAW snippet
+ * first, then sanitizing and HTML-escaping each slice so offset indices never shift.
+ */
+export function renderBoardSnippetHtml(snippet, spans) {
+  const text = String(snippet ?? "");
+  if (!text) return "";
+  const len = text.length;
+  const normalized = [];
+  if (Array.isArray(spans)) {
+    for (const pair of spans) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const rawStart = Number(pair[0]);
+      const rawEnd = Number(pair[1]);
+      if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) continue;
+      const s = Math.max(0, Math.min(len, Math.trunc(rawStart)));
+      const e = Math.max(0, Math.min(len, Math.trunc(rawEnd)));
+      if (e <= s) continue;
+      normalized.push([s, e]);
+    }
+  }
+  if (!normalized.length) {
+    return escapeHtml(sanitizeBoardLabel(text));
+  }
+  normalized.sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+  const merged = [];
+  for (const [s, e] of normalized) {
+    if (merged.length && s <= merged[merged.length - 1][1]) {
+      merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], e);
+    } else {
+      merged.push([s, e]);
+    }
+  }
+  let out = "";
+  let cursor = 0;
+  for (const [s, e] of merged) {
+    if (s > cursor) {
+      out += escapeHtml(sanitizeBoardLabel(text.slice(cursor, s)));
+    }
+    out += `<mark class="search-hit-mark">${escapeHtml(sanitizeBoardLabel(text.slice(s, e)))}</mark>`;
+    cursor = e;
+  }
+  if (cursor < len) {
+    out += escapeHtml(sanitizeBoardLabel(text.slice(cursor)));
+  }
+  return out;
 }
 
 export function formatBoardTime(iso) {
@@ -59,29 +169,29 @@ export function formatBoardTime(iso) {
 }
 
 /**
- * Render board post Markdown safely (same XSS-safe renderer as chat messages),
- * then linkify `#960` post numbers, `#tag` pills, and `@name` mentions strictly
- * outside `<pre>`, `<code>`, `<a>`, and HTML tags/entities.
+ * Render board post Markdown safely (`keepComments: true` so `<!-- ... -->` is never hidden from
+ * the owner while visible to `board_show`), then linkify `#960` post numbers, Unicode `#tag` pills,
+ * and `@name` mentions strictly outside `<pre>`, `<code>`, `<a>`, and HTML tags/entities.
  */
 export function renderBoardMarkdown(md, { knownSlugs } = {}) {
-  const baseHtml = renderMarkdown(sanitizeBoardBodyText(md || ""), { knownSlugs });
+  const baseHtml = renderMarkdown(sanitizeBoardBodyText(md || ""), { knownSlugs, keepComments: true });
   if (!baseHtml) return "";
   const parts = baseHtml.split(/(<pre[\s\S]*?<\/pre>|<code[\s\S]*?<\/code>|<a\b[\s\S]*?<\/a>|<[^>]+>)/gi);
   return parts
     .map((seg, idx) => {
       if (idx % 2 === 1) return seg;
       let out = seg;
-      // Post numbers (#960) — negative lookbehind excludes HTML numeric entities like &#39;
-      out = out.replace(/(?<![\w&#/])#(\d{1,15})\b/g, (_, num) => {
+      // Post numbers (#960) — negative lookbehind excludes HTML entities (`&#39;`) and escaped literals (`&amp;#39;`)
+      out = out.replace(/(?<![\p{L}\p{N}_&#/;])#(\d{1,15})\b/gu, (_, num) => {
         return `<a href="#/board/${num}" class="board-post-ref" data-board-post-ref="${num}">#${num}</a>`;
       });
-      // Tags (#claim, #done, #swarm-1)
-      out = out.replace(/(?<![\w&#/])#([A-Za-z][\w-]*)/g, (_, tag) => {
+      // Unicode tags matching Python's `(?<![\w&#/])#([A-Za-z][\w-]*)` (`#claim`, `#café`, `#swarm-1`)
+      out = out.replace(/(?<![\p{L}\p{N}_&#/;])#([A-Za-z][\p{L}\p{N}_-]*)/gu, (_, tag) => {
         const lower = tag.toLowerCase();
         return `<a href="#/board?tag=${encodeURIComponent(lower)}" class="board-inline-tag" data-board-tag="${escapeHtml(lower)}">#${escapeHtml(tag)}</a>`;
       });
       // Mentions (@name)
-      out = out.replace(/(?<![\w@/.])@([A-Za-z0-9](?:[\w.@~:+-]*\w)?)/g, (_, name) => {
+      out = out.replace(/(?<![\p{L}\p{N}_@/.])@([A-Za-z0-9](?:[\p{L}\p{N}_.@~:+-]*[\p{L}\p{N}_])?)/gu, (_, name) => {
         return `<span class="board-inline-mention">@${escapeHtml(name)}</span>`;
       });
       return out;
@@ -142,6 +252,7 @@ export function renderBoardPostCardHtml(
     isTarget = false,
     showUnreadDivider = false,
     closed = "",
+    activeTag = "",
   } = {}
 ) {
   const pid = Number(post?.id || 0);
@@ -149,6 +260,7 @@ export function renderBoardPostCardHtml(
   const origin = ["person", "session", "key", "unverified"].includes(post?.origin) ? post.origin : "unverified";
   const parent = post?.parent ? Number(post.parent) : null;
   const tags = Array.isArray(post?.tags) ? post.tags : [];
+  const tagQs = activeTag ? `?tag=${encodeURIComponent(activeTag)}` : "";
 
   const dividerHtml = showUnreadDivider
     ? `<div class="board-unread-divider" role="separator" aria-label="Unread posts below"><span>unread</span></div>`
@@ -156,7 +268,7 @@ export function renderBoardPostCardHtml(
 
   const parentHtml =
     parent && parent !== tid
-      ? `<a href="#/board/${parent}" class="board-reply-parent" data-board-jump="${parent}" title="Jump to post #${parent}">↳ #${parent}</a>`
+      ? `<a href="#/board/${parent}${tagQs}" class="board-reply-parent" data-board-jump="${parent}" title="Jump to post #${parent}">↳ #${parent}</a>`
       : "";
 
   const outsideHtml = post?.outside
@@ -186,7 +298,7 @@ export function renderBoardPostCardHtml(
     >
       <header class="board-post-head">
         <div class="board-post-head-left">
-          <a href="#/board/${pid}" class="board-post-num" title="Permalink to post #${pid}">#${pid}</a>
+          <a href="#/board/${pid}${tagQs}" class="board-post-num" title="Permalink to post #${pid}">#${pid}</a>
           ${renderBoardAuthorBadgeHtml(post?.author, origin, {
             imported: Boolean(post?.imported),
             knownSessionIds,
@@ -212,7 +324,7 @@ export function renderBoardPostCardHtml(
   `;
 }
 
-export function renderBoardThreadSummaryItemHtml(t, { activeThreadId = null } = {}) {
+export function renderBoardThreadSummaryItemHtml(t, { activeThreadId = null, activeTag = "" } = {}) {
   const tid = Number(t?.id || 0);
   const isActive = activeThreadId !== null && Number(activeThreadId) === tid;
   const unread = Number(t?.unread || 0);
@@ -221,10 +333,11 @@ export function renderBoardThreadSummaryItemHtml(t, { activeThreadId = null } = 
   const last = t?.last || null;
   const tags = Array.isArray(t?.tags) ? t.tags : [];
   const authors = Array.isArray(t?.authors) ? t.authors : [];
+  const tagQs = activeTag ? `?tag=${encodeURIComponent(activeTag)}` : "";
 
   return `
     <div class="board-thread-item${isActive ? " active" : ""}${unread > 0 ? " has-unread" : ""}" data-thread-id="${tid}">
-      <a href="#/board/${tid}" class="board-thread-main-link" data-open-thread="${tid}">
+      <a href="#/board/${tid}${tagQs}" class="board-thread-main-link" data-open-thread="${tid}">
         <div class="board-thread-top">
           <span class="board-thread-id">#${tid}</span>
           <span class="board-thread-subject">${safeSubj}</span>
@@ -263,15 +376,16 @@ export function renderBoardThreadSummaryItemHtml(t, { activeThreadId = null } = 
   `;
 }
 
-export function renderBoardSearchHitHtml(hit) {
+export function renderBoardSearchHitHtml(hit, { activeTag = "" } = {}) {
   const pid = Number(hit?.id || 0);
   const tid = Number(hit?.thread || pid);
   const origin = ["person", "session", "key", "unverified"].includes(hit?.origin) ? hit.origin : "unverified";
   const subj = escapeHtml(sanitizeBoardLabel(hit?.thread_subject || hit?.subject || `Thread #${tid}`));
-  const snippetHtml = renderSearchSnippetHtml(sanitizeBoardLabel(hit?.snippet || hit?.body || ""), hit?.spans || []);
+  const snippetHtml = renderBoardSnippetHtml(hit?.snippet ?? hit?.body ?? "", hit?.spans || []);
+  const tagQs = activeTag ? `?tag=${encodeURIComponent(activeTag)}` : "";
 
   return `
-    <a href="#/board/${pid}" class="board-search-hit" data-open-post="${pid}">
+    <a href="#/board/${pid}${tagQs}" class="board-search-hit" data-open-post="${pid}">
       <div class="board-search-hit-head">
         <span class="board-post-num">#${pid}</span>
         <span class="board-search-hit-subj">${subj}</span>
@@ -295,21 +409,67 @@ function ensureBoardState(state) {
   if (!state.boardNewDraft) state.boardNewDraft = { subject: "", body: "", clientId: "" };
   if (!(state.boardReplyDrafts instanceof Map)) state.boardReplyDrafts = new Map();
   if (!Array.isArray(state.boardThreads)) state.boardThreads = [];
+  if (!Array.isArray(state.boardTagThreads)) state.boardTagThreads = [];
+  if (typeof state.boardActiveTag !== "string") state.boardActiveTag = "";
 }
 
 /**
- * Apply an incoming or newly created post to `state.boardThreads` so the thread list
- * and unread nav badge stay live across the entire app without extra round-trips.
+ * Merge newly fetched thread summaries with existing state without losing
+ * either newer SSE updates (`prev.last.id > incoming.last.id`) or already-loaded older pages!
  */
-export function applyBoardPostToState(state, post, threadSubject = "", { markRead = false } = {}) {
-  if (!state || !post || !post.id) return;
-  ensureBoardState(state);
-  state.boardAvailable = true;
+function mergeBoardThreadsList(existingList, incomingList, { preserveOlder = true } = {}) {
+  const prevById = new Map((existingList || []).map((t) => [Number(t.id), t]));
+  const seenIds = new Set();
+  const merged = [];
+
+  for (const inc of incomingList || []) {
+    const tid = Number(inc.id);
+    seenIds.add(tid);
+    const prev = prevById.get(tid);
+    if (prev?.last?.id && inc?.last?.id && Number(prev.last.id) > Number(inc.last.id)) {
+      merged.push(prev);
+    } else {
+      merged.push(inc);
+    }
+  }
+
+  const newestIncomingLastId = incomingList?.[0]?.last?.id ? Number(incomingList[0].last.id) : 0;
+  const oldestIncomingLastId =
+    incomingList?.length && incomingList[incomingList.length - 1]?.last?.id
+      ? Number(incomingList[incomingList.length - 1].last.id)
+      : Number.POSITIVE_INFINITY;
+
+  for (const prev of existingList || []) {
+    const tid = Number(prev.id);
+    if (seenIds.has(tid)) continue;
+    const prevLastId = Number(prev?.last?.id || prev.id || 0);
+    // Keep newer SSE-bumped threads OR already-paged older threads (`prevLastId < oldestIncomingLastId`)
+    if (prevLastId > newestIncomingLastId || (preserveOlder && prevLastId < oldestIncomingLastId)) {
+      merged.push(prev);
+      seenIds.add(tid);
+    }
+  }
+
+  merged.sort((a, b) => Number(b.last?.id || b.id || 0) - Number(a.last?.id || a.id || 0));
+  return merged;
+}
+
+function mergeThreadPostsList(existingPosts, incomingPosts) {
+  const byId = new Map();
+  for (const p of existingPosts || []) {
+    if (p?.id) byId.set(Number(p.id), p);
+  }
+  for (const p of incomingPosts || []) {
+    if (p?.id) byId.set(Number(p.id), p);
+  }
+  return Array.from(byId.values()).sort((a, b) => Number(a.id) - Number(b.id));
+}
+
+function applyPostToThreadArray(list, post, threadSubject, { markRead, isFromMe }) {
   const tid = Number(post.thread || post.id);
   const pid = Number(post.id);
-  const isFromMe = isPostByViewer(post, state.me);
-  const list = state.boardThreads;
   const idx = list.findIndex((t) => Number(t.id) === tid);
+  let needsRefetch = false;
 
   if (idx >= 0) {
     const existing = { ...list[idx] };
@@ -339,6 +499,7 @@ export function applyBoardPostToState(state, post, threadSubject = "", { markRea
     list.splice(idx, 1);
     list.unshift(existing);
   } else {
+    if (pid !== tid) needsRefetch = true;
     list.unshift({
       id: tid,
       subject: threadSubject || post.subject || `Thread #${tid}`,
@@ -349,6 +510,31 @@ export function applyBoardPostToState(state, post, threadSubject = "", { markRea
       unread: markRead || isFromMe ? 0 : 1,
     });
   }
+  return needsRefetch;
+}
+
+/**
+ * Apply an incoming or newly created post to `state.boardThreads` (and `state.boardTagThreads`
+ * when matching `state.boardActiveTag`) so the thread list and unread badge stay live.
+ */
+export function applyBoardPostToState(state, post, threadSubject = "", { markRead = false } = {}) {
+  if (!state || !post || !post.id) return { needsRefetch: false };
+  ensureBoardState(state);
+  state.boardAvailable = true;
+  const isFromMe = isPostByViewer(post, state.me);
+
+  const needsRefetch = applyPostToThreadArray(state.boardThreads, post, threadSubject, { markRead, isFromMe });
+
+  if (state.boardActiveTag) {
+    const activeTag = state.boardActiveTag.toLowerCase();
+    const tid = Number(post.thread || post.id);
+    const postHasTag = Array.isArray(post.tags) && post.tags.some((tg) => String(tg).toLowerCase() === activeTag);
+    const alreadyInTagList = state.boardTagThreads.some((t) => Number(t.id) === tid);
+    if (postHasTag || alreadyInTagList) {
+      applyPostToThreadArray(state.boardTagThreads, post, threadSubject, { markRead, isFromMe });
+    }
+  }
+  return { needsRefetch };
 }
 
 export function totalBoardUnread(state) {
@@ -356,7 +542,28 @@ export function totalBoardUnread(state) {
   return state.boardThreads.reduce((acc, t) => acc + Math.max(0, Number(t?.unread || 0)), 0);
 }
 
-function renderThreadListDomHtml(state, { activeThreadId = null, searchQuery = "", searchHits = null, searchError = "", activeTag = "" } = {}) {
+function getEffectiveListView(state, activeTag) {
+  const tag = String(activeTag || "").toLowerCase();
+  if (tag) {
+    return {
+      threads: Array.isArray(state.boardTagThreads) ? state.boardTagThreads : [],
+      more: Boolean(state.boardTagMore),
+      activeTag: tag,
+    };
+  }
+  return {
+    threads: Array.isArray(state.boardThreads) ? state.boardThreads : [],
+    more: Boolean(state.boardMore),
+    activeTag: "",
+  };
+}
+
+function renderThreadListDomHtml(
+  state,
+  { activeThreadId = null, searchQuery = "", searchHits = null, searchError = "", activeTag = "" } = {}
+) {
+  const view = getEffectiveListView(state, activeTag);
+
   if (searchQuery.trim()) {
     if (searchError) {
       return `<div class="notice-row warn">⚠ ${escapeHtml(searchError)}</div>`;
@@ -370,22 +577,17 @@ function renderThreadListDomHtml(state, { activeThreadId = null, searchQuery = "
     return `
       <div class="board-search-results">
         <div class="board-list-section-label">${searchHits.length} matching post${searchHits.length === 1 ? "" : "s"}</div>
-        ${searchHits.map((h) => renderBoardSearchHitHtml(h)).join("")}
+        ${searchHits.map((h) => renderBoardSearchHitHtml(h, { activeTag: view.activeTag })).join("")}
       </div>
     `;
   }
 
-  const threads = Array.isArray(state.boardThreads) ? state.boardThreads : [];
-  const filtered = activeTag
-    ? threads.filter((t) => Array.isArray(t.tags) && t.tags.includes(activeTag.toLowerCase()))
-    : threads;
-
-  if (!filtered.length) {
+  if (!view.threads.length) {
     return `
       <div class="board-empty-list">
         ${
-          activeTag
-            ? `No threads tagged <code>#${escapeHtml(activeTag)}</code>.`
+          view.activeTag
+            ? `No threads tagged <code>#${escapeHtml(view.activeTag)}</code>.`
             : "No threads on the board yet. Start the first thread!"
         }
       </div>
@@ -394,19 +596,69 @@ function renderThreadListDomHtml(state, { activeThreadId = null, searchQuery = "
 
   return `
     <div class="board-thread-items">
-      ${filtered.map((t) => renderBoardThreadSummaryItemHtml(t, { activeThreadId })).join("")}
+      ${view.threads
+        .map((t) => renderBoardThreadSummaryItemHtml(t, { activeThreadId, activeTag: view.activeTag }))
+        .join("")}
     </div>
     ${
-      state.boardMore
+      view.more
         ? `<div class="board-load-more-wrap"><button type="button" class="secondary-btn compact-btn" id="btn-board-load-more">Load older threads</button></div>`
         : ""
     }
   `;
 }
 
+function wireLoadMoreButton(container, ctx) {
+  const { api, state } = ctx;
+  const btn = container?.querySelector("#btn-board-load-more");
+  const listEl = container?.querySelector("#board-threads-list");
+  if (!btn || btn._boardWired) return;
+  btn._boardWired = true;
+  btn.addEventListener("click", async () => {
+    const activeTag = state.boardActiveTag || "";
+    const curList = activeTag ? state.boardTagThreads : state.boardThreads;
+    const lastThread = curList[curList.length - 1];
+    const beforeId = lastThread?.last?.id;
+    if (!beforeId) return;
+    btn.disabled = true;
+    btn.textContent = "Loading…";
+    try {
+      const res = await api.listBoardThreads({
+        tag: activeTag,
+        before: beforeId,
+        limit: 30,
+      });
+      if (!isStillOnBoard()) return;
+      const moreThreads = Array.isArray(res?.threads) ? res.threads : [];
+      const merged = mergeBoardThreadsList(curList, moreThreads, { preserveOlder: true });
+      if (activeTag) {
+        state.boardTagThreads = merged;
+        state.boardTagMore = Boolean(res?.more);
+        // Also fold newly discovered older threads into state.boardThreads so unread badge counts them
+        state.boardThreads = mergeBoardThreadsList(state.boardThreads, moreThreads, { preserveOlder: true });
+      } else {
+        state.boardThreads = merged;
+        state.boardMore = Boolean(res?.more);
+      }
+      ctx.updateBoardBadges?.();
+      if (listEl) {
+        listEl.innerHTML = renderThreadListDomHtml(state, {
+          activeThreadId: state.boardOpenThread?.id ?? null,
+          activeTag,
+        });
+        wireLoadMoreButton(container, ctx);
+      }
+    } catch (_) {
+      btn.disabled = false;
+      btn.textContent = "Retry loading older threads";
+    }
+  });
+}
+
 function renderNewThreadComposerHtml(state) {
   const closed = state.boardClosed || "";
   const draft = state.boardNewDraft || { subject: "", body: "" };
+  const cancelHref = state.boardActiveTag ? `#/board?tag=${encodeURIComponent(state.boardActiveTag)}` : "#/board";
   return `
     <section class="board-reader-card board-new-thread-card" aria-label="Start a new board thread">
       <div class="board-reader-head">
@@ -436,7 +688,11 @@ function renderNewThreadComposerHtml(state) {
             class="form-textarea board-textarea"
             rows="8"
             maxlength="${BOARD_BODY_MAX}"
-            placeholder="Write your post… (Markdown, [[WikiLinks]], #tags, @mentions, and #post numbers work)"
+            placeholder="${escapeHtml(
+              closed
+                ? sanitizeBoardLabel(closed)
+                : "Write your post… (Markdown, [[WikiLinks]], #tags, @mentions, and #post numbers work)"
+            )}"
             ${closed ? "disabled" : ""}
           >${escapeHtml(draft.body)}</textarea>
         </div>
@@ -444,7 +700,7 @@ function renderNewThreadComposerHtml(state) {
         <div class="board-composer-foot">
           <span class="board-shortcut-hint">⌘Enter / Ctrl+Enter to post · append-only (posts cannot be edited)</span>
           <div style="display:inline-flex;gap:8px;">
-            <button type="button" class="secondary-btn" id="btn-cancel-new-thread">Cancel</button>
+            <a href="${cancelHref}" class="secondary-btn" id="btn-cancel-new-thread">Cancel</a>
             <button type="submit" class="primary-btn" id="btn-submit-new-thread" ${closed ? "disabled" : ""}>Post thread</button>
           </div>
         </div>
@@ -453,8 +709,24 @@ function renderNewThreadComposerHtml(state) {
   `;
 }
 
+function renderReplyTargetBarInnerHtml(tid, replyToId, bodyLen) {
+  return `
+    <span id="board-reply-target-label">
+      ${replyToId !== tid ? `Replying to <code>#${replyToId}</code>` : `Replying to thread <code>#${tid}</code>`}
+    </span>
+    ${
+      replyToId !== tid
+        ? `<button type="button" class="ghost-btn compact-btn" id="btn-reset-reply-target">Reply to thread #${tid} instead</button>`
+        : ""
+    }
+    <span class="board-char-hint" id="board-reply-body-count" style="margin-left:auto;">${bodyLen} / ${BOARD_BODY_MAX}</span>
+  `;
+}
+
 function renderOpenThreadHtml(state, openThread) {
   const closed = state.boardClosed || "";
+  const activeTag = state.boardActiveTag || "";
+  const backHref = activeTag ? `#/board?tag=${encodeURIComponent(activeTag)}` : "#/board";
   const tid = Number(openThread.id);
   const posts = Array.isArray(openThread.posts) ? openThread.posts : [];
   const initialSeenId = Number(openThread.initialSeenId || 0);
@@ -481,17 +753,22 @@ function renderOpenThreadHtml(state, openThread) {
         isTarget: targetPostId !== null && targetPostId !== tid && Number(p.id) === targetPostId,
         showUnreadDivider: isUnreadFromOther,
         closed,
+        activeTag,
       });
     })
     .join("");
 
   const allTags = Array.from(new Set(posts.flatMap((p) => p.tags || [])));
+  const tagQs = activeTag ? `?tag=${encodeURIComponent(activeTag)}` : "";
 
   const missedBannerHtml = missedPosts.length
     ? `
       <div class="notice-row warn" id="board-missed-notice">
         <span>↳ ${missedPosts.length} post${missedPosts.length === 1 ? "" : "s"} arrived before yours (${missedPosts
-          .map((m) => `<a href="#/board/${Number(m.id)}" data-board-jump="${Number(m.id)}">#${Number(m.id)}</a>`)
+          .map(
+            (m) =>
+              `<a href="#/board/${Number(m.id)}${tagQs}" data-board-jump="${Number(m.id)}">#${Number(m.id)}</a>`
+          )
           .join(", ")}) — shown in order above.</span>
       </div>
     `
@@ -502,7 +779,7 @@ function renderOpenThreadHtml(state, openThread) {
       <header class="board-reader-head">
         <div class="board-reader-title-wrap">
           <div class="board-reader-eyebrow">
-            <a href="#/board" class="board-back-link" id="btn-board-back-mobile">← All threads</a>
+            <a href="${backHref}" class="board-back-link" id="btn-board-back-mobile">← All threads</a>
             <span class="board-thread-id">Thread #${tid}</span>
             <span class="chip">${posts.length} post${posts.length === 1 ? "" : "s"}</span>
             ${allTags
@@ -524,27 +801,19 @@ function renderOpenThreadHtml(state, openThread) {
       ${missedBannerHtml}
 
       <form id="board-reply-form" class="board-composer-form board-reply-composer" data-thread-id="${tid}">
-        <div class="board-reply-target-bar">
-          <span id="board-reply-target-label">
-            ${
-              replyToId !== tid
-                ? `Replying to <code>#${replyToId}</code>`
-                : `Replying to thread <code>#${tid}</code>`
-            }
-          </span>
-          ${
-            replyToId !== tid
-              ? `<button type="button" class="ghost-btn compact-btn" id="btn-reset-reply-target">Reply to thread #${tid} instead</button>`
-              : ""
-          }
-          <span class="board-char-hint" id="board-reply-body-count" style="margin-left:auto;">${draftRec.body.length} / ${BOARD_BODY_MAX}</span>
+        <div class="board-reply-target-bar" id="board-reply-target-bar">
+          ${renderReplyTargetBarInnerHtml(tid, replyToId, draftRec.body.length)}
         </div>
         <textarea
           id="board-reply-body"
           class="form-textarea board-textarea"
           rows="4"
           maxlength="${BOARD_BODY_MAX}"
-          placeholder="${closed ? sanitizeBoardLabel(closed) : "Write a reply… (@name, #claim, #done, #post-number)"}"
+          placeholder="${escapeHtml(
+            closed
+              ? sanitizeBoardLabel(closed)
+              : "Write a reply… (@name, #claim, #done, #post-number)"
+          )}"
           ${closed ? "disabled" : ""}
           required
         >${escapeHtml(draftRec.body)}</textarea>
@@ -556,6 +825,19 @@ function renderOpenThreadHtml(state, openThread) {
       </form>
     </section>
   `;
+}
+
+function wireResetReplyTargetBtn(container, state, tid) {
+  container.querySelector("#btn-reset-reply-target")?.addEventListener("click", () => {
+    const cur = state.boardReplyDrafts.get(tid) || { body: "", replyTo: tid, clientId: "" };
+    cur.replyTo = tid;
+    state.boardReplyDrafts.set(tid, cur);
+    const bar = container.querySelector("#board-reply-target-bar");
+    const textarea = container.querySelector("#board-reply-body");
+    if (bar) {
+      bar.innerHTML = renderReplyTargetBarInnerHtml(tid, tid, (textarea?.value || cur.body || "").length);
+    }
+  });
 }
 
 function wirePostStreamInteractions(root, container, ctx) {
@@ -609,7 +891,7 @@ function wirePostStreamInteractions(root, container, ctx) {
     });
   });
 
-  // Reply-to specific post button
+  // Reply-to specific post button (re-renders target bar including the reset button!)
   root.querySelectorAll("[data-reply-to]").forEach((btn) => {
     if (btn._boardWired) return;
     btn._boardWired = true;
@@ -618,18 +900,51 @@ function wirePostStreamInteractions(root, container, ctx) {
       const openThread = state.boardOpenThread;
       if (!pid || !openThread) return;
       const tid = Number(openThread.id);
-      const prev = state.boardReplyDrafts.get(tid) || { body: "", replyTo: tid, clientId: "" };
+      const textarea = container.querySelector("#board-reply-body");
+      const prev = state.boardReplyDrafts.get(tid) || { body: textarea?.value || "", replyTo: tid, clientId: "" };
       prev.replyTo = pid;
       state.boardReplyDrafts.set(tid, prev);
-      const lbl = container.querySelector("#board-reply-target-label");
-      if (lbl) {
-        lbl.innerHTML =
-          pid !== tid ? `Replying to <code>#${pid}</code>` : `Replying to thread <code>#${tid}</code>`;
+      const bar = container.querySelector("#board-reply-target-bar");
+      if (bar) {
+        bar.innerHTML = renderReplyTargetBarInnerHtml(tid, pid, (textarea?.value || prev.body || "").length);
+        wireResetReplyTargetBtn(container, state, tid);
       }
-      const textarea = container.querySelector("#board-reply-body");
       textarea?.focus();
     });
   });
+}
+
+function bindBoardVisibilityHandler(container, ctx) {
+  if (typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+  latestBoardVisibilityHandler = () => {
+    if (document.visibilityState === "hidden") return;
+    if (!isStillOnBoard() || !container?.querySelector(".board-shell")) return;
+    const { api, state } = ctx;
+    const openThread = state.boardOpenThread;
+    if (!openThread || !openThread.posts?.length) return;
+    const replyTextarea = container.querySelector("#board-reply-body");
+    const hasActiveReplyDraft = Boolean(
+      replyTextarea && (document.activeElement === replyTextarea || replyTextarea.value.trim().length > 0)
+    );
+    if (hasActiveReplyDraft) return;
+    const newestId = Number(openThread.posts[openThread.posts.length - 1].id);
+    if (newestId > Number(openThread.composerSeenId || 0)) {
+      openThread.composerSeenId = newestId;
+      for (const list of [state.boardThreads, state.boardTagThreads]) {
+        const sum = (list || []).find((t) => Number(t.id) === Number(openThread.id));
+        if (sum) sum.unread = 0;
+      }
+      ctx.updateBoardBadges?.();
+      container.querySelector("#board-live-arrival-banner")?.classList.add("hidden");
+      api.markBoardSeen(newestId).catch(() => {});
+    }
+  };
+  if (!boardVisibilityListenerBound) {
+    boardVisibilityListenerBound = true;
+    document.addEventListener("visibilitychange", () => {
+      latestBoardVisibilityHandler?.();
+    });
+  }
 }
 
 export async function renderBoardView(container, ctx, route = {}) {
@@ -641,7 +956,11 @@ export async function renderBoardView(container, ctx, route = {}) {
   const activeTag = String(route.tag || "").toLowerCase().replace(/^#/, "").trim();
   const initialQuery = String(route.query || "").trim();
   const requestedPostId = route.postId ? Number(route.postId) : null;
-  const wantsNew = Boolean(route.composeNew || state.boardComposingNew);
+  // Derive composing state SOLELY from the route (`#/board:new`) so Back / thread clicks never stick!
+  const composeNew = Boolean(route.composeNew && !requestedPostId);
+
+  const tagChanged = state.boardActiveTag !== activeTag;
+  state.boardActiveTag = activeTag;
 
   if (!container.querySelector(".board-shell")) {
     container.innerHTML = `<div class="board-loading">Loading board…</div>`;
@@ -665,15 +984,25 @@ export async function renderBoardView(container, ctx, route = {}) {
       openPromise.catch((e) => ({ __err: e })),
     ]);
 
-    if (mySeq !== activeBoardRenderSeq) return;
+    if (mySeq !== activeBoardRenderSeq || !isStillOnBoard()) return;
 
     state.boardAvailable = true;
-    if (!activeTag) {
-      state.boardThreads = Array.isArray(threadsRes?.threads) ? threadsRes.threads : [];
+    const incomingThreads = Array.isArray(threadsRes?.threads) ? threadsRes.threads : [];
+    if (activeTag) {
+      state.boardTagThreads = mergeBoardThreadsList(
+        tagChanged ? [] : state.boardTagThreads,
+        incomingThreads,
+        { preserveOlder: !tagChanged }
+      );
+      state.boardTagMore = Boolean(threadsRes?.more);
+      // Merge fresh summaries into the global list too
+      state.boardThreads = mergeBoardThreadsList(state.boardThreads, incomingThreads, { preserveOlder: true });
+    } else {
+      state.boardThreads = mergeBoardThreadsList(state.boardThreads, incomingThreads, { preserveOlder: true });
       state.boardMore = Boolean(threadsRes?.more);
+      state.boardTagThreads = [];
+      state.boardTagMore = false;
     }
-    const visibleThreads = Array.isArray(threadsRes?.threads) ? threadsRes.threads : [];
-    const visibleMore = Boolean(threadsRes?.more);
     state.boardClosed = threadsRes?.closed ? String(threadsRes.closed) : "";
     ctx.updateBoardBadges?.();
 
@@ -684,61 +1013,55 @@ export async function renderBoardView(container, ctx, route = {}) {
     }
 
     if (requestedPostId) {
-      state.boardComposingNew = false;
       if (openRes && openRes.__err) {
         threadFetchError = openRes.__err?.message || `No post #${requestedPostId}`;
         state.boardOpenThread = null;
       } else if (openRes && openRes.thread) {
-        const posts = Array.isArray(openRes.posts) ? openRes.posts : [];
-        const newestId = posts.length ? Number(posts[posts.length - 1].id) : Number(openRes.thread.id);
-        const prevOpen = state.boardOpenThread;
-        const preserveMissed =
-          prevOpen && Number(prevOpen.id) === Number(openRes.thread.id) && Array.isArray(prevOpen.missedPosts)
-            ? prevOpen.missedPosts
-            : [];
+        const tid = Number(openRes.thread.id);
+        const prevOpen = state.boardOpenThread && Number(state.boardOpenThread.id) === tid ? state.boardOpenThread : null;
+        const posts = mergeThreadPostsList(prevOpen?.posts || [], Array.isArray(openRes.posts) ? openRes.posts : []);
+        const newestId = posts.length ? Number(posts[posts.length - 1].id) : tid;
+        const preserveMissed = prevOpen && Array.isArray(prevOpen.missedPosts) ? prevOpen.missedPosts : [];
+
+        const docVisible = typeof document === "undefined" || document.visibilityState !== "hidden";
+        const serverSeen = Number(openRes.seen_id || 0);
         state.boardOpenThread = {
-          id: Number(openRes.thread.id),
+          id: tid,
           subject: openRes.thread.subject || "",
           posts,
-          initialSeenId: Number(openRes.seen_id || 0),
-          composerSeenId: newestId,
+          initialSeenId: serverSeen,
+          composerSeenId: docVisible ? newestId : Math.max(serverSeen, Number(prevOpen?.composerSeenId || 0)),
           targetPostId: requestedPostId,
           missedPosts: preserveMissed,
         };
 
-        // Mark seen up to newest post in view only when tab is actually visible (never on hidden tab reload).
-        const docVisible = typeof document === "undefined" || document.visibilityState !== "hidden";
-        if (docVisible && newestId > Number(openRes.seen_id || 0)) {
-          const tid = Number(openRes.thread.id);
-          for (const list of [state.boardThreads, visibleThreads]) {
-            const sum = list.find((x) => Number(x.id) === tid);
+        // Mark seen up to newest post in view ONLY when tab is visible (never on background reload).
+        if (docVisible && newestId > serverSeen) {
+          for (const list of [state.boardThreads, state.boardTagThreads]) {
+            const sum = (list || []).find((x) => Number(x.id) === tid);
             if (sum) sum.unread = 0;
           }
           ctx.updateBoardBadges?.();
           api.markBoardSeen(newestId).catch(() => {});
         }
       }
-    } else if (wantsNew) {
-      state.boardOpenThread = null;
-    } else if (!requestedPostId) {
+    } else {
       state.boardOpenThread = null;
     }
 
     const activeThreadId = state.boardOpenThread ? Number(state.boardOpenThread.id) : null;
     const closed = state.boardClosed;
-    const listStateView = activeTag
-      ? { ...state, boardThreads: visibleThreads, boardMore: visibleMore }
-      : state;
+    const backHref = activeTag ? `#/board?tag=${encodeURIComponent(activeTag)}` : "#/board";
 
     let readerPaneHtml = "";
     if (threadFetchError) {
       readerPaneHtml = `
         <section class="board-reader-card">
           <div class="notice-row warn">⚠ ${escapeHtml(threadFetchError)}</div>
-          <div style="margin-top:10px;"><a href="#/board" class="secondary-btn compact-btn">← Back to all threads</a></div>
+          <div style="margin-top:10px;"><a href="${backHref}" class="secondary-btn compact-btn">← Back to all threads</a></div>
         </section>
       `;
-    } else if (state.boardComposingNew || wantsNew) {
+    } else if (composeNew) {
       readerPaneHtml = renderNewThreadComposerHtml(state);
     } else if (state.boardOpenThread) {
       readerPaneHtml = renderOpenThreadHtml(state, state.boardOpenThread);
@@ -756,7 +1079,7 @@ export async function renderBoardView(container, ctx, route = {}) {
       `;
     }
 
-    const hasOpenDetail = Boolean(state.boardOpenThread || state.boardComposingNew || wantsNew || threadFetchError);
+    const hasOpenDetail = Boolean(state.boardOpenThread || composeNew || threadFetchError);
 
     container.innerHTML = `
       <div class="board-shell${hasOpenDetail ? " has-detail" : ""}">
@@ -806,7 +1129,7 @@ export async function renderBoardView(container, ctx, route = {}) {
               }
             </div>
             <div id="board-threads-list" class="board-threads-list">
-              ${renderThreadListDomHtml(listStateView, {
+              ${renderThreadListDomHtml(state, {
                 activeThreadId,
                 searchQuery: initialQuery,
                 searchHits,
@@ -822,7 +1145,8 @@ export async function renderBoardView(container, ctx, route = {}) {
       </div>
     `;
 
-    wireBoardView(container, ctx, { activeTag, listStateView });
+    wireBoardView(container, ctx, { activeTag });
+    bindBoardVisibilityHandler(container, ctx);
 
     if (requestedPostId && state.boardOpenThread) {
       const targetCard = container.querySelector(`#board-post-${requestedPostId}`);
@@ -831,7 +1155,7 @@ export async function renderBoardView(container, ctx, route = {}) {
       }
     }
   } catch (err) {
-    if (mySeq !== activeBoardRenderSeq) return;
+    if (mySeq !== activeBoardRenderSeq || !isStillOnBoard()) return;
     if (err?.status === 404) {
       state.boardAvailable = false;
       ctx.updateBoardBadges?.();
@@ -854,19 +1178,13 @@ export async function renderBoardView(container, ctx, route = {}) {
   }
 }
 
-function wireBoardView(container, ctx, { activeTag = "", listStateView = null } = {}) {
+function wireBoardView(container, ctx, { activeTag = "" } = {}) {
   const { api, state, navigate } = ctx;
-  const effState = listStateView || state;
 
   const openNewComposer = () => {
     if (state.boardClosed) return;
-    state.boardComposingNew = true;
-    state.boardOpenThread = null;
-    if (typeof window !== "undefined" && window.location.hash !== "#/board:new") {
-      navigate("#/board:new");
-    } else {
-      renderBoardView(container, ctx, { tab: "board", composeNew: true });
-    }
+    const tagQs = activeTag ? `?tag=${encodeURIComponent(activeTag)}` : "";
+    navigate(`#/board:new${tagQs}`);
   };
 
   container.querySelector("#btn-board-new-thread")?.addEventListener("click", openNewComposer);
@@ -880,30 +1198,34 @@ function wireBoardView(container, ctx, { activeTag = "", listStateView = null } 
   const runInlineSearch = async (qRaw) => {
     const q = String(qRaw || "").trim();
     if (!listEl) return;
+    const curTag = state.boardActiveTag || "";
     if (!q) {
-      listEl.innerHTML = renderThreadListDomHtml(effState, {
+      listEl.innerHTML = renderThreadListDomHtml(state, {
         activeThreadId: state.boardOpenThread?.id ?? null,
-        activeTag,
+        activeTag: curTag,
       });
-      wireLoadMoreBtn();
+      wireLoadMoreButton(container, ctx);
       return;
     }
-    listEl.innerHTML = renderThreadListDomHtml(effState, {
+    listEl.innerHTML = renderThreadListDomHtml(state, {
       searchQuery: q,
       searchHits: null,
+      activeTag: curTag,
     });
     try {
       const res = await api.searchBoard({ q, limit: 25 });
-      if (searchInput && searchInput.value.trim() !== q) return;
-      listEl.innerHTML = renderThreadListDomHtml(effState, {
+      if (!isStillOnBoard() || (searchInput && searchInput.value.trim() !== q)) return;
+      listEl.innerHTML = renderThreadListDomHtml(state, {
         searchQuery: q,
         searchHits: Array.isArray(res?.posts) ? res.posts : [],
+        activeTag: curTag,
       });
     } catch (e) {
-      if (searchInput && searchInput.value.trim() !== q) return;
-      listEl.innerHTML = renderThreadListDomHtml(effState, {
+      if (!isStillOnBoard() || (searchInput && searchInput.value.trim() !== q)) return;
+      listEl.innerHTML = renderThreadListDomHtml(state, {
         searchQuery: q,
         searchError: e?.message || "Search failed",
+        activeTag: curTag,
       });
     }
   };
@@ -924,53 +1246,13 @@ function wireBoardView(container, ctx, { activeTag = "", listStateView = null } 
 
   container.querySelector("#btn-board-clear-search")?.addEventListener("click", () => {
     if (searchInput) searchInput.value = "";
-    navigate(activeTag ? `#/board?tag=${encodeURIComponent(activeTag)}` : "#/board");
+    const curTag = state.boardActiveTag || "";
+    navigate(curTag ? `#/board?tag=${encodeURIComponent(curTag)}` : "#/board");
   });
 
-  // Load older threads pagination (`before = lastThread.last.id`)
-  function wireLoadMoreBtn() {
-    const btn = container.querySelector("#btn-board-load-more");
-    if (!btn || btn._boardWired) return;
-    btn._boardWired = true;
-    btn.addEventListener("click", async () => {
-      const curList = effState.boardThreads || [];
-      const lastThread = curList[curList.length - 1];
-      const beforeId = lastThread?.last?.id;
-      if (!beforeId) return;
-      btn.disabled = true;
-      btn.textContent = "Loading…";
-      try {
-        const res = await api.listBoardThreads({
-          tag: activeTag,
-          before: beforeId,
-          limit: 30,
-        });
-        const moreThreads = Array.isArray(res?.threads) ? res.threads : [];
-        const existingIds = new Set(curList.map((t) => Number(t.id)));
-        for (const t of moreThreads) {
-          if (!existingIds.has(Number(t.id))) curList.push(t);
-        }
-        effState.boardMore = Boolean(res?.more);
-        if (!activeTag) {
-          state.boardThreads = curList;
-          state.boardMore = effState.boardMore;
-        }
-        if (listEl) {
-          listEl.innerHTML = renderThreadListDomHtml(effState, {
-            activeThreadId: state.boardOpenThread?.id ?? null,
-            activeTag,
-          });
-          wireLoadMoreBtn();
-        }
-      } catch (e) {
-        btn.disabled = false;
-        btn.textContent = "Retry loading older threads";
-      }
-    });
-  }
-  wireLoadMoreBtn();
+  wireLoadMoreButton(container, ctx);
 
-  // New Thread composer wiring
+  // New Thread composer wiring (with strict in-flight + readOnly lock against Ctrl+Enter duplicates)
   const newForm = container.querySelector("#board-new-form");
   if (newForm) {
     const subjEl = container.querySelector("#board-new-subject");
@@ -979,14 +1261,13 @@ function wireBoardView(container, ctx, { activeTag = "", listStateView = null } 
     const bodyCount = container.querySelector("#board-new-body-count");
     const errEl = container.querySelector("#board-new-error");
     const submitBtn = container.querySelector("#btn-submit-new-thread");
+    let newPostInFlight = false;
 
     const syncNewDraft = () => {
+      if (newPostInFlight) return;
       const nextSubj = subjEl?.value || "";
       const nextBody = bodyEl?.value || "";
-      if (
-        nextSubj !== state.boardNewDraft.subject ||
-        nextBody !== state.boardNewDraft.body
-      ) {
+      if (nextSubj !== state.boardNewDraft.subject || nextBody !== state.boardNewDraft.body) {
         state.boardNewDraft = { subject: nextSubj, body: nextBody, clientId: "" };
       }
       if (subjCount) subjCount.textContent = `${nextSubj.length} / ${BOARD_SUBJECT_MAX}`;
@@ -998,17 +1279,16 @@ function wireBoardView(container, ctx, { activeTag = "", listStateView = null } 
     bodyEl?.addEventListener("keydown", (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
         e.preventDefault();
-        newForm.requestSubmit ? newForm.requestSubmit() : newForm.dispatchEvent(new Event("submit", { cancelable: true }));
+        if (newPostInFlight) return;
+        newForm.requestSubmit
+          ? newForm.requestSubmit()
+          : newForm.dispatchEvent(new Event("submit", { cancelable: true }));
       }
-    });
-
-    container.querySelector("#btn-cancel-new-thread")?.addEventListener("click", () => {
-      state.boardComposingNew = false;
-      navigate("#/board");
     });
 
     newForm.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (newPostInFlight || state.boardClosed) return;
       syncNewDraft();
       const subject = state.boardNewDraft.subject.trim();
       const body = state.boardNewDraft.body.trim();
@@ -1022,7 +1302,10 @@ function wireBoardView(container, ctx, { activeTag = "", listStateView = null } 
       if (!state.boardNewDraft.clientId) {
         state.boardNewDraft.clientId = makeClientId("brd");
       }
+      newPostInFlight = true;
       if (submitBtn) submitBtn.disabled = true;
+      if (subjEl) subjEl.readOnly = true;
+      if (bodyEl) bodyEl.readOnly = true;
       errEl?.classList.add("hidden");
       try {
         const res = await api.createBoardPost({
@@ -1032,16 +1315,23 @@ function wireBoardView(container, ctx, { activeTag = "", listStateView = null } 
         });
         const created = res?.post;
         state.boardNewDraft = { subject: "", body: "", clientId: "" };
-        state.boardComposingNew = false;
+        if (subjEl) subjEl.value = "";
+        if (bodyEl) bodyEl.value = "";
         if (created) {
           applyBoardPostToState(state, created, created.subject, { markRead: true });
           ctx.updateBoardBadges?.();
+        }
+        if (!isStillOnBoard()) return;
+        if (created) {
           navigate(`#/board/${created.id}`);
         } else {
           navigate("#/board");
         }
       } catch (err) {
+        newPostInFlight = false;
         if (submitBtn) submitBtn.disabled = false;
+        if (subjEl) subjEl.readOnly = false;
+        if (bodyEl) bodyEl.readOnly = false;
         if (errEl) {
           errEl.textContent = err?.message || "Could not post thread.";
           errEl.classList.remove("hidden");
@@ -1060,11 +1350,12 @@ function wireBoardView(container, ctx, { activeTag = "", listStateView = null } 
   if (replyForm && state.boardOpenThread) {
     const tid = Number(state.boardOpenThread.id);
     const replyBodyEl = container.querySelector("#board-reply-body");
-    const replyCountEl = container.querySelector("#board-reply-body-count");
     const replyErrEl = container.querySelector("#board-reply-error");
     const replyBtn = container.querySelector("#btn-submit-reply");
+    let replyInFlight = false;
 
     const syncReplyDraft = () => {
+      if (replyInFlight) return;
       const cur = state.boardReplyDrafts.get(tid) || { body: "", replyTo: tid, clientId: "" };
       const nextBody = replyBodyEl?.value || "";
       if (nextBody !== cur.body) {
@@ -1072,6 +1363,7 @@ function wireBoardView(container, ctx, { activeTag = "", listStateView = null } 
         cur.clientId = "";
       }
       state.boardReplyDrafts.set(tid, cur);
+      const replyCountEl = container.querySelector("#board-reply-body-count");
       if (replyCountEl) replyCountEl.textContent = `${nextBody.length} / ${BOARD_BODY_MAX}`;
     };
 
@@ -1079,23 +1371,18 @@ function wireBoardView(container, ctx, { activeTag = "", listStateView = null } 
     replyBodyEl?.addEventListener("keydown", (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
         e.preventDefault();
+        if (replyInFlight) return;
         replyForm.requestSubmit
           ? replyForm.requestSubmit()
           : replyForm.dispatchEvent(new Event("submit", { cancelable: true }));
       }
     });
 
-    container.querySelector("#btn-reset-reply-target")?.addEventListener("click", () => {
-      const cur = state.boardReplyDrafts.get(tid) || { body: "", replyTo: tid, clientId: "" };
-      cur.replyTo = tid;
-      state.boardReplyDrafts.set(tid, cur);
-      const lbl = container.querySelector("#board-reply-target-label");
-      if (lbl) lbl.innerHTML = `Replying to thread <code>#${tid}</code>`;
-      container.querySelector("#btn-reset-reply-target")?.remove();
-    });
+    wireResetReplyTargetBtn(container, state, tid);
 
     replyForm.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (replyInFlight || state.boardClosed) return;
       syncReplyDraft();
       const cur = state.boardReplyDrafts.get(tid) || { body: "", replyTo: tid, clientId: "" };
       const body = cur.body.trim();
@@ -1110,7 +1397,9 @@ function wireBoardView(container, ctx, { activeTag = "", listStateView = null } 
         cur.clientId = makeClientId("brd");
         state.boardReplyDrafts.set(tid, cur);
       }
+      replyInFlight = true;
       if (replyBtn) replyBtn.disabled = true;
+      if (replyBodyEl) replyBodyEl.readOnly = true;
       replyErrEl?.classList.add("hidden");
       try {
         const seenId = state.boardOpenThread?.composerSeenId ?? null;
@@ -1123,20 +1412,13 @@ function wireBoardView(container, ctx, { activeTag = "", listStateView = null } 
         const created = res?.post;
         const missed = Array.isArray(res?.missed) ? res.missed : [];
         state.boardReplyDrafts.delete(tid);
+        if (replyBodyEl) replyBodyEl.value = "";
 
         if (state.boardOpenThread && Number(state.boardOpenThread.id) === tid) {
-          const existingIds = new Set(state.boardOpenThread.posts.map((p) => Number(p.id)));
-          for (const mp of missed) {
-            if (mp?.id && !existingIds.has(Number(mp.id))) {
-              state.boardOpenThread.posts.push(mp);
-              existingIds.add(Number(mp.id));
-            }
-          }
-          if (created?.id && !existingIds.has(Number(created.id))) {
-            state.boardOpenThread.posts.push(created);
-            existingIds.add(Number(created.id));
-          }
-          state.boardOpenThread.posts.sort((a, b) => Number(a.id) - Number(b.id));
+          state.boardOpenThread.posts = mergeThreadPostsList(state.boardOpenThread.posts, [
+            ...missed,
+            ...(created ? [created] : []),
+          ]);
           if (created?.id) {
             state.boardOpenThread.composerSeenId = Number(created.id);
           }
@@ -1146,9 +1428,17 @@ function wireBoardView(container, ctx, { activeTag = "", listStateView = null } 
           applyBoardPostToState(state, created, state.boardOpenThread?.subject || "", { markRead: true });
           ctx.updateBoardBadges?.();
         }
-        await renderBoardView(container, ctx, { tab: "board", postId: created?.id || tid });
+        if (!isStillOnBoard()) return;
+        const curTag = state.boardActiveTag || "";
+        await renderBoardView(container, ctx, {
+          tab: "board",
+          postId: created?.id || tid,
+          tag: curTag,
+        });
       } catch (err) {
+        replyInFlight = false;
         if (replyBtn) replyBtn.disabled = false;
+        if (replyBodyEl) replyBodyEl.readOnly = false;
         if (replyErrEl) {
           replyErrEl.textContent = err?.message || "Could not post reply.";
           replyErrEl.classList.remove("hidden");
@@ -1160,7 +1450,7 @@ function wireBoardView(container, ctx, { activeTag = "", listStateView = null } 
 
 /**
  * Patch live SSE `board.posted` / `board.imported` events without clobbering
- * any active search box, new-thread draft, or reply textarea!
+ * any active search box, tag filter, new-thread draft, or reply textarea!
  */
 export function handleBoardSseEvent(container, ctx, type, data) {
   const { api, state } = ctx;
@@ -1169,22 +1459,20 @@ export function handleBoardSseEvent(container, ctx, type, data) {
   if (type === "board.imported") {
     state.boardClosed = "";
     api
-      .listBoardThreads({ limit: 30 })
+      .listBoardThreads({ limit: Math.max(30, state.boardThreads.length) })
       .then((res) => {
         state.boardAvailable = true;
-        state.boardThreads = Array.isArray(res?.threads) ? res.threads : [];
+        state.boardThreads = mergeBoardThreadsList(
+          state.boardThreads,
+          Array.isArray(res?.threads) ? res.threads : [],
+          { preserveOlder: true }
+        );
         state.boardMore = Boolean(res?.more);
         state.boardClosed = res?.closed ? String(res.closed) : "";
         ctx.updateBoardBadges?.();
-        if (container?.querySelector(".board-shell")) {
-          container.querySelector("#board-closed-banner")?.remove();
-          const listEl = container.querySelector("#board-threads-list");
-          const searchInput = container.querySelector("#board-search-input");
-          if (listEl && !(searchInput && searchInput.value.trim())) {
-            listEl.innerHTML = renderThreadListDomHtml(state, {
-              activeThreadId: state.boardOpenThread?.id ?? null,
-            });
-          }
+        if (isStillOnBoard() && container?.querySelector(".board-shell")) {
+          // Re-render Board view so disabled write controls re-enable cleanly (drafts in `state` are preserved!)
+          renderBoardView(container, ctx, currentBoardRouteFromHash());
         }
       })
       .catch(() => {});
@@ -1197,7 +1485,7 @@ export function handleBoardSseEvent(container, ctx, type, data) {
   const tid = Number(post.thread || post.id);
   const pid = Number(post.id);
 
-  const onBoardDom = Boolean(container?.querySelector(".board-shell"));
+  const onBoardDom = Boolean(isStillOnBoard() && container?.querySelector(".board-shell"));
   const isThisThreadOpen = Boolean(onBoardDom && state.boardOpenThread && Number(state.boardOpenThread.id) === tid);
   const replyTextarea = onBoardDom ? container.querySelector("#board-reply-body") : null;
   const userActivelyComposingReply = Boolean(
@@ -1209,18 +1497,46 @@ export function handleBoardSseEvent(container, ctx, type, data) {
   const docVisible = typeof document === "undefined" || document.visibilityState !== "hidden";
   const autoMarkSeen = Boolean(isThisThreadOpen && docVisible && !userActivelyComposingReply);
 
-  applyBoardPostToState(state, post, threadSubject, { markRead: autoMarkSeen });
+  const { needsRefetch } = applyBoardPostToState(state, post, threadSubject, { markRead: autoMarkSeen });
   ctx.updateBoardBadges?.();
+
+  if (needsRefetch) {
+    api
+      .listBoardThreads({ limit: Math.max(30, state.boardThreads.length) })
+      .then((res) => {
+        state.boardThreads = mergeBoardThreadsList(
+          state.boardThreads,
+          Array.isArray(res?.threads) ? res.threads : [],
+          { preserveOlder: true }
+        );
+        state.boardMore = Boolean(res?.more);
+        ctx.updateBoardBadges?.();
+        if (isStillOnBoard() && container?.querySelector(".board-shell")) {
+          const listEl = container.querySelector("#board-threads-list");
+          const searchInput = container.querySelector("#board-search-input");
+          if (listEl && !(searchInput && searchInput.value.trim())) {
+            listEl.innerHTML = renderThreadListDomHtml(state, {
+              activeThreadId: state.boardOpenThread?.id ?? null,
+              activeTag: state.boardActiveTag || "",
+            });
+            wireLoadMoreButton(container, ctx);
+          }
+        }
+      })
+      .catch(() => {});
+  }
 
   if (!onBoardDom) return;
 
-  // 1. Patch thread list in-place if not currently showing search hits
+  // 1. Patch thread list in-place honoring activeTag (and re-wiring Load Older button!)
   const listEl = container.querySelector("#board-threads-list");
   const searchInput = container.querySelector("#board-search-input");
   if (listEl && !(searchInput && searchInput.value.trim())) {
     listEl.innerHTML = renderThreadListDomHtml(state, {
       activeThreadId: state.boardOpenThread?.id ?? null,
+      activeTag: state.boardActiveTag || "",
     });
+    wireLoadMoreButton(container, ctx);
   }
 
   // 2. If this post belongs to the open thread, append card directly to `#board-posts-stream`
@@ -1228,8 +1544,7 @@ export function handleBoardSseEvent(container, ctx, type, data) {
   if (isThisThreadOpen) {
     const openThread = state.boardOpenThread;
     if (!openThread.posts.some((x) => Number(x.id) === pid)) {
-      openThread.posts.push(post);
-      openThread.posts.sort((a, b) => Number(a.id) - Number(b.id));
+      openThread.posts = mergeThreadPostsList(openThread.posts, [post]);
       const streamEl = container.querySelector("#board-posts-stream");
       if (streamEl && !streamEl.querySelector(`#board-post-${pid}`)) {
         const tpl = document.createElement("template");
@@ -1238,6 +1553,7 @@ export function handleBoardSseEvent(container, ctx, type, data) {
           knownSlugs: state.knownWikiSlugs,
           knownSessionIds: new Set((state.sessions || []).map((s) => s.id)),
           closed: state.boardClosed || "",
+          activeTag: state.boardActiveTag || "",
         }).trim();
         const card = tpl.content.firstElementChild;
         if (card) {
@@ -1249,20 +1565,22 @@ export function handleBoardSseEvent(container, ctx, type, data) {
         openThread.composerSeenId = Math.max(Number(openThread.composerSeenId || 0), pid);
         api.markBoardSeen(pid).catch(() => {});
       } else if (!isPostByViewer(post, state.me)) {
-        // User is mid-reply or tab is hidden: keep `composerSeenId` where it was so if they hit Send
-        // without reading the newly arrived post, `POST /api/board/posts` reports it in `missed`,
-        // AND offer a one-click banner to acknowledge it immediately!
+        const whyText = userActivelyComposingReply
+          ? "while you were writing"
+          : "while this tab was in the background";
         const liveBanner = container.querySelector("#board-live-arrival-banner");
         if (liveBanner) {
           liveBanner.innerHTML = `
-            <span>New post <code>#${pid}</code> arrived above while you were writing.</span>
+            <span>New post <code>#${pid}</code> arrived above ${whyText}.</span>
             <button type="button" class="secondary-btn compact-btn" id="btn-ack-live-arrival">Mark seen</button>
           `;
           liveBanner.classList.remove("hidden");
           liveBanner.querySelector("#btn-ack-live-arrival")?.addEventListener("click", () => {
             openThread.composerSeenId = Math.max(Number(openThread.composerSeenId || 0), pid);
-            const sum = state.boardThreads.find((t) => Number(t.id) === tid);
-            if (sum) sum.unread = 0;
+            for (const list of [state.boardThreads, state.boardTagThreads]) {
+              const sum = (list || []).find((t) => Number(t.id) === tid);
+              if (sum) sum.unread = 0;
+            }
             ctx.updateBoardBadges?.();
             liveBanner.classList.add("hidden");
             api.markBoardSeen(pid).catch(() => {});
