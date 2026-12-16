@@ -34,6 +34,7 @@ from .store import Store, clean, now
 
 MAX_STEPS = 500   # model replies in one turn (config `max_steps`); a turn that goes round in circles ends sooner, after:
 MAX_SAME = 20     # steps in a row with the very same calls and the very same results (so many, because polling looks like that)
+EMPTY_TRIES = 3   # times that a model is asked when its reply has neither text nor a call in it
 RETRIES = 3       # rate-limited turns in a row after which nothing but a person starts another one
 FLUSH_CHARS = 120
 FLUSH_SECS = 0.25
@@ -324,6 +325,7 @@ class Runner:
         self.hooks: H.Hooks | None = None             # Claude-Code-compatible hooks (__main__ sets them up)
         self.hook_started: set[str] = set()           # sessions whose SessionStart hooks ran in this process
         self.saw: dict[str, int] = {}                 # session -> last item seq in the running turn's latest request
+        self.empty: dict[str, int] = {}               # session -> empty replies in a row in the running turn
         self.failed: dict[str, str] = {}              # session -> why the running turn's last model call failed
         self.fails: dict[str, int] = {}               # session -> failed turns in a row since a person started one
         self.hook_floor: dict[str, int] = {}          # session -> first item seq of the running turn
@@ -989,6 +991,7 @@ class Runner:
                 self.active_turn.pop(sid, None)
                 queued = self.queue.pop(sid, [])
                 failed = self.failed.pop(sid, None)
+                self.empty.pop(sid, None)
                 self.fails[sid] = self.fails.get(sid, 0) + 1 if failed else 0
 
                 def history():   # what the next request is made of, for its end
@@ -1073,6 +1076,7 @@ class Runner:
         buf = {"text": "", "thinking": ""}
         last_flush = time.monotonic()
         calls = []
+        done: dict = {}
 
         def flush(force=False):
             nonlocal msg_item, think_item, last_flush
@@ -1135,6 +1139,8 @@ class Runner:
                                 buf["thinking"] += val
                             elif kind == "tool_call":
                                 calls.append(val)
+                            elif kind == "done" and isinstance(val, dict):
+                                done = val
                             flush()
                     break
                 except ProviderError as e:
@@ -1188,7 +1194,11 @@ class Runner:
         if cancel.is_set():
             return False
         if not calls:
+            again = self._ended_oddly(session, turn, "".join(said), done)
+            if again is not None:
+                return again
             return bool(self.hooks) and self._stop_hooks(session, turn, "".join(said), cancel)
+        self.empty.pop(sid, None)
         if self.hooks:
             self.hooks.stop_blocks.pop(sid, None)   # Claude Code resets the continuation count on a tool call
         used = {it.get("call_id") for it in st.items(sid) if it["type"] == "tool_call"}
@@ -1199,6 +1209,35 @@ class Runner:
             if self._exec_call(session, turn, item, args, bad, cancel):
                 return False   # a hook returned continue: false
         return True
+
+    def _ended_oddly(self, session: dict, turn: dict, said: str, done: dict) -> bool | None:
+        """A reply without a call ends the turn. If it ended for another reason than that the model was finished, or is empty, the
+        user must hear about it, or the session just stops. None: all is well; True: ask again; False: the turn ends, and why is said."""
+        sid, finish = session["id"], done.get("finish")
+        why = "the provider's content filter stopped it" if finish == "content_filter" else \
+            "it reached the longest reply that the model can give" if finish == "length" else \
+            "the connection to the provider was lost" if done.get("broken_off") else None
+        if said.strip():
+            self.empty.pop(sid, None)
+            if why:
+                self._say(session, turn, f"The reply above isn't complete: {why}. Send a message to go on.")
+                self.failed[sid] = "error"
+                return False
+            return None
+        asked = any(i["turn"] == turn["id"] and i["type"] == "message" and i.get("role") == "user" for i in self.store.items(sid))
+        if not why and not asked:      # woken by a notice, with nothing to say about it
+            return None
+        n = self.empty[sid] = self.empty.get(sid, 0) + 1
+        if finish != "content_filter" and n < EMPTY_TRIES:
+            return True
+        self.empty.pop(sid, None)
+        self._say(session, turn, f"The model's reply was empty{f': {why}' if why else ''}{f' ({n} times in a row)' if n > 1 else ''}, so the turn "
+                                 "ended here. Send a message to go on.")
+        self.failed[sid] = "error"
+        return False
+
+    def _say(self, session: dict, turn: dict, text: str) -> None:
+        self.store.add_item(session["id"], turn["id"], session["agent"], "notice", {"kind": "info", "text": text})
 
     def _other_model(self, sid: str, model: str) -> None:
         """Images that one model refused are sent to the next one again (those dropped for their size before that aren't)."""

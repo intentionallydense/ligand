@@ -95,7 +95,7 @@ class OpenAICompat:
                 raise RateLimited(float(ra) if ra and ra.replace(".", "").isdigit() else 60.0)
             raise ProviderError(f"HTTP {e.code}: {e.read()[:500].decode(errors='replace')}")
         calls: dict[int, dict] = {}
-        finish, usage = None, None
+        finish, usage, whole = None, None, False
         with resp:
             for raw in resp:
                 line = raw.decode("utf-8", errors="replace").strip()
@@ -103,6 +103,7 @@ class OpenAICompat:
                     continue
                 data = line[5:].strip()
                 if data == "[DONE]":
+                    whole = True
                     break
                 chunk = json.loads(data)
                 if chunk.get("error"):
@@ -124,7 +125,8 @@ class OpenAICompat:
                     finish = ch.get("finish_reason") or finish
         for i in sorted(calls):
             yield ("tool_call", calls[i])
-        yield ("done", {"finish": finish, "usage": usage})
+        # broken_off: the stream ended without saying why, nor that it is over: the connection was lost
+        yield ("done", {"finish": finish, "usage": usage, **({"broken_off": True} if not whole and finish is None else {})})
 
 
 def pretty(model_id: str) -> str:

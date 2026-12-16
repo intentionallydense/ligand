@@ -1055,6 +1055,9 @@ all of them. Errors are `{error, reason}`. Nothing needs migrating: every stored
   them, it is sent again unchanged, then, if it was too large, with fewer images, then with none: at most 4 sends. If it works
   without, the images so far are no longer sent (`images_refused` in session.memory, internal; the next model gets them again; those from tools can also be restored one by one) and an `info` notice says so; else the turn ends with the
   first error and nothing changes.
+- A turn never ends without a word. A reply with neither text nor a call is asked for again (3 times in all; not if the content filter
+  stopped it); then, or when a reply broke off (too long, filtered, connection lost), an `info` notice says why. Only a turn that a notice
+  started may end silently.
 - An error event inside a 200 stream ends the turn like an HTTP error (it used to be ignored), or like a rate limit if it is one.
   Only if the model's window is **unknown** (`limit: null`) does the session keep what it learned (`session.memory.learned`, internal):
   the stated limit if the shorter request worked, else a guess, which goes down with each refusal, to 8000 at least. `budget` is then
