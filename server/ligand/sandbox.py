@@ -270,7 +270,8 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
             a += ["--ro-bind", os.path.realpath(p), p]
         for src, dst in sp.get("ro") or []:
             a += ["--ro-bind", src, dst]
-    a += ["--bind", sp["tmp"], "/tmp", "--ro-bind", sp["spill"], sp["spill"]]
+    a += ["--bind", sp["tmp"], "/tmp", "--ro-bind", sp["spill"], sp["spill"],
+          "--setenv", "TRANSCRIPT", sp["spill"] + "/transcript.md"]   # transcript.py
     if sp.get("toolbox"):   # the session's own scripts (toolbox.py): writable, and only its own
         a += ["--bind", sp["toolbox"], sp["toolbox"], "--setenv", "TOOLBOX", sp["toolbox"]]
     if pkg:   # ligand's own code (the in-sandbox runner), read-only, wherever it lives (/nix/store in production)

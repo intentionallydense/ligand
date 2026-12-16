@@ -524,6 +524,10 @@ class Store:
             open_turns = [json.loads(r[0]) for r in self.db.execute("SELECT data FROM turns")]
             open_turns = [t for t in open_turns if not t.get("ended")]
         for t in open_turns:
+            for it in self.items(t["session"]):   # the next turn's prompt hooks look at what this one's hadn't yet
+                if it["turn"] == t["id"] and it["type"] == "message" and it.get("role") == "user" \
+                        and not it.get("hooks_checked") and not it.get("cancelled"):
+                    self.update_item(t["session"], it["id"], patch={"unguarded": True})
             self.add_item(t["session"], t["id"], t["actor"], "notice",
                           {"kind": "info", "text": "ligand restarted; this turn was cut off"})
             self.end_turn(t["id"])

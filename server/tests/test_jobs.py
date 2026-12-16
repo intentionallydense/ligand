@@ -419,6 +419,7 @@ if "rewrite-me" in cmd:
 
     def test_job_wakeups_are_capped(self):
         from ligand import jobs as J
+        self.runner.transcript.sync = lambda s: None   # it takes a moment, in which a job can end in the turn that started it
         s = self.session()
         self.say(s["id"], "bg: echo loop-me")
         paused = self.until(lambda: [i for i in self.store.items(s["id"]) if i.get("kind") == "job_wake_paused"],

@@ -24,12 +24,15 @@ from . import taint as TT
 from . import project as P
 from . import shape as SH
 from . import toolbox as TB
+from . import transcript as TR
+from . import packs as PK
 from . import tools as T
 from . import usage as U
 from .provider import ProviderError, RateLimited
 from .store import Store, clean, now
 
-MAX_STEPS = 60
+MAX_STEPS = 500   # model replies in one turn (config `max_steps`); a turn that goes round in circles ends sooner, after:
+MAX_SAME = 20     # steps in a row with the very same calls and the very same results (so many, because polling looks like that)
 RETRIES = 3       # rate-limited turns in a row after which nothing but a person starts another one
 FLUSH_CHARS = 120
 FLUSH_SECS = 0.25
@@ -97,6 +100,7 @@ WIKI_TOOLS = {
 }
 
 
+WIKI_PACK = PK.Pack("wiki", "read, search, write and discuss pages of the wiki that people and agents here share", WIKI_TOOLS)
 SPILL_MIN = 2048        # tool outputs larger than this are also saved to a file the agent can reopen
 KEEP_TURNS = 3          # outputs from the last N user turns aren't set aside (by "Fold now", or over the rail)
 ELIDE_MIN = 1024        # outputs shorter than this are never elided
@@ -150,7 +154,9 @@ def _answering(runner, session: dict, items: list[dict]) -> set[str]:
 def _session_recall(runner, session: dict, query: str = "", call_id: str = "", offset: int = 0,
                     limit: int = 8000) -> T.ToolResult:
     """Search this session's full history (nothing is ever deleted), or fetch one tool output in full."""
-    items = [it for it in runner.store.items(session["id"]) if not (it.get("queued") or it.get("cancelled"))]
+    items = [it for it in runner.store.items(session["id"]) if not (
+        it.get("queued") or it.get("cancelled") or it.get("hook_blocked")      # nor what a hook said: it may quote what it refused
+        or it["type"] == "notice" and it.get("kind") == "hook")]
     recall_ids = {it.get("call_id") for it in items if it["type"] == "tool_call" and it.get("tool") == "session_recall"}
 
     def full_text(it, most: int = RECALL_BLOB_MAX) -> str:
@@ -284,9 +290,15 @@ class Runner:
     def __init__(self, store: Store, providers: dict, models: dict, executor=None, wiki=None,
                  model_meta: list | None = None, auto_models: dict | None = None, house_rules: str | None = None,
                  state_model: str | None = None, owner: str | None = None, sandboxes: bool = False,
-                 sandbox_ro_paths: list | None = None, fold_budget_tokens: int | None = None):
+                 sandbox_ro_paths: list | None = None, fold_budget_tokens: int | None = None, tool_packs: bool = True,
+                 max_steps: int | None = None):
         from .worker import local_executor
         self.wiki = wiki
+        self.packs = {"wiki": WIKI_PACK} if wiki and tool_packs else {}   # config `tool_packs`: false = every tool in full
+        self.transcript = TR.Writer(self)
+        self.max_steps = MAX_STEPS if max_steps is None else max_steps
+        if not isinstance(self.max_steps, int) or isinstance(self.max_steps, bool) or self.max_steps <= 0:
+            raise ValueError("config max_steps must be a positive whole number")
         self.sandboxes = sandboxes is True   # config `sandboxes`: off unless it is exactly true
         if not isinstance(sandbox_ro_paths or [], list):
             raise ValueError("config sandbox_ro_paths must be a list of paths")
@@ -308,7 +320,6 @@ class Runner:
         self.saw: dict[str, int] = {}                 # session -> last item seq in the running turn's latest request
         self.failed: dict[str, str] = {}              # session -> why the running turn's last model call failed
         self.fails: dict[str, int] = {}               # session -> failed turns in a row since a person started one
-        self.unchecked: dict[str, int] = {}           # session -> seq of the oldest steer that no prompt hook has seen
         self.hook_floor: dict[str, int] = {}          # session -> first item seq of the running turn
         self.store = store
         self.providers = providers          # name -> provider object
@@ -576,7 +587,7 @@ class Runner:
 
     def tool_schemas(self) -> list:
         return [s for s, _ in T.TOOLS.values()] + [s for s, _ in SESSION_TOOLS.values()] \
-            + ([s for s, _ in WIKI_TOOLS.values()] if self.wiki else [])
+            + (PK.schemas(self.packs) if self.packs else [s for s, _ in WIKI_TOOLS.values()] if self.wiki else [])
 
     ELIDE_MIN, KEEP_TURNS = ELIDE_MIN, KEEP_TURNS
 
@@ -918,20 +929,32 @@ class Runner:
             self.hook_floor[sid] = min((it["seq"] for it in items if it.get("turn") == turn["id"]), default=None) \
                 or max((it["seq"] for it in items if it["type"] == "message" and it.get("role") == "user"), default=0)
             self.hook_floor[sid] = min([self.hook_floor[sid]] + [   # and at any that a restart had held up
-                it["seq"] for it in items if it.get("recovered") and not it.get("hooks_checked")])
-            self.hook_floor[sid] = min(self.hook_floor[sid], self.unchecked.pop(sid, self.hook_floor[sid]))
+                it["seq"] for it in items if (it.get("recovered") or it.get("unguarded")) and not it.get("hooks_checked")])
             self.toolbox_seen.pop(sid, None)
             self.project.turn_start(st.session(sid))   # re-read prompt files now; fixed for the rest of the turn
-            for _ in range(MAX_STEPS):
+            last, same, seq = None, 0, max((it["seq"] for it in items), default=0)
+            for _ in range(self.max_steps):
                 if cancel.is_set():
                     break
                 session = st.session(sid)
                 more = self._step(session, turn, cancel)
                 if not more:
                     break
+                new = st.items(sid, after=seq)
+                seq = new[-1]["seq"] if new else seq
+                did = [(it.get("tool"), it.get("args_canonical")) if it["type"] == "tool_call"
+                       else (it.get("body_ref") or {}).get("blob_id") or it.get("text")   # a long one's text names its own file
+                       for it in new if it["type"] in ("tool_call", "tool_result")]
+                same = same + 1 if did and did == last else 1
+                last = did
+                if same >= MAX_SAME and not cancel.is_set():
+                    st.add_item(sid, turn["id"], session["agent"], "notice", {
+                        "kind": "info", "text": f"stopped: the same call with the same result {same} times in a row"})
+                    break
             else:
                 st.add_item(sid, turn["id"], session["agent"], "notice",
-                            {"kind": "info", "text": f"stopped after {MAX_STEPS} steps"})
+                            {"kind": "info", "text": f"stopped after {self.max_steps} steps (the limit for one turn); send a "
+                                                      "message to go on"})
             if cancel.is_set():   # `interrupted` also tells jobs.py not to wake the session until a human writes
                 st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice",
                             {"kind": "info", "text": "interrupted", "interrupted": True})
@@ -939,7 +962,9 @@ class Runner:
             self.failed[sid] = "error"
             st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice", {"kind": "info", "text": f"error: {e}"})
         finally:
+            self._mark_unguarded(sid)   # before the turn counts as ended: a restart from here on looks at open turns only
             st.end_turn(turn["id"])
+            self.transcript.sync({"id": sid})
             if (st.session(sid).get("placement") or {}).get("kind") == "sandbox":
                 try:   # sandboxed: recompute workspace_status after every turn (docs/wire.md, Sandboxes)
                     from . import sandbox as SB
@@ -950,7 +975,6 @@ class Runner:
             if s["state"] != "rate_limited":
                 st.update_session(sid, {"state": "idle"})
             nxt = None
-            floor = self.hook_floor.pop(sid, 0)
             if self.hooks:
                 self.hooks.stop_blocks.pop(sid, None)
             with self.lock:
@@ -968,11 +992,8 @@ class Runner:
                     st.add_item(sid, tid, st.session(sid)["agent"], "notice", {
                         "kind": "late", "text": "Something came in while you were working on your last answer, so it is "
                                                 "above that answer: deal with what you haven't yet."})
-                if self.hooks:   # a steer that no step looked at: the next turn's prompt hooks start there
-                    unchecked = [i["seq"] for i in M.live(st.items(sid)) if i["type"] == "message" and i.get("steered")
-                                 and i["seq"] >= floor and not i.get("hooks_checked")]
-                    if unchecked:
-                        self.unchecked[sid] = min(unchecked)
+                self._mark_unguarded(sid)   # and what came in meanwhile
+                self.hook_floor.pop(sid, None)
                 if queued:
                     # all queued messages go to the model together, as one turn (the first one's)
                     nxt, last = queued[0][0], st.items(sid)[-1]["seq"]
@@ -1026,12 +1047,20 @@ class Runner:
                     self.saw.pop(sid, None)
             M.changed(self.store, sid)
 
+    def _mark_unguarded(self, sid: str) -> None:
+        """Messages that no step looked at (a steer, or the turn was stopped): the next turn's prompt hooks start there."""
+        if self.hooks:
+            for i in M.live(self.store.items(sid)):
+                if TR.unchecked(i) and i["seq"] >= self.hook_floor.get(sid, 0) and not i.get("unguarded"):
+                    self.store.update_item(sid, i["id"], patch={"unguarded": True})
+
     def _step(self, session: dict, turn: dict, cancel: threading.Event) -> bool:
         st, sid, agent = self.store, session["id"], session["agent"]
         model = session["model"]
         schemas = self.tool_schemas()
         if self.hooks and not self._prompt_hooks(session, turn, cancel):
             return False
+        self.transcript.sync(session)   # after the hooks: a message one of them blocked isn't written anywhere
         msg_item = think_item = None
         said = []   # this step's assistant text, for Stop hooks
         buf = {"text": "", "thinking": ""}
@@ -1061,6 +1090,12 @@ class Runner:
 
         items = st.items(sid)
         self.saw[sid] = items[-1]["seq"] if items else 0
+        if self.hooks:   # a steer that came in since the hooks ran waits for the next step, and its hooks
+            late = {i["id"]: i["seq"] for i in items if TR.unchecked(i) and not i.get("queued")
+                    and i["seq"] >= self.hook_floor.get(sid, 0)}
+            if late:
+                items = [i for i in items if i["id"] not in late]
+                self.saw[sid] = min(late.values()) - 1
         self.see_toolbox(session, items)
         self._other_model(sid, model)
         try:
@@ -1204,8 +1239,8 @@ class Runner:
         todo = [it for it in items if it["type"] == "message" and it.get("role") == "user" and it["seq"] >= floor
                 and not it.get("hooks_checked")]
         for it in todo:
-            ctx = []
-            if sid not in self.hook_started:
+            ctx, first = [], sid not in self.hook_started
+            if first:
                 self.hook_started.add(sid)
                 src = "resume" if any(i["type"] == "message" and i.get("role") == "assistant" for i in items) \
                     else "startup"
@@ -1215,6 +1250,10 @@ class Runner:
                 self._hook_notices(session, turn, "SessionStart", o)
                 ctx += [H.reminder("SessionStart", c) for c in o.context]
             o = self.hooks.run(session, "UserPromptSubmit", {"prompt": it["text"]}, None, cancel.is_set)
+            if cancel.is_set() and not o.blocked:   # the hook may have been cut off: the next turn asks it again
+                if first:
+                    self.hook_started.discard(sid)
+                return False
             self._hook_notices(session, turn, "UserPromptSubmit", o)
             patch: dict = {"hooks_checked": True}
             if o.blocked:
@@ -1274,6 +1313,7 @@ class Runner:
             args, bad = {"_raw": c["arguments"]}, f"invalid JSON arguments: {e}"
         else:
             bad = None if name in T.TOOLS or name in SESSION_TOOLS or (self.wiki and name in WIKI_TOOLS) \
+                or (self.packs and name in ("open_pack", "pack_call")) \
                 else f"unknown tool {name!r}"
         # some providers reuse ids across turns (call_0, functions.x:0); history pairs results by id, so keep ours unique
         call_id = c["id"] or f"call_{time.time_ns()}"
@@ -1290,7 +1330,7 @@ class Runner:
         item = st.add_item(sid, turn["id"], agent, "tool_call", {
             "call_id": call_id, "tool": name, "args": args,
             "args_canonical": json.dumps(args, sort_keys=True, ensure_ascii=False),
-            "risk": T.risk_flags(name, args), "status": "pending"})
+            "risk": T.risk_flags(*PK.resolve(self.packs, name, args)[:2]), "status": "pending"})
         return item, args, bad
 
     def _wiki_actor(self, session) -> dict | None:
@@ -1305,9 +1345,12 @@ class Runner:
         """Run one recorded call. True = a hook asked to end the turn (continue: false)."""
         st, sid, agent = self.store, session["id"], session["agent"]
         call_id, name = item["call_id"], item["tool"]
+        via = args if name == "pack_call" else None   # what the model sent; from here on it is the call it stands for
+        if not bad:
+            name, args, bad = PK.resolve(self.packs, name, args)
         if bad:
             st.update_item(sid, item["id"], patch={"status": "error"})
-            st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": False, "summary": bad,
+            st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": False, "summary": bad.split("\n")[0],
                                                                 "text": bad, "body_ref": None})
             return False
         pre = None
@@ -1322,12 +1365,14 @@ class Runner:
                                                                     "summary": pre.reason[:300], "text": text,
                                                                     "body_ref": None})
                 return pre.stop
+            if cancel.is_set():   # Stop may have cut the hook off before it could say no: the call isn't run
+                return pre.stop
             if new_args is not None:   # updatedInput: run with the hook's args; the model's own stay in `args`
                 args = new_args
-                st.update_item(sid, item["id"], patch={"hook_args": args})
+                st.update_item(sid, item["id"], patch={"hook_args": {"pack": via.get("pack"), "tool": name, "args": args} if via else args})
         if name == "bash" and TT.bash_fetches(str(args.get("command") or "")):
             TT.mark(st, session, "bash:remote")   # heuristic (taint.py); args are what runs, after any hook rewrite
-        st.update_item(sid, item["id"], patch={"status": "running"})
+        st.update_item(sid, item["id"], patch={"status": "running", "hooks_passed": True})
         t0 = time.monotonic()
         ctx = self.tool_ctx(session, cancelled=cancel.is_set)
         try:
@@ -1335,6 +1380,8 @@ class Runner:
                 res = self.jobs.start(session, args.get("command"), call_id)
             elif name in SESSION_TOOLS:
                 res = SESSION_TOOLS[name][1](self, session, **args)
+            elif name == "open_pack":
+                res = PK.open_pack(self.packs, **args)
             elif name in WIKI_TOOLS:
                 res = WIKI_TOOLS[name][1](self.wiki, self._wiki_actor(session), **args)
             else:
@@ -1346,7 +1393,8 @@ class Runner:
         res.text, res.summary = clean(res.text), clean(res.summary)
         body_ref, text, spill = None, res.text, None
         raw = res.text.encode()
-        if SPILL_MIN < len(raw) < 3_500_000 and name not in SESSION_TOOLS and name not in WIKI_TOOLS:  # worker line cap 4 MB
+        no_file = {*SESSION_TOOLS, *WIKI_TOOLS, "open_pack"}
+        if SPILL_MIN < len(raw) < 3_500_000 and name not in no_file:  # worker line cap 4 MB
             try:   # in the session's spill dir: ligand's own, read-only inside a sandbox (tools.spill_write)
                 w = self.executor("spill_write", {"dir": f"{self.jobs.root}/{_safe(sid)}/spill",
                                                   "name": f"{_spill_name(call_id)}.txt", "content": res.text},
@@ -1355,7 +1403,7 @@ class Runner:
             except Exception:  # noqa: BLE001 - a failed spill only costs the file pointer
                 spill = None
         numbered = name == "read_file" and res.ok
-        shape = SH.describe(res.text, numbered) if len(raw) > SPILL_MIN and name not in SESSION_TOOLS and name not in WIKI_TOOLS else None
+        shape = SH.describe(res.text, numbered) if len(raw) > SPILL_MIN and name not in no_file else None
         limit = T.BASH_INLINE if name == "bash" else T.INLINE_LIMIT
         if len(raw) > limit:
             where = f"the file {spill}" if spill else f"session_recall(call_id={call_id!r}, offset=...)"

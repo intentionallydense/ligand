@@ -18,6 +18,7 @@ import socket
 import socketserver
 import struct
 import threading
+import time
 
 from . import sandbox as SB
 from . import tools as T
@@ -91,17 +92,36 @@ class RemoteExecutor:
 
     def __call__(self, name: str, args: dict, ctx: T.Ctx) -> T.ToolResult:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.setblocking(False)   # connecting and sending can block too, when the worker hangs: cancelled() ends those as well
+        stopped = T.ToolResult(False, "[ligand: interrupted]", "interrupted")
         try:
-            s.connect(self.path)
+            while True:
+                try:
+                    s.connect(self.path)
+                    break
+                except BlockingIOError:   # its queue is full
+                    if ctx.cancelled():
+                        s.close()
+                        return stopped
+                    time.sleep(0.05)
         except OSError as e:
+            s.close()
             return T.ToolResult(False, f"ligand-worker unavailable: {e}", "worker unavailable")
         try:
-            s.sendall((json.dumps({"tool": name, "args": args, "cwd": ctx.cwd, "timeout": ctx.timeout,
+            req = memoryview((json.dumps({"tool": name, "args": args, "cwd": ctx.cwd, "timeout": ctx.timeout,
                                    "sandbox": ctx.sandbox, "session": ctx.session}, ensure_ascii=False) + "\n").encode())
+            while req:
+                if ctx.cancelled():
+                    return stopped
+                if select.select([], [s], [], 0.2)[1]:
+                    try:
+                        req = req[s.send(req):]
+                    except BlockingIOError:
+                        pass
             buf = b""
             while not buf.endswith(b"\n"):
                 if ctx.cancelled():
-                    return T.ToolResult(False, "[ligand: interrupted]", "interrupted")
+                    return stopped
                 r, _, _ = select.select([s], [], [], 0.2)
                 if r:
                     chunk = s.recv(65536)

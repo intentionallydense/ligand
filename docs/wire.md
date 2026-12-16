@@ -441,7 +441,22 @@ doesn't see the others; what it put there is still there if a person later takes
   question. The notes themselves still stand as the model's own message. No model call is made for that, and memories aren't among
   what `session_recall` searches.
 - `$TMPDIR` is the session's own: `/tmp/ligand-<sid>` outside a sandbox (`~/.cache/ligand-tmp/…` if that can't be used; never unset); in one, `/tmp`, which is private to it.
+- A turn ends after `max_steps` model replies (config, default 500), or after 20 in a row with the same calls and the same results; a
+  notice (`kind: "info"`) says which.
 - The marks `[ligand` and `[sent` count only in user-role messages. In tool output, files, pages and job logs they are text, and the base prompt says so.
+
+**The session as a file** (12-16, transcript.py): `~/.cache/ligand/sessions/<sid>/spill/transcript.md`, `$TRANSCRIPT` in bash. Before each
+model request and at the end of a turn ligand adds what has settled: messages, thinking, calls, outputs, notices, each under a line
+`## <seq> · turn <n> · <time> · <what>`. Outputs over the inline limits are cut there, with the name of the file beside it that has them
+whole. Read-only in a sandbox; outside one a write-protected copy (the records are in the database: a file that is cut short, deleted or
+added to is mended at the next step). Not in it: queued, cancelled and hook-blocked messages, memories, and the outputs of commands that
+search it. With hooks, a placeholder stands for what a hook denied (call and reason), what hooks said (`notice`, kind `hook`), messages
+no hook has checked, and calls that never got past the hooks (`tool_call.hooks_passed` is set when they do; stopped turns, malformed calls). `session_recall` is still there.
+
+**Tool packs** (12-16, packs.py): the wiki tools aren't sent with each request. `open_pack {pack}` shows them; `pack_call {pack, tool, args}`
+calls one. The `tool_call` item has `tool: "pack_call"` and the args as sent (`args.tool`, `args.args.slug`, ...); hooks see the real
+name and arguments (`wiki_patch {slug, ...}`), and `hook_args` has the form of `args`. Old items with `tool: "wiki_*"` stay as they are.
+Config `"tool_packs": false` sends all tools in full.
 
 ## System prompt & project state (12-15; draft — pending Mica's confirmation)
 What the model sees as `messages[0]`: ligand's **base prompt** (editable, stored in the DB; `{display}` and `{cwd}`

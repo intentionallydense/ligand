@@ -49,7 +49,9 @@ def _env(ctx: Ctx, more: dict | None = None) -> dict:
     from .toolbox import folder
     mine = {}
     if ctx.session and not ctx.sandbox:
-        mine = {MARK: ctx.session, "TOOLBOX": os.path.expanduser(folder(ctx.session)), **_own_tmp(ctx.session)}
+        from .sandbox import cache_dir
+        mine = {MARK: ctx.session, "TOOLBOX": os.path.expanduser(folder(ctx.session)), **_own_tmp(ctx.session),
+                "TRANSCRIPT": os.path.expanduser(cache_dir(ctx.session)) + "/spill/transcript.md"}
     return {**os.environ, **ctx.env, **(more or {}), **mine}   # in a sandbox, bwrap sets TOOLBOX
 
 
@@ -730,6 +732,9 @@ INTERNAL.update(_ctxfiles.INTERNAL)
 
 from . import toolbox as _toolbox  # noqa: E402
 INTERNAL["toolbox_look"] = _toolbox.toolbox_look
+
+from . import transcript as _transcript  # noqa: E402
+INTERNAL.update(_transcript.INTERNAL)
 
 from . import workspace as _ws  # noqa: E402 - sandbox workspaces (git worktree / overlay); imports this module
 INTERNAL.update(_ws.INTERNAL)
