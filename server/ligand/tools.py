@@ -177,16 +177,43 @@ FETCH_MAX = 2_000_000     # bytes
 PDF_MAX = 50_000_000      # of a PDF, which is no use in part
 
 
+ARXIV_PDF = re.compile(r"^https?://(?:www\.|export\.)?arxiv\.org/pdf/(\d{4}\.\d{4,5}(?:v\d+)?|[a-z.-]+/\d{7}(?:v\d+)?)(?:\.pdf)?/?(?:[?#].*)?$", re.I)
+
+
+def _get(url: str) -> tuple[bytes, str]:
+    req = urllib.request.Request(url, headers={"User-Agent": "ligand/0.1"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = r.read(FETCH_MAX + 1)
+        if pdf.is_pdf(data):
+            data += r.read(PDF_MAX + 1 - len(data))
+        return data, r.headers.get("content-type", "")
+
+
+def _arxiv_html(url: str) -> ToolResult | None:
+    """The web version of an arXiv paper, which has its equations as TeX and its figures as images. Not every paper has one."""
+    m = ARXIV_PDF.match(url)
+    if not m:
+        return None
+    page = f"https://arxiv.org/html/{m[1]}"
+    try:
+        data, ctype = _get(page)
+    except Exception:  # noqa: BLE001 - then it's the PDF
+        return None
+    if "html" not in ctype or b"ltx_document" not in data or len(data) > FETCH_MAX:
+        return None
+    text = html_to_markdown(data.decode("utf-8", errors="replace"), page)
+    return ToolResult(True, f"[ligand: this is arXiv's web version of the PDF, {page}. Figures are image links: to see one, get it "
+                            f"with curl and open it with view_image.]\n\n{text}", f"arXiv web version, {len(data)} bytes", taints=True)
+
+
 def web_fetch(ctx: Ctx, url: str) -> ToolResult:
     if not re.match(r"^https?://", url):
         return ToolResult(False, "only http(s) URLs", "error")
-    req = urllib.request.Request(url, headers={"User-Agent": "ligand/0.1"})
+    paper = _arxiv_html(url)
+    if paper:
+        return paper
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            data = r.read(FETCH_MAX + 1)
-            ctype = r.headers.get("content-type", "")
-            if pdf.is_pdf(data):
-                data += r.read(PDF_MAX + 1 - len(data))
+        data, ctype = _get(url)
     except Exception as e:  # noqa: BLE001 - report any fetch failure to the model
         return ToolResult(False, f"fetch failed: {e}", "error", taints=True)
     if pdf.is_pdf(data):
@@ -197,7 +224,9 @@ def web_fetch(ctx: Ctx, url: str) -> ToolResult:
         except pdf.PdfError as e:
             return ToolResult(False, f"this is a PDF ({len(data)} bytes), and its text can't be read: {e}. curl gets the file itself.",
                               "unreadable PDF", taints=True)
-        return ToolResult(True, text, f"PDF, {pages} page{'s' * (pages != 1)}, {len(data)} bytes", taints=True)
+        return ToolResult(True, f"[ligand: the text of a PDF. Figures are missing, equations and tables may be jumbled. To see page N: get the "
+                                f"file with curl, `pdftoppm -png -r 100 -f N -l N file.pdf page`, then view_image.]\n\n{text}",
+                          f"PDF, {pages} page{'s' * (pages != 1)}, {len(data)} bytes", taints=True)
     if b"\0" in data[:8192] and not re.search(r"utf-?(16|32)", ctype, re.I):
         return ToolResult(False, f"this is not text ({ctype or 'no content type'}); curl gets the file itself", "not text", taints=True)
     cut, data = len(data) > FETCH_MAX, data[:FETCH_MAX]

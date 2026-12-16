@@ -2,6 +2,7 @@
 import os
 import sys
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -145,6 +146,25 @@ def can_read_pdfs():
         return False
 
 
+class Equations(unittest.TestCase):
+    def test_tex_from_the_page(self):
+        self.assertEqual(md("<p>size <math alttext='d_{k}'><mi>d</mi><mi>k</mi></math>, so</p>"), "size $d_{k}$, so")
+        self.assertEqual(md("<math display='block' alttext='a *b* _c_'></math>"), "$$a *b* _c_$$")
+        katex = ("<span class='katex'><span class='katex-mathml'><math><semantics><mi>x</mi><annotation encoding='application/x-tex'>"
+                 "x^2</annotation></semantics></math></span><span class='katex-html'><span>x2</span></span></span>")
+        self.assertEqual(md(f"<p>a {katex} b</p>"), "a $x^2$ b")
+
+    def test_tex_made_from_mathml(self):
+        self.assertEqual(md("<math><mfrac><mi>a</mi><msqrt><msub><mi>d</mi><mi>k</mi></msub></msqrt></mfrac>"
+                            "<msubsup><mo>∑</mo><mn>1</mn><mi>n</mi></msubsup></math>"), r"$\frac{a}{\sqrt{d_{k}}}∑_{1}^{n}$")
+        self.assertEqual(md("<p><math><mfrac><mi>a</mi></mfrac></math> t</p>"), "$a$ t")      # malformed: still its text
+
+    def test_deep_nesting_takes_no_longer(self):
+        t = time.monotonic()
+        self.assertEqual(md("<math>" + "<mrow>" * 5000 + "x"), "$x$")
+        self.assertLess(time.monotonic() - t, 5)
+
+
 class WebFetchTool(unittest.TestCase):
     """web_fetch end to end against a loopback server: HTML converted, other types untouched, tainted."""
 
@@ -193,6 +213,31 @@ class WebFetchTool(unittest.TestCase):
         self.assertTrue(r.text.startswith("fetch failed:") and r.taints)
         self.assertFalse(T.web_fetch(ctx, "ftp://x").ok)
 
+    def test_arxiv_pdf_is_its_web_version(self):
+        ctx, asked = T.Ctx(cwd="/tmp"), []
+        html = b"<article class='ltx_document'><p>of size <math alttext='d_{k}'><mi>d</mi></math></p></article>"
+
+        def get(answers):
+            def f(url):
+                asked.append(url)
+                if isinstance(answers[len(asked) - 1], Exception):
+                    raise answers[len(asked) - 1]
+                return answers[len(asked) - 1]
+            asked.clear()
+            return mock.patch.object(T, "_get", f)
+        for url in ("https://arxiv.org/pdf/1706.03762v7", "https://www.arxiv.org/pdf/1706.03762v7.pdf#page=2"):
+            with get([(html, "text/html")]):
+                r = T.web_fetch(ctx, url)
+            self.assertEqual(asked, ["https://arxiv.org/html/1706.03762v7"])
+            self.assertTrue(r.ok and r.taints and r.text.endswith("of size $d_{k}$"))
+        for first in (OSError("404"), (b"<p>No HTML for this paper</p>", "text/html")):
+            with get([first, (b"the file", "text/plain")]):
+                self.assertEqual(T.web_fetch(ctx, "https://arxiv.org/pdf/hep-th/9711200").text, "the file")
+            self.assertEqual(asked[1], "https://arxiv.org/pdf/hep-th/9711200")
+        with get([(b"x", "text/plain")]):
+            T.web_fetch(ctx, "https://example.com/?u=https://arxiv.org/pdf/1706.03762")
+        self.assertEqual(len(asked), 1)
+
     def test_not_text(self):
         ctx = T.Ctx(cwd="/tmp")
         r = T.web_fetch(ctx, self.base + "/pic")
@@ -215,7 +260,7 @@ class WebFetchTool(unittest.TestCase):
     def test_pdf(self):
         ctx = T.Ctx(cwd="/tmp")
         r = T.web_fetch(ctx, self.base + "/a.pdf")
-        self.assertEqual((r.ok, r.taints, r.text), (True, True, "[page 1]\nHello page one\n\n[page 2]\nSecond page"))
+        self.assertEqual((r.ok, r.taints, r.text.split("\n\n", 1)[1]), (True, True, "[page 1]\nHello page one\n\n[page 2]\nSecond page"))
         self.assertTrue(r.summary.startswith("PDF, 2 pages"))
         self.assertIn("Served as bytes", T.web_fetch(ctx, self.base + "/unmarked").text)
         self.assertIn("Behind the padding", T.web_fetch(ctx, self.base + "/big.pdf").text)

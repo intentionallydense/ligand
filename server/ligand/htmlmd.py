@@ -2,7 +2,7 @@
 
 Parses into a small tree (tolerant of unclosed/stray tags, depth-capped), picks <main>/<article>
 over <body>, drops boilerplate (nav, footer, scripts, svg...), and renders headings, paragraphs,
-links, lists, code, tables, images with alt text and blockquotes.
+links, lists, code, tables, images with alt text, blockquotes and equations (as TeX where the page has it).
 """
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from html.parser import HTMLParser
 from urllib.parse import urljoin
 
 SKIP = {"script", "style", "svg", "noscript", "nav", "footer", "header", "aside", "form", "iframe",
-        "template", "head", "title", "math", "object", "canvas"}
+        "template", "head", "title", "object", "canvas"}
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 BLOCK = {"address", "article", "blockquote", "body", "dd", "details", "dialog", "div", "dl", "dt",
          "fieldset", "figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6", "hgroup", "hr",
@@ -137,6 +137,40 @@ def _raw_text(node):
     return "".join(parts)
 
 
+def _linear(node) -> str:
+    """MathML without TeX in it, written as TeX: what stands above, below or under what must not run together."""
+    if isinstance(node, str):
+        return " ".join(node.split())
+    if node.tag in ("annotation", "annotation-xml"):
+        return ""
+    done = [(isinstance(c, Node), _linear(c)) for c in node.children]     # once each: twice would double at every level
+    kids, parts = [t for _, t in done], [t for is_node, t in done if is_node]
+    if node.tag == "mfrac" and len(parts) == 2:
+        return f"\\frac{{{parts[0]}}}{{{parts[1]}}}"
+    if node.tag == "msqrt":
+        return f"\\sqrt{{{''.join(kids)}}}"
+    if node.tag == "mroot" and len(parts) == 2:
+        return f"\\sqrt[{parts[1]}]{{{parts[0]}}}"
+    if node.tag in ("msub", "munder") and len(parts) == 2:
+        return f"{parts[0]}_{{{parts[1]}}}"
+    if node.tag in ("msup", "mover") and len(parts) == 2:
+        return f"{parts[0]}^{{{parts[1]}}}"
+    if node.tag in ("msubsup", "munderover") and len(parts) == 3:
+        return f"{parts[0]}_{{{parts[1]}}}^{{{parts[2]}}}"
+    if node.tag == "mtr":
+        return " & ".join(parts)
+    if node.tag == "mtable":
+        return " \\\\ ".join(parts)
+    return "".join(kids)
+
+
+def _tex(math) -> str:
+    """The TeX a page keeps in its MathML (arXiv: alttext; KaTeX, pandoc: an annotation), or else made from it."""
+    tex = math.attrs.get("alttext") or next((_raw_text(n) for n in _find_all(math, {"annotation"}, [])
+                                             if "tex" in (n.attrs.get("encoding") or "").lower()), "")
+    return " ".join(tex.split()) or _linear(math)
+
+
 def _fence(text, char="`", minimum=3):
     longest = max((len(m) for m in re.findall(re.escape(char) + "+", text)), default=0)
     return char * max(minimum, longest + 1)
@@ -202,6 +236,8 @@ class _Renderer:
 
     def render(self, node):
         tag = node.tag
+        if "katex-html" in (node.attrs.get("class") or "").split():     # the same formula again, as positioned letters
+            return
         h = getattr(self, "_" + tag, None)
         if h:
             h(node)
@@ -247,7 +283,15 @@ class _Renderer:
             return
         self.buf[start:] = ["[" + inner.strip() + f"]({href})"]
 
+    def _math(self, node):
+        tex = _tex(node)
+        if tex:
+            mark = "$$" if node.attrs.get("display") == "block" else "$"
+            self.buf.append(self._keep(f"{mark}{tex}{mark}"))
+
     def _img(self, node):
+        if "mwe-math-fallback" in (node.attrs.get("class") or "") and _find_all(node.parent.parent or node.parent, {"math"}, []):
+            return      # Wikipedia: a picture of the formula beside it
         alt = (node.attrs.get("alt") or "").strip()
         if alt:
             src = self.url(node.attrs.get("src"))
