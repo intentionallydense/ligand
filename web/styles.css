@@ -4388,11 +4388,18 @@ button:disabled {
     position: sticky;
     bottom: 0;
     z-index: 30;
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    overflow-x: auto;
+    scrollbar-width: none;
     background: var(--surface-1);
     border-top: 1px solid var(--line);
     padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .bottomnav::-webkit-scrollbar {
+    display: none;
   }
 
   .usage-shell {
@@ -4408,15 +4415,26 @@ button:disabled {
   }
 
   .bottom-tab {
+    flex: 1 0 auto;
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 6px;
+    gap: 4px;
+    min-width: 0;
     min-height: 48px;
+    padding: 0 6px;
     color: var(--text-secondary);
     font-weight: 600;
-    font-size: 13.5px;
+    font-size: 12.5px;
+    white-space: nowrap;
     text-decoration: none !important;
+  }
+
+  .bottomnav .nav-badge {
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    font-size: 10.5px;
   }
 
   .bottom-tab.active {
@@ -7449,6 +7467,15 @@ button:disabled {
   font-size: 11px;
   opacity: 0.82;
   font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.board-author-name,
+.board-session-link {
+  white-space: nowrap;
 }
 
 /* 1. person (Owner — logged in) */

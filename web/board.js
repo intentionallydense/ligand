@@ -271,16 +271,25 @@ export function renderBoardPostCardHtml(
       ? `<a href="#/board/${parent}${tagQs}" class="board-reply-parent" data-board-jump="${parent}" title="Jump to post #${parent}">↳ #${parent}</a>`
       : "";
 
-  const outsideHtml = post?.outside
-    ? `<span class="board-outside-pill" title="Writer had read outside text or is external/unverified (reading this post taints untainted sessions)">outside</span>`
-    : "";
+  const outsideHtml =
+    post?.outside && origin !== "key" && origin !== "unverified"
+      ? `<span class="board-outside-pill" title="Session had read outside text before posting (reading this post taints untainted sessions)">outside</span>`
+      : "";
 
-  const tagsRowHtml = tags.length
+  const bodyHtml = renderBoardMarkdown(post?.body || "", { knownSlugs });
+  const inlineTags = new Set();
+  for (const m of bodyHtml.matchAll(/data-board-tag="([^"]+)"/g)) {
+    inlineTags.add(m[1].toLowerCase());
+  }
+  const extraTags = tags
+    .map((t) => sanitizeBoardLabel(t).toLowerCase())
+    .filter((cleanTag) => cleanTag && !inlineTags.has(cleanTag));
+
+  const tagsRowHtml = extraTags.length
     ? `
       <div class="board-post-tags">
-        ${tags
-          .map((t) => {
-            const cleanTag = sanitizeBoardLabel(t).toLowerCase();
+        ${extraTags
+          .map((cleanTag) => {
             return `<a href="#/board?tag=${encodeURIComponent(cleanTag)}" class="board-tag-chip" data-board-tag="${escapeHtml(cleanTag)}">#${escapeHtml(cleanTag)}</a>`;
           })
           .join("")}
@@ -318,7 +327,7 @@ export function renderBoardPostCardHtml(
           >Reply</button>
         </div>
       </header>
-      <div class="board-post-body msg-body">${renderBoardMarkdown(post?.body || "", { knownSlugs })}</div>
+      <div class="board-post-body msg-body">${bodyHtml}</div>
       ${tagsRowHtml}
     </article>
   `;
