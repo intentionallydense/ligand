@@ -1407,8 +1407,16 @@ class Runner:
     @staticmethod
     def _starts_here(name: str, args: dict) -> bool:
         """Does it matter to this call which folder is the current one?"""
-        return name == "bash" or (name in ("read_file", "write_file", "edit_file", "view_image")
-                                  and not str(args.get("path") or "").startswith(("/", "~")))
+        if name == "bash":
+            return not re.match(r"""\s*cd\s+["']?(?:/|~/)[^;&|\n]*&&""", str(args.get("command") or ""))
+        path = str(args.get("path") or "")
+        return name in ("read_file", "write_file", "edit_file", "view_image") and not (path == "~" or path.startswith(("/", "~/")))
+
+    def _didnt_move(self, session: dict, name: str, args: dict) -> None:
+        """A command with a `cd` in it was refused, failed or lost track of, and the folder is the old one: an `rm -rf *` in the same reply was
+        written for the new one."""
+        if name == "bash" and not args.get("background") and T.CD.search(str(args.get("command") or "")):
+            self.folder_lost.add(session["id"])
 
     def _exec_call(self, session, turn, item, args, bad, cancel) -> bool:
         """Run one recorded call. True = a hook asked to end the turn (continue: false)."""
@@ -1425,9 +1433,9 @@ class Runner:
         if sid in self.folder_lost and self._starts_here(name, args):
             st.update_item(sid, item["id"], patch={"status": "error"})
             st.add_item(sid, turn["id"], agent, "tool_result", {
-                "call_id": call_id, "ok": False, "summary": "not done: the folder had changed", "body_ref": None,
-                "text": "not done: you wrote this call before you could know that the current folder changed (see the result above). "
-                        "If you still want it, make it again."})
+                "call_id": call_id, "ok": False, "summary": "not done: the folder may not be the one you expected", "body_ref": None,
+                "text": "not done: you wrote this call before you could see that the current folder may not be the one you expected (see the "
+                        "results above). If you still want it, make it again."})
             return False
         session["cwd"] = st.session(sid).get("cwd")   # an earlier call of this turn may have moved it
         ran_in = {"cwd": H.folder_of(session)}
@@ -1440,6 +1448,7 @@ class Runner:
                                                        "denied_reason": pre.reason, **ran_in})
                 text = "\n\n".join([pre.reason] + [H.reminder(f"PreToolUse:{H.cc_name(name)}", c) for c in pre.context])
                 moved, patch, where = {}, None, ""
+                self._didnt_move(session, name, args)
                 if session["cwd"]:   # the folder may be why, and then `cd` out of it would be refused as well
                     moved, patch, where, line = self._moved(session, "")
                     text += "\n" + line
@@ -1513,6 +1522,8 @@ class Runner:
             moved, patch, where, line = self._moved(session, res.cwd)
             text = f"{text.rstrip()}\n{line}".lstrip()
             res.summary += where
+        elif not res.ok or res.unsure:
+            self._didnt_move(session, name, args)
         st.update_item(sid, item["id"], patch={"status": "done" if res.ok else "error"})
         st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": res.ok, "summary": res.summary,
                                                             "text": text, "body_ref": body_ref, "spill": spill,

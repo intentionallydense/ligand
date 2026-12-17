@@ -34,6 +34,7 @@ class ToolResult:
     taints: bool = False
     attachments: list = field(default_factory=list)   # images for the model (view_image); not sent by the worker
     cwd: str | None = None   # bash: the folder it ended in, if another one; "": ctx.cwd is gone, so the call wasn't run
+    unsure: bool = False     # bash: a command with a `cd` in it, and no telling where it ended
 
 
 @dataclass
@@ -131,7 +132,8 @@ def _path(ctx: Ctx, p: str) -> str:
 
 
 CWD_MAX = 4096
-CD = re.compile(r"\b(?:cd|pushd|popd)\b")
+# a `cd` of the shell itself: where a command can start, and not right after a parenthesis (a subshell's doesn't last)
+CD = re.compile(r"(?:^|[;&|{\n])\s*(?:(?:if|while|until|then|do|else|elif|!|time|builtin|command)\s+)*(?:cd|pushd|popd)(?=$|[\s;&|])")
 
 
 def _ends_in(env: dict) -> tuple[str, str]:
@@ -213,9 +215,10 @@ def bash(ctx: Ctx, command: str, timeout: float | None = None, background: bool 
     unsure = stopped or now_in is None
     if unsure or now_in == os.path.realpath(start):
         now_in = None
-    still = f"\n[ligand: no telling which folder this ended in; still in {folder_name(start)}]" if unsure and CD.search(command) else ""
+    unsure = unsure and bool(CD.search(command))
+    still = f"\n[ligand: no telling which folder this ended in; still in {folder_name(start)}]" if unsure else ""
     return ToolResult(ok=code == 0, text=text + (f"\n[exit {code}]" if code else "") + still,
-                      summary=f"exit {code}, {len(text.splitlines())} lines", cwd=now_in)
+                      summary=f"exit {code}, {len(text.splitlines())} lines", cwd=now_in, unsure=unsure)
 
 
 def read_file(ctx: Ctx, path: str, offset: int = 1, limit: int = 2000) -> ToolResult:
@@ -697,7 +700,7 @@ def job_start(ctx: Ctx, dir: str, job: str, command: str) -> ToolResult:
         unit = _job_unit(job)
         env.update(_user_bus_env())
         argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--", *argv]
-    p = subprocess.Popen(argv, cwd="/" if prefix and not os.path.isdir(ctx.cwd) else ctx.cwd, env=env,   # bwrap goes to ctx.cwd itself; it may be there only inside
+    p = subprocess.Popen(argv, cwd="/" if prefix else ctx.cwd, env=env,   # bwrap goes to ctx.cwd itself: what has that name outside may be another folder
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)   # own session + process group (pgid = pid): outlives the call
     meta = {"job": job, "pid": p.pid, "start_ticks": _proc_start(p.pid), "command": command, "cwd": ctx.cwd,

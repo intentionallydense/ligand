@@ -28,7 +28,7 @@ class Marking(SB.Passthrough):
     """Passthrough that tags everything it wraps, so tests can see a call went through the sandbox runner."""
 
     def argv(self, sp, inner, chdir="/"):
-        return ["env", "IN_LIGAND_SANDBOX=" + sp["workspace"]] + list(inner)
+        return ["env", "-C", chdir, "IN_LIGAND_SANDBOX=" + sp["workspace"]] + list(inner)   # (bwrap goes to chdir, too)
 
 
 class Scripted:

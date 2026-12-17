@@ -273,7 +273,7 @@ def exchange(r: dict, items: list[dict] | None = None, where: str | None = None)
     if where:
         from . import tools as T
         # an odd name could read as ligand's own words here, in a message the model is told to trust
-        q += f"\n(At the end of them your current folder was {where if T.plain_name(where) else 'another one than the session folder: `pwd` shows it'}.)"
+        q += f"\n(At the end of them your current folder was {where if T.plain_name(where) else 'one with an unusual name; `pwd` shows where you are now'}.)"
     return [{"role": "user", "content": q}, {"role": "assistant", "content": r["text"]}]
 
 

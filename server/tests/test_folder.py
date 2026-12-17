@@ -57,7 +57,7 @@ class Shell(unittest.TestCase):
             r = self.run_(cmd, **kw)
             self.assertIsNone(r.cwd, cmd)
             self.assertIn(f"still in {self.w}]", r.text, cmd)
-        for cmd in ("exec true", "cd .", "(cd b)", "sleep 30"):
+        for cmd in ("exec true", "cd .", "exec grep cd nosuch", "(cd b)", "sleep 30"):
             self.assertNotIn("still in", self.run_(cmd, timeout=0.5).text, cmd)
 
     def test_closed_folder(self):
@@ -234,6 +234,18 @@ class Session(unittest.TestCase):
         calls, res = self.go(sh("cd b/private"), [sh("cat key"), sh("touch here")], sh("ls"), hook=self.GUARD)
         self.assertEqual(res[-1]["text"].split(), ["b"])
         self.assertIn(f"now in {self.w}", res[1]["summary"])
+
+    def test_the_rest_of_a_reply_after_a_cd_that_didnt_happen(self):
+        sh = lambda c, **kw: ("bash", {"command": c, **kw})  # noqa: E731
+        guard = "import json, sys\nif 'DENY' in json.load(sys.stdin)['tool_input'].get('command', ''): sys.exit(2)\n"
+        for first in (sh("cd nosuch"), sh("cd b # DENY"), sh("cd b; trap true EXIT"), sh("cd b; sleep 9", timeout=0.5), sh("true && cd nosuch; false")):
+            calls, res = self.go([first, sh("rm -rf *")], hook=guard)
+            self.assertEqual((res[1]["ok"], os.listdir(self.w)), (False, ["b"]), first)
+        for first in (sh("cd b && false"), sh("grep cd nosuch"), sh("(cd b && false)"), sh("cd ."), sh("false")):
+            calls, res = self.go([first, sh("echo fine")])
+            self.assertTrue(res[1]["ok"], first)
+        calls, res = self.go([sh("cd nosuch"), sh("cd /tmp && echo fine"), ("write_file", {"path": "~nosuch.txt", "content": ""})])
+        self.assertEqual([r["ok"] for r in res], [False, True, False])
 
     def test_locked_itself_out(self):
         calls, res = self.go(("bash", {"command": "cd b"}), ("bash", {"command": "chmod 644 ."}), ("bash", {"command": "pwd"}),

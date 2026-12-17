@@ -74,7 +74,7 @@ def make_server(path: str, allow_uids: set[int], mode: int = 0o660):
         def _reply(self, res: T.ToolResult):
             try:
                 self.wfile.write((json.dumps({"ok": res.ok, "text": res.text, "summary": res.summary,
-                                              "taints": res.taints, "cwd": res.cwd}) + "\n").encode())
+                                              "taints": res.taints, "cwd": res.cwd, "unsure": res.unsure}) + "\n").encode())
             except OSError:
                 pass
 
@@ -133,7 +133,7 @@ class RemoteExecutor:
             if not buf:
                 return T.ToolResult(False, "ligand-worker closed the connection", "worker error")
             d = json.loads(buf)
-            return T.ToolResult(d["ok"], d["text"], d["summary"], d["taints"], cwd=d.get("cwd"))
+            return T.ToolResult(d["ok"], d["text"], d["summary"], d["taints"], cwd=d.get("cwd"), unsure=bool(d.get("unsure")))
         except (OSError, ValueError, KeyError) as e:
             return T.ToolResult(False, f"ligand-worker error: {e}", "worker error")
         finally:

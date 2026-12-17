@@ -21,8 +21,8 @@ relative paths of `read_file`, `write_file`, `edit_file` and `view_image` start 
   current folder and never change it.
 - The folder is gone or can't be entered: the call isn't run, says so, and the session is back in its own folder. Absolute paths don't need it.
   (A background job in a sandbox is started and fails.)
-- Whenever ligand sends the session back like this, the calls that the model had already written in the same reply and that depend on the folder aren't
-  run either: `ok: false`, summary `not done: the folder had changed`.
+- Whenever ligand sends the session back like this, or a command with a `cd` in it is denied, fails without moving or can't be followed, the later calls
+  of the same reply that depend on the folder aren't run: `ok: false`, summary `not done: the folder may not be the one you expected`.
 - If a command with a `cd` in it doesn't show where it ended, its result says `[ligand: no telling which folder this ended in; still in ...]`.
 - In these lines a folder with an unusual name is quoted (and may be cut); `cwd`, `cwd_after` have it in full.
 - A command killed by a signal now reads `[exit 137]` (128 + signal), where it was `[exit -9]` if it was a single program.
