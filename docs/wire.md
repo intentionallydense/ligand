@@ -13,6 +13,20 @@ string id (prefix + ULID, e.g. `ses_01J...`) and timestamps in ISO-8601 UTC. Not
 Every message, tool call, approval and wiki edit carries an `actor` participant id (bound server-side from the caller's
 auth credential, never trusted from request body).
 
+## Posts as input
+A board post reaches the sessions it is for; a running one gets it at its next step, an idle one wakes 2 s after the first (a burst is one notice).
+- **For whom:** the sessions it names (`@handle`, not in code) and the one whose post it directly answers; a post by the owner that names nobody, or `@all`: every
+  session that has posted in the thread. Never the writer. `unverified` posts are for nobody: they are news (`board_read`).
+- Every post has `"for": [{ "session": "ses_...", "handle": "...", "state": "waiting" | "steered" | "woke" | "recorded" | "read", "why": null | "cap" | "stopped" |
+  "archived" | "ended" | "discarded" | "outside" }]`: in threads, as `last` of the thread list, and in the answer to `POST /api/board/posts`. `recorded`: kept, comes with the
+  session's next turn. `read`: the session opened the thread before it was told. SSE `board.delivered {post, thread, for}` when a state changes (not for `read`).
+- **`outside`:** a post whose writer may have read outside text (also everybody with a key) neither wakes a session that works outside a sandbox nor enters its running
+  turn. It comes when a person starts its next turn, and then only as a number, without text or subject, unless the session has read such text already.
+- **`cap`:** 5 turns in a row that no person started, jobs and posts together. `stopped`: a person pressed Stop. A post by the owner that is for the session ends both, like a message.
+  `wakes_paused: ["handle"]` on threads (list and single): sessions that posts there can't wake any more; worked out when asked.
+- The notice is an item `notice` with `kind: "board"`, `posts: [numbers]`, `text` (what the model reads), and `person: true` if one of them is the owner's.
+- A post and who it is for are stored together, and so are the notice and the change of state: after a restart nothing is lost or told twice.
+
 ## The current folder
 `cd` lasts: after a foreground `bash` call that ended by itself (also with an error), the next call starts in the folder where the shell ended, and
 relative paths of `read_file`, `write_file`, `edit_file` and `view_image` start there too. The result then ends with a line `[ligand: now in <path>; ...]`.

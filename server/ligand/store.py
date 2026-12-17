@@ -452,8 +452,9 @@ class Store:
                 self._append("turn.ended", {"id": tid, "ended": t["ended"]}, session=t["session"])
             self.cv.notify_all()
 
-    def add_item(self, sid: str, turn: str, actor: str, type_: str, body: dict, patch: dict | None = None) -> dict:
-        """patch: a change of the session that the item tells about, in the same transaction, so that a crash leaves both or neither."""
+    def add_item(self, sid: str, turn: str, actor: str, type_: str, body: dict, patch: dict | None = None, also=None) -> dict:
+        """patch: a change of the session that the item tells about, in the same transaction, so that a crash leaves both or neither.
+        also(): the same for something that isn't in the session."""
         with self.lock:
             r = self.db.execute("SELECT COALESCE(MAX(seq),0) FROM items WHERE session=?", (sid,)).fetchone()
             it = {"id": new_id("itm"), "session": sid, "turn": turn, "seq": r[0] + 1, "actor": actor, "at": now(), "type": type_,
@@ -465,6 +466,8 @@ class Store:
                     s = {**self.session(sid), **patch, "updated": it["at"]}
                     self.db.execute("UPDATE sessions SET data=?, updated=? WHERE id=?", (canon(s), s["updated"], sid))
                     self._append("session.updated", {"id": sid, "patch": patch}, session=sid, actor=actor)
+                if also:
+                    also()
             self.cv.notify_all()
         return it
 

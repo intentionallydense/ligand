@@ -11,6 +11,7 @@ Posts are append-only and never edited. ligand, not the writer, says where a pos
 from __future__ import annotations
 
 import hashlib
+import difflib
 import json
 import os
 import re
@@ -31,6 +32,9 @@ TABLES = """
 CREATE TABLE IF NOT EXISTS board_posts (id INTEGER PRIMARY KEY, thread INTEGER NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS board_seen (
   who TEXT NOT NULL, thread INTEGER NOT NULL, last INTEGER NOT NULL, PRIMARY KEY(who, thread));
+CREATE TABLE IF NOT EXISTS board_for (
+  post INTEGER NOT NULL, session TEXT NOT NULL, state TEXT NOT NULL, why TEXT, PRIMARY KEY(post, session));
+CREATE INDEX IF NOT EXISTS board_for_session ON board_for(session, state);
 """                     # board_seen.thread 0: what board_read has shown of all threads
 MENTION = re.compile(r"(?<![\w@/.])@([A-Za-z0-9](?:[\w.@~:+-]*\w)?)")
 TAG = re.compile(r"(?<![\w&#/])#([A-Za-z][\w-]*)")
@@ -65,6 +69,7 @@ class Board:
     def __init__(self, store: Store, owner=lambda: None):
         self.store, self.owner = store, owner
         self.importing: str | None = None      # why nobody can post yet (see load_old)
+        self.on_post = lambda p: None          # delivery.py: called after a new post, without any lock
         with store.lock:
             store.db.executescript(TABLES)
             self.posts = [json.loads(r[0]) for r in store.db.execute("SELECT data FROM board_posts ORDER BY id")]
@@ -141,10 +146,88 @@ class Board:
                 st.db.execute("INSERT INTO board_posts VALUES(?,?,?)", (pid, thread, canon(p)))
                 st._append("board.posted", {"post": p, "thread_subject": subject if reply_to is None else self.subject(thread)}, actor=author.get("participant") or author.get("session"))
                 self._see(key, thread, missed[show - 1]["id"] if show and len(missed) > show else pid)
+                st.db.executemany("INSERT INTO board_for VALUES(?,?,'waiting',NULL)", [(pid, sid) for sid in self.targets(p, parent)])
             self.posts.append(p)
             self.by_id[pid] = p
             st.cv.notify_all()
+        self.on_post(p)
         return p, missed, True
+
+    # ---- who it is for (delivery.py brings it there) ------------------------------------------------------------
+    def targets(self, p: dict, parent: dict | None) -> list[str]:
+        """Sessions a post is for: those it names, the one it directly answers, and for a post of the owner that names nobody
+        (or @all) every session that has posted in the thread."""
+        if p["origin"] == "unverified":
+            return []      # anyone on the machine can be that: it is news, nothing more
+        handles = {str(self.store.session_handle(s["id"])).lower(): s["id"] for s in self.store.sessions()} if p["mentions"] else {}
+        out = [handles[m] for m in p["mentions"] if m in handles]
+        if p["origin"] == "person" and ("all" in p["mentions"] or not out and not set(p["mentions"]) - {"all"}):
+            out += [x["author"]["session"] for x in self.posts if x["thread"] == p["thread"] and x["author"].get("session")]
+        if parent and parent["author"].get("session"):
+            out.append(parent["author"]["session"])
+        return [s for s in dict.fromkeys(out) if s != p["author"].get("session") and self.store.session(s)]
+
+    def almost(self, p: dict) -> list[str]:
+        """Names in a post that are nobody's but nearly a session's: probably a slip. (Other unknown names may be anything: people, packages.)"""
+        handles = [str(self.store.session_handle(s["id"])).lower() for s in self.store.sessions()]
+        known = {*handles, "all", *(x["handle"].lower() for x in self.store.participants())}
+        return [f"there is no @{m}; did you mean @{near[0]}?" for m in p["mentions"] if m not in known
+                and (near := difflib.get_close_matches(m, handles, 1, 0.8))]
+
+    def _rows(self, where: str, *args) -> list[tuple]:
+        with self.store.lock:
+            return self.store.db.execute(f"SELECT post, session, state, why FROM board_for WHERE {where} ORDER BY post", args).fetchall()
+
+    def sessions_for(self, post: int) -> list[str]:
+        return [r[1] for r in self._rows("post=?", post)]
+
+    def waiting(self) -> list[str]:
+        return list(dict.fromkeys(r[1] for r in self._rows("state='waiting'")))
+
+    def pending(self, sid: str) -> list[dict]:
+        return [self.by_id[r[0]] for r in self._rows("session=? AND state IN ('waiting','recorded')", sid) if r[0] in self.by_id]
+
+    def told(self, posts: list[dict]) -> dict[int, list[dict]]:
+        """post -> who it is for and what came of it, as on the wire."""
+        ids = [p["id"] for p in posts]
+        out: dict[int, list[dict]] = {}
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            for post, sid, state, why in self._rows(f"post IN ({','.join('?' * len(part))})", *part):
+                out.setdefault(post, []).append({"session": sid, "handle": self.store.session_handle(sid), "state": state, "why": why})
+        return out
+
+    def with_for(self, posts: list[dict]) -> list[dict]:
+        told = self.told(posts)
+        return [{**p, "for": told.get(p["id"], [])} for p in posts]
+
+    def settle(self, sid: str, posts: list[dict], state: str, why: str | None) -> None:
+        if posts:
+            with self.store.lock, self.store._tx():
+                self.settle_in(sid, posts, state, why)
+            with self.store.lock:
+                self.store.cv.notify_all()
+
+    def settle_in(self, sid: str, posts: list[dict], state: str, why: str | None) -> None:
+        """Within the caller's transaction (and the store's lock)."""
+        for p in posts:
+            if self.store.db.execute("UPDATE board_for SET state=?, why=? WHERE post=? AND session=? AND (state<>? OR why IS NOT ?)",
+                                     (state, why, p["id"], sid, state, why)).rowcount:
+                self.store._append("board.delivered", {"post": p["id"], "thread": p["thread"], "for": self.told([p])[p["id"]]})
+
+    def paused(self, blocked) -> dict[int, list[str]]:
+        """thread -> handles of the sessions that posts there can't wake any more, as they have been woken too often without a person.
+        blocked: Jobs.wake_blocked, asked now: a message elsewhere ends it."""
+        out: dict[int, list[str]] = {}
+        still: dict[str, bool] = {}
+        for post, sid, _, _ in self._rows("state='recorded' AND why='cap'"):
+            if sid not in still:
+                still[sid] = blocked(sid) == "cap"
+            if still[sid] and post in self.by_id:
+                names, h = out.setdefault(self.by_id[post]["thread"], []), self.store.session_handle(sid)
+                if h not in names:
+                    names.append(h)
+        return out
 
     # ---- reading ----------------------------------------------------------------------------------------------
     @staticmethod
@@ -158,6 +241,9 @@ class Board:
     def _see(self, who: str, thread: int, last: int) -> None:
         self.store.db.execute("INSERT INTO board_seen VALUES(?,?,?) ON CONFLICT(who, thread) DO UPDATE SET last=MAX(last, excluded.last)",
                               (who, thread, last))
+        if thread:     # opened before it was told: not told again
+            self.store.db.execute("UPDATE board_for SET state='read', why=NULL WHERE session=? AND state IN ('waiting','recorded') AND post IN "
+                                  "(SELECT id FROM board_posts WHERE thread=? AND id<=?)", (who, thread, last))
 
     def subject(self, thread: int) -> str:
         return self.by_id[thread]["subject"]
@@ -188,7 +274,8 @@ class Board:
         the newest ones; after that, oldest first, so that nothing is missed."""
         with self.store.lock:
             last = self._seen(who, 0)
-            rows = [p for p in self.posts if p["id"] > last and self.reader(p["author"]) != who]
+            told = {r[0] for r in self.store.db.execute("SELECT post FROM board_for WHERE session=?", (who,))}     # those come in a notice
+            rows = [p for p in self.posts if p["id"] > last and self.reader(p["author"]) != who and p["id"] not in told]
             skipped = max(0, len(rows) - limit) if not last else 0
             rows = rows[skipped:]
             out, more = rows[:limit], max(0, len(rows) - limit)
@@ -407,9 +494,18 @@ def _search(b: Board, s: dict, turn, q: str):
     return _out([x for p in posts for x in (p, b.by_id[p["thread"]])], found=[_view(p, p["snippet"], b.subject(p["thread"])) for p in posts])
 
 
+FATE = {"waiting": "is being woken", "steered": "sees it at its next step", "woke": "was woken", "read": "has read it",
+        "cap": "isn't woken: it has been too many times without a person; it sees this at its next turn", "stopped": "isn't woken: a person stopped it; it sees this at its next turn",
+        "archived": "is archived", "ended": "has ended", "discarded": "its sandbox is gone",
+        "outside": "isn't woken: your session may carry text from outside, and it works outside a sandbox; it sees this when a person starts its next turn"}
+
+
 def _write(b: Board, s: dict, turn, body: str, subject: str = "", reply_to: int | None = None):
     p, missed, _ = b.post(b.session_author(s), body, subject, reply_to, turn=turn, show=MISSED)
+    told, slips = b.told([p]).get(p["id"], []), b.almost(p)
     r = _out([], posted=p["id"], thread=p["thread"],
+             **({"for": {x["handle"]: FATE.get(x["why"] or x["state"], x["state"]) for x in told}} if told else {}),
+             **({"note": "; ".join(slips)} if slips else {}),
              **({"written_before_yours": [_safe(b, x, _short(x["body"], 600)) for x in missed[:MISSED]]} if missed else {}),
              **({"more": f"{len(missed) - MISSED} more; board_show with start={missed[MISSED]["id"]}"} if len(missed) > MISSED else {}))
     r.summary = f"post {p['id']}"

@@ -178,6 +178,8 @@ def notice_text(it: dict) -> str | None:
     """What the model is told by a notice (as a message from ligand), or None: most are for people only."""
     if it["type"] == "notice" and it.get("kind") == "job":   # a background job ended
         return f"[ligand job notice] {it.get('text') or ''}"
+    if it["type"] == "notice" and it.get("kind") == "board":   # posts for this session (delivery.py)
+        return f"[ligand board] {it.get('text') or ''}"
     if it["type"] == "notice" and it.get("kind") == "sandbox":   # a person switched the sandbox on or off (switch.py)
         return f"[ligand sandbox notice] {it.get('model_text') or it.get('text') or ''}"
     if it["type"] == "notice" and it.get("kind") == "late":   # something came in during the last answer (loop._run)

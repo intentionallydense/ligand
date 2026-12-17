@@ -27,6 +27,7 @@ from . import toolbox as TB
 from . import transcript as TR
 from . import packs as PK
 from . import board as B
+from .delivery import Delivery
 from . import tools as T
 from . import usage as U
 from .provider import ProviderError, RateLimited
@@ -49,8 +50,9 @@ def _wiki_call(fn):
     return run
 
 
-def _is_job_notice(it: dict) -> bool:
-    return it["type"] == "notice" and it.get("kind") == "job"
+def _is_input(it: dict) -> bool:
+    """A notice that is something to answer, though no person wrote it here: a job ended, posts came."""
+    return it["type"] == "notice" and it.get("kind") in ("job", "board")
 
 
 def _brief_page(p):
@@ -298,6 +300,9 @@ class Runner:
         from .worker import local_executor
         self.wiki = wiki
         self.board = B.Board(store, lambda: self.project.owner()) if board else None
+        self.delivery = Delivery(self, self.board) if board else None
+        if board:
+            self.board.on_post = self.delivery.posted
         self.packs = {**({"wiki": WIKI_PACK} if wiki else {}), **({"board": BOARD_PACK} if board else {})} \
             if tool_packs else {}   # config `tool_packs`: false = every tool in full
         self.transcript = TR.Writer(self)
@@ -935,6 +940,8 @@ class Runner:
         st = self.store
         try:
             st.update_session(sid, {"state": "running", "backoff_until": None})
+            if self.delivery:
+                self.delivery.turn_starts(sid, turn)
             items = st.items(sid)   # prompt hooks look at user messages from here on (queued and steered too)
             self.hook_floor[sid] = min((it["seq"] for it in items if it.get("turn") == turn["id"]), default=None) \
                 or max((it["seq"] for it in items if it["type"] == "message" and it.get("role") == "user"), default=0)
@@ -997,7 +1004,7 @@ class Runner:
 
                 def history():   # what the next request is made of, for its end
                     return [i for i in M.live(st.items(sid)) if i["type"] in ("message", "tool_call", "tool_result")
-                            or _is_job_notice(i)]
+                            or _is_input(i)]
 
                 def say_late(tid):   # the next request has to end with something new to answer, not with its own answer
                     st.add_item(sid, tid, st.session(sid)["agent"], "notice", {
@@ -1026,15 +1033,15 @@ class Runner:
                     live = history()
                     saw = self.saw.get(sid)
                     late = [i for i in live if saw is not None and i["seq"] > saw and (
-                        _is_job_notice(i) or i.get("steered"))]
-                    new = late[-1] if late else live[-1] if live and (_is_job_notice(live[-1]) or live[-1].get("steered")) \
+                        _is_input(i) or i.get("steered"))]
+                    new = late[-1] if late else live[-1] if live and (_is_input(live[-1]) or live[-1].get("steered")) \
                         else None
                     above = bool(late) and live[-1] not in late
                     ran = any(i["turn"] == turn["id"] and (i["type"] == "tool_call" or i.get("role") == "assistant")
                               for i in live)
                     retry = failed == "rate_limited" and self.fails[sid] < RETRIES
                     if new and not cancel.is_set() and (retry or (not failed and (ran or late))):
-                        why = self.jobs.wake_blocked(sid) if _is_job_notice(new) else None
+                        why = self.jobs.wake_blocked(sid) if _is_input(new) else None
                         if why:
                             self.jobs.note_not_woken(sid, turn["id"], why)
                         elif failed:
@@ -1227,8 +1234,8 @@ class Runner:
             return None
         # the newest thing that wanted an answer: a message, or only a job's notice?
         cause = next((i for i in reversed(M.live(self.store.items(sid))) if i["type"] == "message" and i.get("role") == "user"
-                      or i["type"] == "notice" and i.get("kind") in ("job", "late")), None)
-        asked = not cause or not _is_job_notice(cause)
+                      or i["type"] == "notice" and i.get("kind") in ("job", "board", "late")), None)
+        asked = not cause or not _is_input(cause)
         if not why and not asked:      # woken by a notice, with nothing to say about it
             return None
         n = self.empty[sid] = self.empty.get(sid, 0) + 1
@@ -1322,7 +1329,7 @@ class Runner:
             return True
         # live() drops blocked messages: is there anything left in this turn for the model to answer?
         left = [it for it in M.live(st.items(sid)) if it["seq"] >= floor]
-        if any((it["type"] in ("message", "tool_call", "tool_result") and it["turn"] == turn["id"]) or _is_job_notice(it)
+        if any((it["type"] in ("message", "tool_call", "tool_result") and it["turn"] == turn["id"]) or _is_input(it)
                or (it["type"] == "message" and it.get("role") == "user") for it in left):
             return True
         for it in left:   # what it points at was blocked, so it goes too

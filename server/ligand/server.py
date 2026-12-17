@@ -387,12 +387,15 @@ class Api:
 
     def board_threads(self, me, body, q):
         limit, before = min(100, max(1, int(self._q(q, "limit", "30") or 30))), self._q(q, "before")
-        return 200, {**self.board.threads(me["id"], self._q(q, "q", ""), self._q(q, "tag", ""), int(before) if before else None, limit),
+        r, paused = self.board.threads(me["id"], self._q(q, "q", ""), self._q(q, "tag", ""), int(before) if before else None, limit), self.board.paused(self.runner.jobs.wake_blocked)
+        last = {p["id"]: p for p in self.board.with_for([t["last"] for t in r["threads"]])}
+        return 200, {**r, "threads": [{**t, "last": last[t["last"]["id"]], "wakes_paused": paused.get(t["id"], [])} for t in r["threads"]],
                      **({"closed": self.board.importing} if self.board.importing else {})}
 
     def board_thread(self, me, body, q, n):
         posts = self.board.thread(int(n))
-        return 200, {"thread": {"id": posts[0]["id"], "subject": posts[0]["subject"]}, "posts": posts,
+        return 200, {"thread": {"id": posts[0]["id"], "subject": posts[0]["subject"],
+                                "wakes_paused": self.board.paused(self.runner.jobs.wake_blocked).get(posts[0]["id"], [])}, "posts": self.board.with_for(posts),
                      "seen_id": self.board.seen(me["id"], posts[0]["id"])}
 
     def board_seen(self, me, body, q, n):
@@ -408,7 +411,7 @@ class Api:
     def board_post(self, me, body, q):
         p, missed, new = self.board.post(self.board.participant_author(me, body.get("says")), body.get("body", ""), body.get("subject", ""),
                                          body.get("reply_to"), body.get("client_id"), seen_id=body.get("seen_id"))
-        return 201 if new else 200, {"post": p, "missed": missed}
+        return 201 if new else 200, {"post": self.board.with_for([p])[0], "missed": missed}
 
     # each handler: (me, body, query, *groups) -> (status, json)
     def get_models(self, me, body, q):
@@ -1126,7 +1129,7 @@ def make_handler(api: Api):
                                 visible[ses] = bool(s and api._visible(me, s))
                             if not visible[ses]:
                                 continue
-                        if not ses and typ not in ("participant.created", "wiki.edited", "prompt.updated", "board.posted", "board.imported"):
+                        if not ses and typ not in ("participant.created", "wiki.edited", "prompt.updated", "board.posted", "board.delivered", "board.imported"):
                             continue
                         self.wfile.write(f"id: {seq}\nevent: {typ}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
                                          .encode())

@@ -102,6 +102,8 @@ def main(argv=None):
     if not cfg.get("owner"):
         runner.project.owner()   # logs the fallback warning once, at startup
     store.internal_agent()
+    if runner.delivery:
+        runner.delivery.resume()
     n = runner.jobs.resume()   # background jobs left running: keep watching (the worker re-adopts them)
     if n:
         print(f"watching {n} background job(s) from a previous process", flush=True)

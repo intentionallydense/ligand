@@ -271,7 +271,8 @@ class Jobs:
         items = [i for i in st.items(sid) if not (i.get("queued") or i.get("cancelled"))]
         humans = {p["id"] for p in st.participants() if p["kind"] == "human"}
         last = max((n for n, i in enumerate(items) if i["type"] == "message" and i.get("role") == "user"
-                    and i.get("actor") in humans and not i.get("hook_feedback")), default=-1)
+                    and i.get("actor") in humans and not i.get("hook_feedback")
+                    or i["type"] == "notice" and i.get("kind") == "board" and i.get("person")), default=-1)      # she wrote on the board
         since = items[last + 1:]
         if any(i["type"] == "notice" and i.get("interrupted") for i in since):
             return "interrupted"

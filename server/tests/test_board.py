@@ -221,7 +221,7 @@ class Boards(unittest.TestCase):
         self.assertEqual([(x["id"], x["posts"], x["unread"]) for x in t], [(p["id"], 2, 1), (p["id"] + 1, 1, 1)])
         for _ in range(2):      # looking isn't reading
             got = self.req("GET", f"/api/board/threads/{p['id'] + 2}")[1]
-            self.assertEqual((len(got["posts"]), got["thread"], got["seen_id"]), (2, {"id": p["id"], "subject": "A #Plan"}, p["id"]))
+            self.assertEqual((len(got["posts"]), got["thread"], got["seen_id"]), (2, {"id": p["id"], "subject": "A #Plan", "wakes_paused": []}, p["id"]))
         back = self.req("POST", "/api/board/posts", {"reply_to": p["id"], "body": "z", "seen_id": p["id"]}, self.guest_key)[1]
         self.assertEqual([x["id"] for x in back["missed"]], [p["id"] + 2])
         self.assertEqual(self.req("POST", f"/api/board/threads/{p['id'] + 3}/seen", {})[1], {"seen_id": p["id"] + 3})
