@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from ligand import project as PJ  # noqa: E402
@@ -140,7 +141,7 @@ class BwrapArgv(unittest.TestCase):
         self.assertEqual(a[-3:], ["--chdir", "/", "--"])
         for flag in ("--die-with-parent", "--unshare-pid", "--unshare-ipc", "--new-session"):
             self.assertIn(flag, a)
-        self.assertNotIn("--unshare-net", a)   # network stays on (Sylvia's choice)
+        self.assertIn("--unshare-net", a)      # none, unless it was entered through net.py (tests/test_net.py)
         self.assertNotIn("--unshare-all", a)
         self.assertIn("--proc /proc", s)
         # $HOME is an empty tmpfs; /tmp is the session's own dir, never the host's
@@ -547,7 +548,7 @@ FAKE_BWRAP = r"""
 import os, shutil, subprocess, sys
 a, home, env, binds, cwd = sys.argv[1:], os.environ["HOME"], dict(os.environ), [], "/"
 n = {"--ro-bind": 2, "--bind": 2, "--setenv": 2, "--overlay": 3, "--tmpfs": 1, "--dev": 1, "--proc": 1,
-     "--unsetenv": 1, "--overlay-src": 1, "--chdir": 1}
+     "--unsetenv": 1, "--overlay-src": 1, "--chdir": 1, "--ro-bind-try": 2, "--uid": 1, "--gid": 1, "--cap-drop": 1}
 while a[0] != "--":
     k = a.pop(0)
     v = [a.pop(0) for _ in range(n.get(k, 0))]
@@ -580,6 +581,14 @@ def real_bwrap():
     b = shutil.which("bwrap")
     ok = b and subprocess.run([b, "--ro-bind", "/", "/", "--unshare-pid", "true"], capture_output=True).returncode == 0
     return b if ok else None
+
+
+def no_network(test):
+    """Where a stand-in plays bwrap there is no network to enter either."""
+    for k, v in (("unavailable", None), ("enter", []), ("resolv", "/dev/null")):
+        p = mock.patch.object(SB.NETS, k, return_value=v)
+        p.start()
+        test.addCleanup(p.stop)
 
 
 class ColleaguesBranches(Base):
@@ -629,6 +638,7 @@ class HooksInTheSandbox(Base):
             bw = os.path.join(self.tmp, "bwrap")
             self.write(bw, f"#!{sys.executable}\n{FAKE_BWRAP}")
             os.chmod(bw, 0o755)
+            no_network(self)
         SB.RUNNER = SB.Bwrap(bw)
         self.guard_cmd(f"{sys.executable} -I {self.hooks_dir}/guard.py")
         self.sid = self.create(self.repo())[1]["id"]
@@ -2048,7 +2058,7 @@ class FifthReview(Base):
         old = os.environ.get("HOME")
         os.environ["HOME"] = home
         self.addCleanup(lambda: os.environ.__setitem__("HOME", old) if old else os.environ.pop("HOME"))
-        a = SB.Bwrap(path="/b").argv({"workspace": "overlay", "root": home + "/w", "upper": "/c/u", "work": "/c/w",
+        a = SB.Bwrap(path="/b").argv({"net": "none", "workspace": "overlay", "root": home + "/w", "upper": "/c/u", "work": "/c/w",
                                       "spill": "/c/s", "tmp": "/c/t"}, [])
         s = " ".join(a)
         bound = f"--ro-bind {home}/dotfiles/git {home}/.config/git"

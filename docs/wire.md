@@ -667,8 +667,18 @@ path needs `pkgs.bubblewrap`), `400 {error}` for anything else. That includes a 
 jobs, and its hooks) runs inside bubblewrap (server/ligand/sandbox.py `bwrap_argv`; the runner is injectable for
 tests). Exactly:
 - `--ro-bind / /`, fresh `--dev /dev`, `--proc /proc`; `--unshare-pid` (no `/proc/<pid>/root` of outside
-  processes), `--unshare-ipc`, `--new-session`, `--die-with-parent`. **Network stays on** (Sylvia's choice); this
-  also leaves *abstract* unix sockets (net-namespace scoped, e.g. `@/tmp/.X11-unix`) reachable.
+  processes), `--unshare-ipc`, `--new-session`, `--die-with-parent`, `--unshare-user` with `--cap-drop ALL`.
+- **Network: the internet, but nothing of this machine** (server/ligand/net.py). With the host's network an agent could ask any local service
+  without a login to do for it what the sandbox doesn't allow. So each sandbox has a network namespace of its own, shared by its calls and jobs
+  (a server that runs as a job answers the next command on localhost) and by no other sandbox. `pasta` (package passt) carries what goes to the
+  internet, with all its port forwards off; `ip rule ... prohibit` refuses the tailnet, every private range and link-local addresses. DNS goes
+  to the host's resolver (`/etc/resolv.conf` inside names an address that pasta answers). The agent has no capabilities in it, so it can't
+  change the rules. Made at the first call (about 20 ms, 17 MB), found again after a worker restart through `net.json` in the session cache dir,
+  ended after 10 minutes in which nothing used it (a running job counts as use). If it can't be made, or pasta, nsenter, unshare or ip is
+  missing, the call fails and says so; nothing ever runs on the machine's own network instead. ligand's git checks on a sandbox have no network at all.
+  **Still open:** the nix daemon's socket is reachable (it is in `/nix`), and fixed-output builds run on the host's network.
+- `/run` is empty but for `/run/current-system`, `/run/booted-system` and `/run/opengl-driver`: a unix socket there is a way out that no
+  network rule sees.
 - `--tmpfs $HOME`: the home dir is empty, and what is written there is gone after the call, without an error (the system prompt
   says so). `UV_PYTHON_INSTALL_DIR=/tmp/uv-python`, because uv deletes a `.venv` whose Python has gone. Bound back read-only: `~/.gitconfig`, `~/.config/git`, `~/.profile`,
   `~/.bash_profile`, `~/.bashrc`, `~/.nix-profile`, `~/.local/state/nix`, `~/.config/nix`, `~/.nix-defexpr` (those
@@ -820,7 +830,7 @@ its `same_as` names it). The house rules file may be a symlink.
 
 **System prompt:** sandboxed sessions get a `<sandbox>` block (for as long as they are sandboxed) after the base prompt: that the session is
 sandboxed, its workspace path and branch (or overlaid folder), that changes reach the canonical copy only when a
-human merges them, and that secrets aren't available (network is). **The project-state pass doesn't run** on
+human merges them, and that secrets aren't available (the internet is, this machine's services aren't). **The project-state pass doesn't run** on
 sandboxed sessions (`POST /api/sessions/:id/project-state` -> 409): its AGENTS.md edits would bypass the merge
 (overlay) or need one anyway (worktree; the agent can edit AGENTS.md in its clone like any file).
 
