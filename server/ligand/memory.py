@@ -271,7 +271,9 @@ def exchange(r: dict, items: list[dict] | None = None, where: str | None = None)
     if said:
         q += "\n(What the user wrote in those turns, verbatim, for reference:)\n" + said
     if where:
-        q += f"\n(At the end of them your current folder was {where}.)"
+        from . import tools as T
+        # an odd name could read as ligand's own words here, in a message the model is told to trust
+        q += f"\n(At the end of them your current folder was {where if T.plain_name(where) else 'another one than the session folder: `pwd` shows it'}.)"
     return [{"role": "user", "content": q}, {"role": "assistant", "content": r["text"]}]
 
 

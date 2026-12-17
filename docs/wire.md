@@ -19,7 +19,13 @@ relative paths of `read_file`, `write_file`, `edit_file` and `view_image` start 
 - `session.cwd` says where; `session.updated` is sent when it changes. `placement.path` stays what it is: instruction files, skills, sandbox and hooks go by it.
 - Unchanged after a timeout or Stop, after a `cd` in a subshell or script, and when the command sets an EXIT trap of its own. Background jobs start in the
   current folder and never change it.
-- The folder is gone: the call isn't run, says so, and the session is back in its own folder. Absolute paths don't need it.
+- The folder is gone or can't be entered: the call isn't run, says so, and the session is back in its own folder. Absolute paths don't need it.
+  (A background job in a sandbox is started and fails.)
+- Whenever ligand sends the session back like this, the calls that the model had already written in the same reply and that depend on the folder aren't
+  run either: `ok: false`, summary `not done: the folder had changed`.
+- If a command with a `cd` in it doesn't show where it ended, its result says `[ligand: no telling which folder this ended in; still in ...]`.
+- In these lines a folder with an unusual name is quoted (and may be cut); `cwd`, `cwd_after` have it in full.
+- A command killed by a signal now reads `[exit 137]` (128 + signal), where it was `[exit -9]` if it was a single program.
 - A sandbox switch goes back to the session's own folder.
 - Hooks: a `Bash` command that runs elsewhere than in the session folder is shown to them as `cd <folder> && <command>`, so a guard that reads the command sees
   it whole; file paths are absolute. When a hook denies a call made elsewhere, the session goes back to its own folder (it might be refused

@@ -5,6 +5,7 @@ Risk flags are computed per call for the log and, later, approvals.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import secrets
@@ -95,11 +96,23 @@ def _toolbox_ready(ctx: Ctx, command: str, env: dict) -> None:
 
 
 class FolderGone(Exception):
-    """The folder that relative paths start from isn't there. Nothing is run or written: what was meant for that folder must not
+    """The folder that relative paths start from can't be used. Nothing is run or written: what was meant for that folder must not
     happen in another one, or make it anew."""
 
     def __init__(self, cwd: str):
-        super().__init__(f"the current folder {cwd} isn't there any more, so this wasn't done")
+        why = "can't be entered (its permissions?)" if os.path.isdir(cwd) else "isn't there any more"
+        super().__init__(f"the current folder, {folder_name(cwd)}, {why}, so this wasn't done")
+
+
+def plain_name(path: str) -> bool:
+    return bool(re.fullmatch(r"[\w./~+@,=:-]{1,250}", path))
+
+
+def folder_name(path: str) -> str:
+    """A folder for a line of ligand's own. Anyone can name a folder (a cloned repo), and a name can read like a sentence: odd ones are
+    quoted, so that they can't end ligand's line and start one of theirs."""
+    import json as _json
+    return path if plain_name(path) else _json.dumps(path if len(path) <= 250 else path[:250] + "...", ensure_ascii=False)
 
 
 def gone(e: FolderGone) -> ToolResult:
@@ -107,7 +120,7 @@ def gone(e: FolderGone) -> ToolResult:
 
 
 def _here(ctx: Ctx) -> str:
-    if not os.path.isdir(ctx.cwd):
+    if not os.path.isdir(ctx.cwd) or not os.access(ctx.cwd, os.X_OK):   # (no x after a `chmod -R 644 .`: nothing could start there)
         raise FolderGone(ctx.cwd)
     return ctx.cwd
 
@@ -118,6 +131,7 @@ def _path(ctx: Ctx, p: str) -> str:
 
 
 CWD_MAX = 4096
+CD = re.compile(r"\b(?:cd|pushd|popd)\b")
 
 
 def _ends_in(env: dict) -> tuple[str, str]:
@@ -135,6 +149,8 @@ def _ended_in(out: str) -> str | None:
     try:
         fd = os.open(out, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(out)   # there, but closed to us (`umask 777`)
         return None
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -144,12 +160,10 @@ def _ended_in(out: str) -> str | None:
         return None
     finally:
         os.close(fd)
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(out)
-        except OSError:
-            pass
     # control characters: the folder's name is shown to the model in a line of ligand's own
-    return p if os.path.isabs(p) and len(p) <= CWD_MAX and p.isprintable() and os.path.isdir(p) else None
+    return p if os.path.isabs(p) and len(p) <= CWD_MAX and p.isprintable() and os.path.isdir(p) and os.access(p, os.X_OK) else None
 
 
 def bash(ctx: Ctx, command: str, timeout: float | None = None, background: bool = False) -> ToolResult:
@@ -196,9 +210,11 @@ def bash(ctx: Ctx, command: str, timeout: float | None = None, background: bool 
     code = p.returncode
     text = out.decode("utf-8", errors="replace").replace(before, "")   # bash quotes the line of a syntax error
     now_in = _ended_in(ended)   # (removes the file in any case)
-    if stopped or now_in == os.path.realpath(start):
+    unsure = stopped or now_in is None
+    if unsure or now_in == os.path.realpath(start):
         now_in = None
-    return ToolResult(ok=code == 0, text=text + (f"\n[exit {code}]" if code else ""),
+    still = f"\n[ligand: no telling which folder this ended in; still in {folder_name(start)}]" if unsure and CD.search(command) else ""
+    return ToolResult(ok=code == 0, text=text + (f"\n[exit {code}]" if code else "") + still,
                       summary=f"exit {code}, {len(text.splitlines())} lines", cwd=now_in)
 
 
@@ -681,7 +697,7 @@ def job_start(ctx: Ctx, dir: str, job: str, command: str) -> ToolResult:
         unit = _job_unit(job)
         env.update(_user_bus_env())
         argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--", *argv]
-    p = subprocess.Popen(argv, cwd="/" if prefix else ctx.cwd, env=env,   # (bwrap goes to ctx.cwd itself)
+    p = subprocess.Popen(argv, cwd="/" if prefix and not os.path.isdir(ctx.cwd) else ctx.cwd, env=env,   # bwrap goes to ctx.cwd itself; it may be there only inside
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)   # own session + process group (pgid = pid): outlives the call
     meta = {"job": job, "pid": p.pid, "start_ticks": _proc_start(p.pid), "command": command, "cwd": ctx.cwd,
@@ -802,7 +818,7 @@ def _schema(name, desc, props, required):
 
 TOOLS = {
     "bash": (_schema("bash", "Run a shell command. The current folder is kept between calls: after `cd` you stay there, so there's "
-                             "no need to repeat it. Returns combined stdout/stderr. Foreground "
+                             "no need to repeat it, and later calls of the same reply start there too. Returns combined stdout/stderr. Foreground "
                              "commands are killed after 10 minutes: for builds, training or anything long, set "
                              "background=true to get a job id at once (output goes to a log file); you get a notice "
                              "when it exits, and are woken if idle. See job_status / job_kill / job_list.",

@@ -86,6 +86,8 @@ def _to_cc(name: str, args: dict, cwd: str, home: str, cd: str = "") -> tuple[st
     if name == "edit_file":
         return "Edit", {"file_path": _abs(a.get("path"), cwd, home), "old_string": a.get("old", ""),
                         "new_string": a.get("new", ""), "replace_all": bool(a.get("replace_all", False))}
+    if name == "view_image":   # (no Claude Code tool: its own name, but a path that says where)
+        return name, {**a, "path": _abs(a.get("path"), cwd, home)}
     if name == "web_fetch":
         return "WebFetch", {"url": a.get("url", ""), "prompt": ""}
     return name, dict(a)

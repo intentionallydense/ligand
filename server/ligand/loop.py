@@ -274,7 +274,7 @@ SESSION_TOOLS = {
     "view_image": (T._schema(
         "view_image", "Look at an image file (PNG, JPEG, GIF or WebP, up to 5 MB and 8000 px a side): it is shown "
         "to you right after this call. Only works when this session's model can see images.",
-        {"path": {"type": "string", "description": "file path, relative to the session folder or absolute"}},
+        {"path": {"type": "string", "description": "file path, absolute or relative to the current folder"}},
         ["path"]),
         _view_image),
 }
@@ -321,6 +321,7 @@ class Runner:
         self.auto_models = auto_models   # {"provider": "go", "exclude": [...]} -> list live from the provider
         self._models_at = 0.0
         self.toolbox_seen: dict[str, str] = {}   # session -> how condensed its history was when its toolbox was read
+        self.folder_lost: set[str] = set()   # sessions sent back to their own folder during the calls of one reply (_moved)
         self.executor = executor or local_executor   # RemoteExecutor(socket) in production
         self.hooks: H.Hooks | None = None             # Claude-Code-compatible hooks (__main__ sets them up)
         self.hook_started: set[str] = set()           # sessions whose SessionStart hooks ran in this process
@@ -1203,6 +1204,7 @@ class Runner:
             self.hooks.stop_blocks.pop(sid, None)   # Claude Code resets the continuation count on a tool call
         used = {it.get("call_id") for it in st.items(sid) if it["type"] == "tool_call"}
         recorded = [self._record_call(session, turn, c, used) for c in calls]
+        self.folder_lost.discard(sid)   # from here on the model has read where it is
         for item, args, bad in recorded:
             if cancel.is_set():
                 break
@@ -1390,13 +1392,23 @@ class Runner:
         return {**p, "session": session["id"], "session_handle": self.store.session_handle(session["id"]),
                 "model": session.get("model")}
 
-    def _moved(self, session: dict, to: str) -> tuple[dict, str]:
-        """The session's next call starts in the folder `to` ("" = the session's own). -> (for the result item, the line that tells the model)"""
+    def _moved(self, session: dict, to: str) -> tuple[dict, dict, str, str]:
+        """The session's next call starts in the folder `to` ("" = sent back to the session's own). -> (for the result item, for the session:
+        to be stored together; for the summary, which stays when the output is elided; the line that tells the model)"""
         home = session["placement"]["path"]
+        if not to:   # the model didn't ask for this: what else it has already written was meant for the other folder
+            self.folder_lost.add(session["id"])
         to = to or home
         session["cwd"] = None if to == home else to
-        self.store.update_session(session["id"], {"cwd": session["cwd"]})
-        return {"cwd_after": to}, f"[ligand: now in {to}{' (the session folder)' if to == home else ''}; the next commands and relative paths start here]"
+        name = T.folder_name(to)
+        return ({"cwd_after": to}, {"cwd": session["cwd"]}, f"; now in {name}",
+                f"[ligand: now in {name}{' (the session folder)' if to == home else ''}; the next commands and relative paths start here]")
+
+    @staticmethod
+    def _starts_here(name: str, args: dict) -> bool:
+        """Does it matter to this call which folder is the current one?"""
+        return name == "bash" or (name in ("read_file", "write_file", "edit_file", "view_image")
+                                  and not str(args.get("path") or "").startswith(("/", "~")))
 
     def _exec_call(self, session, turn, item, args, bad, cancel) -> bool:
         """Run one recorded call. True = a hook asked to end the turn (continue: false)."""
@@ -1410,6 +1422,13 @@ class Runner:
             st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": False, "summary": bad.split("\n")[0],
                                                                 "text": bad, "body_ref": None})
             return False
+        if sid in self.folder_lost and self._starts_here(name, args):
+            st.update_item(sid, item["id"], patch={"status": "error"})
+            st.add_item(sid, turn["id"], agent, "tool_result", {
+                "call_id": call_id, "ok": False, "summary": "not done: the folder had changed", "body_ref": None,
+                "text": "not done: you wrote this call before you could know that the current folder changed (see the result above). "
+                        "If you still want it, make it again."})
+            return False
         session["cwd"] = st.session(sid).get("cwd")   # an earlier call of this turn may have moved it
         ran_in = {"cwd": H.folder_of(session)}
         pre = None
@@ -1420,13 +1439,13 @@ class Runner:
                 st.update_item(sid, item["id"], patch={"status": "denied", "denied_by": "hook",
                                                        "denied_reason": pre.reason, **ran_in})
                 text = "\n\n".join([pre.reason] + [H.reminder(f"PreToolUse:{H.cc_name(name)}", c) for c in pre.context])
-                moved = {}
+                moved, patch, where = {}, None, ""
                 if session["cwd"]:   # the folder may be why, and then `cd` out of it would be refused as well
-                    moved, line = self._moved(session, "")
+                    moved, patch, where, line = self._moved(session, "")
                     text += "\n" + line
                 st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": False,
-                                                                    "summary": pre.reason[:300], "text": text,
-                                                                    "body_ref": None, **moved})
+                                                                    "summary": pre.reason[:300] + where, "text": text,
+                                                                    "body_ref": None, **moved}, patch)
                 return pre.stop
             if cancel.is_set():   # Stop may have cut the hook off before it could say no: the call isn't run
                 return pre.stop
@@ -1489,16 +1508,16 @@ class Runner:
             stop = stop or post.stop
         if extra:   # hook output rides along with the result the model sees
             text = "\n\n".join([text] + extra)
-        moved = {}
+        moved, patch = {}, None
         if res.cwd is not None and (res.cwd or session["cwd"]):
-            moved, line = self._moved(session, res.cwd)
+            moved, patch, where, line = self._moved(session, res.cwd)
             text = f"{text.rstrip()}\n{line}".lstrip()
-            res.summary += f"; now in {moved['cwd_after']}"   # stays when the output is elided later
+            res.summary += where
         st.update_item(sid, item["id"], patch={"status": "done" if res.ok else "error"})
         st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": res.ok, "summary": res.summary,
                                                             "text": text, "body_ref": body_ref, "spill": spill,
                                                             "bytes": len(raw), **moved, **({"shape": shape} if shape else {}),
-                                                            **({"attachments": res.attachments} if res.attachments else {})})
+                                                            **({"attachments": res.attachments} if res.attachments else {})}, patch)
         if res.taints:
             TT.mark(st, session, f"tool:{name}")
         if res.attachments:   # images the agent attached (view_image): text in an image is input like any other
