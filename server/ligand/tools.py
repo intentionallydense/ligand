@@ -1,6 +1,6 @@
 """Tools available to sessions. v0: placement "tin" only (runs as the session user in the session folder).
 
-Each tool: name -> (schema, fn(ctx, **args) -> ToolResult). `ctx` has cwd, env, and a `taint()` callback.
+Each tool: name -> (schema, fn(ctx, **args) -> ToolResult). `ctx` has cwd and env.
 Risk flags are computed per call for the log and, later, approvals.
 """
 from __future__ import annotations
@@ -31,7 +31,6 @@ class ToolResult:
     ok: bool
     text: str
     summary: str = ""
-    taints: bool = False
     attachments: list = field(default_factory=list)   # images for the model (view_image); not sent by the worker
     cwd: str | None = None   # bash: the folder it ended in, if another one; "": ctx.cwd is gone, so the call wasn't run
     unsure: bool = False     # bash: a `cd` in it probably didn't happen, so what was written along with this call may be meant for elsewhere
@@ -306,7 +305,7 @@ def _arxiv_html(url: str) -> ToolResult | None:
         return None
     text = html_to_markdown(data.decode("utf-8", errors="replace"), page)
     return ToolResult(True, f"[ligand: this is arXiv's web version of the PDF, {page}. Figures are image links: to see one, get it "
-                            f"with curl and open it with view_image.]\n\n{text}", f"arXiv web version, {len(data)} bytes", taints=True)
+                            f"with curl and open it with view_image.]\n\n{text}", f"arXiv web version, {len(data)} bytes")
 
 
 def web_fetch(ctx: Ctx, url: str) -> ToolResult:
@@ -318,20 +317,20 @@ def web_fetch(ctx: Ctx, url: str) -> ToolResult:
     try:
         data, ctype = _get(url)
     except Exception as e:  # noqa: BLE001 - report any fetch failure to the model
-        return ToolResult(False, f"fetch failed: {e}", "error", taints=True)
+        return ToolResult(False, f"fetch failed: {e}", "error")
     if pdf.is_pdf(data, ctype):
         if len(data) > PDF_MAX:
-            return ToolResult(False, f"this PDF is over {PDF_MAX // 1_000_000} MB; get it with curl and read it with pdftotext", "too large", taints=True)
+            return ToolResult(False, f"this PDF is over {PDF_MAX // 1_000_000} MB; get it with curl and read it with pdftotext", "too large")
         try:
             text, pages = pdf.to_text(data, IN_SANDBOX)
         except pdf.PdfError as e:
             return ToolResult(False, f"this is a PDF ({len(data)} bytes), and its text can't be read: {e}. curl gets the file itself.",
-                              "unreadable PDF", taints=True)
+                              "unreadable PDF")
         return ToolResult(True, f"[ligand: the text of a PDF. Figures are missing, equations and tables may be jumbled. To see page N: get the "
                                 f"file with curl, `pdftoppm -png -r 100 -f N -l N file.pdf page`, then view_image.]\n\n{text}",
-                          f"PDF, {pages} page{'s' * (pages != 1)}, {len(data)} bytes", taints=True)
+                          f"PDF, {pages} page{'s' * (pages != 1)}, {len(data)} bytes")
     if b"\0" in data[:8192] and not re.search(r"utf-?(16|32)", ctype, re.I):
-        return ToolResult(False, f"this is not text ({ctype or 'no content type'}); curl gets the file itself", "not text", taints=True)
+        return ToolResult(False, f"this is not text ({ctype or 'no content type'}); curl gets the file itself", "not text")
     cut, data = len(data) > FETCH_MAX, data[:FETCH_MAX]
     text = data.decode("utf-8", errors="replace")
     if "html" in ctype:
@@ -339,7 +338,7 @@ def web_fetch(ctx: Ctx, url: str) -> ToolResult:
         text = html_to_markdown(text, url)
     if cut:
         text += f"\n[ligand: only the first {FETCH_MAX} bytes of this page were fetched; curl gets all of it]"
-    return ToolResult(True, text, f"{len(data)} bytes, {ctype}", taints=True)
+    return ToolResult(True, text, f"{len(data)} bytes, {ctype}")
 
 
 def check_dir(ctx: Ctx, path: str) -> ToolResult:
@@ -851,7 +850,7 @@ TOOLS = {
     "edit_file": (_schema("edit_file", "Replace exact text in a file. `old` must be unique unless replace_all.",
                           {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"},
                            "replace_all": {"type": "boolean"}}, ["path", "old", "new"]), edit_file),
-    "web_fetch": (_schema("web_fetch", "Fetch a URL and return its text (HTML pages as Markdown of the main content, PDFs as plain text by page). Marks the session as tainted.",
+    "web_fetch": (_schema("web_fetch", "Fetch a URL and return its text (HTML pages as Markdown of the main content, PDFs as plain text by page).",
                           {"url": {"type": "string"}}, ["url"]), web_fetch),
 }
 

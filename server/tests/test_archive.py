@@ -27,7 +27,7 @@ class Archive(unittest.TestCase):
         self.store.create_session({
             "id": self.sid, "title": "t", "owner": self.human["id"], "participants": [self.human["id"], self.agent["id"]],
             "agent": self.agent["id"], "model": "m", "placement": {"kind": "tin", "path": self.tmp}, "mode": "bypass",
-            "grants": [], "state": "idle", "backoff_until": None, "taint": False, "created": now(), "updated": now()},
+            "grants": [], "state": "idle", "backoff_until": None, "created": now(), "updated": now()},
             self.human["id"])
 
     def patch(self, body, me=None):

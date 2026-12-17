@@ -42,7 +42,7 @@ class Silence(unittest.TestCase):
         r.project.state.delay = 3600
         s = st.create_session({"id": new_id("ses"), "title": "t", "owner": me["id"], "participants": [me["id"]], "agent": st.internal_agent()["id"],
                                "model": "m", "placement": {"kind": "tin", "path": d}, "mode": "bypass", "grants": [], "state": "idle",
-                               "backoff_until": None, "taint": False, "created": now(), "updated": now()}, me["id"])
+                               "backoff_until": None, "created": now(), "updated": now()}, me["id"])
         t = st.create_turn({"id": new_id("trn"), "session": s["id"], "actor": me["id"], "client_id": None, "started": now(), "ended": None})
         if notice:
             st.add_item(s["id"], t["id"], s["agent"], "notice", {"kind": "job", "text": "job over"})

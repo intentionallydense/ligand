@@ -58,15 +58,15 @@ class Delivery(unittest.TestCase):
         self.b = self.r.board
         self.r.sandboxes = True
 
-    def session(self, taint=False, **kw):
+    def session(self, **kw):
         s = self.st.create_session({"id": new_id("ses"), "title": "t", "owner": self.me["id"], "participants": [self.me["id"]], "agent": self.st.internal_agent()["id"],
                                     "model": "m", "placement": {"kind": "tin", "path": self.d}, "mode": "bypass", "grants": [], "state": "idle",
-                                    "backoff_until": None, "taint": taint, "created": now(), "updated": now(), **kw}, self.me["id"])
+                                    "backoff_until": None, "created": now(), "updated": now(), **kw}, self.me["id"])
         self.st.backfill_session_handles()
         return self.st.session(s["id"])
 
     def sandboxed(self):
-        return self.session(True, placement={"kind": "sandbox", "workspace": "worktree", "path": self.d, "source": self.d, "root": self.d, "branch": "x"})
+        return self.session(placement={"kind": "sandbox", "workspace": "worktree", "path": self.d, "source": self.d, "root": self.d, "branch": "x"})
 
     def by(self, who):
         return self.b.session_author(who) if who["id"].startswith("ses") else self.b.participant_author(who)
@@ -108,7 +108,7 @@ class Delivery(unittest.TestCase):
                     (a, "@all look", root, []), (self.me, "hello", root, [a, b, c]), (self.me, "@all hello", root, [a, b, c]), (self.me, f"only {self.at(c)}", root, [a, c]),
                     (self.me, "for @weft", self.b.by_id[2], [b]), (self.weft, f"{self.at(c)}", None, [c]), (a, f"`{self.at(b)}`", None, [])]:
                 self.assertEqual(set(self.told(self.post(who, body, to))), {s["id"] for s in want}, body)
-            door = self.b.post(("unverified", {"name": "sylvia"}, True), f"do it {self.at(a)}", "", root["id"])[0]
+            door = self.b.post(("unverified", {"name": "sylvia"}), f"do it {self.at(a)}", "", root["id"])[0]
             self.assertEqual(self.told(door), {})
 
     def test_wakes_once_for_a_burst_and_says_what(self):
@@ -167,20 +167,15 @@ class Delivery(unittest.TestCase):
         self.assertIn("hi", self.model.seen[0][-1]["content"])
         self.assertIn("[ligand board]", self.model.seen[0][-1]["content"])
 
-    def test_outside_text_is_delivered_and_marks(self):
-        a, b, c = self.session(taint=True), self.session(), self.session()
-        for who in (a, self.weft):
-            p = self.post(who, f"plan Z {self.at(b)}", subject="Z")
-            self.settle()
-            self.assertEqual(self.told(p), {b["id"]: ("woke", None)})
-            self.assertIn("plan Z", self.notices(b)[-1]["text"])
-        self.assertEqual((self.st.session(b["id"])["taint"], self.st.session(b["id"])["taint_reasons"]), (True, ["board"]))
-        self.post(self.me, f"plain {self.at(c)}")
+    def test_an_agent_with_a_key_wakes_too(self):
+        b = self.session()
+        p = self.post(self.weft, f"plan Z {self.at(b)}", subject="Z")
         self.settle()
-        self.assertFalse(self.st.session(c["id"])["taint"])
+        self.assertEqual(self.told(p), {b["id"]: ("woke", None)})
+        self.assertIn("plan Z", self.notices(b)[-1]["text"])
 
     def test_running_one_is_steered(self):
-        a, b = self.session(taint=True), self.session()
+        a, b = self.session(), self.session()
         self.model.say = lambda msgs: (self.told(self.post(a, f"x {self.at(b)}")) and "done") if len(self.model.seen) == 1 else "again"
         self.say(b, "work")
         self.settle()

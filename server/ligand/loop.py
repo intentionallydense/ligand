@@ -20,7 +20,6 @@ from . import context as CX
 from . import media
 from . import hooks as H
 from . import memory as M
-from . import taint as TT
 from . import project as P
 from . import shape as SH
 from . import toolbox as TB
@@ -1286,8 +1285,6 @@ class Runner:
 
     # ---- hooks (hooks.py) -------------------------------------------------------------------
     def _hook_notices(self, session, turn, event: str, o: H.Outcome):
-        if o.context or o.feedback:   # hook output reaches the model: it can carry anything (news, web text)
-            TT.mark(self.store, session, f"hook:{event}")
         for t in o.notices:
             self.store.add_item(session["id"], turn["id"], session["agent"], "notice",
                                 {"kind": "hook", "event": event, "text": t})
@@ -1476,8 +1473,6 @@ class Runner:
             if new_args is not None:   # updatedInput: run with the hook's args; the model's own stay in `args`
                 args = new_args
                 st.update_item(sid, item["id"], patch={"hook_args": {"pack": via.get("pack"), "tool": name, "args": args} if via else args})
-        if name == "bash" and TT.bash_fetches(str(args.get("command") or "")):
-            TT.mark(st, session, "bash:remote")   # heuristic (taint.py); args are what runs, after any hook rewrite
         st.update_item(sid, item["id"], patch={"status": "running", "hooks_passed": True, **ran_in})
         t0 = time.monotonic()
         ctx = self.tool_ctx(session, cancelled=cancel.is_set)
@@ -1544,8 +1539,4 @@ class Runner:
                                                             "text": text, "body_ref": body_ref, "spill": spill,
                                                             "bytes": len(raw), **moved, **({"shape": shape} if shape else {}),
                                                             **({"attachments": res.attachments} if res.attachments else {})}, patch)
-        if res.taints:
-            TT.mark(st, session, f"tool:{name}")
-        if res.attachments:   # images the agent attached (view_image): text in an image is input like any other
-            TT.mark(st, session, f"image:{name}")
         return stop

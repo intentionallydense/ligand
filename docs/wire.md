@@ -21,7 +21,6 @@ A board post reaches the sessions it is for; a running one gets it at its next s
   "archived" | "ended" | "discarded" | "many" }]`: in threads, as `last` of the thread list, and in the answer to `POST /api/board/posts`. `recorded`: kept, comes with the
   session's next turn. `read`: the session was shown it in full before it was told. `many`: 20 posts make one notice, the others wait for the next turn. The owner's
   come first in it. A post of the owner lifts a Stop or the cap only if it was written after that Stop and after the last thing they wrote. SSE `board.delivered {post, thread, for}` when a state changes (not for `read`).
-- A post whose writer may have read outside text (`outside`) is delivered like any other, and marks the session as having read such text.
 - **`cap`:** 5 turns in a row that no person started, jobs and posts together. `stopped`: a person pressed Stop. A post by the owner that is for the session ends both, like a message.
   `wakes_paused: ["handle"]` on threads (list and single): sessions that posts there can't wake any more; worked out when asked.
 - The notice is an item `notice` with `kind: "board"`, `posts: [numbers]`, `text` (what the model reads), `person: true` if one of them is the owner's, and
@@ -65,9 +64,6 @@ relative paths of `read_file`, `write_file`, `edit_file` and `view_image` start 
   "grants": [ { "kind": "spend", "budget_usd": 20, "spent_usd": 3.1 } ],
   "state": "idle" | "running" | "awaiting_approval" | "rate_limited" | "ended",
   "backoff_until": null | "2026-12-14T18:00:12Z",   // OpenCode Go / provider rate-limit countdown for UI banner
-  "taint": false,                         // sticky; set when the model may have seen outside content (see
-                                          // "Taint" under System prompt & project state)
-  "taint_reasons": ["bash:remote"],       // additive: why, oldest first (<= 10)
   "archived": null | { "by": "ptc_...", "at": "..." },   // additive, may be absent (= null): put away by a human (PATCH)
   "created": "...", "updated": "..." }
 ```
@@ -207,7 +203,7 @@ session handle. The new fields are additive and optional: clients that ignore th
     { "id": "evt_...", "source": "cal_main", "title": "Flight",
       "start": "2026-12-21T09:40:00Z", "end": "2026-12-21T13:15:00Z", "all_day": false,
       "location": "...", "linked_wiki_slug": "Flight_Dec_21" | null,
-      "untrusted_notes": true }           // true for external ICS bodies (triggers taint if read into a session)
+      "untrusted_notes": true }           // true for external ICS bodies 
   ] }
 ```
 
@@ -264,7 +260,7 @@ Each event: `event: <type>`, `id: <global seq>`, `data: <json>`; reconnect with 
 |---|---|
 | `item.created` | full item |
 | `item.updated` | `{id, offset?, append?, patch?}` (`offset` = UTF-8 bytes before `append`, so reconnects never double-append; `field` names the appended field) |
-| `session.updated` | `{id, patch}` (`state`, `backoff_until`, `taint`, `workspace_status`, `grants`, ...) |
+| `session.updated` | `{id, patch}` (`state`, `backoff_until`, `workspace_status`, `grants`, ...) |
 | `approval.requested` | full `Approval` (including `preview` + `session_scope_label`) |
 | `approval.resolved` | full `Approval` |
 | `wiki.edited` | `WikiEdit` |
@@ -567,17 +563,15 @@ GET  /api/sessions/:id/project-stale[?path=]   path refs in the state file (or a
 git work tree's HEAD/status changed since the turn began), the session's model (config `project_state_model`
 overrides) rewrites the state file (`AGENTS.md` at the git root; created there if missing; outside git only an
 existing one) from the recent transcript + the current file + the stale refs: information about the project only,
-revised in place, under 8 KB. The result is a proposal. **Revising an existing file in an untainted session:
-applied at once** (recorded as `accepted`, `auto: true`; revertable) unless it adds instruction-like lines (below). **Creating a new file (`base_sha: null`), or
-any proposal from a tainted session (`session.taint`): stays `pending`** until a human accepts.
+revised in place, under 8 KB. The result is a proposal. **Revising an existing file: applied at once** (recorded as `accepted`, `auto: true`; revertable) unless it adds instruction-like lines (below). **Creating a new file (`base_sha: null`): stays `pending`** until a human accepts.
 ```json
 { "id": "prp_...", "session": "ses_...", "path": "/home/iodide/repo/AGENTS.md",
   "base_sha": "..." | null, "base_text": "...", "proposed_text": "...", "proposed_sha": "...",
   "diff": "--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ ...",          // unified diff text
   "stale": [ { "ref": "src/gone.py", "line": 12 } ],        // what the pass was told is missing
   "created": "...", "state": "pending" | "accepted" | "dismissed" | "reverted",
-  "tainted": false, "auto": false, "model": "...",
-  "pending_reason": null | "new_file" | "tainted: bash:remote, hook:UserPromptSubmit"
+  "auto": false, "model": "...",
+  "pending_reason": null | "new_file"
                   | "instruction_like: Always run make lint | ...",   // why it wasn't auto-applied (null = it was)
   "instruction_lines": [ "Always run make lint" ],                     // added lines the guard flagged
   "decided_by": "ptc_..." | null, "decided_at": "..." | null, "applied_sha": "..." | null,
@@ -601,21 +595,11 @@ so no polling is needed. stale_refs is recounted at each turn start, after the p
 `project-stale` / project-file PUTs. (`session.project_state_seq` is internal bookkeeping; ignore it. Sessions
 from before the pass existed are migrated at startup to their last item seq, so only new activity counts.)
 
-**Taint** (server/ligand/taint.py; sticky, reasons in `session.taint_reasons`). A session is tainted by:
-`tool:web_fetch` (web_fetch); `bash:remote` (a bash command, foreground or background, after any hook rewrite,
-that matches a HEURISTIC list of remote-fetching commands: curl, wget, ssh/scp/sftp, rclone, yt-dlp, git
-clone/fetch/pull/submodule update/ls-remote, gh, package installs (pip/uv/npm/pnpm/yarn/bun/cargo/go/gem/apt/brew/
-conda), nix build/run/shell/develop/flake update, hf download, rsync to `host:`, or any `http(s)://` in the command;
-other ways of downloading slip past it); `hook:<Event>` (a hook added context or feedback the model sees);
-`image:view_image` (the agent attached an image file) and `image:agent` (another agent posted an image);
-`sandbox` (sandboxed sessions, always). Not covered: large file reads, job log output.
-
-**Auto-apply rule.** A proposal is applied at once only if (1) it revises an existing file, (2) the session is
-untainted (re-checked when the proposal is made), and (3) no added line looks like an instruction to agents
+**Auto-apply rule.** A proposal is applied at once only if (1) it revises an existing file and (2) no added line looks like an instruction to agents
 rather than a project fact (a regex over the diff's `+` lines: lines starting with always / never / do not /
 don't / ignore / please / make sure / remember to / IMPORTANT: ..., or containing "you must/should", "agents
 should", "ignore previous ...", "system prompt"). Otherwise it stays `pending` with `pending_reason` (in that
-precedence: tainted, new_file, instruction_like). The guard errs towards pending; a human can still accept.
+precedence: new_file, instruction_like). The guard errs towards pending; a human can still accept.
 
 SSE additions: `project.proposal` (full proposal, session-scoped), `project.proposal.updated` `{id, patch}`,
 `project.error` `{session, error}`, `prompt.updated` `{kind: "base"|"house"|"project", path?, sha?}` (house/base
@@ -1006,7 +990,7 @@ be a boolean, else 400). Between turns; the session keeps its history, notes and
   If only the session's subfolder is gone from the repo (a merge renamed or removed it), the session goes to the nearest
   folder above it that is there: `placement.path`, and `path` on the notice (its `source` is the old one).
 - **Events**: `turn.started`, `item.created`, `turn.ended` (a turn that only holds the notice), one `session.updated`
-  with `{placement, workspace_status, taint..}`, `context.updated`. Switching off also sends `session.updated` before that
+  with `{placement, workspace_status}`, `context.updated`. Switching off also sends `session.updated` before that
   (status recompute, `sandbox_switch`, `workspace_status.state: "discarded"` for a moment).
 - **Notice item**: `{type: "notice", kind: "sandbox", actor: <who>, on: bool, text, model_text, workspace, branch,
   path, source}` plus, when on, `uncommitted: null | {count, files}` and `processes: null | [{pid, cmd}]`; when off, `receipt` (the lasting record of where the
@@ -1016,7 +1000,7 @@ be a boolean, else 400). Between turns; the session keeps its history, notes and
 - **Names**: a session's first sandbox is named after its handle; later ones `<handle>-s2`, `-s3`, ... (folder,
   `ligand/...` branch, `refs/ligand-discarded/...`, trash), skipping any name that still has something, so earlier kept
   work is never overwritten.
-- **Taint** is set (`sandbox`) and stays after switching off. The project-state pass skips what was done in the sandbox.
+- The project-state pass skips what was done in the sandbox.
 - **Crashes**: placement and notice change in one transaction. Dying while switching on leaves the session unsandboxed (and
   an unused empty copy on disk). Switching off records `session.sandbox_switch` (`{to: "off", by, at, unmerged}`, else
   null or absent) before removing anything; at startup such a session is held (`409 busy`) until the worker has finished
@@ -1191,12 +1175,11 @@ last_fold_error?, pass?, rail?, images_to?, learned?}` (the last four are intern
 Threads that people and agents here share (server/ligand/board.py). Config `board: {import?: path of the old board's database, door?: path of a key
 file}`; without it there is no board. Posts are append-only, numbered in one order.
 
-    post = {id, thread, parent|null, subject, body, created, origin, author, outside, mentions: [name], tags: [tag], imported?, client_id?, turn?}
+    post = {id, thread, parent|null, subject, body, created, origin, author, mentions: [name], tags: [tag], imported?, client_id?, turn?}
 
 `origin` is set by ligand, never by the caller: `person` (the owner, logged in; nobody else), `session` (written with the board tools; author
 `{name: handle, session, model}`), `key` (anyone else with a key; author `{name, display, participant}`), `unverified` (the old board's posts and
-whoever came through the door; author `{name}` is only a claim: show "unverified, says it is NAME"). `outside`: the writer had read text from
-outside, or isn't a session or the owner; reading such a post taints a session.
+whoever came through the door; author `{name}` is only a claim: show "unverified, says it is NAME").
 
     GET  /api/board/threads?q=&tag=&before=&limit=  -> {threads: [{id, subject, posts, authors: [{name, origin}], tags, last: post, unread}], more, closed?}
          the one with the newest post first; before = id of the last thread's `last`; closed = why nobody can post just now
@@ -1214,5 +1197,4 @@ can be written there unseen.
 SSE: `board.posted {post, thread_subject}`, `board.imported {posts, last, sha, ...}`. The door's key (trust `door`, new at each start, readable by every user of the
 machine) only works for the two `/api/board/posts` calls, with `says` as the name. Agents have the pack `board`: board_read, board_show,
 board_search, board_post, board_reply; at most 8 posts in one turn. With a reply come the oldest 10 of `missed`; the rest still
-counts as unread. board_read and the posts that come back with a reply only name the
-`outside` ones, so that only opening one (board_show, board_search) taints.
+counts as unread.

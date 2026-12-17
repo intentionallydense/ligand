@@ -9,9 +9,8 @@ and held for the whole turn (and for memory folding after it), so the prompt pre
 Project-state pass: when a session that changed files goes idle, the session's model rewrites the project's
 AGENTS.md from the recent transcript: information about the project only (what exists, how to run it, what changed,
 what's broken or half-done, decisions and why), never advice on how to work. The result is a proposal in the DB;
-it is applied at once if it revises an existing file, from an untainted session, without adding instruction-like
-lines; creating a new file, a change from a tainted session (taint.py: web, remote-fetching bash, hook output,
-images from agents, sandboxes) or one that adds lines addressed to agents waits for a human.
+it is applied at once if it revises an existing file without adding instruction-like lines; creating a new file, or adding
+lines addressed to agents, waits for a human.
 """
 from __future__ import annotations
 
@@ -479,7 +478,7 @@ class StatePass:
         self.p.store.spawn(run, name=f"state-{sid}")
 
     def run_once(self, sid: str, force: bool = False) -> dict | None:
-        """One pass. Returns the proposal made (already applied unless the session is tainted), or None."""
+        """One pass. Returns the proposal made (already applied unless it waits for a human), or None."""
         p, st = self.p, self.p.store
         session = st.session(sid)
         if sandboxed(session):
@@ -519,17 +518,14 @@ class StatePass:
                 "base_text": tgt["text"], "proposed_text": text,
                 "proposed_sha": hashlib.sha256(text.encode()).hexdigest(),
                 "diff": unified(tgt["name"], tgt["text"], text), "stale": stale,
-                "created": now(), "state": "pending", "tainted": bool(session.get("taint")), "auto": False,
+                "created": now(), "state": "pending", "auto": False,
                 "model": p.state_model or session["model"], "decided_by": None, "decided_at": None,
                 "applied_sha": None, "note": None}
-        # auto-apply only revisions of an existing file, from an untainted session, that add no instruction-like
-        # lines; anything else waits for a human, with the reason on the proposal (pending_reason)
-        session = st.session(sid)   # taint may have been set while the model was writing
+        # auto-apply only revisions of an existing file that add no instruction-like lines;
+        # anything else waits for a human, with the reason on the proposal (pending_reason)
         instr = instruction_lines(prop["diff"])
-        prop["tainted"] = bool(session.get("taint"))
         prop["pending_reason"] = (
-            "tainted: " + ", ".join(session.get("taint_reasons") or ["untrusted input"]) if session.get("taint")
-            else "new_file" if not tgt["exists"]
+            "new_file" if not tgt["exists"]
             else "instruction_like: " + " | ".join(x[:120] for x in instr[:3]) if instr
             else None)
         prop["instruction_lines"] = instr[:20]

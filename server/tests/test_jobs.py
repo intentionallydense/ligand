@@ -283,7 +283,7 @@ class RunnerJobs(unittest.TestCase):
             "id": new_id("ses"), "title": "t", "owner": self.human["id"], "participants": [self.human["id"]],
             "agent": agent["id"], "model": "m", "placement": {"kind": "tin", "path": self.work},
             "workspace_status": None, "mode": "bypass", "grants": [], "state": "idle", "backoff_until": None,
-            "taint": False, "created": t, "updated": t, **extra}, self.human["id"])
+            "created": t, "updated": t, **extra}, self.human["id"])
 
     def say(self, sid, text):
         t = self.store.create_turn({"id": new_id("trn"), "session": sid, "actor": self.human["id"],

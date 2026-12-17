@@ -20,7 +20,6 @@ import re
 
 from . import memory as M
 from . import sandbox as SB
-from . import taint as TT
 from .store import now
 from .tools import Ctx
 
@@ -119,9 +118,6 @@ def on(runner, me: dict, sid: str, allow_dirty: bool = False, allow_processes: b
                                   "them", "reason": "canonical_dirty", "files": files, "count": count}
         pl = made["placement"]
         s = st.session(sid)   # its title or notes may have changed meanwhile
-        reasons = list(s.get("taint_reasons") or [])
-        if "sandbox" not in reasons:   # as at creation: it holds whatever the sandbox fetches, also once switched off
-            reasons = (reasons + ["sandbox"])[-TT.REASONS_MAX:]
         text = ("Sandbox on: the agent now works in a copy of " + pl["source"] + (f" (branch {pl['branch']})" if
                 pl["workspace"] == "worktree" else "") + "; its changes wait for a merge.")
         if count:
@@ -130,8 +126,7 @@ def on(runner, me: dict, sid: str, allow_dirty: bool = False, allow_processes: b
             text += (f" {len(procs)} process(es) started before still run outside the sandbox and can change the real "
                      f"folder: {_procs(procs)}.")
         s = st.switch_sandbox(sid, {
-            "placement": pl, "cwd": None, "workspace_status": SB.merge_status(None, {**made["status"], "error": None}, now()),
-            "taint": True, "taint_reasons": reasons}, {
+            "placement": pl, "cwd": None, "workspace_status": SB.merge_status(None, {**made["status"], "error": None}, now())}, {
             "kind": "sandbox", "on": True, "text": text, "model_text": _on_text(pl, files, count, procs, nth),
             "workspace": pl["workspace"], "branch": pl.get("branch"), "path": pl["path"], "source": pl["source"],
             "uncommitted": {"count": count, "files": files} if count else None,

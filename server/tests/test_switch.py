@@ -46,7 +46,6 @@ class SwitchBase(TS.Base):
     def plain(self, path):
         code, s = self.api.create_session(self.human, {"model": "m", "placement": {"kind": "tin", "path": path}}, {})
         self.assertEqual(code, 201, s)
-        self.assertFalse(s["taint"])
         return s["id"]
 
     def switch(self, sid, on, me=None, **kw):
@@ -89,7 +88,7 @@ class SwitchBase(TS.Base):
 
 class Git(SwitchBase):
     def test_round_trip(self):
-        """On, work, merge, off, work: tools, hooks, prompt, project files, taint, events and status follow."""
+        """On, work, merge, off, work: tools, hooks, prompt, project files, events and status follow."""
         repo = self.repo()
         log = os.path.join(self.tmp, "hook.log")
         self.runner.hooks = Hooks(self.runner.executor, {"PreToolUse": [{"hooks": [
@@ -106,7 +105,6 @@ class Git(SwitchBase):
         pl, h = s["placement"], s["handle"]
         self.assertEqual((pl["kind"], pl["workspace"], pl["source"], pl["branch"]), ("sandbox", "worktree", src, f"ligand/{h}"))
         self.assertEqual(s, self.api._with_status(self.store.session(sid)))
-        self.assertEqual((s["taint"], s["taint_reasons"]), (True, ["sandbox"]))
         self.assertEqual((s["workspace_status"]["state"], s["workspace_status"]["pending"]), ("active", False))
         evs = [(t, d) for _, t, _, d in self.store.events_after(seq, session=sid)]
         self.assertEqual([t for t, _ in evs], ["turn.started", "item.created", "turn.ended", "session.updated", "context.updated"])
@@ -133,7 +131,6 @@ class Git(SwitchBase):
         r = self.ok(self.switch(sid, False))
         s = r["session"]
         self.assertEqual((s["placement"], s["workspace_status"], s["sandbox_switch"]), ({"kind": "tin", "path": src}, None, None))
-        self.assertEqual((s["taint"], s["taint_reasons"]), (True, ["sandbox"]))
         self.assertFalse(os.path.exists(pl["root"]) or os.path.exists(pl["shadow"]))
         self.assertIn("nothing that still had to be merged", self.notices(sid)[-1]["model_text"])
         self.no(self.switch(sid, False), 409, "already")

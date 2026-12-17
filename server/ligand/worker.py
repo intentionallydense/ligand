@@ -3,7 +3,7 @@
 The server (system user `ligand`) owns the database and log; the worker owns nothing but the ability to act.
 Protocol on a unix socket: one connection per call. Client sends one JSON line
   {"tool": "bash", "args": {...}, "cwd": "/home/iodide/x", "timeout": 600, "sandbox": null | {...}, "session": "ses_..."}
-and the worker answers with one JSON line {"ok", "text", "summary", "taints"}.
+and the worker answers with one JSON line {"ok", "text", "summary"}.
 Closing the connection early cancels the call (the process group is killed).
 Only peers whose uid is in --allow-uid may connect (SO_PEERCRED), on top of the socket's file mode.
 With "sandbox" set (a sandboxed session), the call runs inside bubblewrap (sandbox.py).
@@ -74,7 +74,7 @@ def make_server(path: str, allow_uids: set[int], mode: int = 0o660):
         def _reply(self, res: T.ToolResult):
             try:
                 self.wfile.write((json.dumps({"ok": res.ok, "text": res.text, "summary": res.summary,
-                                              "taints": res.taints, "cwd": res.cwd, "unsure": res.unsure}) + "\n").encode())
+                                              "cwd": res.cwd, "unsure": res.unsure}) + "\n").encode())
             except OSError:
                 pass
 
@@ -133,7 +133,7 @@ class RemoteExecutor:
             if not buf:
                 return T.ToolResult(False, "ligand-worker closed the connection", "worker error")
             d = json.loads(buf)
-            return T.ToolResult(d["ok"], d["text"], d["summary"], d["taints"], cwd=d.get("cwd"), unsure=bool(d.get("unsure")))
+            return T.ToolResult(d["ok"], d["text"], d["summary"], cwd=d.get("cwd"), unsure=bool(d.get("unsure")))
         except (OSError, ValueError, KeyError) as e:
             return T.ToolResult(False, f"ligand-worker error: {e}", "worker error")
         finally:

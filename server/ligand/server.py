@@ -524,8 +524,6 @@ class Api:
              "participants": sorted({me["id"], agent["id"]}), "agent": agent["id"], "model": model,
              "placement": placement, "workspace_status": None,
              "mode": "bypass", "grants": [], "state": "idle", "backoff_until": None,
-             # sandboxed sessions are always tainted (they hold whatever the sandbox fetched; no project pass anyway)
-             "taint": bool(sandboxed), "taint_reasons": ["sandbox"] if sandboxed else [],
              "project_state_seq": 0, "created": t, "updated": t, **({"handle": handle} if handle else {})}
         if ws is not None:
             from .sandbox import merge_status
@@ -709,9 +707,6 @@ class Api:
         if delivery not in ("queue", "steer"):
             return 400, {"error": "delivery must be queue or steer"}
         msg = {"role": "user", "text": text, "attachments": atts, "context_view": body.get("context_view")}
-        if atts and me["kind"] == "agent":   # an image from another agent is outside input (taint.py)
-            from . import taint as TT
-            TT.mark(self.store, s, "image:agent")
         with self.runner.lock:   # decide atomically against the loop finishing a turn, a merge or a discard
             if sid in self.runner.held:
                 return 409, self.runner.in_use(sid)

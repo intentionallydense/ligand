@@ -159,13 +159,12 @@ class Store:
 
     def migrate_project_state(self) -> int:
         """Sessions from before the project-state pass get project_state_seq = their last item seq, so the pass
-        looks only at activity from now on (not their whole history); sandboxed ones are marked tainted.
+        looks only at activity from now on (not their whole history). The marks for outside text that sessions had until 2026-12-17 go.
         Sessions created since carry the field (0). Idempotent; returns how many sessions changed."""
         n = 0
         with self.lock:
             rows = [json.loads(r[0]) for r in self.db.execute("SELECT data FROM sessions")]
-            todo = [s for s in rows if "project_state_seq" not in s
-                    or ((s.get("placement") or {}).get("kind") == "sandbox" and not s.get("taint"))]
+            todo = [s for s in rows if "project_state_seq" not in s or "taint" in s or "taint_reasons" in s]
             if not todo:
                 return 0
             with self._tx():
@@ -174,9 +173,10 @@ class Store:
                     if "project_state_seq" not in s:
                         r = self.db.execute("SELECT COALESCE(MAX(seq),0) FROM items WHERE session=?", (s["id"],)).fetchone()
                         patch["project_state_seq"] = r[0]
-                    if (s.get("placement") or {}).get("kind") == "sandbox" and not s.get("taint"):
-                        patch.update({"taint": True, "taint_reasons": (s.get("taint_reasons") or []) + ["sandbox"]})
-                    s.update(patch)
+                    for k in ("taint", "taint_reasons"):
+                        if s.pop(k, None) is not None:
+                            patch[k] = None
+                    s.update({k: v for k, v in patch.items() if v is not None})
                     self.db.execute("UPDATE sessions SET data=? WHERE id=?", (canon(s), s["id"]))
                     self._append("session.updated", {"id": s["id"], "patch": patch}, session=s["id"])
                     n += 1

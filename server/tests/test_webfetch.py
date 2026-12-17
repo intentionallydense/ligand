@@ -174,7 +174,7 @@ class Equations(unittest.TestCase):
 
 
 class WebFetchTool(unittest.TestCase):
-    """web_fetch end to end against a loopback server: HTML converted, other types untouched, tainted."""
+    """web_fetch end to end against a loopback server: HTML converted, other types untouched."""
 
     def setUp(self):
         pages = {"/p.html": ("text/html; charset=utf-8", b"<nav>menu</nav><main><h1>Hi</h1><a href='x'>x</a></main>"),
@@ -213,14 +213,14 @@ class WebFetchTool(unittest.TestCase):
     def test_fetch(self):
         ctx = T.Ctx(cwd="/tmp")
         r = T.web_fetch(ctx, self.base + "/p.html")
-        self.assertTrue(r.ok and r.taints)
+        self.assertTrue(r.ok)
         self.assertEqual(r.text, f"# Hi\n\n[x]({self.base}/x)")
         r = T.web_fetch(ctx, self.base + "/t.txt")
         self.assertEqual(r.text, "<b>raw</b>  text\n\n\n\nkept")
         self.assertEqual(T.web_fetch(ctx, self.base + "/j").text, '{"a": "<p>"}')
         r = T.web_fetch(ctx, self.base + "/missing")
         self.assertFalse(r.ok)
-        self.assertTrue(r.text.startswith("fetch failed:") and r.taints)
+        self.assertTrue(r.text.startswith("fetch failed:"))
         self.assertFalse(T.web_fetch(ctx, "ftp://x").ok)
 
     def test_arxiv_pdf_is_its_web_version(self):
@@ -239,7 +239,7 @@ class WebFetchTool(unittest.TestCase):
             with get([(html, "text/html")]):
                 r = T.web_fetch(ctx, url)
             self.assertEqual(asked, ["https://arxiv.org/html/1706.03762v7"])
-            self.assertTrue(r.ok and r.taints and r.text.endswith("of size $d_{k}$"))
+            self.assertTrue(r.ok and r.text.endswith("of size $d_{k}$"))
         for first in (OSError("404"), (b"<p>No HTML for this paper</p>", "text/html")):
             with get([first, (b"the file", "text/plain")]):
                 self.assertEqual(T.web_fetch(ctx, "https://arxiv.org/pdf/hep-th/9711200").text, "the file")
@@ -253,7 +253,6 @@ class WebFetchTool(unittest.TestCase):
         r = T.web_fetch(ctx, self.base + "/pic")
         self.assertFalse(r.ok)
         self.assertIn("not text (image/png)", r.text)
-        self.assertTrue(r.taints)
         self.assertEqual(T.web_fetch(ctx, self.base + "/about.html").text, "On PDFs")
         self.assertTrue(T.web_fetch(ctx, self.base + "/wide").ok)
         self.assertTrue(T.web_fetch(ctx, self.base + "/about-pdf.txt").text.endswith("first line of a PDF"))
@@ -271,7 +270,7 @@ class WebFetchTool(unittest.TestCase):
     def test_pdf(self):
         ctx = T.Ctx(cwd="/tmp")
         r = T.web_fetch(ctx, self.base + "/a.pdf")
-        self.assertEqual((r.ok, r.taints, r.text.split("\n\n", 1)[1]), (True, True, "[page 1]\nHello page one\n\n[page 2]\nSecond page"))
+        self.assertEqual((r.ok, r.text.split("\n\n", 1)[1]), (True, "[page 1]\nHello page one\n\n[page 2]\nSecond page"))
         self.assertTrue(r.summary.startswith("PDF, 2 pages"))
         self.assertIn("Served as bytes", T.web_fetch(ctx, self.base + "/unmarked").text)
         self.assertIn("Behind the padding", T.web_fetch(ctx, self.base + "/big.pdf").text)

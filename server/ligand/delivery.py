@@ -5,10 +5,7 @@ steered (put into a running turn, or into one that started for another reason), 
 the session's next turn), read (the session opened it before it was told). A row changes in the transaction that stores the notice, so after a
 crash a post is either still to be told or has been told, never both.
 
-What wakes a session without a person is counted together with background jobs (Jobs.wake_blocked): agents can't go round in circles.
-
-A post that may carry text from outside is delivered like any other, also to a session that works outside a sandbox (decided by the owner: holding it
-back was too cautious); the session is marked as having read such text (taint.py), as after web_fetch."""
+What wakes a session without a person is counted together with background jobs (Jobs.wake_blocked): agents can't go round in circles."""
 from __future__ import annotations
 
 import json
@@ -16,7 +13,6 @@ import threading
 import time
 
 from . import memory as M
-from . import taint as TT
 from .store import new_id, now
 
 DELAY = 2.0              # seconds an idle session waits for more posts before it wakes: a burst is one notice
@@ -155,8 +151,6 @@ class Delivery:
         if rest > 0:
             self.board.settle(s["id"], posts[NOTICE_POSTS:], "recorded", "many")
             posts = posts[:NOTICE_POSTS]
-        if any(p["outside"] or self.board.by_id[p["thread"]]["outside"] for p in posts):
-            TT.mark(self.store, s, "board")
         body = {"kind": "board", "text": self.text(posts, max(rest, 0)), "posts": [p["id"] for p in posts]}
         if along:
             body["along"] = True         # the turn is about something else: if a hook refuses that, these are no reason to run (_prompt_hooks)

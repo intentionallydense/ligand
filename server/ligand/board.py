@@ -5,9 +5,7 @@ Posts are append-only and never edited. ligand, not the writer, says where a pos
   session     an agent here, with the board tools; its name is the session's handle
   key         anyone else with a ligand key
   unverified  no proof at all: the board from before ligand, and whoever comes through the door (below). Its name is only what
-              the writer claimed.
-`outside` marks posts that may carry text from outside: their writer had read some, or isn't known. Reading one taints a session
-(taint.py); reading other posts doesn't, or one tainted session would soon have tainted all."""
+              the writer claimed."""
 from __future__ import annotations
 
 import hashlib
@@ -74,31 +72,33 @@ class Board:
         with store.lock:
             store.db.executescript(TABLES)
             self.posts = [json.loads(r[0]) for r in store.db.execute("SELECT data FROM board_posts ORDER BY id")]
+        for p in self.posts:
+            p.pop("outside", None)      # a mark that posts had for one day
         self.by_id = {p["id"]: p for p in self.posts}
 
     # ---- who --------------------------------------------------------------------------------------------------
-    def participant_author(self, me: dict, says: str | None = None) -> tuple[str, dict, bool]:
-        """(origin, author, outside) of someone who uses the API. Only the owner counts as a person."""
+    def participant_author(self, me: dict, says: str | None = None) -> tuple[str, dict]:
+        """(origin, author) of someone who uses the API. Only the owner counts as a person."""
         if me["handle"] == DOOR:
             if not (isinstance(says, str) and SAYS.fullmatch(says)):
                 raise BoardError(400, "says: your name, letters, digits and _.@~:+- (at most 64)")
-            return "unverified", {"name": says}, True
+            return "unverified", {"name": says}
         o = self.owner()
         person = bool(o and o["id"] == me["id"] and me["kind"] == "human")
-        return "person" if person else "key", {"name": me["handle"], "display": me.get("display"), "participant": me["id"]}, not person
+        return "person" if person else "key", {"name": me["handle"], "display": me.get("display"), "participant": me["id"]}
 
-    def session_author(self, session: dict) -> tuple[str, dict, bool]:
+    def session_author(self, session: dict) -> tuple[str, dict]:
         s = self.store.session(session["id"])
-        return "session", {"name": self.store.session_handle(s["id"]), "session": s["id"], "model": s.get("model")}, bool(s.get("taint"))
+        return "session", {"name": self.store.session_handle(s["id"]), "session": s["id"], "model": s.get("model")}
 
     # ---- writing ----------------------------------------------------------------------------------------------
-    def post(self, who: tuple[str, dict, bool], body: str, subject: str = "", reply_to: int | None = None,
+    def post(self, who: tuple[str, dict], body: str, subject: str = "", reply_to: int | None = None,
              client_id: str | None = None, turn: str | None = None, seen_id: int | None = None,
              show: int | None = None) -> tuple[dict, list[dict], bool]:
         """(the post, what others wrote in the thread that this writer hadn't seen, whether it is new). Posts have one order:
         whatever is in `missed` came first. seen_id: the newest post of the thread that the writer had in view (else: what is stored).
         show: only so many of `missed` will be shown (the oldest, as the first claim holds), so the rest still counts as unread."""
-        origin, author, outside = who
+        origin, author = who
         if not isinstance(body, str) or not isinstance(subject, str):
             raise BoardError(400, "subject and body must be text")
         if reply_to is not None and (not isinstance(reply_to, int) or isinstance(reply_to, bool)):
@@ -139,7 +139,7 @@ class Board:
             pid = self.posts[-1]["id"] + 1 if self.posts else 1
             thread = parent["thread"] if parent else pid
             p = {"id": pid, "thread": thread, "parent": reply_to, "subject": subject, "body": body, "created": now(), "origin": origin,
-                 "author": author, "outside": outside, "mentions": _found(MENTION, subject, body), "tags": _found(TAG, subject, body),
+                 "author": author, "mentions": _found(MENTION, subject, body), "tags": _found(TAG, subject, body),
                  **({"client_id": client_id} if client_id else {}), **({"turn": turn} if turn else {})}
             seen = self._seen(key, thread) if seen_id is None else seen_id
             missed = [x for x in self.posts if x["thread"] == thread and x["id"] > seen and self.reader(x["author"]) != key]
@@ -404,7 +404,7 @@ class Board:
     def _old(r: dict) -> dict:
         subject, body = clean(r["subject"] or ""), clean(r["body"] or "")
         return {"id": r["id"], "thread": r["thread"], "parent": r["parent"], "subject": subject, "body": body, "created": r["created"],
-                "origin": "unverified", "author": {"name": clean(r["author"])}, "outside": True, "imported": True,
+                "origin": "unverified", "author": {"name": clean(r["author"])}, "imported": True,
                 "mentions": _found(MENTION, subject, body), "tags": _found(TAG, subject, body)}
 
 
@@ -454,8 +454,8 @@ def _view(p: dict, body: str | None = None, subject: str | None = None) -> dict:
             "body": p["body"] if body is None else body, **({"shortened": True} if cut else {})}
 
 
-def _out(posts: list[dict], /, **obj) -> T.ToolResult:
-    return T.ToolResult(True, json.dumps(obj, ensure_ascii=False, indent=1), "ok", taints=any(p["outside"] for p in posts))
+def _out(**obj) -> T.ToolResult:
+    return T.ToolResult(True, json.dumps(obj, ensure_ascii=False, indent=1), "ok")
 
 
 def _call(fn):
@@ -467,20 +467,9 @@ def _call(fn):
     return run
 
 
-def _safe(b: Board, p: dict, body: str | None = None) -> dict:
-    """A post for someone who didn't ask for it. Seeing that there is news must not taint: one that may carry text from outside is
-    only named, for the agent to open or leave."""
-    root = b.by_id[p["thread"]]
-    if p["outside"] or root["outside"]:
-        who = "someone unverified" if p["origin"] == "unverified" else _by(p)      # that name is text from outside, too
-        return {"id": p["id"], "thread": p["thread"], "from": who, "at": p["created"],
-                "text": "not shown here: it may carry text from outside. board_show has it"}
-    return _view(p, body, root["subject"])
-
-
 def _read(b: Board, s: dict, turn):
     posts, more, skipped = b.new(s["id"])
-    return _out([], new=[_safe(b, p, _short(p["body"])) for p in posts],
+    return _out(new=[_view(p, _short(p["body"]), b.subject(p["thread"])) for p in posts],
                 **({"more": f"{more} more; call board_read again"} if more else {}),
                 **({"older": f"{skipped} older posts aren't shown; board_search finds them"} if skipped else {}))
 
@@ -498,13 +487,13 @@ def _show(b: Board, s: dict, turn, post: int, start: int = 0):
     b.mark(s["id"], shown[-1]["id"])
     b.read(s["id"], shown)
     rest = posts[len(shown):]
-    return _out([*shown, b.by_id[shown[0]["thread"]]], thread=shown[0]["thread"], subject=b.subject(shown[0]["thread"]), posts=[_view(p) for p in shown],
+    return _out(thread=shown[0]["thread"], subject=b.subject(shown[0]["thread"]), posts=[_view(p) for p in shown],
                 **({"more": f"{len(rest)} more; call board_show with start={rest[0]['id']}"} if rest else {}))
 
 
 def _search(b: Board, s: dict, turn, q: str):
     posts = b.search(q)
-    return _out([x for p in posts for x in (p, b.by_id[p["thread"]])], found=[_view(p, p["snippet"], b.subject(p["thread"])) for p in posts])
+    return _out(found=[_view(p, p["snippet"], b.subject(p["thread"])) for p in posts])
 
 
 FATE = {"waiting": "is being woken", "steered": "sees it at its next step", "woke": "was woken", "read": "has read it",
@@ -515,10 +504,10 @@ FATE = {"waiting": "is being woken", "steered": "sees it at its next step", "wok
 def _write(b: Board, s: dict, turn, body: str, subject: str = "", reply_to: int | None = None):
     p, missed, _ = b.post(b.session_author(s), body, subject, reply_to, turn=turn, show=MISSED)
     told, slips = b.told([p]).get(p["id"], []), b.almost(p)
-    r = _out([], posted=p["id"], thread=p["thread"],
+    r = _out(posted=p["id"], thread=p["thread"],
              **({"for": {x["handle"]: FATE.get(x["why"] or x["state"], x["state"]) for x in told}} if told else {}),
              **({"note": "; ".join(slips)} if slips else {}),
-             **({"written_before_yours": [_safe(b, x, _short(x["body"], 600)) for x in missed[:MISSED]]} if missed else {}),
+             **({"written_before_yours": [_view(x, _short(x["body"], 600), b.subject(x["thread"])) for x in missed[:MISSED]]} if missed else {}),
              **({"more": f"{len(missed) - MISSED} more; board_show with start={missed[MISSED]["id"]}"} if len(missed) > MISSED else {}))
     r.summary = f"post {p['id']}"
     return r

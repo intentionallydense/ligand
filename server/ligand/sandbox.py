@@ -11,7 +11,7 @@ path with no isolation (bwrap needs user namespaces, which CI boxes often lack).
 the Bwrap runner and no bwrap on PATH, sandboxed calls and sandbox creation fail with a clear error.
 
 In-sandbox entry point (`python -m ligand.sandbox`): one JSON request line on stdin {tool, args, cwd, timeout, env};
-EOF on stdin afterwards = cancel; one JSON result line on stdout {ok, text, summary, taints}.
+EOF on stdin afterwards = cancel; one JSON result line on stdout {ok, text, summary}.
 """
 from __future__ import annotations
 
@@ -455,7 +455,7 @@ def run_sandboxed(name: str, args: dict, ctx: T.Ctx, tries: int = 5) -> T.ToolRe
         d = json.loads(out[-1])
         if unseen and d["text"].startswith("{"):   # for the message, should the hook fail
             d["text"] = json.dumps({**json.loads(d["text"]), "unseen": unseen})
-        return T.ToolResult(d["ok"], d["text"], d["summary"], d["taints"], cwd=d.get("cwd"), unsure=bool(d.get("unsure")))
+        return T.ToolResult(d["ok"], d["text"], d["summary"], cwd=d.get("cwd"), unsure=bool(d.get("unsure")))
     except (IndexError, ValueError, KeyError, TypeError):
         if ctx.cancelled():
             return T.ToolResult(False, "[ligand: interrupted]", "interrupted")
@@ -502,7 +502,7 @@ def main() -> None:
         res = T.ToolResult(False, f"bad arguments: {e}", "bad arguments")
     except Exception as e:  # noqa: BLE001
         res = T.ToolResult(False, f"{type(e).__name__}: {e}", "error")
-    out.write(json.dumps({"ok": res.ok, "text": res.text, "summary": res.summary, "taints": res.taints, "cwd": res.cwd, "unsure": res.unsure}) + "\n")
+    out.write(json.dumps({"ok": res.ok, "text": res.text, "summary": res.summary, "cwd": res.cwd, "unsure": res.unsure}) + "\n")
     out.flush()
 
 
