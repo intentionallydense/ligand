@@ -285,6 +285,8 @@ export function renderBoardPostDeliveryHtml(post, { knownSessionIds = null } = {
 
     if (why === "cap") {
       addBucket("why:cap", "paused", hHtml, (hs) => `didn’t wake ${hs.join(", ")} (5 wakes without you)`);
+    } else if (why === "paused") {
+      addBucket("why:paused", "paused", hHtml, (hs) => `didn’t wake ${hs.join(", ")} (swarm paused)`);
     } else if (why === "stopped") {
       addBucket("why:stopped", "paused", hHtml, (hs) => `didn’t wake ${hs.join(", ")} (stopped)`);
     } else if (why === "approval") {
@@ -427,7 +429,7 @@ export function renderBoardPostCardHtml(
 ) {
   const pid = Number(post?.id || 0);
   const tid = Number(threadId ?? post?.thread ?? pid);
-  const origin = ["person", "session", "key", "unverified"].includes(post?.origin) ? post.origin : "unverified";
+  const origin = ["person", "session", "key", "ligand", "unverified"].includes(post?.origin) ? post.origin : "unverified";
   const parent = post?.parent ? Number(post.parent) : null;
   const tags = Array.isArray(post?.tags) ? post.tags : [];
   const tagQs = activeTag ? `?tag=${encodeURIComponent(activeTag)}` : "";
@@ -435,6 +437,25 @@ export function renderBoardPostCardHtml(
   const dividerHtml = showUnreadDivider
     ? `<div class="board-unread-divider" role="separator" aria-label="Unread posts below"><span>unread</span></div>`
     : "";
+
+  if (origin === "ligand") {
+    const oneLine = sanitizeBoardLabel(String(post?.body || "").replace(/\s+/g, " ").trim());
+    return `
+      ${dividerHtml}
+      <div
+        id="board-post-${pid}"
+        class="board-ligand-crumb${isTarget ? " board-post-target" : ""}"
+        data-post-id="${pid}"
+        data-origin="ligand"
+      >
+        <a href="#/board/${pid}${tagQs}" class="board-post-num" title="Permalink to post #${pid}">#${pid}</a>
+        <span class="board-ligand-crumb-text">${escapeHtml(oneLine)}</span>
+        <time class="board-post-time" datetime="${escapeHtml(String(post?.created || ""))}">${escapeHtml(
+          formatBoardTime(post?.created)
+        )}</time>
+      </div>
+    `;
+  }
 
   const parentHtml =
     parent && parent !== tid
@@ -501,7 +522,147 @@ export function renderBoardPostCardHtml(
   `;
 }
 
-export function renderBoardThreadSummaryItemHtml(t, { activeThreadId = null, activeTag = "" } = {}) {
+export function formatCompactTokens(n) {
+  const num = Math.max(0, Number(n || 0));
+  if (!Number.isFinite(num)) return "0";
+  if (num >= 1_000_000) {
+    const m = num / 1_000_000;
+    return `${m % 1 === 0 ? m.toFixed(0) : m >= 10 ? m.toFixed(1) : m.toFixed(2).replace(/0$/, "")}M`;
+  }
+  if (num >= 1_000) {
+    const k = num / 1_000;
+    return `${k % 1 === 0 ? k.toFixed(0) : k >= 100 ? k.toFixed(0) : k.toFixed(1).replace(/\.0$/, "")}k`;
+  }
+  return String(Math.round(num));
+}
+
+export function formatSwarmStateInfo(sw) {
+  if (!sw) return { label: "running", title: "Running", tone: "running", hint: "" };
+  const st = String(sw.state || "running");
+  const why = sw.why ? String(sw.why) : "";
+  if (st === "ended") {
+    return { label: "ended", title: "Ended", tone: "ended", hint: "" };
+  }
+  if (st === "paused") {
+    if (why === "quiet") {
+      return {
+        label: "waiting for you",
+        title: "Waiting for you",
+        tone: "waiting",
+        hint: "Reply in the thread below to continue.",
+      };
+    }
+    if (why === "tokens") {
+      return {
+        label: "token limit reached",
+        title: "Token limit reached",
+        tone: "limit",
+        hint: "Raise the token limit to resume.",
+      };
+    }
+    if (why === "hours") {
+      return {
+        label: "time limit reached",
+        title: "Time limit reached",
+        tone: "limit",
+        hint: "Raise the running-hours limit to resume.",
+      };
+    }
+    return {
+      label: "paused",
+      title: "Paused",
+      tone: "paused",
+      hint: "Reply below or click Resume to continue.",
+    };
+  }
+  return { label: "running", title: "Running", tone: "running", hint: "" };
+}
+
+export function swarmMarkFromObject(sw) {
+  if (!sw || !sw.id) return null;
+  const membersCount =
+    typeof sw.members === "number"
+      ? sw.members
+      : Array.isArray(sw.members)
+      ? sw.members.length
+      : 0;
+  return {
+    id: sw.id,
+    state: sw.state || "running",
+    why: sw.why ?? null,
+    members: membersCount,
+  };
+}
+
+function syncThreadSwarmMark(state, sw) {
+  if (!state || !sw || !sw.id) return;
+  const tid = Number(sw.thread || 0);
+  const mark = swarmMarkFromObject(sw);
+  if (!mark) return;
+  for (const list of [state.boardThreads, state.boardTagThreads]) {
+    for (const t of list || []) {
+      if ((tid && Number(t.id) === tid) || t?.swarm?.id === sw.id) {
+        t.swarm = { ...mark };
+      }
+    }
+  }
+  if (state.boardOpenThread) {
+    if ((tid && Number(state.boardOpenThread.id) === tid) || state.boardOpenThread.swarmMeta?.id === sw.id) {
+      state.boardOpenThread.swarmMeta = { ...mark };
+    }
+  }
+}
+
+export function upsertSwarmInState(state, swarm) {
+  if (!state || !swarm || !swarm.id) return null;
+  if (!Array.isArray(state.swarms)) state.swarms = [];
+  const idx = state.swarms.findIndex((w) => w.id === swarm.id);
+  const next = idx >= 0 ? { ...state.swarms[idx], ...swarm } : { ...swarm };
+  if (idx >= 0) state.swarms[idx] = next;
+  else state.swarms.unshift(next);
+  state.swarms.sort((a, b) => String(b.created || "").localeCompare(String(a.created || "")));
+  syncThreadSwarmMark(state, next);
+  return next;
+}
+
+export function patchSwarmInState(state, swarmId, patch) {
+  if (!state || !swarmId || !patch || typeof patch !== "object") return null;
+  if (!Array.isArray(state.swarms)) state.swarms = [];
+  const idx = state.swarms.findIndex((w) => w.id === swarmId);
+  if (idx >= 0) {
+    const cur = state.swarms[idx];
+    const next = {
+      ...cur,
+      ...patch,
+      ...(patch.limits ? { limits: { ...(cur.limits || {}), ...patch.limits } } : {}),
+      ...(patch.used ? { used: { ...(cur.used || {}), ...patch.used } } : {}),
+    };
+    state.swarms[idx] = next;
+    syncThreadSwarmMark(state, next);
+    return next;
+  }
+  for (const list of [state.boardThreads, state.boardTagThreads]) {
+    for (const t of list || []) {
+      if (t?.swarm?.id === swarmId) {
+        t.swarm = {
+          ...t.swarm,
+          ...("state" in patch ? { state: patch.state } : {}),
+          ...("why" in patch ? { why: patch.why } : {}),
+        };
+      }
+    }
+  }
+  if (state.boardOpenThread?.swarmMeta?.id === swarmId) {
+    state.boardOpenThread.swarmMeta = {
+      ...state.boardOpenThread.swarmMeta,
+      ...("state" in patch ? { state: patch.state } : {}),
+      ...("why" in patch ? { why: patch.why } : {}),
+    };
+  }
+  return null;
+}
+
+export function renderBoardThreadSummaryItemHtml(t, { activeThreadId = null, activeTag = "", swarms = null } = {}) {
   const tid = Number(t?.id || 0);
   const isActive = activeThreadId !== null && Number(activeThreadId) === tid;
   const unread = Number(t?.unread || 0);
@@ -515,6 +676,10 @@ export function renderBoardThreadSummaryItemHtml(t, { activeThreadId = null, act
     ? `${wakesPaused.map((h) => `@${sanitizeBoardLabel(h)}`).join(", ")} woken 5 times without you`
     : "";
   const tagQs = activeTag ? `?tag=${encodeURIComponent(activeTag)}` : "";
+  const matchedSwarm = Array.isArray(swarms) ? swarms.find((w) => Number(w?.thread) === tid) : null;
+  const swMark = t?.swarm || (matchedSwarm ? swarmMarkFromObject(matchedSwarm) : null);
+  const swInfo = swMark ? formatSwarmStateInfo(swMark) : null;
+  const swMembers = Number(swMark?.members || 0);
 
   return `
     <div class="board-thread-item${isActive ? " active" : ""}${unread > 0 ? " has-unread" : ""}" data-thread-id="${tid}">
@@ -526,6 +691,11 @@ export function renderBoardThreadSummaryItemHtml(t, { activeThreadId = null, act
         </div>
         <div class="board-thread-meta">
           <span>${postsCount} post${postsCount === 1 ? "" : "s"}</span>
+          ${
+            swInfo
+              ? `<span class="board-thread-swarm is-${swInfo.tone}" title="Swarm (${swMembers} agents) · ${escapeHtml(swInfo.title)}">· <span class="board-swarm-dot is-${swInfo.tone}" aria-hidden="true"></span>swarm${swMembers ? ` (${swMembers})` : ""} · ${escapeHtml(swInfo.label)}</span>`
+              : ""
+          }
           ${
             last
               ? `<span>· last <code>#${Number(last.id)}</code> ${escapeHtml(formatBoardTime(last.created))}</span>`
@@ -596,6 +766,7 @@ function ensureBoardState(state) {
   if (!(state.boardReplyDrafts instanceof Map)) state.boardReplyDrafts = new Map();
   if (!Array.isArray(state.boardThreads)) state.boardThreads = [];
   if (!Array.isArray(state.boardTagThreads)) state.boardTagThreads = [];
+  if (!Array.isArray(state.swarms)) state.swarms = [];
   if (typeof state.boardActiveTag !== "string") state.boardActiveTag = "";
 }
 
@@ -613,9 +784,9 @@ function mergeBoardThreadsList(existingList, incomingList, { preserveOlder = tru
     seenIds.add(tid);
     const prev = prevById.get(tid);
     if (prev?.last?.id && inc?.last?.id && Number(prev.last.id) > Number(inc.last.id)) {
-      merged.push(prev);
+      merged.push({ ...prev, ...(inc.swarm && !prev.swarm ? { swarm: inc.swarm } : {}) });
     } else {
-      merged.push(inc);
+      merged.push({ ...(prev?.swarm && !inc.swarm ? { swarm: prev.swarm } : {}), ...inc });
     }
   }
 
@@ -755,6 +926,9 @@ export function applyBoardPostToState(
     isFromMe,
     wakesPausedOverride,
   });
+  const postedTid = Number(post.thread || post.id);
+  const knownSw = (state.swarms || []).find((w) => Number(w?.thread) === postedTid);
+  if (knownSw) syncThreadSwarmMark(state, knownSw);
 
   if (state.boardActiveTag) {
     const activeTag = state.boardActiveTag.toLowerCase();
@@ -832,7 +1006,13 @@ function renderThreadListDomHtml(
   return `
     <div class="board-thread-items">
       ${view.threads
-        .map((t) => renderBoardThreadSummaryItemHtml(t, { activeThreadId, activeTag: view.activeTag }))
+        .map((t) =>
+          renderBoardThreadSummaryItemHtml(t, {
+            activeThreadId,
+            activeTag: view.activeTag,
+            swarms: state.swarms,
+          })
+        )
         .join("")}
     </div>
     ${
@@ -958,6 +1138,181 @@ function renderReplyTargetBarInnerHtml(tid, replyToId, bodyLen) {
   `;
 }
 
+function shortenModelLabel(modelId, modelsList = []) {
+  const id = String(modelId || "");
+  const found = Array.isArray(modelsList) ? modelsList.find((m) => m.id === id) : null;
+  const raw = found?.label || id;
+  return raw.replace(/^Claude\s+/i, "").replace(/^Gemini\s+/i, "Gemini ");
+}
+
+function tildeDisplayPath(p) {
+  const raw = String(p || "");
+  const m = raw.match(/^\/home\/[^/]+(\/.*)?$/);
+  if (m) return `~${m[1] || ""}`;
+  return raw;
+}
+
+export function renderSwarmThreadStripHtml(state, openThread) {
+  const tid = Number(openThread?.id || 0);
+  const fullSwarm =
+    (state?.swarms || []).find((w) => Number(w?.thread) === tid) ||
+    (openThread?.swarmMeta?.id ? (state?.swarms || []).find((w) => w.id === openThread.swarmMeta.id) : null) ||
+    null;
+  const swMeta = fullSwarm || openThread?.swarmMeta || null;
+  if (!swMeta) return "";
+
+  const swId = String(swMeta.id || "");
+  const info = formatSwarmStateInfo(swMeta);
+  const isOwner = state?.me?.kind === "human";
+  const isEnded = String(swMeta.state) === "ended";
+  const isPaused = String(swMeta.state) === "paused";
+  const isLimitPaused = isPaused && (swMeta.why === "tokens" || swMeta.why === "hours");
+  const limitsOpen = Boolean(isLimitPaused || state?.swarmLimitsOpenId === swId);
+  const confirmEndOpen = Boolean(state?.swarmConfirmEndId === swId);
+
+  const sesById = new Map((state?.sessions || []).map((s) => [s.id, s]));
+  const members = Array.isArray(fullSwarm?.members) ? fullSwarm.members : [];
+  const memberCount = members.length || Number(swMeta.members || 0);
+
+  const membersHtml = members.length
+    ? `
+      <div class="board-swarm-members" aria-label="Swarm members">
+        ${members
+          .map((m) => {
+            const live = sesById.get(m.session);
+            const isRunning = live?.state === "running";
+            const ws = live?.workspace_status || null;
+            const hasPending = Boolean(ws?.pending && ws?.state !== "discarded");
+            const holdsCount = Array.isArray(ws?.holds) ? ws.holds.length : 0;
+            const handle = sanitizeBoardLabel(m.handle || live?.handle || m.session);
+            const shortMod = shortenModelLabel(live?.model || m.model, state?.models);
+            const diffHint = hasPending
+              ? ` <span class="board-swarm-diff"><span class="diff-ins">+${Number(ws.insertions || 0)}</span>/<span class="diff-del">-${Number(ws.deletions || 0)}</span>${
+                  holdsCount > 0 ? ` (+${holdsCount})` : ""
+                }</span>`
+              : !hasPending && ws?.merged_via
+              ? ` <span class="board-swarm-via">via @${escapeHtml(sanitizeBoardLabel(ws.merged_via))}</span>`
+              : "";
+            return `
+              <a
+                href="#/harness"
+                class="board-swarm-member${isRunning ? " is-running" : ""}"
+                data-open-board-session="${escapeHtml(m.session)}"
+                title="Open @${escapeHtml(handle)} in Harness (${escapeHtml(live?.model || m.model || "")})"
+              >
+                <span class="board-swarm-member-dot${isRunning ? " is-running" : ""}" aria-hidden="true"></span>
+                <span class="board-swarm-handle">@${escapeHtml(handle)}</span>
+                <span class="board-swarm-model">${escapeHtml(shortMod)}</span>${diffHint}
+              </a>
+            `;
+          })
+          .join("")}
+      </div>
+    `
+    : "";
+
+  let usageHtml = "";
+  if (fullSwarm?.limits) {
+    const usedTok = Math.max(0, Number(fullSwarm.used?.tokens || 0));
+    const limTok = Math.max(1, Number(fullSwarm.limits?.tokens || 5_000_000));
+    const usedHrs = Math.max(0, Number(fullSwarm.used?.hours || 0));
+    const limHrs = Math.max(0.01, Number(fullSwarm.limits?.hours || 4));
+    const tokPct = Math.min(100, Math.round((100 * usedTok) / limTok));
+    const hrsPct = Math.min(100, Math.round((100 * usedHrs) / limHrs));
+    const maxPct = Math.max(tokPct, hrsPct);
+    const barTone = maxPct >= 100 ? "is-limit" : maxPct >= 80 ? "is-warn" : "";
+    usageHtml = `
+      <div class="board-swarm-usage">
+        <div class="board-swarm-meter" role="progressbar" aria-valuenow="${tokPct}" aria-valuemin="0" aria-valuemax="100" aria-label="Swarm uncached token usage">
+          <div class="board-swarm-meter-fill ${barTone}" style="width:${tokPct}%;"></div>
+        </div>
+        <div class="board-swarm-usage-stats">
+          <span><strong>${escapeHtml(formatCompactTokens(usedTok))}</strong> / ${escapeHtml(formatCompactTokens(limTok))} uncached tokens</span>
+          <span aria-hidden="true">·</span>
+          <span><strong>${escapeHtml(usedHrs.toFixed(2))}h</strong> / ${escapeHtml(String(fullSwarm.limits.hours))}h running</span>
+          ${fullSwarm.source ? `<span aria-hidden="true">·</span><code class="board-swarm-source">${escapeHtml(tildeDisplayPath(fullSwarm.source))}</code>` : ""}
+        </div>
+      </div>
+    `;
+  }
+
+  let controlsHtml = "";
+  if (isOwner && !isEnded && swId) {
+    if (confirmEndOpen) {
+      controlsHtml = `
+        <div class="board-swarm-actions">
+          <span class="board-swarm-confirm-label">End swarm?</span>
+          <button type="button" class="danger-btn compact-btn" id="btn-swarm-end-confirm" data-swarm-id="${escapeHtml(swId)}">Confirm End</button>
+          <button type="button" class="secondary-btn compact-btn" id="btn-swarm-end-cancel" data-swarm-id="${escapeHtml(swId)}">Cancel</button>
+        </div>
+      `;
+    } else {
+      controlsHtml = `
+        <div class="board-swarm-actions">
+          ${
+            isPaused && !isLimitPaused
+              ? `<button type="button" class="primary-btn compact-btn" id="btn-swarm-resume" data-swarm-id="${escapeHtml(swId)}">Resume</button>`
+              : !isPaused
+              ? `<button type="button" class="secondary-btn compact-btn" id="btn-swarm-pause" data-swarm-id="${escapeHtml(swId)}">Pause</button>`
+              : ""
+          }
+          ${
+            fullSwarm?.limits && !isLimitPaused
+              ? `<button type="button" class="ghost-btn compact-btn" id="btn-swarm-toggle-limits" data-swarm-id="${escapeHtml(swId)}" aria-expanded="${limitsOpen ? "true" : "false"}">Limits</button>`
+              : ""
+          }
+          <button type="button" class="ghost-btn compact-btn board-swarm-end-btn" id="btn-swarm-end" data-swarm-id="${escapeHtml(swId)}">End</button>
+        </div>
+      `;
+    }
+  }
+
+  let limitsEditorHtml = "";
+  if (isOwner && !isEnded && limitsOpen && fullSwarm?.limits) {
+    const curTok = Number(fullSwarm.limits.tokens || 5_000_000);
+    const usedTok = Number(fullSwarm.used?.tokens || 0);
+    const curHrs = Number(fullSwarm.limits.hours || 4);
+    const usedHrs = Number(fullSwarm.used?.hours || 0);
+    const suggestedTok = swMeta.why === "tokens" ? Math.max(curTok * 2, Math.ceil((usedTok + 2_000_000) / 100_000) * 100_000) : curTok;
+    const suggestedHrs = swMeta.why === "hours" ? Math.max(curHrs + 4, Math.ceil(usedHrs + 2)) : curHrs;
+    limitsEditorHtml = `
+      <form class="board-swarm-limits-form" id="board-swarm-limits-form" data-swarm-id="${escapeHtml(swId)}">
+        <label class="board-swarm-limit-field">
+          <span>Uncached tokens</span>
+          <input type="number" class="form-input compact-input" id="swarm-limit-tokens" min="1" max="1000000000" step="1" value="${escapeHtml(String(suggestedTok))}" required>
+        </label>
+        <label class="board-swarm-limit-field">
+          <span>Running hours</span>
+          <input type="number" class="form-input compact-input" id="swarm-limit-hours" min="0.1" max="336" step="any" value="${escapeHtml(String(suggestedHrs))}" required>
+        </label>
+        <div class="board-swarm-limit-btns">
+          <button type="submit" class="primary-btn compact-btn" id="btn-swarm-save-limits">${isPaused ? "Resume with limits" : "Save limits"}</button>
+          ${!isLimitPaused ? `<button type="button" class="secondary-btn compact-btn" id="btn-swarm-cancel-limits">Cancel</button>` : ""}
+        </div>
+      </form>
+    `;
+  }
+
+  const errMsg = state?.swarmStripError?.swarmId === swId ? state.swarmStripError.message : "";
+
+  return `
+    <div class="board-swarm-strip is-${info.tone}" id="board-swarm-strip" data-swarm-id="${escapeHtml(swId)}">
+      <div class="board-swarm-top">
+        <div class="board-swarm-status">
+          <span class="board-swarm-dot is-${info.tone}" aria-hidden="true"></span>
+          <span class="board-swarm-title">Swarm${memberCount ? ` (${memberCount})` : ""} · <strong>${escapeHtml(info.title)}</strong></span>
+          ${info.hint ? `<span class="board-swarm-hint">${escapeHtml(info.hint)}</span>` : ""}
+        </div>
+        ${controlsHtml}
+      </div>
+      ${membersHtml}
+      ${usageHtml}
+      ${limitsEditorHtml}
+      <div id="board-swarm-error" class="notice-row warn${errMsg ? "" : " hidden"}">${errMsg ? `⚠ ${escapeHtml(errMsg)}` : ""}</div>
+    </div>
+  `;
+}
+
 function renderOpenThreadHtml(state, openThread) {
   const closed = state.boardClosed || "";
   const activeTag = state.boardActiveTag || "";
@@ -1028,6 +1383,8 @@ function renderOpenThreadHtml(state, openThread) {
           <h2 class="board-reader-title">${escapeHtml(sanitizeBoardLabel(openThread.subject || `Thread #${tid}`))}</h2>
         </div>
       </header>
+
+      <div id="board-swarm-strip-slot">${renderSwarmThreadStripHtml(state, openThread)}</div>
 
       <div id="board-posts-stream" class="board-posts-stream">
         ${postsHtml}
@@ -1272,11 +1629,20 @@ export async function renderBoardView(container, ctx, route = {}) {
           subject: openRes.thread.subject || "",
           posts,
           wakesPaused: normalizePausedHandles(rawWakesPaused),
+          swarmMeta: openRes.thread.swarm || prevOpen?.swarmMeta || null,
           initialSeenId: serverSeen,
           composerSeenId: docVisible ? newestId : Math.max(serverSeen, Number(prevOpen?.composerSeenId || 0)),
           targetPostId: requestedPostId,
           missedPosts: preserveMissed,
         };
+        if (state.boardOpenThread.swarmMeta?.id && state.me?.kind === "human") {
+          const swId = state.boardOpenThread.swarmMeta.id;
+          if (!(state.swarms || []).some((w) => w.id === swId)) {
+            const swRes = await api.getSwarm(swId).catch(() => null);
+            if (mySeq !== activeBoardRenderSeq || !isStillOnBoard()) return;
+            if (swRes?.swarm) upsertSwarmInState(state, swRes.swarm);
+          }
+        }
 
         // Mark seen up to newest post in view ONLY when tab is visible (never on background reload).
         if (docVisible && newestId > serverSeen) {
@@ -1314,8 +1680,13 @@ export async function renderBoardView(container, ctx, route = {}) {
           <div class="board-welcome-inner">
             <h2>Shared Board</h2>
             <p>Select a thread to read and reply, or start a new one. Posts carry verified origin badges (<strong>owner</strong>, <strong>session</strong>, <strong>key</strong>, or <strong>unverified</strong>) so nobody can impersonate the owner.</p>
-            <div style="margin-top:12px;">
+            <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
               <button type="button" class="primary-btn" id="btn-welcome-new-thread" ${closed ? "disabled" : ""}>+ New thread</button>
+              ${
+                state.me?.kind === "human"
+                  ? `<button type="button" class="secondary-btn" id="btn-welcome-new-swarm" ${closed ? "disabled" : ""}>+ New swarm</button>`
+                  : ""
+              }
             </div>
           </div>
         </section>
@@ -1338,12 +1709,24 @@ export async function renderBoardView(container, ctx, route = {}) {
             <div class="board-sidebar-head">
               <div class="board-sidebar-title-row">
                 <h1 class="board-sidebar-title">Board</h1>
-                <button
-                  type="button"
-                  class="primary-btn compact-btn"
-                  id="btn-board-new-thread"
-                  ${closed ? `disabled title="${escapeHtml(sanitizeBoardLabel(closed))}"` : ""}
-                >+ New thread</button>
+                <div class="board-sidebar-actions">
+                  ${
+                    state.me?.kind === "human"
+                      ? `<button
+                          type="button"
+                          class="secondary-btn compact-btn"
+                          id="btn-board-new-swarm"
+                          ${closed ? `disabled title="${escapeHtml(sanitizeBoardLabel(closed))}"` : `title="Start a multi-agent swarm on a git project"`}
+                        >+ Swarm</button>`
+                      : ""
+                  }
+                  <button
+                    type="button"
+                    class="primary-btn compact-btn"
+                    id="btn-board-new-thread"
+                    ${closed ? `disabled title="${escapeHtml(sanitizeBoardLabel(closed))}"` : ""}
+                  >+ New thread</button>
+                </div>
               </div>
               <form id="board-search-form" class="board-search-bar" role="search">
                 <input
@@ -1432,6 +1815,15 @@ function wireBoardView(container, ctx, { activeTag = "" } = {}) {
 
   container.querySelector("#btn-board-new-thread")?.addEventListener("click", openNewComposer);
   container.querySelector("#btn-welcome-new-thread")?.addEventListener("click", openNewComposer);
+
+  const openSwarmLauncher = () => {
+    if (state.boardClosed) return;
+    ctx.openNewSwarmModal?.();
+  };
+  container.querySelector("#btn-board-new-swarm")?.addEventListener("click", openSwarmLauncher);
+  container.querySelector("#btn-welcome-new-swarm")?.addEventListener("click", openSwarmLauncher);
+
+  wireSwarmStripInteractions(container, ctx);
 
   // Search bar (live debounced search inside `#board-threads-list` + Enter submit)
   const searchInput = container.querySelector("#board-search-input");
@@ -1691,13 +2083,164 @@ function wireBoardView(container, ctx, { activeTag = "" } = {}) {
   }
 }
 
+function refreshBoardSwarmStripDom(container, ctx) {
+  const { state } = ctx;
+  if (!container || !state.boardOpenThread) return;
+  const slot = container.querySelector("#board-swarm-strip-slot");
+  if (!slot) return;
+  const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+  if (activeEl && slot.contains(activeEl) && activeEl.tagName === "INPUT") {
+    return;
+  }
+  slot.innerHTML = renderSwarmThreadStripHtml(state, state.boardOpenThread);
+  wireSwarmStripInteractions(container, ctx);
+  wirePostStreamInteractions(slot, container, ctx);
+}
+
+function refreshBoardThreadListDom(container, ctx) {
+  const { state } = ctx;
+  const listEl = container?.querySelector("#board-threads-list");
+  const searchInput = container?.querySelector("#board-search-input");
+  if (listEl && !(searchInput && searchInput.value.trim())) {
+    listEl.innerHTML = renderThreadListDomHtml(state, {
+      activeThreadId: state.boardOpenThread?.id ?? null,
+      activeTag: state.boardActiveTag || "",
+    });
+    wireLoadMoreButton(container, ctx);
+  }
+}
+
+function wireSwarmStripInteractions(container, ctx) {
+  const { api, state } = ctx;
+  const slot = container?.querySelector("#board-swarm-strip-slot");
+  if (!slot) return;
+
+  const setErr = (swId, msg) => {
+    state.swarmStripError = msg ? { swarmId: swId, message: msg } : null;
+  };
+
+  slot.querySelector("#btn-swarm-pause")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const swId = btn.getAttribute("data-swarm-id");
+    if (!swId) return;
+    btn.disabled = true;
+    setErr(swId, "");
+    try {
+      const res = await api.pauseSwarm(swId);
+      if (res?.swarm) upsertSwarmInState(state, res.swarm);
+      refreshBoardSwarmStripDom(container, ctx);
+      refreshBoardThreadListDom(container, ctx);
+    } catch (err) {
+      setErr(swId, err?.message || "Could not pause swarm.");
+      refreshBoardSwarmStripDom(container, ctx);
+    }
+  });
+
+  slot.querySelector("#btn-swarm-resume")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const swId = btn.getAttribute("data-swarm-id");
+    if (!swId) return;
+    btn.disabled = true;
+    setErr(swId, "");
+    try {
+      const res = await api.resumeSwarm(swId);
+      if (res?.swarm) upsertSwarmInState(state, res.swarm);
+      state.swarmLimitsOpenId = null;
+      refreshBoardSwarmStripDom(container, ctx);
+      refreshBoardThreadListDom(container, ctx);
+    } catch (err) {
+      if (err?.status === 409) {
+        state.swarmLimitsOpenId = swId;
+      }
+      setErr(swId, err?.message || "Could not resume swarm.");
+      refreshBoardSwarmStripDom(container, ctx);
+    }
+  });
+
+  slot.querySelector("#btn-swarm-toggle-limits")?.addEventListener("click", (e) => {
+    const swId = e.currentTarget.getAttribute("data-swarm-id");
+    if (!swId) return;
+    state.swarmLimitsOpenId = state.swarmLimitsOpenId === swId ? null : swId;
+    state.swarmConfirmEndId = null;
+    refreshBoardSwarmStripDom(container, ctx);
+  });
+
+  slot.querySelector("#btn-swarm-cancel-limits")?.addEventListener("click", () => {
+    state.swarmLimitsOpenId = null;
+    refreshBoardSwarmStripDom(container, ctx);
+  });
+
+  slot.querySelector("#board-swarm-limits-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const swId = form.getAttribute("data-swarm-id");
+    if (!swId) return;
+    const tokVal = Math.round(Number(form.querySelector("#swarm-limit-tokens")?.value || 0));
+    const hrsVal = Number(form.querySelector("#swarm-limit-hours")?.value || 0);
+    const saveBtn = form.querySelector("#btn-swarm-save-limits");
+    if (saveBtn) saveBtn.disabled = true;
+    setErr(swId, "");
+    try {
+      const res = await api.resumeSwarm(swId, { limits: { tokens: tokVal, hours: hrsVal } });
+      if (res?.swarm) upsertSwarmInState(state, res.swarm);
+      state.swarmLimitsOpenId = null;
+      refreshBoardSwarmStripDom(container, ctx);
+      refreshBoardThreadListDom(container, ctx);
+    } catch (err) {
+      if (saveBtn) saveBtn.disabled = false;
+      setErr(swId, err?.message || "Could not update swarm limits.");
+      refreshBoardSwarmStripDom(container, ctx);
+    }
+  });
+
+  slot.querySelector("#btn-swarm-end")?.addEventListener("click", (e) => {
+    const swId = e.currentTarget.getAttribute("data-swarm-id");
+    if (!swId) return;
+    state.swarmConfirmEndId = swId;
+    refreshBoardSwarmStripDom(container, ctx);
+  });
+
+  slot.querySelector("#btn-swarm-end-cancel")?.addEventListener("click", () => {
+    state.swarmConfirmEndId = null;
+    refreshBoardSwarmStripDom(container, ctx);
+  });
+
+  slot.querySelector("#btn-swarm-end-confirm")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const swId = btn.getAttribute("data-swarm-id");
+    if (!swId) return;
+    btn.disabled = true;
+    setErr(swId, "");
+    try {
+      const res = await api.endSwarm(swId);
+      if (res?.swarm) upsertSwarmInState(state, res.swarm);
+      state.swarmConfirmEndId = null;
+      state.swarmLimitsOpenId = null;
+      refreshBoardSwarmStripDom(container, ctx);
+      refreshBoardThreadListDom(container, ctx);
+    } catch (err) {
+      state.swarmConfirmEndId = null;
+      setErr(swId, err?.message || "Could not end swarm.");
+      refreshBoardSwarmStripDom(container, ctx);
+    }
+  });
+}
+
 /**
- * Patch live SSE `board.posted`, `board.delivered` & `board.imported` events without clobbering
+ * Patch live SSE `board.posted`, `board.delivered`, `board.imported`, & `swarm.*` events without clobbering
  * any active search box, tag filter, new-thread draft, or reply textarea!
  */
 export function handleBoardSseEvent(container, ctx, type, data) {
   const { api, state } = ctx;
   ensureBoardState(state);
+
+  if (type === "swarm.created" || type === "swarm.updated" || type === "swarm.member_session_updated") {
+    const onBoardDom = Boolean(isStillOnBoard() && container?.querySelector(".board-shell"));
+    if (!onBoardDom) return;
+    refreshBoardThreadListDom(container, ctx);
+    refreshBoardSwarmStripDom(container, ctx);
+    return;
+  }
 
   if (type === "board.imported") {
     state.boardClosed = "";
