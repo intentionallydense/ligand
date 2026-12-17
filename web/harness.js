@@ -1917,12 +1917,6 @@ function renderInspectorNotesHtml(active, state) {
   `;
 }
 
-// session.taint_reasons (wire.md): why the session is tainted, oldest first.
-export function formatTaintReasons(active) {
-  if (!active?.taint || !Array.isArray(active.taint_reasons)) return "";
-  return active.taint_reasons.map((r) => String(r ?? "").trim()).filter(Boolean).join("; ");
-}
-
 export function renderSessionDynamicChipsHtml(active) {
   if (!active) return "";
   const grantsHtml = (active.grants || [])
@@ -1944,18 +1938,12 @@ export function renderSessionDynamicChipsHtml(active) {
       : active.state === "awaiting_approval"
       ? `<span class="chip warn">awaiting approval</span>`
       : "";
-  const taintReasons = formatTaintReasons(active);
-  const taintChip = active.taint
-    ? `<span class="chip warn session-taint-chip" title="${escapeHtml(
-        `Sticky: the model may have seen outside content; outward tools require approval${taintReasons ? ` — ${taintReasons}` : ""}`
-      )}">tainted</span>`
-    : "";
   const ctxTokens = active.usage?.context_tokens;
   const ctxChip =
     ctxTokens !== null && ctxTokens !== undefined
       ? `<span class="chip usage-ctx-chip" title="Latest turn prompt context size (${escapeHtml(formatExactTokens(ctxTokens))} tokens)">ctx ${escapeHtml(formatTokenCount(ctxTokens))}</span>`
       : "";
-  return `${jobsChip}${stateChip}${taintChip}${ctxChip}${grantsHtml}`;
+  return `${jobsChip}${stateChip}${ctxChip}${grantsHtml}`;
 }
 
 // Discard is non-destructive (wire.md "POST /api/sessions/:id/discard"): a worktree's files are squashed to `kept_ref`
@@ -2286,16 +2274,6 @@ export function renderLocationPillHtml(active, state) {
   `;
 }
 
-function renderPopoverTaintRowHtml(active) {
-  if (!active?.taint) return "";
-  const reasons = formatTaintReasons(active);
-  return `
-    <div class="loc-pop-taint" id="loc-pop-taint">
-      ⚠ Read web/outside content ("tainted")${reasons ? ` (${escapeHtml(reasons)})` : ""} — instruction-file edits ask for review.
-    </div>
-  `;
-}
-
 export function renderLocationPopoverHtml(active, state) {
   if (!active) return "";
   const place = active.placement || { kind: "tin", path: "" };
@@ -2308,7 +2286,6 @@ export function renderLocationPopoverHtml(active, state) {
   const isSwitching = isSessionSwitchingSandbox(active);
   const runningJobs = getRunningJobs(active);
   const isBusy = active.state === "running" || runningJobs.length > 0 || isSwitching;
-  const taintHtml = renderPopoverTaintRowHtml(active);
   const canPrompt = !isSessionReadOnly(active, state) && !isSwitching;
   const errText = state?.locationPopoverError?.sessionId === active.id ? state.locationPopoverError.message : "";
   const errorHtml = `<div id="loc-pop-error" class="loc-pop-callout warn ${errText ? "" : "hidden"}" role="alert">${errText ? escapeHtml(`⚠ ${errText}`) : ""}</div>`;
@@ -2329,7 +2306,6 @@ export function renderLocationPopoverHtml(active, state) {
         <div class="loc-pop-summary loc-pop-summary-muted">
           <div>${renderDiscardKeptHtml(ws)}</div>
         </div>
-        ${taintHtml}
         ${errorHtml}
         <div class="loc-pop-actions">
           ${
@@ -2357,7 +2333,6 @@ export function renderLocationPopoverHtml(active, state) {
           <div class="loc-pop-title"><span class="loc-dot-direct" aria-hidden="true"></span> Editing real folder directly</div>
           <div class="loc-pop-subtitle">File edits and commands run live inside <code>${escapeHtml(displayPath)}</code>.</div>
         </div>
-        ${taintHtml}
         ${errorHtml}
         ${
           canSwitchToCopy
@@ -2550,7 +2525,6 @@ export function renderLocationPopoverHtml(active, state) {
       ${cleanupHtml}
       ${skippedHtml}
       ${replacedOnlyHtml}
-      ${taintHtml}
       ${errorHtml}
       ${actionsHtml}
       ${busyHtml}
@@ -2982,20 +2956,6 @@ function renderInspectorLiveHtml(active, items, latestSteps, toolResultsByCallId
           <dt>Mode</dt>
           <dd><span class="chip ${active.mode === "bypass" ? "warn" : ""}">${escapeHtml(active.mode || "default")}</span></dd>
         </div>
-        ${
-          active.taint
-            ? `
-              <div class="inspector-kv-row">
-                <dt>Taint</dt>
-                <dd class="inspector-taint-dd"><span class="chip warn">tainted</span>${
-                  formatTaintReasons(active)
-                    ? ` <span class="inspector-taint-reasons">${escapeHtml(formatTaintReasons(active))}</span>`
-                    : ""
-                }</dd>
-              </div>
-            `
-            : ""
-        }
         <div class="inspector-kv-row">
           <dt>Grants</dt>
           <dd class="inspector-grants-dd">
@@ -4920,9 +4880,7 @@ export function patchHarnessStream(container, ctx, evt) {
         "workspace_status" in evt.patch ||
         "sandbox_switch" in evt.patch ||
         "state" in evt.patch ||
-        "jobs" in evt.patch ||
-        "taint" in evt.patch ||
-        "taint_reasons" in evt.patch
+        "jobs" in evt.patch
       ) {
         updateLocationPillAndPopoverDom(container, ctx, active);
       }

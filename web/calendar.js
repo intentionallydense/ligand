@@ -238,7 +238,7 @@ export async function renderCalendarView(container, ctx) {
               ${sourceLabel ? `<span class="chip">${escapeHtml(sourceLabel)}</span>` : ""}
               ${
                 ev.untrusted_notes
-                  ? `<span class="chip warn" title="External ICS body: reading notes into a session sets the per-turn taint bit">external ICS notes (taints session)</span>`
+                  ? `<span class="chip warn" title="External ICS event notes">external ICS notes</span>`
                   : ""
               }
             </div>

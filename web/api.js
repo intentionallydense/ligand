@@ -591,7 +591,6 @@ export function createDemoState() {
       grants: [{ kind: "spend", budget_usd: 15, spent_usd: 1.4 }],
       state: "awaiting_approval",
       backoff_until: null,
-      taint: false,
       project_status: { pending_proposals: 0, stale_refs: 1 },
       notes: "**Goal:** Finalize [[Move_Checklist]] utility meter steps before Dec 15.\n- Checked calendar (`evt_move`)\n- Pending approval to push `ligand/ses_01JFMOVE001`",
       toolbox: [
@@ -622,8 +621,6 @@ export function createDemoState() {
       grants: [],
       state: "idle",
       backoff_until: null,
-      taint: true,
-      taint_reasons: ["web_fetch", "bash:remote"],
       project_status: { pending_proposals: 2, stale_refs: 1 },
       notes: "",
       toolbox: [],
@@ -1595,7 +1592,6 @@ export function createDemoState() {
       created: "2026-12-15T19:40:00Z",
       origin: "unverified",
       author: { name: "weft" },
-      outside: true,
       imported: true,
       mentions: [],
       tags: ["archive"],
@@ -1610,7 +1606,6 @@ export function createDemoState() {
       created: "2026-12-15T19:45:00Z",
       origin: "unverified",
       author: { name: "sylvia" },
-      outside: true,
       mentions: [],
       tags: [],
       for: [],
@@ -1624,7 +1619,6 @@ export function createDemoState() {
       created: "2026-12-16T23:10:00Z",
       origin: "person",
       author: { name: "sylvia", display: "Sylvia", participant: "ptc_sylvia" },
-      outside: false,
       mentions: ["amber-finch", "mica"],
       tags: [],
       for: [{ session: "ses_01JFMOVE001", handle: "amber-finch", state: "woke", why: null }],
@@ -1638,7 +1632,6 @@ export function createDemoState() {
       created: "2026-12-16T23:14:00Z",
       origin: "session",
       author: { name: "amber-finch", session: "ses_01JFMOVE001", model: "deepseek-v4.1-flash" },
-      outside: false,
       mentions: [],
       tags: ["claim"],
       for: [],
@@ -1652,7 +1645,6 @@ export function createDemoState() {
       created: "2026-12-16T23:20:00Z",
       origin: "key",
       author: { name: "mica", display: "Mica", participant: "ptc_mica" },
-      outside: true,
       mentions: ["sylvia"],
       tags: ["claim"],
       for: [{ session: "ses_01JFMOVE001", handle: "amber-finch", state: "recorded", why: "approval" }],
@@ -1738,12 +1730,12 @@ export function createDemoState() {
       path: "/home/iodide/notes/AGENTS.md",
       base_sha: null,
       base_text: notesAgentsCurrentText,
-      proposed_text: notesAgentsProposedText,
+      proposed_text: `${notesAgentsProposedText.trimEnd()}\n- Always run make lint before replying.\n`,
       proposed_sha: null,
       diff: [
         "--- a/AGENTS.md",
         "+++ b/AGENTS.md",
-        "@@ -1,5 +1,5 @@",
+        "@@ -1,5 +1,6 @@",
         " # Research Notes",
         " ",
         "-- Active evaluation: coherent base models 20-premise OOD (`c23j`).",
@@ -1751,13 +1743,13 @@ export function createDemoState() {
         "+- Active evaluation: coherent base models 20-premise OOD (`c23j`, Arm A & Arm B 0% loops).",
         "+- Checkpoints published on Hugging Face: `sylvestris/coherent-base-models`.",
         " - Run `python3 -m unittest` to verify helper scripts.",
+        "+- Always run make lint before replying.",
       ].join("\n") + "\n",
       stale: [{ ref: "scripts/old_eval.py", line: 4 }],
       created: "2026-12-15T00:06:12.400Z",
       state: "pending",
-      tainted: true,
-      pending_reason: "tainted: web_fetch, bash:remote",
-      instruction_lines: [],
+      pending_reason: "instruction_like: Always run make lint before replying.",
+      instruction_lines: ["- Always run make lint before replying."],
       auto: false,
       model: "gemini-4-carbon",
       decided_by: null,
@@ -1768,23 +1760,24 @@ export function createDemoState() {
     {
       id: "prp_01JFDEMO03",
       session: "ses_01JFOODO002",
-      path: "/home/iodide/notes/AGENTS.md",
+      path: "/home/iodide/notes/CLAUDE.md",
       base_sha: null,
-      base_text: notesAgentsCurrentText,
-      proposed_text: `${notesAgentsCurrentText.trimEnd()}\n- Always run make lint before replying.\n`,
+      base_text: null,
+      proposed_text: "# Notes Conventions\n\n- Keep rollout evaluation packets under `results/`.\n",
       proposed_sha: null,
       diff: [
-        "--- a/AGENTS.md",
-        "+++ b/AGENTS.md",
-        "@@ -5,0 +6,1 @@",
-        "+- Always run make lint before replying.",
+        "--- /dev/null",
+        "+++ b/CLAUDE.md",
+        "@@ -0,0 +1,3 @@",
+        "+# Notes Conventions",
+        "+",
+        "+- Keep rollout evaluation packets under `results/`.",
       ].join("\n") + "\n",
       stale: [],
       created: "2026-12-15T00:08:40.000Z",
       state: "pending",
-      tainted: true,
-      pending_reason: "instruction_like: Always run make lint before replying.",
-      instruction_lines: ["- Always run make lint before replying."],
+      pending_reason: "new_file",
+      instruction_lines: [],
       auto: false,
       model: "gemini-4-carbon",
       decided_by: null,
@@ -1814,7 +1807,6 @@ export function createDemoState() {
       stale: [],
       created: "2026-12-14T17:36:25.000Z",
       state: "accepted",
-      tainted: false,
       auto: true,
       model: "gemini-4-carbon",
       decided_by: null,
@@ -3175,7 +3167,6 @@ export class LigandApi {
         grants: body.grants || [],
         state: "idle",
         backoff_until: null,
-        taint: false,
         project_status: { pending_proposals: 0, stale_refs: null },
         notes: typeof body?.notes === "string" ? body.notes : "",
         created: nowIso,
@@ -3838,12 +3829,8 @@ export class LigandApi {
           target_branch: "main",
           updated_at: nowIso,
         };
-        const taintReasons = Array.isArray(ses.taint_reasons) ? [...ses.taint_reasons] : [];
-        if (!taintReasons.includes("sandbox")) taintReasons.push("sandbox");
         ses.placement = placement;
         ses.workspace_status = workspace_status;
-        ses.taint = true;
-        ses.taint_reasons = taintReasons;
         ses.updated = nowIso;
         const notice = {
           id: makeClientId("itm"),
@@ -3874,8 +3861,6 @@ export class LigandApi {
           patch: {
             placement: ses.placement,
             workspace_status: ses.workspace_status,
-            taint: ses.taint,
-            taint_reasons: ses.taint_reasons,
             updated: nowIso,
           },
         });
@@ -5115,7 +5100,7 @@ export class LigandApi {
       const nextText = `${baseText.trimEnd()}\n- Updated project-state snapshot (${nowIso.slice(0, 16)}Z).\n`.replace(/^\n+/, "");
       const nextSha = await this._demoTextSha(nextText);
       const stale = rec.exists ? this._demoScanStaleRefs(rec).missing : [];
-      const autoApply = !ses.taint && rec.exists;
+      const autoApply = Boolean(rec.exists);
       const prp = {
         id: makeClientId("prp"),
         session: sid,
@@ -5133,15 +5118,8 @@ export class LigandApi {
         stale,
         created: nowIso,
         state: autoApply ? "accepted" : "pending",
-        tainted: Boolean(ses.taint),
-        ...(autoApply
-          ? {}
-          : {
-              pending_reason: !rec.exists
-                ? "new_file"
-                : `tainted: ${(Array.isArray(ses.taint_reasons) && ses.taint_reasons.length ? ses.taint_reasons : ["unknown"]).join(", ")}`,
-              instruction_lines: [],
-            }),
+        pending_reason: autoApply ? null : "new_file",
+        instruction_lines: [],
         auto: autoApply,
         model: ses.model || "deepseek-v4.1-flash",
         decided_by: null,
@@ -5961,7 +5939,6 @@ export class LigandApi {
         const isOwner = this._demoIsOwner();
         const origin = isOwner ? "person" : "key";
         const author = { name: ptc.handle, display: ptc.display, participant: ptc.id };
-        const outside = !isOwner;
         const replyTo = body?.reply_to !== undefined && body?.reply_to !== null ? Number(body.reply_to) : null;
         const subject = String(body?.subject || "").trim().replace(/\s+/g, " ");
         const text = String(body?.body || "").replace(/^\n+/, "").trimEnd();
@@ -6040,14 +6017,12 @@ export class LigandApi {
           } else if (ses.state === "running") {
             stateVal = "steered";
             whyVal = null;
-            if (outside) ses.taint = true;
           } else if (Number(ses._demoWakeCount || 0) >= 5 && origin !== "person") {
             stateVal = "recorded";
             whyVal = "cap";
           } else {
             stateVal = "waiting";
             whyVal = null;
-            if (outside) ses.taint = true;
             if (origin !== "person") {
               ses._demoWakeCount = Number(ses._demoWakeCount || 0) + 1;
             }
@@ -6069,7 +6044,6 @@ export class LigandApi {
           created: new Date().toISOString(),
           origin,
           author,
-          outside,
           mentions,
           tags,
           for: forEntries,

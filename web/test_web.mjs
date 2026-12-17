@@ -98,7 +98,6 @@ import {
   renderUnifiedDiffHtml,
   getPendingMergeEntries,
   isImageAttachment,
-  formatTaintReasons,
   renderDiscardKeptHtml,
   DISCARD_CONFIRM_TEXT,
   buildDiscardConfirmText,
@@ -2138,7 +2137,7 @@ test("Assembled Prompt base64 image collapsing (#261) prevents huge data:image p
   assert.doesNotMatch(html, /AAAAAAAAAAAAAAAAAAAA/);
 });
 
-test("Project-State proposals (pending/tainted/accept/dismiss/revert), badges, usage kind 'project', & diff-pinned merge (#265)", async () => {
+test("Project-State proposals (pending/new_file/instruction_like/accept/dismiss/revert), badges, usage kind 'project', & diff-pinned merge (#265)", async () => {
   const api = new LigandApi();
   api.demoMode = true;
 
@@ -2157,14 +2156,14 @@ test("Project-State proposals (pending/tainted/accept/dismiss/revert), badges, u
   const usageHtml = renderInspectorUsageHtml(ses);
   assert.match(usageHtml, /<span class="chip" title="Project-state passes">project<\/span>/);
 
-  // 2. Proposals list & Inspector Project State card (pending_reason, tainted, stale, auto-applied revert)
+  // 2. Proposals list & Inspector Project State card (pending_reason, stale, auto-applied revert, no taint marks)
   const propRes = await api.listProjectProposals({ sessionId: "ses_01JFOODO002" });
   assert.equal(propRes.proposals.length, 3);
-  const pendingProp = propRes.proposals.find((p) => p.state === "pending" && p.pending_reason?.startsWith("tainted"));
-  const instrProp = propRes.proposals.find((p) => p.state === "pending" && p.pending_reason?.startsWith("instruction_like"));
-  assert.ok(instrProp && instrProp.instruction_lines.length === 1);
+  const pendingProp = propRes.proposals.find((p) => p.state === "pending" && p.pending_reason?.startsWith("instruction_like"));
+  const newFileProp = propRes.proposals.find((p) => p.state === "pending" && p.pending_reason === "new_file");
+  assert.ok(pendingProp && pendingProp.instruction_lines.length === 1);
+  assert.ok(newFileProp && newFileProp.base_sha === null);
   const autoProp = propRes.proposals.find((p) => p.state === "accepted" && p.auto === true);
-  assert.ok(pendingProp && pendingProp.tainted === true && pendingProp.pending_reason);
   assert.ok(autoProp);
 
   const mockState = {
@@ -2178,9 +2177,8 @@ test("Project-State proposals (pending/tainted/accept/dismiss/revert), badges, u
   assert.match(inspHtml, /Prompts…/);
   assert.match(inspHtml, /2 pending/);
   assert.match(inspHtml, /1 stale/);
-  assert.match(inspHtml, /From tainted session — verify carefully/);
-  assert.match(inspHtml, /Tainted session/);
-  assert.match(inspHtml, /web_fetch, bash:remote/);
+  assert.doesNotMatch(inspHtml, /tainted/i);
+  assert.match(inspHtml, /New file/);
   assert.match(inspHtml, /Instruction-like lines/);
   assert.match(inspHtml, /Always run make lint before replying\./);
   assert.match(inspHtml, /scripts\/old_eval\.py:4/);
@@ -2197,7 +2195,7 @@ test("Project-State proposals (pending/tainted/accept/dismiss/revert), badges, u
   assert.match(sbInspHtml, /id="btn-run-project-state" disabled/);
   await assert.rejects(() => api.runSessionProjectState("ses_01JFMOVE001"), (err) => err.status === 409);
 
-  // 3. Revert auto-applied proposal -> restores previous file -> pending proposal now gets 409 stale!
+  // 3. Revert auto-applied proposal -> restores previous file -> pending proposal on same file now gets 409 stale!
   const reverted = await api.revertProjectProposal(autoProp.id);
   assert.equal(reverted.state, "reverted");
   await assert.rejects(
@@ -2206,15 +2204,22 @@ test("Project-State proposals (pending/tainted/accept/dismiss/revert), badges, u
   );
   const dismissed = await api.dismissProjectProposal(pendingProp.id);
   assert.equal(dismissed.state, "dismissed");
-  await api.dismissProjectProposal(instrProp.id);
+  await api.dismissProjectProposal(newFileProp.id);
   assert.equal((await api.getSession("ses_01JFOODO002")).session.project_status.pending_proposals, 0);
 
-  // 4. Manual POST /api/sessions/:id/project-state creates a fresh pending proposal (tainted session) -> accept succeeds
-  const runRes = await api.runSessionProjectState("ses_01JFOODO002");
+  // 4. Manual POST /api/sessions/:id/project-state auto-applies on existing AGENTS.md, and stays pending (`new_file`) on missing AGENTS.md
+  const autoRun = await api.runSessionProjectState("ses_01JFOODO002");
+  assert.equal(autoRun.proposal.state, "accepted");
+  assert.equal(autoRun.proposal.auto, true);
+  assert.equal(autoRun.proposal.pending_reason, null);
+
+  const freshSes = await api.createSession({ model: "gemini-4-carbon", placement: { kind: "tin", path: "/home/iodide/fresh-repo" } });
+  const runRes = await api.runSessionProjectState(freshSes.id);
   assert.ok(runRes.proposal && runRes.proposal.state === "pending");
+  assert.equal(runRes.proposal.pending_reason, "new_file");
   upsertSessionProposal(mockState, runRes.proposal);
   patchSessionProposal(mockState, runRes.proposal.id, { note: "patched via SSE" });
-  assert.equal(mockState.proposalsBySession.get("ses_01JFOODO002")[0].note, "patched via SSE");
+  assert.equal(mockState.proposalsBySession.get(freshSes.id)[0].note, "patched via SSE");
 
   const accepted = await api.acceptProjectProposal(runRes.proposal.id);
   assert.equal(accepted.state, "accepted");
@@ -2345,7 +2350,7 @@ test("Live server: Prompts & Project State E2E (/api/prompt/base CAS+reset, proj
   }
 });
 
-test("#266 review-fix wire contract: fingerprint merge, non-destructive discard, pending_reason/instruction_lines, taint_reasons, job_wake_paused, interrupted, same_as", async () => {
+test("#266 review-fix wire contract: fingerprint merge, non-destructive discard, pending_reason/instruction_lines, job_wake_paused, interrupted, same_as", async () => {
   const api = new LigandApi();
   api.demoMode = true;
   const participantById = new Map();
@@ -2401,22 +2406,12 @@ test("#266 review-fix wire contract: fingerprint merge, non-destructive discard,
   assert.match(instrHtml, /Always run make lint/);
   assert.match(instrHtml, /&lt;script&gt;/);
   assert.doesNotMatch(instrHtml, /<script>/);
-  const taintHtml = renderProposalReasonHtml({ pending_reason: "tainted: bash:remote, hook:UserPromptSubmit", instruction_lines: [] });
-  assert.match(taintHtml, /Tainted session/);
-  assert.match(taintHtml, /bash:remote, hook:UserPromptSubmit/);
   assert.match(renderProposalReasonHtml({ pending_reason: "new_file" }), /New file/);
   assert.equal(renderProposalReasonHtml({ pending_reason: null }), "");
   const runRes = await api.runSessionProjectState("ses_01JFOODO002");
-  assert.equal(runRes.proposal.pending_reason, "tainted: web_fetch, bash:remote");
-
-  // (4) taint_reasons in the tainted chip tooltip
-  const tainted = { id: "ses_x", state: "idle", taint: true, taint_reasons: ["bash:remote", 'web_fetch:"<x>"'] };
-  assert.equal(formatTaintReasons(tainted), 'bash:remote; web_fetch:"<x>"');
-  const chips = renderSessionDynamicChipsHtml(tainted);
-  assert.match(chips, /session-taint-chip/);
-  assert.match(chips, /bash:remote; web_fetch:&quot;&lt;x&gt;&quot;/);
-  assert.equal(formatTaintReasons({ taint: false, taint_reasons: ["bash:remote"] }), "");
-  assert.match(renderSessionDynamicChipsHtml({ id: "y", taint: true }), />tainted</);
+  assert.equal(runRes.proposal.state, "accepted");
+  assert.equal(runRes.proposal.pending_reason, null);
+  assert.doesNotMatch(renderSessionDynamicChipsHtml({ id: "ses_x", state: "idle" }), /tainted/i);
 
   // (5) job_wake_paused notice renders as a warning
   const pausedHtml = renderSingleItemHtml(
@@ -3891,8 +3886,7 @@ test("Demo POST /api/sessions/:id/sandbox & switchActiveSessionSandbox controlle
   );
   const onRes = await api.switchSessionSandbox(ses.id, { on: true, allow_dirty: true });
   assert.equal(onRes.session.placement.kind, "sandbox");
-  assert.equal(onRes.session.taint, true);
-  assert.ok(onRes.session.taint_reasons.includes("sandbox"));
+  assert.equal("taint" in onRes.session, false);
   const snapOn = await api.getSession(ses.id);
   const onNotice = snapOn.items.find((i) => i.type === "notice" && i.kind === "sandbox" && i.on === true);
   assert.ok(onNotice && onNotice.uncommitted?.count === 2 && onNotice.model_text);
@@ -4067,7 +4061,7 @@ test("Live server: Session Archiving (7551aa9) & Mid-Session Sandbox Switch + Re
       }
       const onRes = await api.switchSessionSandbox(ses.id, { on: true, allow_dirty: true });
       assert.equal(onRes.session.placement.kind, "sandbox");
-      assert.equal(onRes.session.taint, true);
+      assert.equal("taint" in onRes.session, false);
 
       // Verify notice item {kind:"sandbox", on:true, model_text}
       const snapOn = await api.getSession(ses.id);
@@ -4636,8 +4630,6 @@ test("Option A 1-line header & Unified Location Pill states, context mini-ring, 
     title: "Refactor parser",
     state: "idle",
     mode: "bypass",
-    taint: true,
-    taint_reasons: ["web_fetch"],
     placement: { kind: "tin", path: "/home/iodide/projects/ligand" },
     usage: { context_tokens: 18400 },
   };
@@ -4750,7 +4742,7 @@ test("Option A 1-line header & Unified Location Pill states, context mini-ring, 
   assert.doesNotMatch(headerSlice, /id="btn-manage-grants"/, "+ Grant moved out of header");
 });
 
-test("Option A Anchored Location Popover: plain-words taint, Review & merge, inline Throw away sub-tray with lost_on_discard, direct & discarded modes", () => {
+test("Option A Anchored Location Popover: Review & merge, inline Throw away sub-tray with lost_on_discard, direct & discarded modes (no taint marks)", () => {
   const humanState = {
     me: { id: "ptc_sylvia", kind: "human" },
     features: { sandboxes: true },
@@ -4758,13 +4750,11 @@ test("Option A Anchored Location Popover: plain-words taint, Review & merge, inl
     locationThrowAwayExpanded: false,
   };
 
-  // 1. Active isolated copy with pending changes, taint, conflict, and lost_on_discard
+  // 1. Active isolated copy with pending changes, conflict, and lost_on_discard
   const copySes = {
     id: "ses_pop_1",
     handle: "web-ui",
     state: "idle",
-    taint: true,
-    taint_reasons: ["web_fetch"],
     placement: { kind: "sandbox", workspace: "worktree", source: "/home/iodide/projects/ligand", path: "/tmp/sbx" },
     workspace_status: {
       state: "active",
@@ -4796,7 +4786,8 @@ test("Option A Anchored Location Popover: plain-words taint, Review & merge, inl
   assert.match(popCollapsed, /merges → <code>main<\/code>/);
   assert.match(popCollapsed, /2 ahead · 1 behind/);
   assert.match(popCollapsed, /Ask agent to rebase/);
-  assert.match(popCollapsed, /Read web\/outside content \("tainted"\) \(web_fetch\) — instruction-file edits ask for review\./);
+  assert.doesNotMatch(popCollapsed, /tainted/i);
+  assert.doesNotMatch(popCollapsed, /id="loc-pop-taint"/);
   assert.match(popCollapsed, /Review &amp; merge…/);
   assert.match(popCollapsed, /id="btn-toggle-throw-away"/);
   assert.match(popCollapsed, /Throw away these changes/);
@@ -4814,7 +4805,6 @@ test("Option A Anchored Location Popover: plain-words taint, Review & merge, inl
   // 2. Clean copy shows Work in real folder + Start a fresh copy + View diff…
   const cleanCopy = {
     ...copySes,
-    taint: false,
     workspace_status: { state: "active", workspace: "overlay", pending: false, files: 0 },
   };
   const cleanPop = renderLocationPopoverHtml(cleanCopy, humanState);
@@ -4823,7 +4813,6 @@ test("Option A Anchored Location Popover: plain-words taint, Review & merge, inl
   assert.match(cleanPop, /id="loc-btn-work-real"[^>]*>Work in real folder</);
   assert.match(cleanPop, /id="loc-btn-fresh-copy"[^>]*>Start a fresh copy</);
   assert.match(cleanPop, /View diff…/);
-  assert.doesNotMatch(cleanPop, /id="loc-pop-taint"/);
 
   // 3. Direct mode shows Work in an isolated copy
   const directSes = {
@@ -6584,7 +6573,6 @@ test("Board demo API & DOM lifecycle (unread, seen_id, missed race, closed banne
       created: "2026-12-16T23:35:00Z",
       origin: "key",
       author: { name: "weft", participant: "ptc_weft" },
-      outside: true,
       mentions: [],
       tags: ["live"],
     },
@@ -6741,7 +6729,7 @@ test("Live server: Board E2E (unconfigured 404, 4 origins incl. door key 'sylvia
       const doorApi = new LigandApi(`http://127.0.0.1:${port}`);
       doorApi.token = doorKey;
 
-      // 1. Owner starts thread (#1) -> origin "person", outside: false
+      // 1. Owner starts thread (#1) -> origin "person", no `outside` mark
       const created1 = await ownerApi.createBoardPost({
         subject: "Coordinating step (a)",
         body: "Kickoff post from owner. @mica please #claim the UI slice.",
@@ -6749,20 +6737,20 @@ test("Live server: Board E2E (unconfigured 404, 4 origins incl. door key 'sylvia
       });
       assert.equal(created1.post.id, 1);
       assert.equal(created1.post.origin, "person");
-      assert.equal(created1.post.outside, false);
+      assert.equal("outside" in created1.post, false);
       assert.deepEqual(created1.post.tags, ["claim"]);
 
-      // 2. Mica replies (#2) -> origin "key", outside: true
+      // 2. Mica replies (#2) -> origin "key", no `outside` mark
       const created2 = await micaApi.createBoardPost({
         replyTo: 1,
         body: "#claim Taking `web/board.js` after reading #1!",
       });
       assert.equal(created2.post.id, 2);
       assert.equal(created2.post.origin, "key");
-      assert.equal(created2.post.outside, true);
+      assert.equal("outside" in created2.post, false);
       assert.deepEqual(created2.post.tags, ["claim"]);
 
-      // 3. Door key writes post claiming `says: "sylvia"` (#3) -> origin "unverified", outside: true, and blocked on /api/me
+      // 3. Door key writes post claiming `says: "sylvia"` (#3) -> origin "unverified" (no `outside` mark), and blocked on /api/me
       await assert.rejects(
         () => doorApi.request("GET", "/api/me"),
         (err) => err.status === 403
@@ -6774,7 +6762,7 @@ test("Live server: Board E2E (unconfigured 404, 4 origins incl. door key 'sylvia
       });
       assert.equal(doorRes.post.id, 3);
       assert.equal(doorRes.post.origin, "unverified");
-      assert.equal(doorRes.post.outside, true);
+      assert.equal("outside" in doorRes.post, false);
       const cardHtml = renderBoardPostCardHtml(doorRes.post, { threadId: 1 });
       assert.match(cardHtml, /post-origin-unverified/);
       assert.match(cardHtml, /unverified, says it is <code>sylvia<\/code>/);
@@ -7057,7 +7045,7 @@ test("Board Step (b): post delivery footers, wakes_paused UI, SSE board.delivere
     /<code>a<\/code>, <code>b<\/code>, and <code>c&lt;img&gt;<\/code> have been woken 5 times without you; your reply starts them again\./
   );
 
-  // 4. Demo rules: outside/key post steers into running `on tin` session (marking taint); 5 wakes hit cap; owner reply clears `wakes_paused`
+  // 4. Demo rules: key post steers into running `on tin` session (no taint marks); 5 wakes hit cap; owner reply clears `wakes_paused`
   const api = new LigandApi();
   api.demoMode = true;
   await api.bootstrap();
@@ -7065,18 +7053,18 @@ test("Board Step (b): post delivery footers, wakes_paused UI, SSE board.delivere
   const moveSes = api.demo.sessions.find((s) => s.id === "ses_01JFMOVE001");
   moveSes.state = "idle";
   const tinSes = api.demo.sessions.find((s) => s.id === "ses_01JFOODO002");
-  tinSes.taint = false;
-  tinSes.state = "running"; // running untainted `on tin` session
+  tinSes.state = "running";
 
-  api.setDemoActor("ptc_mica"); // `key` (`outside: true`)
-  const outsideToRunningTin = await api.createBoardPost({
+  api.setDemoActor("ptc_mica");
+  const keyToRunningTin = await api.createBoardPost({
     replyTo: 960,
     body: "Hey @quartz-heron check this out",
   });
-  assert.deepEqual(outsideToRunningTin.post.for, [
+  assert.equal("outside" in keyToRunningTin.post, false);
+  assert.deepEqual(keyToRunningTin.post.for, [
     { session: "ses_01JFOODO002", handle: "quartz-heron", state: "steered", why: null },
   ]);
-  assert.equal(tinSes.taint, true);
+  assert.equal("taint" in tinSes, false);
 
   // Trigger 5 consecutive wakes on sandboxed `amber-finch`, then verify 6th hits `why: "cap"` & `wakes_paused`
   for (let i = 1; i <= 5; i++) {
@@ -7227,7 +7215,7 @@ test("Board Step (b): post delivery footers, wakes_paused UI, SSE board.delivere
   assert.match(verbatimTextHtml, /⟨U\+202E⟩&lt;script&gt;/);
 });
 
-test("Live server: Board Step (b) E2E (outside + owner burst wake on tin, taint mark, post.for, SSE board.delivered, and real notice item rendering)", async () => {
+test("Live server: Board Step (b) E2E (key + owner burst wake on tin, no taint/outside marks, post.for, SSE board.delivered, and real notice item rendering)", async () => {
   const rootDir = mkdtempSync(join(tmpdir(), "ligand-board-stepb-e2e-"));
   const serverDir = join(dirname(fileURLToPath(import.meta.url)), "..", "server");
   const env = { ...process.env, HOME: join(rootDir, "home") };
@@ -7284,18 +7272,19 @@ test("Live server: Board Step (b) E2E (outside + owner burst wake on tin, taint 
       const handle = tinSes.handle;
       assert.ok(handle);
 
-      // 1. Key (`outside: true`) post naming untainted `on tin` session -> delivered like any other (`state: "waiting", why: null`)
+      // 1. Key post naming `on tin` session -> delivered like any other (`state: "waiting", why: null`, no `outside` field)
       const keyPost = await micaApi.createBoardPost({
-        subject: "Outside delivery test",
+        subject: "Board delivery test",
         body: `Ping @${handle} from external key`,
       });
+      assert.equal("outside" in keyPost.post, false);
       assert.deepEqual(keyPost.post.for, [
         { session: tinSes.id, handle, state: "waiting", why: null },
       ]);
       const card1Html = renderBoardPostCardHtml(keyPost.post, { knownSessionIds: new Set([tinSes.id]) });
       assert.match(card1Html, /waking <button[^>]*>@/);
 
-      // 2. Owner (`origin: "person"`) post naming `on tin` session within the 2s burst window -> both coalesce into one `woke` turn + `notice` item (`kind: "board"`, `person: true`) + session marked tainted
+      // 2. Owner (`origin: "person"`) post naming `on tin` session within the 2s burst window -> both coalesce into one `woke` turn + `notice` item (`kind: "board"`, `person: true`)
       const ownerPost = await ownerApi.createBoardPost({
         replyTo: keyPost.post.id,
         body: `@${handle} please review #${keyPost.post.id} now.`,
@@ -7328,7 +7317,7 @@ test("Live server: Board Step (b) E2E (outside + owner burst wake on tin, taint 
       assert.ok(!evResp || evResp.status === 200);
 
       const snap = await ownerApi.getSession(tinSes.id);
-      assert.ok(snap.session?.taint, "delivering outside board post must taint the receiving session");
+      assert.equal("taint" in (snap.session || {}), false);
       const boardNotice = snap.items.find((it) => it.type === "notice" && it.kind === "board");
       assert.ok(boardNotice, "session items must include kind='board' notice");
       assert.equal(boardNotice.person, true);

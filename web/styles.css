@@ -1708,8 +1708,6 @@ details[open] > summary .disclosure-chevron {
 
 .notice-row.job-wake-paused-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 
-.inspector-taint-reasons { font-size: 11.5px; color: var(--text-secondary); overflow-wrap: anywhere; }
-
 .notice-row.hook-notice {
   align-items: flex-start;
   flex-wrap: wrap;
@@ -4515,12 +4513,6 @@ details[open] > summary .disclosure-chevron {
   overflow-wrap: anywhere;
 }
 
-.proposal-taint-warn {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
 .proposal-stale-note {
   font-size: 11.5px;
   color: var(--text-secondary);
@@ -6740,16 +6732,6 @@ details[open] > summary .disclosure-chevron {
   overflow-wrap: anywhere;
 }
 
-.loc-pop-taint {
-  padding: 7px 9px;
-  border-radius: var(--radius-sm);
-  background: var(--warn-soft);
-  color: var(--warn);
-  font-size: 12px;
-  line-height: 1.4;
-  overflow-wrap: anywhere;
-}
-
 .loc-pop-callout {
   display: flex;
   flex-direction: column;
@@ -7708,15 +7690,6 @@ details[open] > summary .disclosure-chevron {
   font-family: var(--mono);
   font-size: 11.5px;
   color: var(--muted);
-}
-
-.board-outside-pill {
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  border: 1px solid var(--line-strong);
-  color: var(--muted);
-  background: var(--surface-2);
 }
 
 /* 4 Unmistakable Origin Badges (person, session, key, unverified) */

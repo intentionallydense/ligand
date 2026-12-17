@@ -54,7 +54,7 @@ export function renderSymlinkedProjectFileHtml(selected, files = []) {
   `;
 }
 
-// Why a project-state proposal wasn't auto-applied (wire.md "pending_reason"): `new_file`, `tainted: <reasons>`,
+// Why a project-state proposal wasn't auto-applied (wire.md "pending_reason"): `new_file`
 // or `instruction_like: <lines>` (the flagged lines are also in `instruction_lines`).
 export function renderProposalReasonHtml(p) {
   const reason = typeof p?.pending_reason === "string" ? p.pending_reason.trim() : "";
@@ -67,9 +67,6 @@ export function renderProposalReasonHtml(p) {
     label = "New file";
     detail = "creating an instruction file always needs a human";
     tone = "accent";
-  } else if (reason.startsWith("tainted")) {
-    label = "Tainted session";
-    detail = reason.replace(/^tainted:?\s*/, "");
   } else if (reason.startsWith("instruction_like")) {
     label = "Instruction-like lines";
     detail = lines.length ? "" : reason.replace(/^instruction_like:?\s*/, "");
@@ -933,11 +930,6 @@ export function renderInspectorProjectStateHtml(active, state) {
             ${p.model ? `<span class="proposal-model">${escapeHtml(p.model)}</span>` : ""}
           </div>
           ${renderProposalReasonHtml(p)}
-          ${
-            p.tainted
-              ? `<div class="proposal-taint-warn"><span class="chip warn">⚠ From tainted session — verify carefully</span></div>`
-              : ""
-          }
           ${p.note ? `<div class="proposal-stale-note">${escapeHtml(p.note)}</div>` : ""}
           ${staleFixHtml}
           <div class="proposal-diff-box">${renderUnifiedDiffHtml(p.diff || "")}</div>

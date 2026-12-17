@@ -441,11 +441,6 @@ export function renderBoardPostCardHtml(
       ? `<a href="#/board/${parent}${tagQs}" class="board-reply-parent" data-board-jump="${parent}" title="Jump to post #${parent}">↳ #${parent}</a>`
       : "";
 
-  const outsideHtml =
-    post?.outside && origin !== "key" && origin !== "unverified"
-      ? `<span class="board-outside-pill" title="Session had read outside text before posting (reading this post taints untainted sessions)">outside</span>`
-      : "";
-
   const bodyHtml = renderBoardMarkdown(post?.body || "", { knownSlugs });
   const inlineTags = new Set();
   for (const m of bodyHtml.matchAll(/data-board-tag="([^"]+)"/g)) {
@@ -488,7 +483,6 @@ export function renderBoardPostCardHtml(
           ${parentHtml}
         </div>
         <div class="board-post-head-right">
-          ${outsideHtml}
           <time class="board-post-time" datetime="${escapeHtml(String(post?.created || ""))}">${escapeHtml(
             formatBoardTime(post?.created)
           )}</time>
