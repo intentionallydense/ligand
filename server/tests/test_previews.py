@@ -335,14 +335,20 @@ class Previews(unittest.TestCase):
     def test_a_websockets_browser_leaves(self):
         """Also while the dev server takes nothing: no thread stays behind for it."""
         jar = self.enter()
-        for said in (b"", b"x" * 300000):
+        self.addCleanup(setattr, PV, "STALL", PV.STALL)
+        PV.STALL = 2.0
+        for said in (b"", b"x" * 300_000, b"x" * 20_000_000):      # the last is more than everything on the way holds
             Dev.release.clear()
             with socket.create_connection(("127.0.0.1", self.port), 5) as s:
                 s.sendall(f"GET /deaf HTTP/1.1\r\nHost: {self.host}\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: x=1\r\n"
                           f"Cookie: {jar['Cookie']}\r\n\r\n".encode())
                 self.assertTrue(s.recv(1000).startswith(b"HTTP/1.1 101"))
                 busy = threading.active_count()
-                s.sendall(said)
+                s.settimeout(1)
+                try:
+                    s.sendall(said)
+                except TimeoutError:
+                    pass
             end = time.monotonic() + 5
             while threading.active_count() >= busy and time.monotonic() < end:
                 time.sleep(0.02)

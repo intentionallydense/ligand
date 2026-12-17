@@ -5,6 +5,7 @@ Server side: `session.previews`, one-time tickets, and a proxy on names of its o
 keeps the pages, which agents wrote, apart from ligand and from each other."""
 from __future__ import annotations
 
+import contextlib
 import html
 import http.client
 import io
@@ -186,6 +187,7 @@ T.INTERNAL["preview_ports"] = preview_ports
 TICKET_SECS = 60
 GRANT_SECS = 12 * 3600      # since it was last used
 MAX_PORTS = 20
+STALL = 120.0
 PARAM = "_ticket"
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"}
 NOT_UP = HOP | {"host", "cookie", "origin", "referer", "expect", "content-length", "forwarded", "x-real-ip"}
@@ -444,7 +446,7 @@ class Previews:
     def _answer(self, h, up, resp, method: str, own: str, port: int) -> None:
         switched = resp.status == 101
         bare = switched or method == "HEAD" or resp.status in (204, 304)
-        size = resp.length if not bare else resp.getheader("Content-Length") if method == "HEAD" or resp.status == 304 else None
+        size = resp.length if not bare else resp.getheader("Content-Length") if resp.status == 304 or method == "HEAD" and resp.status != 204 else None
         if size is not None and not re.fullmatch(r"[0-9]{1,18}", str(size)):
             size = None
         chunked = not bare and size is None and h.request_version == "HTTP/1.1"
@@ -492,30 +494,45 @@ class Previews:
 
     @staticmethod
     def _both_ways(h, up, fp) -> None:
-        """A WebSocket: what one says goes to the other, until either leaves or both are silent for hours."""
+        """A WebSocket: what one says goes to the other, until either leaves, takes nothing for STALL seconds, or both are silent for hours."""
         h.close_connection = True
         a, b = h.connection, up
         a.setblocking(False)
         b.setblocking(False)
         # for whom; first what was read along with the headers: all of it, in one go, so more than these files hold (128 KB in newer Pythons)
         pending = {b: h.rfile.read1(2**20) or b"", a: fp.read1(2**20) or b""}
-        other, gone = {a: b, b: a}, None
+        other, gone, full = {a: b, b: a}, None, 2**20
+        poll, by_fd = select.poll(), {a.fileno(): a, b.fileno(): b}
+        took = dict.fromkeys((a, b), time.monotonic())      # when it last took something, or nothing waited for it
         try:
             while not gone or pending[other[gone]]:      # what it said before it left still goes
-                # somebody who doesn't take what is for them gets no more read for them, but up to 1 MB: so that it's seen when the other side leaves
-                r, w, _ = select.select([x for x in (a, b) if x is not gone and len(pending[other[x]]) < 2**20], [x for x in (a, b) if x is not gone and pending[x]], [], 10 if gone else 7200)
-                if not (r or w):
-                    break
-                for x in w:
-                    pending[x] = pending[x][x.send(pending[x]):]
-                for x in r:
-                    said = x.recv(65536)
-                    if said:
-                        pending[other[x]] += said
-                    else:
-                        if gone:
+                for x in (a, b):
+                    if x is not gone:      # nothing more is read for somebody who doesn't take it, but that x leaves is still seen (RDHUP)
+                        poll.register(x, (select.POLLIN if len(pending[other[x]]) < full else select.POLLRDHUP) | (select.POLLOUT if pending[x] else 0))
+                said = poll.poll(1000 * (STALL if any(pending.values()) else 7200))
+                t = time.monotonic()
+                for x in (a, b):
+                    if not pending[x]:
+                        took[x] = t
+                # With everything on the way full, the news that the other one has left is stuck behind it
+                if not said or any(t - took[x] >= STALL for x in (a, b) if x is not gone):
+                    return
+                for fd, what in said:
+                    x = by_fd[fd]
+                    with contextlib.suppress(BlockingIOError):      # ready, and then not: the next round
+                        if what & select.POLLOUT and pending[x]:
+                            pending[x] = pending[x][x.send(pending[x]):]
+                            took[x] = t
+                        if what & ~(select.POLLIN | select.POLLOUT) and len(pending[other[x]]) >= full:
                             return
-                        gone = x
+                        if what & ~select.POLLOUT:
+                            got = x.recv(65536)
+                            pending[other[x]] += got
+                            if not got:
+                                if gone:
+                                    return
+                                gone = x
+                                poll.unregister(x)
         except (OSError, ValueError):
             pass
         finally:
