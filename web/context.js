@@ -628,7 +628,7 @@ export function syncStreamContextBadges(container, ctx, active) {
       if (existingPinBtn) {
         existingPinBtn.setAttribute("data-pinned", pinned ? "1" : "0");
         existingPinBtn.classList.toggle("is-pinned", pinned);
-        existingPinBtn.textContent = pinned ? "📌 Pinned" : "📌 Pin";
+        existingPinBtn.textContent = pinned ? "Pinned" : "Pin";
         existingPinBtn.title = pinned
           ? "Pinned verbatim in model context — click to unpin"
           : "Pin message verbatim in model context";
@@ -641,7 +641,7 @@ export function syncStreamContextBadges(container, ctx, active) {
         btn.title = pinned
           ? "Pinned verbatim in model context — click to unpin"
           : "Pin message verbatim in model context";
-        btn.textContent = pinned ? "📌 Pinned" : "📌 Pin";
+        btn.textContent = pinned ? "Pinned" : "Pin";
         headRight.insertBefore(btn, headRight.firstChild);
         wireSinglePinButton(btn, container, ctx, active);
       }
@@ -651,7 +651,7 @@ export function syncStreamContextBadges(container, ctx, active) {
         const span = document.createElement("span");
         span.className = "chip accent msg-pinned-chip";
         span.title = "Pinned verbatim in model context";
-        span.textContent = "📌 Pinned";
+        span.textContent = "Pinned";
         headRight.insertBefore(span, headRight.firstChild);
       } else if (!pinned && existingPinChip) {
         existingPinChip.remove();
@@ -1271,7 +1271,7 @@ export async function toggleMessagePin(ctx, container, active, itemId, currently
       if (triggerBtn.hasAttribute("data-pinned")) {
         triggerBtn.setAttribute("data-pinned", nextPinned ? "1" : "0");
         triggerBtn.classList.toggle("is-pinned", nextPinned);
-        triggerBtn.textContent = nextPinned ? "📌 Pinned" : "📌 Pin";
+        triggerBtn.textContent = nextPinned ? "Pinned" : "Pin";
         triggerBtn.title = nextPinned
           ? "Pinned verbatim in model context — click to unpin"
           : "Pin message verbatim in model context";
@@ -1547,9 +1547,9 @@ function renderVerbatimItemsHtml(items, { active, state, ctxData, participantByI
       let pinControl = "";
       if (isPinnableMessage(it)) {
         if (writable && !isGrowingReply(it, activeTurnId)) {
-          pinControl = `<button type="button" class="ghost-btn compact-btn msg-pin-btn ${pinned ? "is-pinned" : ""}" data-reader-toggle-pin="${escapeHtml(it.id)}" data-pinned="${pinned ? "1" : "0"}" title="${pinned ? "Pinned verbatim in model context — click to unpin" : "Pin verbatim in model context"}">${pinned ? "📌 Pinned" : "📌 Pin"}</button>`;
+          pinControl = `<button type="button" class="ghost-btn compact-btn msg-pin-btn ${pinned ? "is-pinned" : ""}" data-reader-toggle-pin="${escapeHtml(it.id)}" data-pinned="${pinned ? "1" : "0"}" title="${pinned ? "Pinned verbatim in model context — click to unpin" : "Pin verbatim in model context"}">${pinned ? "Pinned" : "Pin"}</button>`;
         } else if (pinned) {
-          pinControl = `<span class="chip accent">📌 Pinned</span>`;
+          pinControl = `<span class="chip accent msg-pinned-chip">Pinned</span>`;
         }
       }
       out.push(`

@@ -7982,6 +7982,38 @@ button.board-delivery-handle:hover {
   border-top: 1px solid var(--line);
 }
 
+/* Crisp vector SVGs for Pin / Pinned & Approval lock so headless/minimal fonts never render tofu boxes */
+.msg-pin-btn,
+.msg-pinned-chip,
+.approval-title-lead.is-pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.msg-pin-btn::before,
+.msg-pinned-chip::before {
+  content: "";
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  background-color: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9.5 2.5l4 4-2.5 1.5-1.5 3.5-5-5 3.5-1.5z'/%3E%3Cpath d='M7 9l-4.5 4.5'/%3E%3C/svg%3E") no-repeat center / contain;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9.5 2.5l4 4-2.5 1.5-1.5 3.5-5-5 3.5-1.5z'/%3E%3Cpath d='M7 9l-4.5 4.5'/%3E%3C/svg%3E") no-repeat center / contain;
+}
+
+.approval-title-lead.is-pending::before {
+  content: "";
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  background-color: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='7.5' width='10' height='6.5' rx='1.5'/%3E%3Cpath d='M5.2 7.5V5.2a2.8 2.8 0 015.6 0v2.3'/%3E%3C/svg%3E") no-repeat center / contain;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='7.5' width='10' height='6.5' rx='1.5'/%3E%3Cpath d='M5.2 7.5V5.2a2.8 2.8 0 015.6 0v2.3'/%3E%3C/svg%3E") no-repeat center / contain;
+}
+
 /* Composers */
 .board-composer-form {
   display: flex;

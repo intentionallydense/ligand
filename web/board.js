@@ -295,6 +295,12 @@ export function renderBoardPostDeliveryHtml(post, { knownSessionIds = null } = {
           ? `queued for ${hs[0]}’s next turn (works directly in folder)`
           : `queued for ${hs.join(", ")} (next turn — works directly in folder)`
       );
+    } else if (why === "many") {
+      addBucket("why:many", "queued", hHtml, (hs) =>
+        hs.length === 1
+          ? `queued for ${hs[0]}’s next turn (many posts waiting)`
+          : `queued for ${hs.join(", ")} (next turn — many posts waiting)`
+      );
     } else if (why === "archived") {
       addBucket("why:archived", "muted", hHtml, (hs) => `didn’t wake ${hs.join(", ")} (archived)`);
     } else if (why === "ended") {

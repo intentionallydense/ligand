@@ -3166,7 +3166,7 @@ test("Stream message cards ([Folded -> L2], [Pin]/[Pinned] on folded & unfolded 
   const foldedHtml = renderSingleItemHtml(foldedUser, baseOpts);
   assert.match(foldedHtml, /class="chip subtle-chip msg-folded-chip" data-open-recall="itm_r2"/);
   assert.match(foldedHtml, /Folded → L2/);
-  assert.match(foldedHtml, /data-toggle-pin="itm_folded_u" data-pinned="0"[^>]*>📌 Pin</);
+  assert.match(foldedHtml, /data-toggle-pin="itm_folded_u" data-pinned="0"[^>]*>Pin</);
 
   // Unfolded pinned assistant message gets [📌 Pinned] without Folded chip
   const rawPinnedAsst = {
@@ -3183,7 +3183,7 @@ test("Stream message cards ([Folded -> L2], [Pin]/[Pinned] on folded & unfolded 
   assert.equal(isItemPinned(rawPinnedAsst, ctxData), true);
   const pinnedHtml = renderSingleItemHtml(rawPinnedAsst, baseOpts);
   assert.doesNotMatch(pinnedHtml, /msg-folded-chip/);
-  assert.match(pinnedHtml, /data-toggle-pin="itm_raw_pinned" data-pinned="1"[^>]*>📌 Pinned</);
+  assert.match(pinnedHtml, /data-toggle-pin="itm_raw_pinned" data-pinned="1"[^>]*>Pinned</);
 
   // Growing assistant reply during running turn hides Pin button
   const growingHtml = renderSingleItemHtml(
@@ -6999,6 +6999,7 @@ test("Board Step (b): post delivery footers, wakes_paused UI, SSE board.delivere
         { session: "ses_r", handle: "reed-ibis", state: "read", why: null },
         { session: "ses_e", handle: "iron-jay\u202E<script>", state: "recorded", why: "cap" },
         { session: "", handle: "tin-owl", state: "recorded", why: "outside" },
+        { session: "ses_m", handle: "burst-finch", state: "recorded", why: "many" },
         { session: "ses_f", handle: "ash-dove", state: "recorded", why: "approval" },
         { session: "ses_g", handle: "moss-swift", state: "recorded", why: "stopped" },
         { session: "ses_h", handle: "old-crow", state: "recorded", why: "archived" },
@@ -7016,6 +7017,7 @@ test("Board Step (b): post delivery footers, wakes_paused UI, SSE board.delivere
   assert.match(delivHtml, /read by <button[^>]*>@reed-ibis<\/button>/);
   assert.match(delivHtml, /didn’t wake <button[^>]*>@iron-jay⟨U\+202E⟩&lt;script&gt;<\/button> \(5 wakes without you\)/);
   assert.match(delivHtml, /queued for <span class="board-delivery-handle">@tin-owl<\/span>’s next turn \(works directly in folder\)/);
+  assert.match(delivHtml, /queued for <button[^>]*>@burst-finch<\/button>’s next turn \(many posts waiting\)/);
   assert.match(delivHtml, /queued for <button[^>]*>@ash-dove<\/button> \(waiting for approval\)/);
   assert.match(delivHtml, /\(stopped\)/);
   assert.match(delivHtml, /\(archived\)/);

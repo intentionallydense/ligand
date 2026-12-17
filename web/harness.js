@@ -1412,9 +1412,9 @@ export function renderSingleItemHtml(
       : "Pinned verbatim in model context — click to unpin";
     const pinControlHtml = isLiveMsg
       ? writable && !isGrowingReply(it, activeTurnId)
-        ? `<button type="button" class="ghost-btn compact-btn msg-pin-btn ${isPinned ? "is-pinned" : ""}" data-toggle-pin="${escapeHtml(it.id)}" data-pinned="${isPinned ? "1" : "0"}" title="${isPinned ? unpinTitle : "Pin message verbatim in model context"}">${isPinned ? "📌 Pinned" : "📌 Pin"}</button>`
+        ? `<button type="button" class="ghost-btn compact-btn msg-pin-btn ${isPinned ? "is-pinned" : ""}" data-toggle-pin="${escapeHtml(it.id)}" data-pinned="${isPinned ? "1" : "0"}" title="${isPinned ? unpinTitle : "Pin message verbatim in model context"}">${isPinned ? "Pinned" : "Pin"}</button>`
         : isPinned
-        ? `<span class="chip accent msg-pinned-chip" title="Pinned verbatim in model context">📌 Pinned</span>`
+        ? `<span class="chip accent msg-pinned-chip" title="Pinned verbatim in model context">Pinned</span>`
         : ""
       : "";
     const cancelBtn = isQueued
@@ -1737,7 +1737,7 @@ export function renderSingleItemHtml(
       <section class="approval-card ${decided ? "resolved" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr} data-approval-id="${escapeHtml(it.id)}">
         <div class="approval-head">
           <div class="approval-title">
-            <span class="approval-title-lead">${decided ? "✓ Approval resolved" : "🔒 Approval requested"}</span>
+            <span class="approval-title-lead${decided ? "" : " is-pending"}">${decided ? "✓ Approval resolved" : "Approval requested"}</span>
             ${it.reason ? `<span class="approval-title-reason">${escapeHtml(it.reason)}</span>` : ""}
           </div>
           ${decided ? `<span class="chip good">${escapeHtml(it.decision.choice)}</span>` : ""}
@@ -5229,7 +5229,7 @@ export function renderHarnessView(container, ctx) {
                   <option value="bypass" ${isBypass ? "selected" : ""}>⚠ Bypass</option>
                 </select>
                 <label class="ghost-btn compact-btn composer-attach-btn" title="Attach images (PNG, JPEG, GIF, WebP — max 8, 15 MB each)">
-                  <span aria-hidden="true">📎</span>
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 7.5l-5.8 5.8a3.2 3.2 0 01-4.5-4.5l5.8-5.8a2.1 2.1 0 013 3L6.2 11.8a1.1 1.1 0 01-1.5-1.5l5.3-5.3"/></svg>
                   <input type="file" id="file-attach-input" accept="image/png,image/jpeg,image/gif,image/webp" multiple class="hidden" ${composerLocked ? "disabled" : ""}>
                 </label>
               </div>
