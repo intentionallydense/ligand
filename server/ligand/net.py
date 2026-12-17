@@ -33,7 +33,7 @@ coproc H { exec unshare --user --map-root-user --net -- bash -c 'echo up; exec >
 h=$H_PID
 trap 'kill $h 2>/dev/null' ERR
 read -r -t 10 up <&"${H[0]}"; [ "$up" = up ]
-host=$(sed -n 's/^nameserver[[:space:]]*\([0-9.]*\)$/\1/p' /etc/resolv.conf | head -n 1)
+host=$(sed -n 's/^[[:space:]]*nameserver[[:space:]]\{1,\}\([0-9.]\{7,\}\)\([[:space:]].*\)\{0,1\}$/\1/p' /etc/resolv.conf | head -n 1)
 pasta --config-net -q --no-map-gw -t none -u none -T none -U none --dns-forward "$dns" --dns-host "${host:-127.0.0.53}" \
   --pid "$pid" --userns "/proc/$h/ns/user" --netns "/proc/$h/ns/net" </dev/null >/dev/null
 for r in "$@"; do

@@ -50,6 +50,18 @@ class Missing(unittest.TestCase):
             self.assertIn(f" {x} ", N.MAKE)
 
 
+class Resolver(unittest.TestCase):
+    def test_finds_the_hosts_nameserver(self):
+        line = next(x for x in N.MAKE.splitlines() if x.startswith("host="))
+        for text, want in (("nameserver 1.1.1.1\n", "1.1.1.1"), ("# x\n  nameserver\t9.9.9.9  # fallback\nnameserver 8.8.8.8\n", "9.9.9.9"),
+                           ("nameserver fe80::1\nnameserver 8.8.8.8 \n", "8.8.8.8"), ("nameserver 2001:db8::1\n", ""), ("", "")):
+            with tempfile.NamedTemporaryFile("w") as f:
+                f.write(text)
+                f.flush()
+                got = subprocess.run(["bash", "-c", line.replace("/etc/resolv.conf", f.name) + '; echo "$host"'], capture_output=True, text=True).stdout.strip()
+            self.assertEqual(got, want, text)
+
+
 @unittest.skipUnless(works(), "needs bwrap, pasta and user namespaces")
 class Network(unittest.TestCase):
     def setUp(self):
