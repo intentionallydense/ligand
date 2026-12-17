@@ -35,7 +35,7 @@ import {
   unwrapToolCall,
 } from "./context.js";
 import { openSearchModal } from "./search.js";
-import { renderBoardNoticeItemHtml } from "./board.js";
+import { renderBoardNoticeItemHtml, formatSwarmStateInfo, formatCompactTokens } from "./board.js";
 
 export {
   renderUnifiedDiffHtml,
@@ -578,6 +578,7 @@ export function getPendingMergeEntries(state) {
       branch: ws.branch || pm.branch || null,
       pending_since: ws.pending_since || pm.pending_since || ws.created_at || live?.created || null,
       age: pm.age || null,
+      swarm: live?.swarm || pm.swarm || null,
       workspace_status: ws,
     });
   }
@@ -596,6 +597,7 @@ export function getPendingMergeEntries(state) {
         branch: ws.branch || null,
         pending_since: ws.pending_since || ws.created_at || s.created || null,
         age: null,
+        swarm: s.swarm || null,
         workspace_status: ws,
       });
     }
@@ -611,39 +613,90 @@ export function getPendingMergeEntries(state) {
   return list;
 }
 
+export function formatPeerHandleListText(handles) {
+  const clean = Array.isArray(handles)
+    ? handles.map((h) => String(h || "").trim().replace(/^@+/, "")).filter(Boolean)
+    : [];
+  if (!clean.length) return "";
+  if (clean.length === 1) return `@${clean[0]}`;
+  if (clean.length === 2) return `@${clean[0]} and @${clean[1]}`;
+  return `${clean.slice(0, -1).map((h) => `@${h}`).join(", ")}, and @${clean[clean.length - 1]}`;
+}
+
 export function renderPendingMergesHtml(state, active) {
   const entries = getPendingMergeEntries(state);
   if (!entries.length) return "";
-  const rowsHtml = entries
-    .map((ent) => {
-      const ws = ent.workspace_status || {};
-      const isAct = active && active.id === ent.session;
-      const ageLabel = ent.pending_since ? formatAge(ent.pending_since) : ent.age || "";
-      const wsLabel = ent.branch || (ent.workspace === "overlay" ? "overlay" : "worktree");
-      const conflictBadge =
-        ws.mergeable === false
-          ? `<span class="chip bad" title="${escapeHtml(ws.merge_blocker || "Merge blocked")}">${
-              ws.merge_blocker_code === "conflict" ? "conflict" : "blocked"
-            }</span>`
-          : "";
-      return `
-        <div class="pm-row ${isAct ? "active" : ""}">
-          <button type="button" class="pm-select-btn" data-select-session="${escapeHtml(ent.session)}">
-            <div class="pm-row-top">
-              <span class="pm-row-title">${escapeHtml(ent.handle || ent.title)}</span>
-              <span class="pm-row-badges">${conflictBadge}${ageLabel ? `<span class="pm-age">${escapeHtml(ageLabel)}</span>` : ""}</span>
-            </div>
-            <div class="pm-row-meta">
-              <code class="pm-branch" title="${escapeHtml(wsLabel)}">${escapeHtml(wsLabel)}</code>
-              <span class="diff-ins">+${Number(ws.insertions || 0)}</span>
-              <span class="diff-del">-${Number(ws.deletions || 0)}</span>
-            </div>
-          </button>
-          <button type="button" class="secondary-btn compact-btn pm-review-btn" data-review-merge="${escapeHtml(ent.session)}" title="Review diff & merge">Review</button>
-        </div>
-      `;
-    })
-    .join("");
+
+  const renderRow = (ent) => {
+    const ws = ent.workspace_status || {};
+    const isAct = active && active.id === ent.session;
+    const ageLabel = ent.pending_since ? formatAge(ent.pending_since) : ent.age || "";
+    const wsLabel = ent.branch || (ent.workspace === "overlay" ? "overlay" : "worktree");
+    const conflictBadge =
+      ws.mergeable === false
+        ? `<span class="chip bad" title="${escapeHtml(ws.merge_blocker || "Merge blocked")}">${
+            ws.merge_blocker_code === "conflict" ? "conflict" : "blocked"
+          }</span>`
+        : "";
+    const holds = Array.isArray(ws.holds) ? ws.holds : [];
+    const viaDiffers = Array.isArray(ws.via_differs) ? ws.via_differs : [];
+    const peerNoteHtml = holds.length
+      ? `<div class="pm-peer-note is-holds">Includes commits from ${escapeHtml(formatPeerHandleListText(holds))}</div>`
+      : ws.merged_via && viaDiffers.length
+      ? `<div class="pm-peer-note is-via-differs">Went in with @${escapeHtml(ws.merged_via)}, except/changed: ${escapeHtml(
+          viaDiffers.slice(0, 3).join(", ")
+        )}${viaDiffers.length > 3 ? ` (+${viaDiffers.length - 3})` : ""}</div>`
+      : "";
+    return `
+      <div class="pm-row ${isAct ? "active" : ""}">
+        <button type="button" class="pm-select-btn" data-select-session="${escapeHtml(ent.session)}">
+          <div class="pm-row-top">
+            <span class="pm-row-title">${escapeHtml(ent.handle || ent.title)}</span>
+            <span class="pm-row-badges">${conflictBadge}${ageLabel ? `<span class="pm-age">${escapeHtml(ageLabel)}</span>` : ""}</span>
+          </div>
+          <div class="pm-row-meta">
+            <code class="pm-branch" title="${escapeHtml(wsLabel)}">${escapeHtml(wsLabel)}</code>
+            <span class="diff-ins">+${Number(ws.insertions || 0)}</span>
+            <span class="diff-del">-${Number(ws.deletions || 0)}</span>
+          </div>
+          ${peerNoteHtml}
+        </button>
+        <button type="button" class="secondary-btn compact-btn pm-review-btn" data-review-merge="${escapeHtml(ent.session)}" title="Review diff & merge">Review</button>
+      </div>
+    `;
+  };
+
+  const renderedSwarms = new Set();
+  const blocks = [];
+  for (const ent of entries) {
+    const swId = ent.swarm?.id || "";
+    if (!swId) {
+      blocks.push(renderRow(ent));
+      continue;
+    }
+    if (renderedSwarms.has(swId)) continue;
+    renderedSwarms.add(swId);
+    const group = entries
+      .filter((x) => x.swarm?.id === swId)
+      .sort((a, b) => {
+        const ah = Array.isArray(a.workspace_status?.holds) ? a.workspace_status.holds.length : 0;
+        const bh = Array.isArray(b.workspace_status?.holds) ? b.workspace_status.holds.length : 0;
+        if (bh !== ah) return bh - ah;
+        return 0;
+      });
+    const threadNum = Number(ent.swarm?.thread || 0);
+    blocks.push(`
+      <div class="pm-swarm-group" data-swarm-id="${escapeHtml(swId)}">
+        ${
+          threadNum
+            ? `<div class="pm-swarm-head"><a href="#/board/${threadNum}" class="pm-swarm-link">Swarm #${threadNum} ↗</a><span>${group.length} pending</span></div>`
+            : ""
+        }
+        ${group.map(renderRow).join("")}
+      </div>
+    `);
+  }
+  const rowsHtml = blocks.join("");
 
   return `
     <section class="pending-merges-card" id="pending-merges-section" aria-label="Pending Merges">
@@ -694,6 +747,7 @@ function renderSidebarSessionRowHtml(s, active, isHuman, { archivedRow = false }
         </div>
         <div class="session-item-meta">
           ${s.handle ? `<code class="session-item-handle">${escapeHtml(s.handle)}</code><span>·</span>` : ""}
+          ${s.swarm?.thread ? `<span class="session-item-swarm">swarm #${Number(s.swarm.thread)}</span><span>·</span>` : ""}
           <span>${escapeHtml(placeTag)}</span>
           <span>·</span>
           <span class="session-item-model">${escapeHtml(s.model || "")}</span>
@@ -1824,16 +1878,21 @@ export function renderSingleItemHtml(
       `;
     }
     if (it.kind === "job_wake_paused") {
-      // Background job notices stopped waking the agent (reason: "cap" | "interrupted" | "sandboxes_disabled"); a human message resumes it.
+      // Background job notices stopped waking the agent (reason: "cap" | "interrupted" | "paused" | "sandboxes_disabled"); a human message or swarm resume restarts it.
       const badge =
         it.reason === "cap"
           ? "wake cap reached"
+          : it.reason === "paused"
+          ? "swarm paused"
           : it.reason === "interrupted"
           ? "paused after interrupt"
           : it.reason === "sandboxes_disabled"
           ? "sandboxes disabled"
           : "wake paused";
       return `<div class="notice-row warn job-wake-paused-notice" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span class="chip warn">⏸ ${escapeHtml(badge)}</span><span>${escapeHtml(it.text || "Background job notices won't wake the agent until you send a message.")}</span></div>`;
+    }
+    if (it.paused === true) {
+      return `<div class="notice-row paused-notice" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span>⏸ ${escapeHtml(it.text || "paused with the swarm")}</span></div>`;
     }
     if (it.interrupted === true) {
       return `<div class="notice-row interrupted-notice" data-item-id="${escapeHtml(it.id)}"${seqAttr}><span>⏹ ${escapeHtml(it.text || "interrupted")}</span></div>`;
@@ -2339,6 +2398,28 @@ function renderResponsiveLocationPathHtml(sourcePath) {
   return `<span class="loc-path-full">${escapeHtml(full)}</span><span class="loc-path-short" aria-hidden="true">${escapeHtml(short)}</span>`;
 }
 
+export function renderSessionSwarmLinkHtml(active, state) {
+  const swRef = active?.swarm;
+  if (!swRef || !swRef.thread) return "";
+  const tid = Number(swRef.thread);
+  const full = (state?.swarms || []).find((w) => w.id === swRef.id || Number(w.thread) === tid) || null;
+  const info = full ? formatSwarmStateInfo(full) : null;
+  const tone = info ? info.tone : "running";
+  const stateNote = info && info.tone !== "running" ? `<span class="session-swarm-state">· ${escapeHtml(info.label)}</span>` : "";
+  return `
+    <a
+      href="#/board/${tid}"
+      class="session-swarm-link is-${tone}"
+      id="session-swarm-link"
+      title="Open swarm thread #${tid} on Board${info ? ` (${escapeHtml(info.title)})` : ""}"
+    >
+      <span class="board-swarm-dot is-${tone}" aria-hidden="true"></span>
+      <span>Swarm #${tid}</span>
+      ${stateNote}
+    </a>
+  `;
+}
+
 export function renderLocationPillHtml(active, state) {
   if (!active) return "";
   const place = active.placement || { kind: "tin", path: "" };
@@ -2391,10 +2472,15 @@ export function renderLocationPillHtml(active, state) {
   const hasPending = Boolean(ws?.pending);
   const hasConflict = hasPending && ws?.mergeable === false;
   const isOtherBlocker = Boolean(ws?.merge_blocker_code) && ws.merge_blocker_code !== "conflict" && !ws?.conflicts?.length;
+  const holdsList = Array.isArray(ws?.holds) ? ws.holds : [];
   const badgeHtml = hasConflict
     ? `<span class="loc-pending-badge loc-pending-conflict">· ⚠ ${isOtherBlocker ? "blocked" : "conflict"}</span>`
     : hasPending
-    ? `<span class="loc-pending-badge">· ${fileCount > 0 ? `${fileCount} to merge` : "to merge"}</span>`
+    ? `<span class="loc-pending-badge">· ${fileCount > 0 ? `${fileCount} to merge` : "to merge"}${
+        holdsList.length ? ` (+${holdsList.length})` : ""
+      }</span>`
+    : ws?.merged_via
+    ? `<span class="loc-pending-badge loc-merged-via">· via @${escapeHtml(ws.merged_via)}</span>`
     : "";
   const extraCls = hasConflict ? " has-conflict" : hasPending ? " has-pending" : "";
   const tip = `Working in an isolated copy of ${fullPath}${ws?.branch ? ` (${ws.branch})` : ""} — click to review, merge, or switch`;
@@ -2639,6 +2725,30 @@ export function renderLocationPopoverHtml(active, state) {
     }
   }
 
+  const holds = Array.isArray(ws?.holds) ? ws.holds : [];
+  const viaDiffers = Array.isArray(ws?.via_differs) ? ws.via_differs : [];
+  const peerGitCalloutHtml = [
+    holds.length
+      ? `<div class="loc-pop-callout loc-pop-peer-note"><div class="loc-pop-callout-text">Includes commits from <strong>${escapeHtml(
+          formatPeerHandleListText(holds)
+        )}</strong>.</div></div>`
+      : "",
+    !hasPending && ws?.merged_via
+      ? `<div class="loc-pop-callout loc-pop-peer-note"><div class="loc-pop-callout-text">All changes went in with <code>@${escapeHtml(
+          String(ws.merged_via)
+        )}</code>.</div></div>`
+      : "",
+    hasPending && ws?.merged_via && viaDiffers.length
+      ? `<div class="loc-pop-callout warn loc-pop-peer-note"><div class="loc-pop-callout-text">Went in with <code>@${escapeHtml(
+          String(ws.merged_via)
+        )}</code>, except or changed: <code>${escapeHtml(viaDiffers.slice(0, 6).join(", "))}</code>${
+          viaDiffers.length > 6 ? ` (+${viaDiffers.length - 6} more)` : ""
+        }.</div></div>`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("");
+
   return `
     <div class="loc-pop-body">
       <div class="loc-pop-head">
@@ -2654,6 +2764,7 @@ export function renderLocationPopoverHtml(active, state) {
         <div class="loc-pop-meta-line">${targetMetaHtml}${aheadBehindParts.length ? ` · ${escapeHtml(aheadBehindParts.join(" · "))}` : ""}</div>
         ${branchMetaHtml}
       </div>
+      ${peerGitCalloutHtml}
       ${sbOffHtml}
       ${blockerHtml}
       ${noteHtml}
@@ -5071,6 +5182,10 @@ export function patchHarnessStream(container, ctx, evt) {
       if (promptsBadgeSlot) {
         promptsBadgeSlot.innerHTML = renderPromptButtonBadgeHtml(active);
       }
+      if (!evt.patch || "swarm" in evt.patch) {
+        const swSlot = container.querySelector("#session-swarm-slot");
+        if (swSlot) swSlot.innerHTML = renderSessionSwarmLinkHtml(active, state);
+      }
       if (
         !evt.patch ||
         "cwd" in evt.patch ||
@@ -5289,6 +5404,14 @@ export function patchHarnessStream(container, ctx, evt) {
     return true;
   }
 
+  if (evt.kind === "swarm.updated") {
+    const swSlot = container.querySelector("#session-swarm-slot");
+    if (swSlot && active) {
+      swSlot.innerHTML = renderSessionSwarmLinkHtml(active, state);
+    }
+    return true;
+  }
+
   return false;
 }
 
@@ -5413,6 +5536,7 @@ export function renderHarnessView(container, ctx) {
               ${state.locationPopoverOpen ? renderLocationPopoverHtml(active, state) : ""}
             </div>
           </div>
+          <span class="session-swarm-slot" id="session-swarm-slot">${renderSessionSwarmLinkHtml(active, state)}</span>
         </div>
         <div class="session-header-right">
           <span class="header-jobs-slot" id="header-jobs-slot">${renderHeaderJobsPillHtml(active)}</span>
@@ -6107,6 +6231,33 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
       const noteModalHtml = diffNote
         ? `<div class="notice-row warn">ℹ ${escapeHtml(String(diffNote))}</div>`
         : "";
+      const modalHolds = Array.isArray(diffRes?.holds)
+        ? diffRes.holds
+        : Array.isArray(ws.holds)
+        ? ws.holds
+        : [];
+      const modalViaDiffers = Array.isArray(ws.via_differs) ? ws.via_differs : [];
+      const peersModalHtml = [
+        modalHolds.length
+          ? `<div class="notice-row diff-modal-peers-note" id="diff-modal-holds-note"><span>Includes commits from <strong>${escapeHtml(
+              formatPeerHandleListText(modalHolds)
+            )}</strong> — merging this copy also marks any teammate whose changes are completely included here as merged.</span></div>`
+          : "",
+        !ws.pending && ws.merged_via
+          ? `<div class="notice-row diff-modal-peers-note" id="diff-modal-via-note"><span>All changes in this copy already went in with <code>@${escapeHtml(
+              String(ws.merged_via)
+            )}</code>.</span></div>`
+          : "",
+        ws.pending && ws.merged_via && modalViaDiffers.length
+          ? `<div class="notice-row warn diff-modal-peers-note" id="diff-modal-via-note"><span>Went in with <code>@${escapeHtml(
+              String(ws.merged_via)
+            )}</code>, except or changed: <code>${escapeHtml(modalViaDiffers.slice(0, 8).join(", "))}</code>${
+              modalViaDiffers.length > 8 ? ` (+${modalViaDiffers.length - 8} more)` : ""
+            }.</span></div>`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("");
 
       const mergeLabel = wsKind === "overlay" ? `Merge into ${escapeHtml(targetName)}` : `Squash & Merge into ${escapeHtml(targetName)}`;
 
@@ -6122,6 +6273,7 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
             <span class="diff-ins">+${Number(ws.insertions || 0)}</span>
             <span class="diff-del">-${Number(ws.deletions || 0)}</span>
           </div>
+          ${peersModalHtml}
           ${notice ? `<div class="notice-row warn">⚠ ${escapeHtml(notice)}</div>` : ""}
           ${blockerHtml}
           ${cleanupModalHtml}
@@ -6181,9 +6333,27 @@ function openDiffReviewModal(ctx, container, session, { notice = "" } = {}) {
             ...(forceTruncated ? { force_truncated: true } : {}),
           });
           if (merged?.workspace_status) session.workspace_status = merged.workspace_status;
+          const wentIn = Array.isArray(merged?.went_in) ? merged.went_in : [];
           closeModal();
-          await syncPendingMerges?.();
-          await refreshSession(session.id);
+          await Promise.all([
+            syncPendingMerges?.(),
+            refreshSession(session.id),
+            ...wentIn.map((w) => (w?.session ? refreshSession(w.session).catch(() => {}) : Promise.resolve())),
+          ]);
+          if (wentIn.length) {
+            const full = wentIn.filter((w) => !Array.isArray(w.differs) || w.differs.length === 0).map((w) => w.handle);
+            const part = wentIn.filter((w) => Array.isArray(w.differs) && w.differs.length > 0);
+            const msgParts = [];
+            if (full.length) msgParts.push(`also landed ${formatPeerHandleListText(full)}`);
+            if (part.length) {
+              msgParts.push(
+                `${part.map((w) => `@${w.handle}`).join(", ")} still differ${part.length === 1 ? "s" : ""}`
+              );
+            }
+            if (msgParts.length) {
+              ctx.showToast?.(`Merged — ${msgParts.join("; ")}.`);
+            }
+          }
         } catch (err) {
           if (err?.workspace_status) {
             session.workspace_status = err.workspace_status;
@@ -6525,7 +6695,330 @@ function openFolderBrowserModal(ctx, container, { initialPath = "", onPickFolder
   loadDir(currentPath, isKnownGit(currentPath));
 }
 
+function pickDefaultGitProjectPath(state, active, draftPath = "") {
+  if (draftPath) return normalizeProjectPath(draftPath);
+  const gitPaths = new Set();
+  for (const pr of [...(state?.projects || []), ...(state?.pinnedProjects || [])]) {
+    if (pr?.path && pr.is_git) gitPaths.add(normalizeProjectPath(pr.path));
+  }
+  const candidate = pickDefaultProjectPath(state, active, "");
+  if (!gitPaths.size || gitPaths.has(candidate)) return candidate;
+  const firstGit = [...gitPaths][0];
+  return firstGit || candidate;
+}
+
+function renderCreateModalModeSwitchHtml(isSwarm, canSwarm) {
+  if (!canSwarm) return "";
+  return `
+    <div class="ns-mode-switch" role="tablist" aria-label="Session or Swarm">
+      <button type="button" role="tab" class="ns-mode-tab ${!isSwarm ? "is-active" : ""}" data-ns-tab="single" aria-selected="${!isSwarm ? "true" : "false"}">Single session</button>
+      <button type="button" role="tab" class="ns-mode-tab ${isSwarm ? "is-active" : ""}" data-ns-tab="swarm" aria-selected="${isSwarm ? "true" : "false"}">Swarm (2–5 agents)</button>
+    </div>
+  `;
+}
+
+export function openNewSwarmModal(ctx, container, draft = {}) {
+  const { state, api, openModal, closeModal, navigate } = ctx;
+  const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
+  const defaultModel =
+    draft.model || state.preferredModel || active?.model || state.models?.[0]?.id || "deepseek-v4.1-flash";
+  const modelList = state.models?.length ? state.models : [{ id: defaultModel, label: defaultModel }];
+  const defaultPath = pickDefaultGitProjectPath(state, active, draft.path);
+  const sbEnabled = areSandboxesEnabled(state);
+  const boardClosed = String(state.boardClosed || "");
+  const canSwarm = state?.me?.kind === "human" && state?.boardAvailable !== false;
+
+  let memberModels =
+    Array.isArray(draft.models) && draft.models.length >= 2 && draft.models.length <= 5
+      ? [...draft.models]
+      : [defaultModel, defaultModel, defaultModel];
+  let limitTokens = Number(draft.limitTokens || 5_000_000);
+  let limitHours = Number(draft.limitHours || 4);
+  let limitsExpanded = Boolean(draft.limitsExpanded);
+  let submitClientId = draft.clientId || "";
+
+  const isKnownNonGit = (p) => {
+    const norm = normalizeProjectPath(p);
+    const hit = [...(state?.projects || []), ...(state?.pinnedProjects || [])].find(
+      (pr) => normalizeProjectPath(pr?.path || "") === norm
+    );
+    return Boolean(hit && hit.is_git === false);
+  };
+
+  const renderMemberRowsHtml = () =>
+    memberModels
+      .map(
+        (modId, idx) => `
+          <div class="nsw-member-row" data-member-idx="${idx}">
+            <span class="nsw-member-num">Agent ${idx + 1}</span>
+            <select class="form-select nsw-member-select" data-member-select="${idx}" aria-label="Agent ${idx + 1} model">
+              ${renderModelOptionsHtml(modelList, state.connections, modId)}
+            </select>
+            <button
+              type="button"
+              class="ghost-btn compact-btn nsw-remove-member"
+              data-remove-member="${idx}"
+              title="Remove member"
+              aria-label="Remove Agent ${idx + 1}"
+              ${memberModels.length <= 2 ? "disabled" : ""}
+            >✕</button>
+          </div>
+        `
+      )
+      .join("");
+
+  const blockerBannerHtml = !sbEnabled
+    ? `<div class="notice-row warn" id="nsw-sb-off">⚠ Swarms require sandboxes enabled on this server so each teammate works in its own git clone.</div>`
+    : boardClosed
+    ? `<div class="notice-row warn" id="nsw-board-closed">⚠ Board is temporarily read-only: ${escapeHtml(boardClosed)}</div>`
+    : "";
+
+  openModal(
+    "New Swarm",
+    `
+      ${renderCreateModalModeSwitchHtml(true, canSwarm)}
+      <form id="new-swarm-form" style="display:flex;flex-direction:column;gap:12px;">
+        ${blockerBannerHtml}
+        <div class="form-field">
+          <label for="nsw-path">Git project folder</label>
+          <div class="ns-path-row">
+            <input id="nsw-path" class="form-input" type="text" value="${escapeHtml(defaultPath)}" required>
+            <button type="button" class="secondary-btn compact-btn" id="nsw-browse-btn">Browse…</button>
+          </div>
+          <div id="nsw-nongit-hint" class="nsw-field-warn${isKnownNonGit(defaultPath) ? "" : " hidden"}">Swarms need a git repository so teammates can fetch commits from each other.</div>
+        </div>
+        <div class="form-field">
+          <label for="nsw-goal">Goal</label>
+          <textarea
+            id="nsw-goal"
+            class="form-textarea"
+            rows="4"
+            maxlength="16000"
+            placeholder="Describe what they should accomplish together — posted as #1 on the board thread and wakes all members…"
+            required
+          >${escapeHtml(draft.goal || "")}</textarea>
+        </div>
+        <div class="form-field">
+          <label for="nsw-subject">Thread subject <span style="font-weight:400;color:var(--muted);">(optional — defaults to first line of goal)</span></label>
+          <input id="nsw-subject" class="form-input" type="text" maxlength="160" value="${escapeHtml(draft.subject || "")}" placeholder="Optional short subject">
+        </div>
+        <div class="form-field">
+          <div class="nsw-members-head">
+            <label>Members (<span id="nsw-member-count">${memberModels.length}</span> of 5)</label>
+            <div class="nsw-members-tools">
+              <button type="button" class="ghost-btn compact-btn" id="nsw-same-model" title="Set every row to Agent 1's model">Match Agent 1</button>
+              <button type="button" class="secondary-btn compact-btn" id="nsw-add-member" ${memberModels.length >= 5 ? "disabled" : ""}>+ Add member</button>
+            </div>
+          </div>
+          <div id="nsw-members-list" class="nsw-members-list">
+            ${renderMemberRowsHtml()}
+          </div>
+        </div>
+        <details class="nsw-limits-details" id="nsw-limits-details" ${limitsExpanded ? "open" : ""}>
+          <summary id="nsw-limits-summary">Shared limits · <span id="nsw-limits-summary-text">${escapeHtml(
+            formatCompactTokens(limitTokens)
+          )} uncached tokens · ${escapeHtml(String(limitHours))}h running</span></summary>
+          <div class="nsw-limits-grid">
+            <div class="form-field">
+              <label for="nsw-limit-tokens">Uncached token cap</label>
+              <input id="nsw-limit-tokens" class="form-input" type="number" min="1" max="1000000000" step="1" value="${escapeHtml(
+                String(limitTokens)
+              )}" required>
+              <span class="nsw-limit-hint">Prompt minus cached input + completion across all members.</span>
+            </div>
+            <div class="form-field">
+              <label for="nsw-limit-hours">Running hours cap</label>
+              <input id="nsw-limit-hours" class="form-input" type="number" min="0.1" max="336" step="any" value="${escapeHtml(
+                String(limitHours)
+              )}" required>
+              <span class="nsw-limit-hint">Pauses do not count toward running time.</span>
+            </div>
+          </div>
+        </details>
+        <div id="nsw-err" class="notice-row warn hidden"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+          <button type="button" class="secondary-btn" id="nsw-cancel">Cancel</button>
+          <button type="submit" class="primary-btn" id="nsw-submit" ${!sbEnabled || boardClosed ? "disabled" : ""}>Start Swarm</button>
+        </div>
+      </form>
+    `
+  );
+
+  const snapshotDraft = () => ({
+    path: (document.querySelector("#nsw-path")?.value || defaultPath).trim() || defaultPath,
+    goal: document.querySelector("#nsw-goal")?.value || "",
+    subject: document.querySelector("#nsw-subject")?.value || "",
+    models: [...memberModels],
+    limitTokens: Number(document.querySelector("#nsw-limit-tokens")?.value || 5_000_000),
+    limitHours: Number(document.querySelector("#nsw-limit-hours")?.value || 4),
+    limitsExpanded: Boolean(document.querySelector("#nsw-limits-details")?.open),
+  });
+
+  document.querySelector('[data-ns-tab="single"]')?.addEventListener("click", () => {
+    const snap = snapshotDraft();
+    openNewSessionModal(ctx, container, {
+      path: snap.path,
+      title: snap.subject,
+      model: snap.models[0] || defaultModel,
+      sandbox: true,
+    });
+  });
+
+  const resetIdempotency = () => {
+    submitClientId = "";
+  };
+
+  const syncMembersDom = () => {
+    const listEl = document.querySelector("#nsw-members-list");
+    const countEl = document.querySelector("#nsw-member-count");
+    const addBtn = document.querySelector("#nsw-add-member");
+    if (listEl) listEl.innerHTML = renderMemberRowsHtml();
+    if (countEl) countEl.textContent = String(memberModels.length);
+    if (addBtn) addBtn.disabled = memberModels.length >= 5;
+    listEl?.querySelectorAll("[data-member-select]").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const i = Number(sel.getAttribute("data-member-select"));
+        if (Number.isInteger(i) && i >= 0 && i < memberModels.length) {
+          memberModels[i] = sel.value;
+          resetIdempotency();
+        }
+      });
+    });
+    listEl?.querySelectorAll("[data-remove-member]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (memberModels.length <= 2) return;
+        const i = Number(btn.getAttribute("data-remove-member"));
+        if (Number.isInteger(i) && i >= 0 && i < memberModels.length) {
+          memberModels.splice(i, 1);
+          resetIdempotency();
+          syncMembersDom();
+        }
+      });
+    });
+  };
+  syncMembersDom();
+
+  document.querySelector("#nsw-add-member")?.addEventListener("click", () => {
+    if (memberModels.length >= 5) return;
+    memberModels.push(memberModels[memberModels.length - 1] || defaultModel);
+    resetIdempotency();
+    syncMembersDom();
+  });
+
+  document.querySelector("#nsw-same-model")?.addEventListener("click", () => {
+    const first = memberModels[0] || defaultModel;
+    memberModels = memberModels.map(() => first);
+    resetIdempotency();
+    syncMembersDom();
+  });
+
+  document.querySelector("#nsw-path")?.addEventListener("input", (e) => {
+    resetIdempotency();
+    const warnEl = document.querySelector("#nsw-nongit-hint");
+    if (warnEl) warnEl.classList.toggle("hidden", !isKnownNonGit(e.target.value));
+  });
+  document.querySelector("#nsw-goal")?.addEventListener("input", resetIdempotency);
+  document.querySelector("#nsw-subject")?.addEventListener("input", resetIdempotency);
+
+  const syncLimitsSummary = () => {
+    resetIdempotency();
+    const tok = Math.max(0, Number(document.querySelector("#nsw-limit-tokens")?.value || 0));
+    const hrs = Number(document.querySelector("#nsw-limit-hours")?.value || 0);
+    const sumEl = document.querySelector("#nsw-limits-summary-text");
+    if (sumEl) {
+      sumEl.textContent = `${formatCompactTokens(tok)} uncached tokens · ${hrs}h running`;
+    }
+  };
+  document.querySelector("#nsw-limit-tokens")?.addEventListener("input", syncLimitsSummary);
+  document.querySelector("#nsw-limit-hours")?.addEventListener("input", syncLimitsSummary);
+
+  document.querySelector("#nsw-browse-btn")?.addEventListener("click", () => {
+    const snap = snapshotDraft();
+    openFolderBrowserModal(ctx, container, {
+      initialPath: snap.path,
+      onPickFolder: (pickedPath) => {
+        openNewSwarmModal(ctx, container, { ...snap, path: pickedPath });
+      },
+      onCancel: () => {
+        openNewSwarmModal(ctx, container, snap);
+      },
+    });
+  });
+
+  document.querySelector("#nsw-cancel")?.addEventListener("click", closeModal);
+
+  let inFlight = false;
+  document.querySelector("#new-swarm-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (inFlight || !sbEnabled || boardClosed) return;
+    const path = normalizeProjectPath(document.querySelector("#nsw-path")?.value?.trim() || defaultPath);
+    const goal = (document.querySelector("#nsw-goal")?.value || "").trim();
+    const subject = (document.querySelector("#nsw-subject")?.value || "").trim();
+    const tokVal = Math.round(Number(document.querySelector("#nsw-limit-tokens")?.value || 5_000_000));
+    const hrsVal = Number(document.querySelector("#nsw-limit-hours")?.value || 4);
+    const errEl = document.querySelector("#nsw-err");
+    const submitBtn = document.querySelector("#nsw-submit");
+
+    if (!goal) {
+      if (errEl) {
+        errEl.textContent = "Describe the goal for the swarm.";
+        errEl.classList.remove("hidden");
+      }
+      return;
+    }
+    if (!submitClientId) submitClientId = makeClientId("swm");
+    inFlight = true;
+    const origText = submitBtn?.textContent || "Start Swarm";
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = `Creating ${memberModels.length} sandboxes…`;
+    }
+    errEl?.classList.add("hidden");
+
+    try {
+      const res = await api.startSwarm({
+        goal,
+        subject,
+        path,
+        models: [...memberModels],
+        limits: { tokens: tokVal, hours: hrsVal },
+        clientId: submitClientId,
+      });
+      saveLastProjectPath(path);
+      if (res?.swarm) {
+        ctx.upsertSwarm?.(res.swarm);
+      }
+      if (Array.isArray(res?.sessions)) {
+        for (const ses of res.sessions) {
+          const idx = state.sessions.findIndex((s) => s.id === ses.id);
+          if (idx >= 0) state.sessions[idx] = ses;
+          else state.sessions.unshift(ses);
+        }
+        ctx.updateMergeBadges?.();
+      }
+      state.collapsedProjects?.delete(path);
+      closeModal();
+      if (res?.swarm?.thread) {
+        navigate?.(`#/board/${res.swarm.thread}`);
+      }
+    } catch (err) {
+      inFlight = false;
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = origText;
+      }
+      if (errEl) {
+        errEl.textContent = err?.message || "Could not start swarm.";
+        errEl.classList.remove("hidden");
+      }
+    }
+  });
+}
+
 export function openNewSessionModal(ctx, container, draft = {}) {
+  if (draft?.swarmMode) {
+    return openNewSwarmModal(ctx, container, draft);
+  }
   const { state, api, openModal, closeModal, refreshSession } = ctx;
   const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
   const defaultModel = draft.model || state.preferredModel || active?.model || state.models?.[0]?.id || "deepseek-v4.1-flash";
@@ -6533,6 +7026,7 @@ export function openNewSessionModal(ctx, container, draft = {}) {
   const modelOpts = renderModelOptionsHtml(modelList, state.connections, defaultModel);
   const defaultPath = pickDefaultProjectPath(state, active, draft.path);
   const sbEnabled = areSandboxesEnabled(state);
+  const canSwarm = state?.me?.kind === "human" && state?.boardAvailable !== false;
   let selectedSandbox =
     sbEnabled && (draft.sandbox !== undefined ? Boolean(draft.sandbox) : Boolean(state.preferSandbox));
   const initTitle = draft.title || "";
@@ -6543,6 +7037,7 @@ export function openNewSessionModal(ctx, container, draft = {}) {
   openModal(
     "New Session",
     `
+      ${renderCreateModalModeSwitchHtml(false, canSwarm)}
       <form id="new-ses-form" style="display:flex;flex-direction:column;gap:12px;">
         <div class="form-field">
           <label for="ns-path">Project folder</label>
@@ -6622,6 +7117,18 @@ export function openNewSessionModal(ctx, container, draft = {}) {
     });
   };
   wireDestCards();
+
+  document.querySelector('[data-ns-tab="swarm"]')?.addEventListener("click", () => {
+    const curPath = (document.querySelector("#ns-path")?.value || defaultPath).trim() || defaultPath;
+    const curModel = document.querySelector("#ns-model")?.value || defaultModel;
+    const curTitle = (document.querySelector("#ns-title")?.value || "").trim();
+    openNewSwarmModal(ctx, container, {
+      path: curPath,
+      model: curModel,
+      models: [curModel, curModel, curModel],
+      subject: curTitle,
+    });
+  });
 
   document.querySelector("#ns-path")?.addEventListener("input", (e) => {
     const raw = (e.target.value || "").trim();

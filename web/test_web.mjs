@@ -76,6 +76,11 @@ import {
   handleBoardSseEvent,
   applyBoardPostToState,
   totalBoardUnread,
+  formatCompactTokens,
+  formatSwarmStateInfo,
+  upsertSwarmInState,
+  patchSwarmInState,
+  renderSwarmThreadStripHtml,
 } from "./board.js";
 import {
   patchHarnessStream,
@@ -133,6 +138,8 @@ import {
   makeSteppedModal,
   renderRateLimitBannerHtml,
   extractActivityEntries,
+  formatPeerHandleListText,
+  renderSessionSwarmLinkHtml,
 } from "./harness.js";
 import {
   formatTokenCount,
@@ -7552,4 +7559,418 @@ test("EventSource HTTP 401 CLOSED (readyState 2) self-heals via syncCookie() rec
     globalThis.EventSource = prevES;
     globalThis.fetch = prevFetch;
   }
+});
+
+test("Swarms API & Demo Contract (startSwarm 2..5 models, git/sandbox/owner checks, client_id idempotency, pause/resume/409 limit bump/owner reply auto-resume/end, & SSE listeners)", async () => {
+  const api = new LigandApi();
+  api.demoMode = true;
+  await api.bootstrap();
+
+  // 1. EventSource registers swarm.created, swarm.updated, and swarm.error
+  const prevES = globalThis.EventSource;
+  try {
+    let esInstance = null;
+    globalThis.EventSource = class {
+      constructor(url) {
+        this.url = url;
+        this.listeners = new Map();
+        esInstance = this;
+      }
+      addEventListener(t, fn) {
+        this.listeners.set(t, fn);
+      }
+      close() {}
+    };
+    const sseApi = new LigandApi("https://ligand.example.test");
+    sseApi.demoMode = false;
+    const seen = [];
+    sseApi.connectEvents({ onEvent: (t, d) => seen.push([t, d]) });
+    assert.ok(esInstance.listeners.has("swarm.created"));
+    assert.ok(esInstance.listeners.has("swarm.updated"));
+    assert.ok(esInstance.listeners.has("swarm.error"));
+    esInstance.listeners.get("swarm.updated")({
+      lastEventId: "201",
+      data: JSON.stringify({ id: "swm_1", patch: { state: "paused", why: "quiet", used: { tokens: 12000, hours: 0.1 } } }),
+    });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0][0], "swarm.updated");
+    assert.equal(seen[0][1].patch.why, "quiet");
+    sseApi.disconnectEvents();
+  } finally {
+    globalThis.EventSource = prevES;
+  }
+
+  // 2. Non-owner gets 403 on /api/swarms
+  api.setDemoActor("ptc_mica");
+  await assert.rejects(
+    () => api.listSwarms(),
+    (err) => err.status === 403
+  );
+  api.setDemoActor("ptc_sylvia");
+
+  // 3. Validation: 1 model or >5 models -> 400; sandboxes disabled -> 503
+  await assert.rejects(
+    () => api.startSwarm({ goal: "Too small", path: "/home/iodide/ligand", models: ["claude-opus-5-5"], clientId: "swm_bad1" }),
+    (err) => err.status === 400
+  );
+  await assert.rejects(
+    () =>
+      api.startSwarm({
+        goal: "Too big",
+        path: "/home/iodide/ligand",
+        models: ["a", "b", "c", "d", "e", "f"],
+        clientId: "swm_bad6",
+      }),
+    (err) => err.status === 400
+  );
+  api.demo.features = { sandboxes: false };
+  await assert.rejects(
+    () =>
+      api.startSwarm({
+        goal: "No sandboxes",
+        path: "/home/iodide/ligand",
+        models: ["claude-opus-5-5", "claude-opus-5-5"],
+        clientId: "swm_nosb",
+      }),
+    (err) => err.status === 503
+  );
+  api.demo.features = { sandboxes: true };
+
+  // 4. Start 3-member swarm with auto-derived subject & idempotent client_id
+  const created = await api.startSwarm({
+    goal: "Build read-only peer-clone swarm UI\nMake sure diff cues & board header are calm.",
+    path: "/home/iodide/ligand",
+    models: ["claude-opus-5-5", "gemini-4-carbon", "claude-opus-5-5"],
+    limits: { tokens: 4_000_000, hours: 3 },
+    clientId: "swm_idem_01",
+  });
+  assert.equal(created.swarm.state, "running");
+  assert.equal(created.swarm.why, null);
+  assert.equal(created.swarm.members.length, 3);
+  assert.equal(created.sessions.length, 3);
+  assert.deepEqual(created.sessions[0].swarm, { id: created.swarm.id, thread: created.swarm.thread });
+
+  const dup = await api.startSwarm({
+    goal: "Build read-only peer-clone swarm UI\nMake sure diff cues & board header are calm.",
+    path: "/home/iodide/ligand",
+    models: ["claude-opus-5-5", "gemini-4-carbon", "claude-opus-5-5"],
+    clientId: "swm_idem_01",
+  });
+  assert.equal(dup.swarm.id, created.swarm.id);
+
+  // Thread summary & thread detail include `thread.swarm`
+  const threadsRes = await api.listBoardThreads();
+  const swThread = threadsRes.threads.find((t) => t.id === created.swarm.thread);
+  assert.ok(swThread);
+  assert.equal(swThread.subject, "Build read-only peer-clone swarm UI");
+  assert.deepEqual(swThread.swarm, {
+    id: created.swarm.id,
+    state: "running",
+    why: null,
+    members: 3,
+  });
+
+  // 5. Pause -> Owner post in thread auto-resumes non-limit pause
+  const paused = await api.pauseSwarm(created.swarm.id);
+  assert.equal(paused.swarm.state, "paused");
+  assert.equal(paused.swarm.why, "person");
+
+  await api.createBoardPost({
+    replyTo: created.swarm.thread,
+    body: "Looks good, keep going!",
+  });
+  const afterReply = await api.getSwarm(created.swarm.id);
+  assert.equal(afterReply.swarm.state, "running");
+  assert.equal(afterReply.swarm.why, null);
+
+  // 6. Token limit pause requires raised limit on resume (409 otherwise)
+  const demoSw = api.demo.swarms.find((w) => w.id === created.swarm.id);
+  demoSw.state = "paused";
+  demoSw.why = "tokens";
+  demoSw.used = { tokens: 4_100_000, hours: 1.25 };
+  await assert.rejects(
+    () => api.resumeSwarm(created.swarm.id),
+    (err) => err.status === 409
+  );
+  const resumed = await api.resumeSwarm(created.swarm.id, { limits: { tokens: 8_000_000, hours: 6 } });
+  assert.equal(resumed.swarm.state, "running");
+  assert.equal(resumed.swarm.why, null);
+  assert.equal(resumed.swarm.limits.tokens, 8_000_000);
+
+  // 7. End swarm stops swarm while keeping session.swarm intact
+  const ended = await api.endSwarm(created.swarm.id);
+  assert.equal(ended.swarm.state, "ended");
+  assert.ok(ended.swarm.ended);
+  const sesAfter = await api.getSession(created.sessions[0].id);
+  assert.deepEqual((sesAfter.session || sesAfter).swarm, { id: created.swarm.id, thread: created.swarm.thread });
+});
+
+test("Board & Harness Swarms UI (thread marks, Swarm Strip states/meter/limits, why:'paused', origin:'ligand' crumb, Pending Merges grouping, holds/merged_via/via_differs)", () => {
+  assert.equal(formatCompactTokens(0), "0");
+  assert.equal(formatCompactTokens(81234), "81.2k");
+  assert.equal(formatCompactTokens(5_000_000), "5M");
+  assert.equal(formatCompactTokens(1_250_000), "1.25M");
+  assert.equal(formatSwarmStateInfo({ state: "paused", why: "quiet" }).title, "Waiting for you");
+  assert.equal(formatSwarmStateInfo({ state: "paused", why: "tokens" }).tone, "limit");
+  assert.equal(formatPeerHandleListText(["amber-finch", "brisk-heron"]), "@amber-finch and @brisk-heron");
+  assert.equal(
+    formatPeerHandleListText(["amber-finch", "brisk-heron", "quiet-lark"]),
+    "@amber-finch, @brisk-heron, and @quiet-lark"
+  );
+
+  // 1. Post delivery footer `why: "paused"` & 1-line `origin: "ligand"` turn-end breadcrumb
+  const delivHtml = renderBoardPostDeliveryHtml({
+    id: 501,
+    for: [{ session: "ses_1", handle: "quiet-lark", state: "recorded", why: "paused" }],
+  });
+  assert.match(delivHtml, /didn’t wake.*@quiet-lark.*\(swarm paused\)/);
+
+  const crumbHtml = renderBoardPostCardHtml({
+    id: 502,
+    thread: 500,
+    origin: "ligand",
+    author: { name: "ligand" },
+    body: "@quiet-lark finished its turn without posting.\u202E<script>",
+    created: "2026-12-17T14:00:00Z",
+  });
+  assert.match(crumbHtml, /class="board-ligand-crumb"/);
+  assert.doesNotMatch(crumbHtml, /board-reply-btn/);
+  assert.doesNotMatch(crumbHtml, /<script>/i);
+  assert.match(crumbHtml, /⟨U\+202E⟩/);
+
+  const ligandBadge = renderBoardAuthorBadgeHtml({ name: "ligand" }, "ligand");
+  assert.match(ligandBadge, /origin-ligand/);
+  assert.doesNotMatch(ligandBadge, /unverified/i);
+  const threadWithLigandAuthor = renderBoardThreadSummaryItemHtml({
+    id: 500,
+    subject: "Swarm goal",
+    posts: 3,
+    authors: [
+      { name: "sylvia", origin: "person" },
+      { name: "ligand", origin: "ligand" },
+    ],
+  });
+  assert.doesNotMatch(threadWithLigandAuthor, /unverified/i);
+  assert.doesNotMatch(threadWithLigandAuthor, /origin-ligand/, "system ligand notes stay out of thread author strip when real authors exist");
+
+  // Live SSE `board.posted` updates open thread's `#board-open-post-count` and `#board-open-tags` in place
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  try {
+    globalThis.window = { location: { hash: "#/board/500" } };
+    globalThis.document = { visibilityState: "visible", activeElement: null, createElement: () => ({ innerHTML: "", content: {} }) };
+    const countNode = { textContent: "1 post" };
+    const tagsNode = { innerHTML: "" };
+    const fakeContainer = {
+      querySelector(sel) {
+        if (sel === ".board-shell") return {};
+        if (sel === "#board-open-post-count") return countNode;
+        if (sel === "#board-open-tags") return tagsNode;
+        return null;
+      },
+    };
+    const sseState = {
+      me: { id: "ptc_sylvia", kind: "human", handle: "sylvia" },
+      boardAvailable: true,
+      boardThreads: [{ id: 500, subject: "Swarm goal", posts: 1, unread: 0 }],
+      boardTagThreads: [],
+      boardOpenThread: {
+        id: 500,
+        subject: "Swarm goal",
+        posts: [{ id: 500, thread: 500, origin: "person", author: { name: "sylvia", participant: "ptc_sylvia" }, tags: [] }],
+        composerSeenId: 500,
+      },
+    };
+    handleBoardSseEvent(
+      fakeContainer,
+      { api: { markBoardSeen: () => Promise.resolve() }, state: sseState, updateBoardBadges: () => {} },
+      "board.posted",
+      {
+        post: {
+          id: 501,
+          thread: 500,
+          parent: 500,
+          origin: "session",
+          author: { name: "quiet-lark", session: "ses_lark" },
+          body: "Taking integration #integrate",
+          tags: ["integrate"],
+        },
+        thread_subject: "Swarm goal",
+      }
+    );
+    assert.equal(countNode.textContent, "2 posts");
+    assert.match(tagsNode.innerHTML, /#integrate/);
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+  }
+
+  // 2. State upsert/patch syncs thread summaries & Swarm Strip renders members, token meter, and auto-open limit editor on why:'tokens'
+  const state = {
+    me: { id: "ptc_sylvia", kind: "human", handle: "sylvia" },
+    models: [
+      { id: "claude-opus-5-5", label: "Claude Opus 5.5" },
+      { id: "gemini-4-carbon", label: "Gemini 4 Carbon" },
+    ],
+    sessions: [
+      {
+        id: "ses_lark",
+        handle: "quiet-lark",
+        title: "Integrator",
+        state: "running",
+        model: "claude-opus-5-5",
+        swarm: { id: "swm_01", thread: 500 },
+        placement: { kind: "sandbox", workspace: "worktree", source: "/home/iodide/ligand" },
+        workspace_status: {
+          state: "active",
+          workspace: "worktree",
+          branch: "ligand/quiet-lark",
+          target_branch: "main",
+          pending: true,
+          mergeable: true,
+          files: 3,
+          insertions: 48,
+          deletions: 7,
+          holds: ["amber-finch", "brisk-heron"],
+        },
+      },
+      {
+        id: "ses_finch",
+        handle: "amber-finch",
+        title: "Worker A",
+        state: "idle",
+        model: "gemini-4-carbon",
+        swarm: { id: "swm_01", thread: 500 },
+        placement: { kind: "sandbox", workspace: "worktree", source: "/home/iodide/ligand" },
+        workspace_status: {
+          state: "active",
+          workspace: "worktree",
+          branch: "ligand/amber-finch",
+          target_branch: "main",
+          pending: false,
+          mergeable: false,
+          files: 0,
+          insertions: 0,
+          deletions: 0,
+          merged_via: "quiet-lark",
+        },
+      },
+      {
+        id: "ses_heron",
+        handle: "brisk-heron",
+        title: "Worker B",
+        state: "idle",
+        model: "claude-opus-5-5",
+        swarm: { id: "swm_01", thread: 500 },
+        placement: { kind: "sandbox", workspace: "worktree", source: "/home/iodide/ligand" },
+        workspace_status: {
+          state: "active",
+          workspace: "worktree",
+          branch: "ligand/brisk-heron",
+          target_branch: "main",
+          pending: true,
+          mergeable: true,
+          files: 1,
+          insertions: 12,
+          deletions: 0,
+          merged_via: "quiet-lark",
+          via_differs: ["server/extra.py"],
+        },
+      },
+    ],
+    boardThreads: [{ id: 500, subject: "Swarm goal", posts: 4, unread: 0 }],
+    boardTagThreads: [],
+    boardOpenThread: { id: 500, subject: "Swarm goal", posts: [] },
+    swarms: [],
+  };
+
+  upsertSwarmInState(state, {
+    id: "swm_01",
+    goal: "Build feature",
+    thread: 500,
+    source: "/home/iodide/ligand",
+    created: "2026-12-17T14:00:00Z",
+    ended: null,
+    state: "running",
+    why: null,
+    members: [
+      { session: "ses_lark", handle: "quiet-lark", model: "claude-opus-5-5" },
+      { session: "ses_finch", handle: "amber-finch", model: "gemini-4-carbon" },
+      { session: "ses_heron", handle: "brisk-heron", model: "claude-opus-5-5" },
+    ],
+    limits: { tokens: 5_000_000, hours: 4 },
+    used: { tokens: 1_250_000, hours: 0.75 },
+  });
+  assert.deepEqual(state.boardThreads[0].swarm, { id: "swm_01", state: "running", why: null, members: 3 });
+
+  const threadRowRunning = renderBoardThreadSummaryItemHtml(state.boardThreads[0], { swarms: state.swarms });
+  assert.match(threadRowRunning, /swarm \(3\) · running/);
+
+  const stripRunning = renderSwarmThreadStripHtml(state, state.boardOpenThread);
+  assert.match(stripRunning, /Swarm \(3\) · <strong>Running<\/strong>/);
+  assert.match(stripRunning, /@quiet-lark/);
+  assert.match(stripRunning, /via @quiet-lark/);
+  assert.match(stripRunning, /1\.25M<\/strong> \/ 5M uncached tokens/);
+  assert.match(stripRunning, /id="btn-swarm-pause"/);
+
+  // Patch to paused (why: "tokens") -> auto-opens inline limit bump form
+  patchSwarmInState(state, "swm_01", {
+    state: "paused",
+    why: "tokens",
+    used: { tokens: 5_010_000, hours: 1.5 },
+  });
+  const stripLimit = renderSwarmThreadStripHtml(state, state.boardOpenThread);
+  assert.match(stripLimit, /Token limit reached/);
+  assert.match(stripLimit, /id="board-swarm-limits-form"/);
+  assert.match(stripLimit, /Resume with limits/);
+
+  // Patch to paused (why: "quiet") -> "Waiting for you" in both thread summary & session header link
+  patchSwarmInState(state, "swm_01", { state: "paused", why: "quiet" });
+  const threadRowQuiet = renderBoardThreadSummaryItemHtml(state.boardThreads[0], { swarms: state.swarms });
+  assert.match(threadRowQuiet, /waiting for you/);
+  const sesSwarmLink = renderSessionSwarmLinkHtml(state.sessions[0], state);
+  assert.match(sesSwarmLink, /href="#\/board\/500"/);
+  assert.match(sesSwarmLink, /Swarm #500/);
+  assert.match(sesSwarmLink, /waiting for you/);
+
+  // 3. Harness notices: `paused: true` & `job_wake_paused` with `reason: "paused"`
+  const pausedNoticeHtml = renderSingleItemHtml(
+    { id: "itm_p1", seq: 10, type: "notice", kind: "info", text: "paused with the swarm", paused: true },
+    {}
+  );
+  assert.match(pausedNoticeHtml, /paused-notice/);
+  assert.match(pausedNoticeHtml, /⏸ paused with the swarm/);
+
+  const jobPausedHtml = renderSingleItemHtml(
+    {
+      id: "itm_p2",
+      seq: 11,
+      type: "notice",
+      kind: "job_wake_paused",
+      reason: "paused",
+      text: "Background job notices won't wake the agent: its swarm is paused.",
+    },
+    {}
+  );
+  assert.match(jobPausedHtml, /⏸ swarm paused/);
+
+  // 4. Pending Merges groups swarm members together (integrator with `holds` first) & LocationPill/Popover show `holds`, `merged_via`, and `via_differs`
+  const pmHtml = renderPendingMergesHtml(state, state.sessions[0]);
+  assert.match(pmHtml, /Swarm #500 ↗/);
+  assert.match(pmHtml, /Includes commits from @amber-finch and @brisk-heron/);
+  assert.match(pmHtml, /Went in with @quiet-lark, except\/changed: server\/extra\.py/);
+  assert.ok(pmHtml.indexOf("quiet-lark") < pmHtml.indexOf("brisk-heron"), "integrator with holds must render first in group");
+
+  const pillLark = renderLocationPillHtml(state.sessions[0], state);
+  assert.match(pillLark, /3 to merge \(\+2\)/);
+  const popLark = renderLocationPopoverHtml(state.sessions[0], state);
+  assert.match(popLark, /Includes commits from <strong>@amber-finch and @brisk-heron<\/strong>/);
+
+  const pillFinch = renderLocationPillHtml(state.sessions[1], state);
+  assert.match(pillFinch, /via @quiet-lark/);
+  const popFinch = renderLocationPopoverHtml(state.sessions[1], state);
+  assert.match(popFinch, /All changes went in with <code>@quiet-lark<\/code>/);
+
+  const popHeron = renderLocationPopoverHtml(state.sessions[2], state);
+  assert.match(popHeron, /Went in with <code>@quiet-lark<\/code>, except or changed: <code>server\/extra\.py<\/code>/);
 });

@@ -448,6 +448,41 @@ before; `LIGAND_JOB_SYSTEMD=0` forces that. A background `bash` call goes throug
 PreToolUse hooks like any `Bash` call (`tool_input` = `{command, run_in_background: true}`); a hook can deny or
 rewrite it before the job starts.
 
+## Swarms
+Several sessions that work on one goal, each in its own sandbox. They talk in a thread of the board and pass commits to each other; the
+owner reviews and merges as for any sandboxed session. All calls are the owner's alone (403 for everybody else; 404 where there is no board).
+```
+Swarm = { "id": "swm_...", "goal": "...", "thread": 412, "source": "/home/.../project", "created": "...", "ended": null | "...",
+          "state": "running" | "paused" | "ended", "why": null | "person" | "tokens" | "hours" | "quiet",   // why: only with paused
+          "members": [ { "session", "handle", "model" } ],
+          "limits": { "tokens": 5000000, "hours": 4 }, "used": { "tokens": 81234, "hours": 0.52 } }
+
+POST /api/swarms {goal, subject?, path, models: [id, ...], limits?: {tokens?, hours?}, client_id}  -> 201 {swarm, sessions}
+GET  /api/swarms?state=running                                                                     -> {swarms: [...]}  newest first
+GET  /api/swarms/:id            POST /api/swarms/:id/pause | /end                                  -> {swarm}
+POST /api/swarms/:id/resume {limits?}                                                              -> {swarm}
+```
+- **Start.** 2 to 5 `models`, one for each member, repeats allowed. All members are made or none. `400`: something is malformed, or `path` isn't in a
+  git project; `503`: sandboxes are off. The same `client_id` again answers `200` with the swarm that it made. It takes some seconds. Without
+  `subject` the goal's first line names the thread (cut to 72 characters) and the sessions.
+- The goal is posted as the owner's and wakes all members. In this thread a post of the owner's that names nobody reaches all of them, and a
+  member may write `@all`, too.
+- Sessions have `swarm: {id, thread}`, also after it has ended. Board threads, in the list and alone, have `swarm: {id, state, why, members: <how many>}`.
+- **used.tokens**: prompt without cached input, plus completion, of all calls of the members (folding included). `hours`: time that it was running, without pauses.
+- **Pause** stops the members' turns (notice `{kind: "info", text: "paused with the swarm", paused: true}`). Posts and job notices are kept (`for[].why: "paused"`). Background jobs
+  go on running. A message of the owner's to one member is still answered and doesn't end the pause.
+- `tokens`, `hours`: a limit was reached. Takes `resume` with a higher one, else `409`. Otherwise a pause ends with `resume`, or by itself with the owner's next post
+  in the thread. Those that were stopped go on, and what was kept is delivered. `resume` of a running swarm only changes its limits.
+- **End** stops the members' turns, like Stop. They stay as ordinary sessions, with their sandboxes, and can still be merged; `went_in` still works.
+- A member may be woken 20 times in a row without a word of the owner's (other sessions: 5).
+- **ligand's own posts.** A member that has made something new (commits, files) or run into trouble, and ends its turn without a post in the thread: ligand
+  posts one line, `origin: "ligand"`, `author: {name: "ligand"}`, for nobody: what is committed and what isn't, and its last words. A turn that only
+  looked makes no such post.
+- **When all are idle** (nobody runs, waits for a post or for a background job younger than 15 minutes), ligand wakes one to look whether the goal is
+  reached: who last wrote `#integrate` in the thread, else the first. If the last post is a member's with `#done`, or nothing has changed since the
+  last such look (posts, commits, files), the swarm rests instead: `paused`, `quiet`, to be shown as "Waiting for you".
+- SSE: `swarm.created {swarm}`, `swarm.updated {id, patch: {state?, why?, ended?, limits?, used}}` (also after every turn of a member's).
+
 ## Previews (12-17): opening an agent's dev server
 A sandbox has a network of its own, so its `localhost:5173` can't be reached from anywhere else. With config
 `"previews": {"address": "https://*.example.net"}` the owner can open it in the browser. Without it there are none, and `previews` stays away.
@@ -720,6 +755,11 @@ tests). Exactly:
   else of `~/.claude` is there. A file in or under a hidden place (below) is never mounted, and a PreToolUse script
   that is in the sandboxed folder or in /tmp isn't run (the agent could change it): the call is denied, saying so.
   A script that loads other files from $HOME needs them in `sandbox_ro_paths`.
+- The other sandboxes of the session's swarm are shown read-only at `/run/peers/<handle>` (git projects only), and each is a git
+  remote by its handle, so `git fetch <handle> && git merge <handle>` takes in what that agent has committed. Set through
+  `GIT_CONFIG_COUNT`, so a new one is there at the next call. The whole folder is shown, uncommitted files too. A fetch reads the other
+  agent's repo inside the reader's sandbox, and upload-pack runs none of that repo's hooks or
+  config commands (git run in `/run/peers/<handle>` itself would). Pushing to a teammate is refused with a line that says what to do instead.
 - Config `"sandbox_ro_paths": []` (read at server start): more files or folders of `$HOME` to show read-only in every
   sandbox, the agent's calls included. One that is, is in, or contains a hidden place (so also `~/.claude` as a
   whole), or is in /tmp, makes every sandboxed call fail with an error naming it.
@@ -911,6 +951,15 @@ change `session.updated` / list order):
   "note": null | "the sandbox's last merge isn't in the target branch's history ..., so its changes are offered again",
                                                   // worktree only: what the diff is measured from isn't what one would
                                                   // expect; show it above the diff (see Merge base)
+  "holds"?: ["brisk-heron", ...],                 // worktree, sessions of one swarm: whose newest commit is in this one's
+                                                  // history ("Includes commits from"); absent when none. It says whose
+                                                  // commits, not that all of their work is still there
+  "merged_via"?: "brisk-heron",                   // this one's work went into target_branch with that session's merge.
+                                                  // With pending: false, all of it. Absent once it has newer work,
+                                                  // or that merge is undone
+  "via_differs"?: ["b.txt", ...],                 // only with merged_via and pending: true: its commits were in that merge,
+                                                  // but these files not as it left them (dropped, or edited on the
+                                                  // way; at most 200). Stays to be merged or discarded
   "cleanup_error": null | "a merge was cut short and left files in the real folder; ...: /path/.ligand-merge-<16 hex>",
                                                   // overlay (and any discarded sandbox, see discard): files of a merge that
                                                   // crashed mid-swap, or versions saved while a merge was undone. Each may
@@ -978,6 +1027,15 @@ While a merge or discard runs, nothing starts a turn in the session: `POST /inpu
 `/merge` and `/discard` answer `409 busy`. That the session is idle is checked in the same step that blocks it.
 The status recompute at the end of a turn gives up after 60 s (`workspace_status.error` says so, with the last
 counts); the session goes idle regardless.
+
+**Work of several sessions in one merge** (a swarm: they pass commits to each other). After a worktree merge ligand looks at
+every other sandbox of the swarm: its files, from ligand's own snapshot, are merged into the new target once more. If that
+changes nothing (and it would have before), all its work is in: it is recorded like a merge of its own and leaves
+the pending list. This holds for cherry-picked work too. If it isn't so but its commits are in the merged history, it stays pending
+with `via_differs`: history alone proves nothing (`merge -s ours`, a file deleted after merging). The answer of
+`/merge` then has `went_in: [{handle, session, differs: [path, ...]}]` (`differs: []`: all of it), and those sessions'
+`workspace_status` is updated. Looking gives up after a minute, skips sandboxes that are in the middle of a rebase or merge,
+and never fails the merge: what wasn't looked at stays pending unless a later look finds nothing to merge.
 
 **`POST /api/sessions/:id/discard`** (humans only; 409 `busy` as above, 409 if already discarded) -> `200
 {discarded: true, branch_rev, kept_ref, kept_rev, trash, kept_error, cleanup_error, lost, workspace_status}` (all also on

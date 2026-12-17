@@ -205,7 +205,7 @@ def off(runner, me: dict, sid: str, discard_ok: bool = False) -> tuple[int, dict
         if no:
             return no
         if (s.get("workspace_status") or {}).get("state") != "discarded":
-            r = runner.executor("ws_status", {"placement": pl}, Ctx(cwd="/", timeout=300))
+            r = runner.executor("ws_status", {"placement": pl, **SB.peers(runner, s)}, Ctx(cwd="/", timeout=300))
             if r.ok:
                 ws = SB.refresh(runner, sid, json.loads(r.text))
             else:
