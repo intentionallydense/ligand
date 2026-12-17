@@ -3555,6 +3555,22 @@ export function buildRebasePromptText({ targetBranch = "main", conflicts = "", w
 
 // Put a ready-made request into the composer. Text the user already typed is kept below it, never replaced, and a
 // read-only session (no composer) is left alone so the request can't surface later in another session.
+export function autoResizeTextarea(ta, maxPx = 360) {
+  if (!ta || !ta.style) return;
+  ta.style.height = "auto";
+  const sh = Number(ta.scrollHeight) || 0;
+  if (sh <= 0) {
+    ta.style.height = "";
+    ta.style.overflowY = "";
+    return;
+  }
+  const winH = typeof window !== "undefined" ? Number(window.innerHeight) || 0 : 0;
+  const cap = winH > 0 ? Math.max(140, Math.min(maxPx, Math.floor(winH * 0.45))) : maxPx;
+  const next = Math.min(sh, cap);
+  ta.style.height = `${next}px`;
+  ta.style.overflowY = sh > cap ? "auto" : "hidden";
+}
+
 export function prefillComposer(container, ctx, promptText) {
   const { state, closeModal } = ctx;
   closeModal?.();
@@ -3567,6 +3583,7 @@ export function prefillComposer(container, ctx, promptText) {
   state.pendingInputClientId = null;
   if (ta && !ta.disabled) {
     ta.value = next;
+    autoResizeTextarea(ta);
     ta.focus();
     const caret = next.startsWith(promptText) ? promptText.length : next.length;
     try {
@@ -4799,7 +4816,10 @@ function createSubmitComposer(container, ctx) {
         delivery,
       });
       state.composerDraft = "";
-      if (ta) ta.value = "";
+      if (ta) {
+        ta.value = "";
+        autoResizeTextarea(ta);
+      }
       state.pendingInputClientId = null;
       state.pendingAttachments = [];
       state.composerContext = null;
@@ -5893,6 +5913,7 @@ export function renderHarnessView(container, ctx) {
   wireComposerActions(container, ctx, active, submitComposer);
 
   const ta = container.querySelector("#composer-input");
+  if (ta) autoResizeTextarea(ta);
   if (ta && taHadFocus) {
     ta.focus();
     try {
@@ -5902,6 +5923,7 @@ export function renderHarnessView(container, ctx) {
   ta?.addEventListener("input", () => {
     state.composerDraft = ta.value;
     state.pendingInputClientId = null;
+    autoResizeTextarea(ta);
   });
 
   ta?.addEventListener("paste", (e) => {

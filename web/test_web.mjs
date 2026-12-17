@@ -7974,3 +7974,35 @@ test("Board & Harness Swarms UI (thread marks, Swarm Strip states/meter/limits, 
   const popHeron = renderLocationPopoverHtml(state.sessions[2], state);
   assert.match(popHeron, /Went in with <code>@quiet-lark<\/code>, except or changed: <code>server\/extra\.py<\/code>/);
 });
+
+test("autoResizeTextarea expands composer height vertically up to cap and resets cleanly", async () => {
+  const { autoResizeTextarea } = await import("./harness.js");
+  const prevWin = globalThis.window;
+  try {
+    globalThis.window = { innerHeight: 900 };
+    const ta = { scrollHeight: 44, style: { height: "", overflowY: "" } };
+    autoResizeTextarea(ta, 360);
+    assert.equal(ta.style.height, "44px");
+    assert.equal(ta.style.overflowY, "hidden");
+
+    // Multi-line growth (e.g. 6 lines -> 152px): expands vertically with no scrollbar
+    ta.scrollHeight = 152;
+    autoResizeTextarea(ta, 360);
+    assert.equal(ta.style.height, "152px");
+    assert.equal(ta.style.overflowY, "hidden");
+
+    // Exceeding cap (min(45% of 900=405, 360) = 360): caps at 360px and enables scroll
+    ta.scrollHeight = 620;
+    autoResizeTextarea(ta, 360);
+    assert.equal(ta.style.height, "360px");
+    assert.equal(ta.style.overflowY, "auto");
+
+    // Reset after submit -> back to single line
+    ta.scrollHeight = 44;
+    autoResizeTextarea(ta, 360);
+    assert.equal(ta.style.height, "44px");
+    assert.equal(ta.style.overflowY, "hidden");
+  } finally {
+    globalThis.window = prevWin;
+  }
+});

@@ -1407,7 +1407,7 @@ function renderOpenThreadHtml(state, openThread) {
         <textarea
           id="board-reply-body"
           class="form-textarea board-textarea"
-          rows="4"
+          rows="2"
           maxlength="${BOARD_BODY_MAX}"
           placeholder="${escapeHtml(
             closed
@@ -1995,8 +1995,25 @@ function wireBoardView(container, ctx, { activeTag = "" } = {}) {
     const replyBtn = container.querySelector("#btn-submit-reply");
     let replyInFlight = false;
 
+    const resizeReplyBody = () => {
+      if (!replyBodyEl || !replyBodyEl.style) return;
+      replyBodyEl.style.height = "auto";
+      const sh = Number(replyBodyEl.scrollHeight) || 0;
+      if (sh <= 0) {
+        replyBodyEl.style.height = "";
+        replyBodyEl.style.overflowY = "";
+        return;
+      }
+      const winH = typeof window !== "undefined" ? Number(window.innerHeight) || 0 : 0;
+      const cap = winH > 0 ? Math.max(140, Math.min(380, Math.floor(winH * 0.45))) : 380;
+      replyBodyEl.style.height = `${Math.min(sh, cap)}px`;
+      replyBodyEl.style.overflowY = sh > cap ? "auto" : "hidden";
+    };
+    resizeReplyBody();
+
     const syncReplyDraft = () => {
       if (replyInFlight) return;
+      resizeReplyBody();
       const cur = state.boardReplyDrafts.get(tid) || { body: "", replyTo: tid, clientId: "" };
       const nextBody = replyBodyEl?.value || "";
       if (nextBody !== cur.body) {
@@ -2053,7 +2070,10 @@ function wireBoardView(container, ctx, { activeTag = "" } = {}) {
         const created = res?.post;
         const missed = Array.isArray(res?.missed) ? res.missed : [];
         state.boardReplyDrafts.delete(tid);
-        if (replyBodyEl) replyBodyEl.value = "";
+        if (replyBodyEl) {
+          replyBodyEl.value = "";
+          resizeReplyBody();
+        }
 
         if (state.boardOpenThread && Number(state.boardOpenThread.id) === tid) {
           state.boardOpenThread.posts = mergeThreadPostsList(state.boardOpenThread.posts, [

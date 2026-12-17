@@ -2751,7 +2751,9 @@ details[open] > summary .disclosure-chevron {
 .composer-textarea {
   flex: 1;
   min-height: 44px;
-  max-height: 180px;
+  max-height: min(45vh, 360px);
+  field-sizing: content;
+  overflow-y: hidden;
   padding: 10px 12px;
   border-radius: var(--radius);
   border: 1px solid var(--line-strong);
@@ -2760,7 +2762,7 @@ details[open] > summary .disclosure-chevron {
   font-family: inherit;
   font-size: 14.5px;
   line-height: 1.45;
-  resize: vertical;
+  resize: none;
 }
 
 .composer-textarea:focus {
@@ -8072,7 +8074,11 @@ button.board-delivery-handle:hover {
   font-family: var(--sans);
   font-size: 14px;
   line-height: 1.45;
-  resize: vertical;
+  min-height: 68px;
+  max-height: min(45vh, 380px);
+  field-sizing: content;
+  overflow-y: hidden;
+  resize: none;
 }
 
 .board-char-hint,
