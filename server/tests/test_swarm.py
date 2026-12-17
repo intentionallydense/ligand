@@ -47,6 +47,12 @@ class SwarmBase(Base):
         self.api = Api(self.store, self.runner, [{"id": "m", "provider": "s", "label": "m"}, {"id": "n", "provider": "s", "label": "n"}])
         self.sws = self.runner.swarms
         self.src = self.repo()
+        self.real_look = self.sws._all_idle
+        self.sws._all_idle = lambda sw: None        # only when a test asks: look()
+
+    def look(self):
+        """What the watch does every few seconds."""
+        self.real_look(self.sws.rows[self.w["id"]])
 
     def ask(self, **kw):
         return self.api.start_swarm(self.human, {"goal": "Build the thing\n\nWith care.", "path": self.src, "models": ["m", "n", "m"],
@@ -435,6 +441,189 @@ class Pause(SwarmBase):
         code, out = self.merge(self.ids[0])
         self.assertEqual(code, 200, out)
         self.assertEqual([x["session"] for x in out["went_in"]], [self.ids[1]])
+
+
+class Idle(SwarmBase):
+    """ligand's line for who ended without a word, waking one when all are idle, and resting."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+        self.settle()
+        self.names = [m["handle"] for m in self.w["members"]]
+
+    def posts(self, origin="ligand"):
+        return [p for p in self.runner.board.posts if p["origin"] == origin]
+
+    def works(self, i, name, commit=True):
+        """Member i makes something in the turn that it is in."""
+        root = self.store.session(self.ids[i])["placement"]["root"]
+        with open(os.path.join(root, name), "w") as f:
+            f.write(name + "\n")
+        if commit:
+            git(root, "add", "-A")
+            git(root, "-c", "user.name=a", "-c", "user.email=a@example.org", "commit", "-qm", name)
+
+    def turn(self, i, act):
+        self.model.gate.clear()
+        n = len(self.model.asked)
+        self.member((i + 1) % 3, "@" + self.names[i] + " go")
+        self.until(lambda: len(self.model.asked) > n)
+        act()
+        self.model.gate.set()
+        self.settle()
+
+    def test_a_turn_that_only_looked_is_no_news(self):
+        self.assertEqual(self.posts(), [])
+        self.turn(0, lambda: None)
+        self.assertEqual(self.posts(), [])
+
+    def test_work_without_a_word(self):
+        n = self.counts()
+        self.turn(0, lambda: (self.works(0, "a.txt"), self.works(0, "b.txt", commit=False)))
+        p, = self.posts()
+        head = git(self.store.session(self.ids[0])["placement"]["root"], "rev-parse", "HEAD")[:7]
+        self.assertEqual(p["body"], f'{self.names[0]} ended its turn without a post: 1 commit of its own, the newest {head}, 1 file not committed. Its last words: "ok"')
+        self.assertEqual((p["thread"], p["author"], p["mentions"]), (self.w["thread"], {"name": "ligand"}, []))
+        self.assertEqual(self.runner.board.sessions_for(p["id"]), [])
+        self.assertEqual(self.counts(), [n[0] + 1, n[1], n[2]])     # it woke nobody
+        self.turn(0, lambda: None)      # said once
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_work_with_a_post(self):
+        def act():
+            self.works(0, "a.txt")
+            self.runner.board.post(self.runner.board.session_author({"id": self.ids[0]}), "a.txt is there", reply_to=self.w["thread"],
+                                   turn=self.runner.active_turn[self.ids[0]])
+        self.turn(0, act)
+        self.turn(0, lambda: None)
+        self.assertEqual(self.posts(), [])
+
+    def test_last_words_name_nobody(self):
+        real = self.model.stream
+
+        def shouting(*a, **kw):
+            for ev in real(*a, **kw):
+                yield ("text", f"@{self.names[1]} @all #done") if ev == ("text", "ok") else ev
+        self.model.stream = shouting
+        n = self.counts()
+        self.turn(0, lambda: self.works(0, "a.txt"))
+        self.assertEqual(len(self.posts()), 1)
+        self.assertEqual(self.counts(), [n[0] + 1, n[1], n[2]])
+        self.look()         # nor does ligand's line count as the swarm's "done"
+        self.assertEqual(self.state(), ("running", None))
+        self.settle()
+
+    def test_trouble_is_told(self):
+        def broken(*a, **kw):
+            raise RuntimeError("the model is gone")
+            yield
+        real, self.model.stream = self.model.stream, broken
+        self.member(1, "@" + self.names[0])
+        self.settle()
+        self.model.stream = real
+        self.assertIn("the model is gone", self.posts()[0]["body"])
+
+    def test_one_looks_then_they_rest(self):
+        n = self.counts()
+        self.look()
+        self.settle()
+        self.assertEqual(self.counts(), [n[0] + 1, n[1], n[2]])     # the first, as nobody puts it together yet
+        self.assertIn("Everybody in the swarm is idle", json.dumps(self.model.asked[-1][1][-1]))
+        self.assertEqual(self.state(), ("running", None))
+        self.look()         # nothing has come of it
+        self.assertEqual(self.state(), ("paused", "quiet"))
+        self.look()
+        self.settle()
+        self.assertEqual(self.counts(), [n[0] + 1, n[1], n[2]])
+        self.owner("and the tests?")
+        self.settle()
+        self.assertEqual((self.state(), self.counts()), (("running", None), [n[0] + 2, n[1] + 1, n[2] + 1]))
+        self.look()         # her post is news
+        self.assertEqual(self.state(), ("running", None))
+        self.settle()
+
+    def test_who_integrates_looks(self):
+        self.member(1, "I put it together #integrate")
+        n = self.counts()
+        self.look()
+        self.settle()
+        self.assertEqual(self.counts(), [n[0], n[1] + 1, n[2]])
+        self.turn(2, lambda: self.works(2, "c.txt"))     # new work: again
+        self.look()
+        self.settle()
+        self.assertEqual(self.counts(), [n[0], n[1] + 2, n[2] + 1])
+
+    def test_who_integrates_is_gone(self):
+        self.member(1, "I put it together #integrate")
+        self.api.post_discard(self.human, {}, {}, self.ids[1])
+        n = self.counts()
+        self.look()
+        self.settle()
+        self.assertEqual(self.counts(), [n[0] + 1, n[1], n[2]])
+
+    def test_done(self):
+        self.member(1, "All of it works. #done")
+        n = self.counts()
+        self.look()
+        self.settle()
+        self.assertEqual((self.state(), self.counts()), (("paused", "quiet"), n))
+
+    def test_done_but_somebody_went_on(self):
+        self.member(1, "All of it works. #done")
+        self.turn(2, lambda: self.works(2, "late.txt"))     # (turn() posts as well)
+        self.runner.board.post(self.runner.board.session_author({"id": self.ids[1]}), "#done", reply_to=self.w["thread"])
+        self.model.gate.clear()
+        self.member(1, "@" + self.names[2])
+        self.until(lambda: self.ids[2] in self.runner.active)
+        self.works(2, "later.txt")
+        self.member(1, "#done")
+        self.model.gate.set()
+        self.settle()
+        n = self.counts()
+        self.look()
+        self.settle()
+        self.assertEqual((self.state()[0], sum(self.counts())), ("running", sum(n) + 1))
+
+    def test_not_while_somebody_works_or_waits(self):
+        n = self.counts()
+        self.model.gate.clear()
+        asked = len(self.model.asked)
+        self.member(0, "@" + self.names[1])
+        self.look()         # on its way
+        self.until(lambda: len(self.model.asked) > asked)
+        self.look()         # working
+        self.model.gate.set()
+        self.settle()
+        job = {"id": "job_1", "state": "running", "started": "2026-01-01T00:00:00.000Z", "command": "x", "log": "x"}
+        from ligand.store import now
+        self.store.update_session(self.ids[2], {"jobs": [{**job, "started": now()}]})
+        self.look()         # its tests run
+        self.settle()
+        self.assertEqual(self.counts(), [n[0], n[1] + 1, n[2]])
+        self.store.update_session(self.ids[2], {"jobs": [job]})      # a server
+        self.look()
+        self.settle()
+        self.assertEqual(self.counts(), [n[0] + 1, n[1] + 1, n[2]])
+
+    def test_looking_is_not_the_owners_word(self):
+        """ligand's own waking counts towards the limit, so that it ends."""
+        self.addCleanup(setattr, SW, "WAKE_CAP", SW.WAKE_CAP)
+        SW.WAKE_CAP = 2
+        for i in range(12):
+            self.member(0, f"news {i}")
+            self.look()
+            self.settle()
+            if self.state()[0] == "paused":
+                break
+        self.assertEqual(self.state(), ("paused", "quiet"))
+        self.assertLessEqual(max(self.counts()), 3)
+
+    def test_the_watch_does_it(self):
+        self.sws._all_idle = self.real_look
+        self.addCleanup(setattr, SW, "LOOK", SW.LOOK)
+        SW.LOOK = 0.05
+        self.until(lambda: self.state() == ("paused", "quiet"), 15)
 
 
 del Base

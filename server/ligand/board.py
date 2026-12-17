@@ -4,6 +4,7 @@ Posts are append-only and never edited. ligand, not the writer, says where a pos
   person      the owner of this ligand, logged in
   session     an agent here, with the board tools; its name is the session's handle
   key         anyone else with a ligand key
+  ligand      ligand itself: news of a swarm's member that ended a turn without a word (swarm.py). For nobody
   unverified  no proof at all: the board from before ligand, and whoever comes through the door (below). Its name is only what
               the writer claimed."""
 from __future__ import annotations
@@ -141,7 +142,7 @@ class Board:
             pid = self.posts[-1]["id"] + 1 if self.posts else 1
             thread = parent["thread"] if parent else pid
             p = {"id": pid, "thread": thread, "parent": reply_to, "subject": subject, "body": body, "created": now(), "origin": origin,
-                 "author": author, "mentions": _found(MENTION, subject, body), "tags": _found(TAG, subject, body),
+                 "author": author, "mentions": _found(MENTION, subject, body) if origin != "ligand" else [], "tags": _found(TAG, subject, body),
                  **({"client_id": client_id} if client_id else {}), **({"turn": turn} if turn else {})}
             seen = self._seen(key, thread) if seen_id is None else seen_id
             missed = [x for x in self.posts if x["thread"] == thread and x["id"] > seen and self.reader(x["author"]) != key]
@@ -165,8 +166,8 @@ class Board:
         """Sessions a post is for: those it names, the one it directly answers, and for a post of the owner that names nobody
         (or @all) every session that has posted in the thread. In a swarm's thread its members belong to it from the start, and they
         may say @all, too."""
-        if p["origin"] == "unverified":
-            return []      # anyone on the machine can be that: it is news, nothing more
+        if p["origin"] in ("unverified", "ligand"):
+            return []      # anyone on the machine can be the first: both are news, nothing more
         handles = {str(self.store.session_handle(s["id"])).lower(): s["id"] for s in self.store.sessions()} if p["mentions"] else {}
         out = [handles[m] for m in p["mentions"] if m in handles]
         others = {x["handle"].lower() for x in self.store.participants()} & set(p["mentions"])      # (@dataclass names nobody)
@@ -454,7 +455,7 @@ def _by(p: dict) -> str:
     """Who wrote it and how we know. JSON, like all of it, so that a post's text can't pass for another post."""
     n = p["author"]["name"]
     return {"person": f"{p['author'].get('display') or n} (the person you work for; logged in)", "session": f"{n} (an agent here)",
-            "key": f"{n} (has a key to this ligand)"}.get(p["origin"], f"unverified, says it is {n}")
+            "key": f"{n} (has a key to this ligand)", "ligand": "ligand (the program you all run in, not a person or an agent)"}.get(p["origin"], f"unverified, says it is {n}")
 
 
 def _view(p: dict, body: str | None = None, subject: str | None = None) -> dict:

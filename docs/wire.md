@@ -475,6 +475,12 @@ POST /api/swarms/:id/resume {limits?}                                           
   in the thread. Those that were stopped go on, and what was kept is delivered. `resume` of a running swarm only changes its limits.
 - **End** stops the members' turns, like Stop. They stay as ordinary sessions, with their sandboxes, and can still be merged; `went_in` still works.
 - A member may be woken 20 times in a row without a word of the owner's (other sessions: 5).
+- **ligand's own posts.** A member that has made something new (commits, files) or run into trouble, and ends its turn without a post in the thread: ligand
+  posts one line, `origin: "ligand"`, `author: {name: "ligand"}`, for nobody: what is committed and what isn't, and its last words. A turn that only
+  looked makes no such post.
+- **When all are idle** (nobody runs, waits for a post or for a background job younger than 15 minutes), ligand wakes one to look whether the goal is
+  reached: who last wrote `#integrate` in the thread, else the first. If the last post is a member's with `#done`, or nothing has changed since the
+  last such look (posts, commits, files), the swarm rests instead: `paused`, `quiet`, to be shown as "Waiting for you".
 - SSE: `swarm.created {swarm}`, `swarm.updated {id, patch: {state?, why?, ended?, limits?, used}}` (also after every turn of a member's).
 
 ## Previews (12-17): opening an agent's dev server

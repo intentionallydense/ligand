@@ -16,6 +16,7 @@ from . import sandbox as SB
 from . import tools as T
 from .board import BODY_MAX, SUBJECT_MAX, BoardError
 from .store import canon, clean, new_id, now
+from .jobs import _epoch
 
 MEMBERS = (2, 5)
 LIMITS = {"tokens": 5_000_000, "hours": 4}       # a guess, until some swarms have been measured
@@ -25,6 +26,10 @@ LOOK = 5.0               # seconds between looks at the clock
 SUBJECT = 72             # characters of the goal's first line that name the thread when no subject is given
 TABLE = "CREATE TABLE IF NOT EXISTS swarms (id TEXT PRIMARY KEY, data TEXT NOT NULL)"
 KEPT = "The swarm was paused. It goes on now, and what was posted meanwhile is here."
+LOOK_AGAIN = ("Everybody in the swarm is idle, and something has changed since the last time that was so. Look at the thread and at what the others have "
+              "committed: is the goal reached? If it is, post that in the thread with #done, what was done and what is open. If not, do what is missing, or "
+              "name in the thread who should do what.")
+JOB_FRESH = 900          # seconds for which a running background job (tests, a build) means that its session waits for it; after that it is a server
 GO_ON = "The swarm was paused while you were working. It goes on now: pick up where you stopped."
 
 
@@ -42,6 +47,12 @@ def tokens(session: dict | None) -> int:
 
 def _rounded(used: dict) -> dict:
     return {**used, "hours": round(used["hours"], 2)}
+
+
+def _work(s: dict) -> list:
+    """What a member has made, as two ids: they are the same as long as nothing has changed."""
+    ws = s.get("workspace_status") or {}
+    return [ws.get("head_rev"), ws.get("tree")]
 
 
 def check_limits(raw, old: dict) -> dict:
@@ -158,7 +169,8 @@ class Swarms:
                 wid, t = new_id("swm"), now()
                 sw = {"id": wid, "goal": goal, "thread": None, "source": made[0]["placement"].get("source"), "created": t, "ended": None,
                       "state": "running", "why": None, "limits": limits, "used": None, "client_id": client_id, "by": me["id"],
-                      "sessions": [s["id"] for s in made], "stopped": [], "ran": 0, "since": time.time()}
+                      "sessions": [s["id"] for s in made], "stopped": [], "ran": 0, "since": time.time(),
+                      "told": {s["id"]: _work(s) for s in made}, "looked": None}
 
                 def also(p):
                     """With the post, in one step: the swarm, and its mark on the members."""
@@ -225,18 +237,18 @@ class Swarms:
         self.watch()
         return sw
 
-    def _go_on(self, sid: str, text: str = GO_ON) -> bool:
-        """A turn for a member, at the owner's word. The caller holds the runner's lock."""
+    def _go_on(self, sid: str, text: str = GO_ON, person: bool = True) -> bool:
+        """A turn for a member, at the owner's word (person) or ligand's. The caller holds the runner's lock."""
         r, st = self.runner, self.store
         s = st.session(sid)
-        if not s or s["state"] == "ended" or sid in r.held or r.jobs.wake_blocked(sid) not in (None, "cap"):
+        if not s or s["state"] == "ended" or sid in r.held or r.jobs.wake_blocked(sid) not in (None, *(["cap"] if person else [])):
             return False
         if sid in r.active:
             # it is still on its way out of the turn that was stopped: the stop is over, so that turn's end starts this one
             r.after_pause[sid] = text
             return True
         t = st.create_turn({"id": new_id("trn"), "session": sid, "actor": s["agent"], "client_id": None, "started": now(), "ended": None, "wake": "board"})
-        st.add_item(sid, t["id"], s["agent"], "notice", {"kind": "late", "asked": True, "person": True, "text": text})
+        st.add_item(sid, t["id"], s["agent"], "notice", {"kind": "late", "asked": True, "person": person, "text": text})
         return r.start_turn(sid, t)
 
     def end(self, wid: str) -> dict:
@@ -279,6 +291,61 @@ class Swarms:
         if sw:
             self._change(sw)
 
+    def went_idle(self, sid: str, turn: str) -> None:
+        """A member's turn has ended and no other begins. If it did something and has said nothing, ligand says so in the thread: nobody should
+        wait for a teammate that thinks it is done. A turn that only looked is no news."""
+        try:
+            st = self.store
+            s = st.session(sid)
+            sw = self.of(s)
+            if not sw or sw["state"] != "running" or sid in self.runner.jobs.deferred:
+                return
+            items = [i for i in st.items(sid) if i["turn"] == turn]
+            last = items[-1] if items else {}
+            trouble = " ".join((last.get("text") or "").split())[:200] if last.get("type") == "notice" and last.get("kind") in ("info", "rate_limit") else ""
+            work, before = _work(s), sw["told"].get(sid)
+            posted = any(p.get("turn") == turn and p["thread"] == sw["thread"] for p in self.board.posts[-500:])
+            if work != before:
+                self._change(sw, told={**sw["told"], sid: work})
+            if posted or work == before and not trouble:
+                return
+            ws, said = s.get("workspace_status") or {}, next((i for i in reversed(items) if i["type"] == "message" and i.get("role") == "assistant"), None)
+            what = [f"{ws['ahead']} commit{'s' * (ws['ahead'] != 1)} of its own, the newest {ws['head_rev'][:7]}"] if ws.get("ahead") and ws.get("head_rev") else []
+            if ws.get("dirty_files"):
+                what.append(f"{ws['dirty_files']} file{'s' * (ws['dirty_files'] != 1)} not committed")
+            words = " ".join((said or {}).get("text", "").split())
+            line = f"{s.get('handle')} ended its turn without a post" + (f" ({trouble})" if trouble else "") + (f": {', '.join(what)}." if what else ".")
+            if words:
+                line += " Its last words: " + json.dumps(words if len(words) <= 300 else words[:299] + "…", ensure_ascii=False)
+            self.board.post(("ligand", {"name": "ligand"}), line, reply_to=sw["thread"])
+        except Exception as e:  # noqa: BLE001 - the turn is over, whatever becomes of the news of it
+            if not self.store.closing.is_set():
+                self.store.emit("swarm.error", {"session": sid, "error": f"{type(e).__name__}: {e}"[:300]})
+
+    def _all_idle(self, sw: dict) -> None:
+        """Nobody works, and nothing is on its way to wake anybody. Then one looks whether the goal is reached: who wrote #integrate last, or the first.
+        If one has said #done, or nothing has changed since the last such look, it is the owner's turn: paused, `quiet`."""
+        r, st = self.runner, self.store
+        with r.lock:
+            if sw["state"] != "running":
+                return
+            members = [s for s in map(st.session, sw["sessions"]) if s]
+            ids = {s["id"] for s in members}
+            if ids & (set(r.active) | set(r.held) | set(r.jobs.deferred) | set(r.delivery.due) | set(self.board.waiting())):
+                return
+            if any(j["state"] == "running" and time.time() - (_epoch(j["started"]) or 0) < JOB_FRESH for s in members for j in s.get("jobs") or []):
+                return
+            posts = self.board.thread(sw["thread"])
+            last, now_ = posts[-1], [posts[-1]["id"], *([s["id"], *_work(s)] for s in members)]
+            # ligand's own line after a #done means that somebody has gone on working since
+            done = last["author"].get("session") in ids and "done" in last["tags"]
+            if not done and now_ != sw["looked"]:
+                self._change(sw, looked=now_)
+                chosen = next((p["author"]["session"] for p in reversed(posts) if "integrate" in p["tags"] and p["author"].get("session") in ids), None)
+                if any(self._go_on(sid, LOOK_AGAIN, person=False) for sid in dict.fromkeys([*([chosen] if chosen else []), *sw["sessions"]])):
+                    return
+            self.pause(sw["id"], "quiet")
+
     def watch(self) -> None:
         with self.lock:
             if not (self.thread and self.thread.is_alive()) and any(sw["state"] == "running" for sw in self.rows.values()):
@@ -294,6 +361,7 @@ class Swarms:
             for sw in running:
                 try:
                     self._limits(sw)
+                    self._all_idle(sw)
                 except Exception as e:  # noqa: BLE001 - one swarm's trouble mustn't leave the others without limits
                     if not self.store.closing.is_set():
                         self.store.emit("swarm.error", {"id": sw["id"], "error": f"{type(e).__name__}: {e}"[:300]})
@@ -316,7 +384,8 @@ What works well:
 - Say in the thread what you take on before you start, and look what the others have taken. If two want the same thing, the earlier post has it.
 - `git fetch {one} && git merge {one}` brings in what @{one} has committed. Only commits travel that way, so commit before you say that something is ready. Merge
   rather than cherry-pick or rebase a teammate's work, so that it stays visible whose is in it. /run/peers/{one} is their folder, to read.
-- Agree on one of you who puts everything together and tests it. The person you work for reviews that one's changes, so it should end up with all the work.
+- Agree on one of you who puts everything together and tests it; that one writes #integrate in a post. The person you work for reviews that one's changes, so it should end up with all the work.
 - Post what the others need to know: a result, a problem, a decision. You needn't confirm what you have read; every post wakes those it names.
-- When the goal is reached, the one who put it together says so in the thread, with what was done and what is still open.
+- When the goal is reached, the one who put it together says so in the thread with #done, what was done and what is still open. The swarm
+  rests then, until the person you work for answers.
 </swarm>"""

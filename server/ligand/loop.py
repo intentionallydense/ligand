@@ -1099,6 +1099,9 @@ class Runner:
                         self.jobs.ensure_watcher()   # resumes the interrupted "Fold now" after the backoff
                 if sid not in self.active:
                     self.saw.pop(sid, None)
+                idle = sid not in self.active
+            if idle and self.swarms:
+                self.swarms.went_idle(sid, turn["id"])
             M.changed(self.store, sid)
 
     def _mark_unguarded(self, sid: str) -> None:
