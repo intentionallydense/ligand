@@ -405,7 +405,8 @@ class Runner:
     def tool_ctx(self, session: dict, **kw) -> T.Ctx:
         """Ctx for a call the session's agent makes: its folder, and its sandbox if it has one (sandbox.py)."""
         from . import sandbox as SB
-        return T.Ctx(cwd=H.folder_of(session), sandbox=SB.spec(session, self.jobs.root, self.sandbox_ro_paths),
+        return T.Ctx(cwd=H.folder_of(session), sandbox=SB.spec(session, self.jobs.root, self.sandbox_ro_paths,
+                                                                     **SB.peers(self, session)),
                      session=session["id"], **kw)
 
     def see_toolbox(self, session: dict, items: list[dict]) -> None:

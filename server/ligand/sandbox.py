@@ -57,11 +57,11 @@ KEEP_RUN = ("/run/current-system", "/run/booted-system", "/run/opengl-driver")
 UNSET_ENV = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
              "CREDENTIALS_DIRECTORY")
 # git inside the sandbox can't write the common .git (except objects and refs/heads/ligand): keep gc from trying
-SET_ENV = (("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "gc.auto"), ("GIT_CONFIG_VALUE_0", "0"),
-           ("GIT_CONFIG_KEY_1", "maintenance.auto"), ("GIT_CONFIG_VALUE_1", "false"),
-           # uv's Pythons go in $HOME, which is gone after each call: the .venv made with one would point at nothing in the
+GIT_CONF = (("gc.auto", "0"), ("maintenance.auto", "false"))
+PEERS_DIR = "/run/peers"       # the swarm's other sandboxes, read-only, each by its handle
+SET_ENV = (# uv's Pythons go in $HOME, which is gone after each call: the .venv made with one would point at nothing in the
            # next, and uv deletes such a .venv and starts over. /tmp is the session's own and stays.
-           ("UV_PYTHON_INSTALL_DIR", "/tmp/uv-python"))
+           ("UV_PYTHON_INSTALL_DIR", "/tmp/uv-python"),)
 # what runs inside the sandbox (internal tools not listed here are ligand's own bookkeeping and never are)
 SANDBOXED = set(T.TOOLS) | {"read_image", "run_hook"}
 
@@ -71,9 +71,22 @@ def cache_dir(sid: str, root: str = CACHE_ROOT + "/sessions") -> str:
     return f"{root}/{re.sub(r'[^A-Za-z0-9_.-]', '_', sid or '')[:80] or 'x'}"
 
 
-def spec(session: dict, cache_root: str | None = None, ro_paths=()) -> dict | None:
+def git_env(peers=()) -> list[tuple[str, str]]:
+    """git's config for a sandbox, as environment variables: in .git/config it would be the agent's to keep in step. Each
+    peer is a remote with its handle, so `git fetch <handle> && git merge <handle>` is all there is to know (the
+    second refspec makes <handle> mean what that peer has checked out)."""
+    conf = list(GIT_CONF)
+    for p in peers:
+        h = p["handle"]
+        conf += [(f"remote.{h}.url", f"{PEERS_DIR}/{h}"), (f"remote.{h}.fetch", f"+refs/heads/*:refs/remotes/{h}/*"),
+                 (f"remote.{h}.fetch", f"+HEAD:refs/remotes/{h}/HEAD")]
+    return [("GIT_CONFIG_COUNT", str(len(conf)))] + [x for i, (k, v) in enumerate(conf) for x in (
+        (f"GIT_CONFIG_KEY_{i}", k), (f"GIT_CONFIG_VALUE_{i}", v))]
+
+
+def spec(session: dict, cache_root: str | None = None, ro_paths=(), peers=()) -> dict | None:
     """Server side: the sandbox spec for a session's tool calls, or None for unsandboxed placements. ro_paths: config
-    `sandbox_ro_paths`, shown read-only in every sandbox."""
+    `sandbox_ro_paths`, shown read-only in every sandbox. peers: what peers() gives, shown read-only to this one."""
     pl = session.get("placement") or {}
     if pl.get("kind") != "sandbox":
         return None
@@ -83,7 +96,9 @@ def spec(session: dict, cache_root: str | None = None, ro_paths=()) -> dict | No
     keys = ("workspace", "root", "upper", "work", "repo", "git_dir", "branch")
     return {**{k: pl[k] for k in keys if k in pl}, "cache": cache_dir(session["id"], cache_root),
             "toolbox": TB.folder(session["id"]),
-            **({"ro_paths": list(ro_paths)} if ro_paths else {})}
+            **({"ro_paths": list(ro_paths)} if ro_paths else {}),
+            **({"peers": [{"handle": p["handle"], "root": p["placement"]["root"]} for p in peers
+                          if p["placement"].get("workspace") == "worktree"]} if peers else {})}
 
 
 def private_dir(path: str) -> str:
@@ -261,14 +276,19 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
     read-only with nothing writable in it, so a sandbox can neither corrupt the canonical repo nor touch another
     sandbox. ligand never runs git on the clone's .git (workspace.py: shadow repos), so its config is harmless.
     Overlay: the real folder is mounted at its own path as a kernel overlay whose upper dir records every change.
+    sp["peers"]: [{handle, root}]: the whole clone of each, read-only, in PEERS_DIR, and as a git remote (git_env). Its root
+    and not its .git: that is the other agent's to replace, by a link to ~/.ssh say, and bwrap would follow it out here.
+    A link inside the mount leads nowhere but into this sandbox. One that was discarded meanwhile is left out (-try).
     sp["ro"]: [(real path, path)] of read-only extras (ro_mounts, hook_mounts).
-    Not mounted at all: the session's job files, other sessions' anything, ligand's cache."""
+    Not mounted at all: the session's job files, anything else of other sessions, ligand's cache."""
     a = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--new-session",
          "--unshare-user", "--uid", str(os.getuid()), "--gid", str(os.getgid()), "--cap-drop", "ALL",      # or it would be root of its network
          *(["--unshare-net"] if sp.get("net") != "own" else []),
          "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run", "--tmpfs", "/var/tmp"]
     for p in KEEP_RUN:
         a += ["--ro-bind-try", p, p]
+    for p in sp.get("peers") or []:
+        a += ["--ro-bind-try", p["root"], f"{PEERS_DIR}/{p['handle']}"]
     if sp.get("resolv"):
         a += ["--ro-bind", sp["resolv"], os.path.realpath("/etc/resolv.conf")]
     if home:
@@ -311,7 +331,7 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
         a += ["--unsetenv", v]
     if sp["workspace"] == "overlay":   # `git status` rewrites .git/index otherwise, and a changed .git can't merge
         a += ["--setenv", "GIT_OPTIONAL_LOCKS", "0"]
-    for k, v in SET_ENV + (("LIGAND_SANDBOX", sp["workspace"]), ("TMPDIR", "/tmp")):
+    for k, v in tuple(git_env(sp.get("peers") or [])) + SET_ENV + (("LIGAND_SANDBOX", sp["workspace"]), ("TMPDIR", "/tmp")):
         a += ["--setenv", k, v]
     return a + ["--chdir", chdir, "--"]
 

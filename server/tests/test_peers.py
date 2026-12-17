@@ -8,6 +8,8 @@ import unittest
 from ligand import sandbox as SB
 from ligand import tools as T
 from ligand import workspace as W
+from tests import test_sandbox as TS
+from tests.test_net import works
 from tests.test_sandbox import Base, git
 
 
@@ -293,6 +295,111 @@ class Peers(Base):
         self.assertEqual(code, 200, out)
         self.assertEqual(git(self.src, "show", f"{out['kept_ref']}:c.txt"), "sea")
         self.assertEqual(SB.peers(self.runner, self.store.session(self.a["id"])), {})   # no longer a peer
+
+    def test_spec(self):
+        c = self.member()
+        sp = lambda s: self.runner.tool_ctx(self.store.session(s["id"])).sandbox  # noqa: E731
+        self.assertEqual(sp(self.a)["peers"], [{"handle": self.b["handle"], "root": self.root(self.b)}])
+        self.assertNotIn("peers", sp(c))
+        self.api.post_discard(self.human, {}, {}, self.b["id"])
+        self.assertNotIn("peers", sp(self.a))
+
+
+class Argv(unittest.TestCase):
+    def argv(self, **extra):
+        return SB.bwrap_argv({**TS.BwrapArgv.WT, **extra}, [("/run/user/1000", True)], bwrap="bwrap", home="/home/u")
+
+    def env(self, a):
+        return {a[i + 1]: a[i + 2] for i, x in enumerate(a) if x == "--setenv"}
+
+    def test_alone(self):
+        e = self.env(self.argv())
+        self.assertEqual([e[k] for k in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")], ["2", "gc.auto", "0"])
+        self.assertNotIn("/run/peers", " ".join(self.argv()))
+
+    def test_peers(self):
+        a = self.argv(peers=[{"handle": "quiet-lark", "root": "/home/u/.cache/ligand/sandboxes/quiet-lark"}])
+        i = a.index("/run/peers/quiet-lark")
+        self.assertEqual(a[i - 2:i], ["--ro-bind-try", "/home/u/.cache/ligand/sandboxes/quiet-lark"])
+        self.assertGreater(i, next(j for j in range(len(a)) if a[j:j + 2] == ["--tmpfs", "/run"]))
+        self.assertEqual([a[j + 1] for j, x in enumerate(a) if x == "--bind"],   # nothing more is writable
+                         [TS.BwrapArgv.WT["tmp"], TS.BwrapArgv.WT["root"]])
+        e = self.env(a)
+        conf = [(e[f"GIT_CONFIG_KEY_{j}"], e[f"GIT_CONFIG_VALUE_{j}"]) for j in range(int(e["GIT_CONFIG_COUNT"]))]
+        self.assertIn(("gc.auto", "0"), conf)
+        self.assertEqual(conf[2:], [("remote.quiet-lark.url", "/run/peers/quiet-lark"),
+                                    ("remote.quiet-lark.fetch", "+refs/heads/*:refs/remotes/quiet-lark/*"),
+                                    ("remote.quiet-lark.fetch", "+HEAD:refs/remotes/quiet-lark/HEAD")])
+
+
+@unittest.skipUnless(works(), "needs bwrap, pasta and user namespaces")
+class Real(Peers):
+    """The same again with ligand's git in real sandboxes, and the agents' commands in theirs."""
+    runner_cls = SB.Bwrap
+
+    def sh(self, s, command, ok=True):
+        r = self.runner.executor("bash", {"command": command}, self.runner.tool_ctx(self.store.session(s["id"]), timeout=60))
+        if ok is not None:
+            self.assertEqual(r.ok, ok, r.text)
+        return r.text
+
+    def test_fetch_and_merge_by_name(self):
+        b = self.b["handle"]
+        self.sh(self.b, "echo bee > b.txt; git add -A; git commit -qm bee; git gc -q")
+        self.sh(self.a, "echo ay > a.txt; git add -A; git commit -qm ay")
+        self.assertIn(b, self.sh(self.a, "git remote"))
+        self.sh(self.a, f"git fetch {b} && git merge --no-edit {b}")
+        self.assertIn("bee", self.sh(self.a, "cat b.txt"))
+        self.assertEqual(self.status(self.a)["holds"], [b])
+        # what it has checked out, whatever it calls the branch
+        self.sh(self.b, "git checkout -qb other; echo more > more.txt; git add -A; git commit -qm more")
+        self.sh(self.a, f"git fetch -q {b} && git merge -q --no-edit {b} && cat more.txt && git log -1 --format=%s {b}/other")
+        out = self.merged(self.a)
+        self.assertEqual(out["went_in"][0]["differs"], [])
+        self.assertEqual(self.pending(), set())
+
+    def test_read_only(self):
+        d = f"/run/peers/{self.a['handle']}"
+        self.commit(self.a, a="ay\n")
+        out = self.sh(self.b, f"cat {d}/a.txt; echo x > {d}/a.txt; rm -rf {d}/.git; git -C {d} commit --allow-empty -m no; "
+                              f"git push {self.a['handle']} HEAD:refs/heads/planted; mount -o remount,rw {d}", ok=None)
+        self.assertIn("ay", out)
+        self.assertGreaterEqual(out.count("Read-only file system"), 2, out)
+        self.assertEqual(git(self.root(self.a), "log", "-1", "--format=%s"), "work")
+        self.assertEqual(git(self.root(self.a), "branch", "--list", "planted"), "")
+        with open(os.path.join(self.root(self.a), "a.txt")) as f:
+            self.assertEqual(f.read(), "ay\n")
+
+    def test_links_lead_nowhere(self):
+        """One agent can't get another shown what neither may see, by what it makes of its own files."""
+        secret = os.path.join(os.path.realpath(os.path.expanduser("~")), f".ligand-test-{os.getpid()}")
+        os.makedirs(secret)
+        self.addCleanup(os.rmdir, secret)
+        with open(os.path.join(secret, "key"), "w") as f:
+            f.write("TOPSECRET\n")
+        self.addCleanup(os.unlink, os.path.join(secret, "key"))
+        self.sh(self.b, f"mv .git .was; ln -s {secret} .git; ln -s {secret} there")
+        out = self.sh(self.a, f"cd /run/peers/{self.b['handle']}; cat key .git/key there/key; ls -la; echo still runs", ok=None)
+        self.assertIn("still runs", out)
+        self.assertNotIn("TOPSECRET", out)
+        self.sh(self.a, f"git fetch {self.b['handle']}", ok=False)
+
+    def test_peers_config_and_hooks_do_not_run(self):
+        self.sh(self.b, "echo bee > b.txt; git add -A; git commit -qm bee; "
+                        "for h in pre-upload post-checkout reference-transaction post-merge; do "
+                        "printf '#!/bin/sh\\ntouch /tmp/ran' > .git/hooks/$h; chmod +x .git/hooks/$h; done; "
+                        "git config uploadpack.packObjectsHook 'touch /tmp/ran;'; git config core.fsmonitor 'touch /tmp/ran'")
+        out = self.sh(self.a, f"git fetch {self.b['handle']} && git merge {self.b['handle']} && cat b.txt; ls /tmp")
+        self.assertIn("bee", out)
+        self.assertNotIn("ran", out.split())
+
+    def test_peer_gone_in_mid_turn(self):
+        """The spec was made before the peer was discarded: the call runs all the same."""
+        ctx = self.runner.tool_ctx(self.store.session(self.a["id"]), timeout=60)
+        self.api.post_discard(self.human, {}, {}, self.b["id"])
+        r = self.runner.executor("bash", {"command": "echo fine"}, ctx)
+        self.assertTrue(r.ok, r.text)
+        self.assertIn("fine", r.text)
 
 
 del Base
