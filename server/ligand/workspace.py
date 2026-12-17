@@ -416,7 +416,7 @@ def _probe(pl: dict, args: list, timeout: float = 120) -> str | None:
         raise WsError(err)
     handle = pl["branch"].split("/", 1)[1]
     sp = SB.prepare({"workspace": "worktree", "root": pl["root"], "repo": pl["repo"], "git_dir": pl["git_dir"], "branch": pl["branch"],
-                     "cache": os.path.join(SB.CACHE_ROOT, "probes", handle)})
+                     "cache": os.path.join(SB.CACHE_ROOT, "probes", handle), "net": "none"})
     argv = SB.RUNNER.argv(sp, ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
                                "--no-replace-objects", *args], chdir=pl["root"])
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.path.expanduser("~"), "LC_ALL": "C",

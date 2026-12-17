@@ -21,6 +21,7 @@ import threading
 import time
 
 from . import sandbox as SB
+from .net import NETS
 from . import tools as T
 
 
@@ -151,6 +152,7 @@ def main(argv=None):
     ap.add_argument("--mode", default="660", help="socket file mode (octal); the uid allowlist is the real gate")
     a = ap.parse_args(argv)
     srv = make_server(a.socket, set(a.allow_uid), int(a.mode, 8))
+    NETS.adopt(os.path.expanduser(SB.CACHE_ROOT + "/sessions"))
     srv.serve_forever()
 
 

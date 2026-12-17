@@ -148,7 +148,8 @@ def sandbox_note(pl: dict) -> str | None:
               "merges them; everything outside your workspace, the session cache, your toolbox and /tmp is read-only, "
               "and what you write to the rest of your home folder is gone after each tool call, without an error. What should "
               "stay (an installed tool, a cache) goes in /tmp, which is this session's own. Secrets "
-              "(SSH and GPG keys, sops, credential files, the ssh-agent) aren't available here; the network is."
+              "(SSH and GPG keys, sops, credential files, the ssh-agent) aren't available here. The internet is; services that run on this machine outside the sandbox "
+              "and private networks (the tailnet) aren't. localhost is this session's own: a server you start as a background job answers your next commands."
               "\n</sandbox>")
 
 

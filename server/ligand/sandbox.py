@@ -29,6 +29,7 @@ import threading
 import time
 
 from . import toolbox as TB
+from .net import NETS, NetError
 from . import tools as T
 
 PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # the dir holding the ligand package
@@ -51,6 +52,8 @@ HIDE_SYSTEM = ("/run/secrets", "/run/secrets.d", "/run/secrets-for-users", "/run
 # Secrets below them (e.g. ~/.config/git/credentials) are covered again.
 KEEP_HOME = (".gitconfig", ".config/git", ".profile", ".bash_profile", ".bashrc", ".nix-profile",
              ".local/state/nix", ".config/nix", ".nix-defexpr")
+# /run is empty, but for these: the sockets in it (tailscale, postgres, systemd) are ways out that no network rule sees
+KEEP_RUN = ("/run/current-system", "/run/booted-system", "/run/opengl-driver")
 UNSET_ENV = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
              "CREDENTIALS_DIRECTORY")
 # git inside the sandbox can't write the common .git (except objects and refs/heads/ligand): keep gc from trying
@@ -248,7 +251,8 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
     """The bwrap prefix (ending in "--") for a prepared sandbox spec (absolute paths). Pure: unit-tested.
 
     Read-only root; fresh /dev and /proc (own pid namespace, so /proc/<pid>/root of unsandboxed processes is out
-    of reach); own IPC namespace; network shared (a deliberate choice). $HOME is an empty tmpfs with only `keep`
+    of reach); own IPC namespace; no capabilities. sp["net"]: "own" (entered through net.py: the internet, but nothing of this
+    machine or its private networks) or "none". /run is empty but for KEEP_RUN. $HOME is an empty tmpfs with only `keep`
     (read-only), the session's spill dir (read-only) and the workspace bound back. /tmp is the session's own
     tmp dir (persists between calls; never the host's /tmp, never read by ligand). Secrets and sockets covered last.
     sp["covered"]: the canonical checkout (unless it is in /tmp): an empty, read-only tmpfs.
@@ -260,7 +264,13 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
     sp["ro"]: [(real path, path)] of read-only extras (ro_mounts, hook_mounts).
     Not mounted at all: the session's job files, other sessions' anything, ligand's cache."""
     a = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--new-session",
-         "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+         "--unshare-user", "--uid", str(os.getuid()), "--gid", str(os.getgid()), "--cap-drop", "ALL",      # or it would be root of its network
+         *(["--unshare-net"] if sp.get("net") != "own" else []),
+         "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run"]
+    for p in KEEP_RUN:
+        a += ["--ro-bind-try", p, p]
+    if sp.get("resolv"):
+        a += ["--ro-bind", sp["resolv"], os.path.realpath("/etc/resolv.conf")]
     if home:
         a += ["--tmpfs", home]
     back_ro = [(os.path.realpath(p), p) for p in keep] + list(sp.get("ro") or []) if home else []
@@ -320,7 +330,7 @@ class Bwrap:
         if not self.bwrap():
             return ("bubblewrap (bwrap) isn't installed for the ligand worker, so sandboxed sessions are unavailable "
                     "(add pkgs.bubblewrap to the worker's path). Nothing was run outside a sandbox.")
-        return None
+        return NETS.unavailable()
 
     def overlay_unavailable(self) -> str | None:
         err = self.unavailable()
@@ -336,9 +346,14 @@ class Bwrap:
                                            "folders outside git can't be sandboxed")
 
     def argv(self, sp: dict, inner: list[str], chdir: str = "/") -> list[str]:
+        """Raises NetError when the sandbox can't have its network: it never runs on the machine's own."""
         home = os.path.realpath(os.path.expanduser("~"))
         keep = home_keep(home)
-        return bwrap_argv(sp, _via_links(secret_paths(home), keep), chdir, self.bwrap(), home, keep, PKG_ROOT) + inner
+        enter = []
+        if sp.get("net") != "none":
+            enter = NETS.enter(sp["cache"])
+            sp = {**sp, "net": "own", "resolv": NETS.resolv(sp["cache"])}
+        return enter + bwrap_argv(sp, _via_links(secret_paths(home), keep), chdir, self.bwrap(), home, keep, PKG_ROOT) + inner
 
 
 class Passthrough:
@@ -412,7 +427,10 @@ def run_sandboxed(name: str, args: dict, ctx: T.Ctx, tries: int = 5) -> T.ToolRe
             return T.ToolResult(False, json.dumps({"code": None, "error": None, "unseen": unsafe}), "hook not run")
         sp["ro"] = sp["ro"] + mounts
     inner = [sys.executable, *(["-P"] if sys.version_info >= (3, 11) else []), "-m", "ligand.sandbox"]
-    argv = RUNNER.argv(sp, inner, chdir="/")
+    try:
+        argv = RUNNER.argv(sp, inner, chdir="/")
+    except NetError as e:
+        return T.ToolResult(False, str(e), "no sandbox")
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in (PKG_ROOT, os.environ.get("PYTHONPATH")) if p)}
     try:
         p = subprocess.Popen(argv, cwd="/", env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
