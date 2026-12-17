@@ -671,15 +671,16 @@ tests). Exactly:
 - **Network: the internet, but nothing of this machine** (server/ligand/net.py). With the host's network an agent could ask any local service
   without a login to do for it what the sandbox doesn't allow. So each sandbox has a network namespace of its own, shared by its calls and jobs
   (a server that runs as a job answers the next command on localhost) and by no other sandbox. `pasta` (package passt) carries what goes to the
-  internet, with all its port forwards off; `ip rule ... prohibit` refuses the tailnet, every private range and link-local addresses. DNS goes
+  internet, with all its port forwards off; `ip rule ... prohibit`, set before there is any internet, refuses the tailnet, every private, link-local and reserved range, multicast and the
+  machine's own addresses. DNS goes
   to the host's resolver (`/etc/resolv.conf` inside names an address that pasta answers). The agent has no capabilities in it, so it can't
   change the rules. Made at the first call (about 20 ms, 17 MB), found again after a worker restart through `net.json` in the session cache dir,
-  ended after 10 minutes in which nothing used it (a running job counts as use) or when the cache dir is gone. If it can't be made, or pasta, nsenter, unshare or ip is
+  ended after 10 minutes in which nothing used it (a running job counts as use) or when the cache dir is gone. If only pasta dies, the next call starts a new one and the servers inside stay. If it can't be made, or pasta, nsenter or ip is
   missing, the call fails and says so; nothing ever runs on the machine's own network instead. ligand's git checks on a sandbox have no network at all.
   **Still open** (tried 2026-12-17): the nix daemon's socket is reachable (it is in `/nix`), and it runs fixed-output builds on the host's
-  network, so a `nix build` can send a request to localhost. Only a firewall rule for the build users closes that.
+  network, so a `nix build` can send a request to localhost. Only a firewall rule for the build users closes that (tin has one since nix-config 6a719cf).
 - `/run` is empty but for `/run/current-system`, `/run/booted-system` and `/run/opengl-driver`: a unix socket there is a way out that no
-  network rule sees.
+  network rule sees. `/var/tmp` is empty for the same reason, and gone after each call.
 - `--tmpfs $HOME`: the home dir is empty, and what is written there is gone after the call, without an error (the system prompt
   says so). `UV_PYTHON_INSTALL_DIR=/tmp/uv-python`, because uv deletes a `.venv` whose Python has gone. Bound back read-only: `~/.gitconfig`, `~/.config/git`, `~/.profile`,
   `~/.bash_profile`, `~/.bashrc`, `~/.nix-profile`, `~/.local/state/nix`, `~/.config/nix`, `~/.nix-defexpr` (those

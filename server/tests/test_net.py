@@ -62,6 +62,66 @@ class Resolver(unittest.TestCase):
             self.assertEqual(got, want, text)
 
 
+class State(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+
+    def put(self, text):
+        with open(os.path.join(self.d, "net.json"), "w") as f:
+            f.write(text)
+
+    def test_only_what_runs_is_alive(self):
+        me = os.getpid()
+        at = N._start_ticks(me)
+        good = {"pid": me, "start": at, "pasta": me, "pasta_start": at}
+        n = N.Nets()
+        self.put(json.dumps(good))
+        self.assertEqual((n._alive(self.d), n._holder(self.d)), (me, me))
+        for k, v, holder in (("start", None, None), ("pasta_start", None, me), ("start", at + 1, None), ("pasta_start", at + 1, me), ("pasta", None, me)):
+            self.put(json.dumps({**good, k: v}))
+            self.assertEqual((n._alive(self.d), n._holder(self.d)), (None, holder), (k, v))
+        self.put(json.dumps({"pid": 2 ** 22 + 5, "start": None, "pasta": 2 ** 22 + 6, "pasta_start": None}))      # None == None is no sign of life
+        self.assertIsNone(n._alive(self.d))
+        for text in ("", "[]", "{", "null"):
+            self.put(text)
+            self.assertIsNone(n._alive(self.d))
+
+    def test_a_zombie_is_dead(self):
+        p = subprocess.Popen(["true"])
+        while True:
+            with open(f"/proc/{p.pid}/stat") as f:
+                if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    break
+            time.sleep(0.01)
+        self.assertIsNone(N._start_ticks(p.pid))
+        p.wait()
+
+    def test_the_worker_adopts_at_start(self):
+        from ligand import worker as WK
+        with mock.patch.object(WK, "make_server") as srv, mock.patch.object(WK.NETS, "adopt") as adopt:
+            WK.main(["--socket", os.path.join(self.d, "s"), "--allow-uid", str(os.getuid())])
+        adopt.assert_called_once_with(os.path.expanduser(SB.CACHE_ROOT + "/sessions"))
+        srv.return_value.serve_forever.assert_called_once()
+
+    def test_git_checks_have_no_network_and_need_none(self):
+        """(diff, merge and discard go on working where pasta is missing)"""
+        from ligand import workspace as W
+        seen = []
+        class B(SB.Bwrap):
+            def argv(self, sp, inner, chdir="/"):
+                seen.append(super().argv(sp, inner, chdir))
+                return ["true"]
+        for k in ("wt", "r/.git"):
+            os.makedirs(os.path.join(self.d, k))
+        pl = {"branch": "ligand/x", "root": os.path.join(self.d, "wt"), "repo": os.path.join(self.d, "r"), "git_dir": os.path.join(self.d, "r/.git")}
+        with mock.patch.object(N, "NEEDS", ("no-such-program-x",)), mock.patch.object(SB, "RUNNER", B("/b")), \
+                mock.patch.object(SB, "CACHE_ROOT", os.path.join(self.d, "cache")):
+            W._probe(pl, ["status"])
+        self.assertEqual(seen[0][0], "/b")
+        self.assertIn("--unshare-net", seen[0])
+
+
 @unittest.skipUnless(works(), "needs bwrap, pasta and user namespaces")
 class Network(unittest.TestCase):
     def setUp(self):
@@ -124,22 +184,24 @@ class Network(unittest.TestCase):
         out = self.sh("""python3 - <<'E'
 import socket
 for a in ("100.64.0.1", "100.100.100.100", "100.127.255.254", "10.0.0.1", "10.255.1.1", "172.16.0.1", "172.31.255.1", "192.168.0.1", "192.168.255.1",
-          "169.254.169.254", "fd7a:115c:a1e0::1", "fc00::1", "::ffff:10.0.0.1"):
+          "169.254.169.254", "fd7a:115c:a1e0::1", "fc00::1", "::ffff:10.0.0.1", "0.0.0.1", "192.0.0.1", "198.18.0.1", "224.0.0.251", "239.255.255.250",
+          "240.0.0.1", "64:ff9b::7f00:1", "fec0::1", "fe80::1"):
     for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
         s = socket.socket(socket.AF_INET6 if ":" in a else socket.AF_INET, kind)
         s.settimeout(1)
-        try: s.connect((a, 80)); print("OPEN", a)
+        to = (a, 80, 0, socket.if_nameindex()[-1][0]) if a.startswith("fe80") else (a, 80)
+        try: s.connect(to); print("OPEN", a)
         except OSError as e: print("ok" if e.errno == 13 else f"NOT BY RULE {e}", a)
 E""")
         self.assertNotIn("OPEN", out)
         self.assertNotIn("NOT BY RULE", out)
-        self.assertEqual(out.count("ok "), 26, out)
+        self.assertEqual(out.count("ok "), 44, out)
 
     def test_goes_with_its_folder(self):
-        with mock.patch.object(N, "MAKE", N.MAKE.replace("sleep 30", "sleep 0.1")):
+        with mock.patch.object(N, "MAKE", N.MAKE.replace("read -t 30", "read -t 0.1")):
             self.sh("true")
         holder = N.NETS._alive(self.caches[0])
-        self.assertFalse(N.NETS.busy(holder))      # its own sleep doesn't count
+        self.assertFalse(N.NETS.busy(holder))
         with open(os.path.join(self.caches[0], "net.json")) as f:
             pasta = json.load(f)["pasta"]
         os.rename(self.caches[0], self.caches[0] + ".gone")
@@ -153,8 +215,10 @@ E""")
                       "unshare -Ur ip route add 100.64.0.0/10 dev lo; ip rule | grep -c prohibit; ip -6 rule | grep -c prohibit; ls -A /run")
         self.assertIn("0000000000000000", out)
         self.assertIn(f"\n{os.getuid()}\n", out)
+        self.assertNotRegex(self.sh("ip rule; ip -6 rule"), r"(?m)^9[01]:")      # the gateway was allowed only while it was made
+        counts = [int(x) for x in out.split("\n") if x.isdigit()][-2:]
         v4 = sum(":" not in r for r in N.REFUSED)
-        self.assertIn(f"\n{v4}\n{len(N.REFUSED) - v4}\n", out)
+        self.assertTrue(counts[0] >= v4 + 1 and counts[1] >= len(N.REFUSED) - v4, out)      # (and the machine's own addresses)
         for x in ("tailscale", "postgresql", "nscd"):
             self.assertNotIn(f"\n{x}\n", out)
         self.assertEqual(self.sh("find /run/dbus /run/user /run/ligand-worker -mindepth 1 -not -path '/run/user/*' 2>/dev/null; echo end").strip()[-3:], "end")
@@ -214,15 +278,98 @@ echo done""")
         self.sh("true")
         self.assertNotEqual(N.NETS._alive(c), holder)
 
-    def test_without_pasta_it_is_made_anew(self):
+    def state(self, i=0):
+        with open(os.path.join(self.caches[i], "net.json")) as f:
+            return json.load(f)
+
+    def gone(self, *pids, ns=None):
+        """All of them end soon, and nobody is left in that network."""
+        end = time.time() + 5
+        def left():
+            return [p for p in pids if T._proc_start(p) is not None] + [p for p in os.listdir("/proc") if ns and p.isdigit() and N._netns(p) == ns]
+        while left() and time.time() < end:
+            time.sleep(0.05)
+        self.assertEqual(left(), [])
+
+    def test_a_lost_pasta_is_replaced_and_servers_stay(self):
+        r = T.job_start(self.ctx, dir=os.path.join(self.d, "jobs"), job="job_01NETLOST", command="echo INSIDE > i.txt; exec python3 -m http.server 8917")
+        pid = json.loads(r.text)["pid"]
+        try:
+            end = time.time() + 10
+            while "INSIDE" not in self.sh(self.GET + "http://127.0.0.1:8917/i.txt") and time.time() < end:
+                time.sleep(0.2)
+            was = self.state()
+            os.kill(was["pasta"], 9)
+            self.gone(was["pasta"])
+            self.assertIsNone(N.NETS._alive(self.caches[0]))
+            N.NETS.sweep(idle=0)
+            self.assertEqual(N.NETS._holder(self.caches[0]), was["pid"])      # the job still lives in it
+            self.assertIn("INSIDE", self.sh(self.GET + "http://127.0.0.1:8917/i.txt"))
+            now = self.state()
+            self.assertEqual(now["pid"], was["pid"])
+            self.assertNotEqual(now["pasta"], was["pasta"])
+            self.test_every_private_range_is_refused_by_rule()      # the rules outlive the pasta
+            if os.environ.get("LIGAND_TEST_INTERNET") == "1":
+                self.test_internet()
+        finally:
+            os.killpg(pid, 15)
+
+    def test_nothing_is_left_at_the_end(self):
         self.sh("true")
-        c = self.caches[0]
-        with open(os.path.join(c, "net.json")) as f:
-            d = json.load(f)
-        os.kill(d["pasta"], 9)
-        time.sleep(0.2)
-        self.sh("true")
-        self.assertNotEqual(N.NETS._alive(c), d["pid"])
+        d = self.state()
+        ns = N._netns(d["pid"])
+        N.NETS._end(self.caches[0])
+        self.gone(d["pid"], d["pasta"], ns=ns)
+
+    def test_nothing_is_left_of_one_that_failed(self):
+        """Wherever it stops: at the rules, at pasta, after pasta, or when it hangs."""
+        for name, make in (("rules", N.MAKE.replace("ip $v rule add", "false $v rule add")), ("pasta", N.MAKE.replace("pasta --config-net", "pasta --no-such-flag")),
+                           ("after", N.MAKE.replace('echo "ok $h"', "exit 3")), ("hangs", N.MAKE.replace('echo "ok $h"', "sleep 60"))):
+            with self.subTest(name):
+                self.assertNotEqual(make, N.MAKE)
+                before = {N._netns(p) for p in os.listdir("/proc") if p.isdigit()}
+                ctx = self.box(name)
+                popen = subprocess.Popen
+                class Short(popen):
+                    def communicate(self, input=None, timeout=None):
+                        return super().communicate(input, min(timeout, 3) if timeout else None)
+                with mock.patch.object(N, "MAKE", make), mock.patch.object(N.subprocess, "Popen", Short):
+                    r = SB.dispatch("bash", {"command": "echo RAN"}, ctx)
+                self.assertEqual(r.summary, "no sandbox", r.text)
+                self.assertNotIn("RAN", r.text)
+                self.assertFalse(os.path.exists(os.path.join(self.caches[-1], "net.json")))
+                cache = self.caches[-1]
+                end = time.time() + 5
+                def left():
+                    out = []
+                    for p in os.listdir("/proc"):
+                        try:
+                            with open(f"/proc/{p}/cmdline", "rb") as f:
+                                if cache.encode() in f.read():
+                                    out.append(p)
+                        except OSError:
+                            pass
+                    return out
+                while left() and time.time() < end:
+                    time.sleep(0.05)
+                self.assertEqual(left(), [])
+
+    def test_why_it_failed_is_said(self):
+        with mock.patch.object(N, "MAKE", N.MAKE.replace("--unshare-net", "--no-such-flag")):
+            r = SB.dispatch("bash", {"command": "true"}, self.ctx)
+        self.assertIn("no-such-flag", r.text)
+
+    def test_a_socket_in_var_tmp(self):
+        import socket
+        p = f"/var/tmp/ligand-net-{os.getpid()}.sock"
+        with socket.socket(socket.AF_UNIX) as srv:
+            srv.bind(p)
+            self.addCleanup(os.unlink, p)
+            srv.listen()
+            os.chmod(p, 0o666)
+            out = self.sh(f"python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"{p}\"); print(\"OP\" + \"EN\")'")
+        self.assertIn("FileNotFoundError", out)
+        self.assertNotIn("OPEN", out)
 
     def test_calls_side_by_side_share_one(self):
         got = []

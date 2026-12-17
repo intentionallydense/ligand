@@ -411,7 +411,7 @@ def _probe(pl: dict, args: list, timeout: float = 120) -> str | None:
     """git on the clone, run INSIDE the sandbox (bwrap, like the agent's own tools): the clone's .git is the
     sandbox's, so only git confined like the agent may open it. Read-only plumbing; its output is only parsed
     as text (commit ids are checked against the canonical repo before use). None if it fails."""
-    err = SB.RUNNER.unavailable()
+    err = SB.RUNNER.unavailable(net=False)
     if err:
         raise WsError(err)
     handle = pl["branch"].split("/", 1)[1]

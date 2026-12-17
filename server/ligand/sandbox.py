@@ -266,7 +266,7 @@ def bwrap_argv(sp: dict, hide: list[tuple[str, bool]], chdir: str = "/", bwrap: 
     a = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--new-session",
          "--unshare-user", "--uid", str(os.getuid()), "--gid", str(os.getgid()), "--cap-drop", "ALL",      # or it would be root of its network
          *(["--unshare-net"] if sp.get("net") != "own" else []),
-         "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run"]
+         "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run", "--tmpfs", "/var/tmp"]
     for p in KEEP_RUN:
         a += ["--ro-bind-try", p, p]
     if sp.get("resolv"):
@@ -326,11 +326,11 @@ class Bwrap:
     def bwrap(self) -> str | None:
         return self.path or shutil.which("bwrap")
 
-    def unavailable(self) -> str | None:
+    def unavailable(self, net: bool = True) -> str | None:
         if not self.bwrap():
             return ("bubblewrap (bwrap) isn't installed for the ligand worker, so sandboxed sessions are unavailable "
                     "(add pkgs.bubblewrap to the worker's path). Nothing was run outside a sandbox.")
-        return NETS.unavailable()
+        return NETS.unavailable() if net else None
 
     def overlay_unavailable(self) -> str | None:
         err = self.unavailable()
@@ -359,7 +359,7 @@ class Bwrap:
 class Passthrough:
     """Tests only: the same code path with no isolation at all. Never used in production."""
 
-    def unavailable(self):
+    def unavailable(self, net=True):
         return None
 
     def overlay_unavailable(self):

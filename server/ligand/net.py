@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import signal
 import subprocess
@@ -22,24 +23,45 @@ import threading
 import time
 
 DNS = "192.0.2.53"          # inside: questions to this address (reserved for documentation) go to the host's resolver
-REFUSED = ("100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10")
+# The tailnet, private networks and link-local addresses; then what is no place on the internet either: this network, protocol assignments,
+# benchmarks, multicast (mDNS, UPnP), reserved, NAT64 (an IPv4 address in disguise).
+REFUSED = ("100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10", "fec0::/10",
+           "0.0.0.0/8", "192.0.0.0/24", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4", "ff00::/8", "64:ff9b::/96", "64:ff9b:1::/48")
 IDLE = 600.0
-NEEDS = ("pasta", "nsenter", "unshare", "ip", "bash")
-# $1 pid file of pasta (in the cache dir: the holder goes when that dir does), $2 dns, $3... refused ranges. Says "ok <holder>" when all of it is up; a failure anywhere is a failure of the whole.
+NEEDS = ("pasta", "nsenter", "bwrap", "ip", "bash")
+# $1 pid file of pasta (in the cache dir: the holder goes when that dir does), $2 dns, $3 a holder that has lost its pasta, or "",
+# $4... refused ranges. Says "ok <holder>" when all of it is up; a failure anywhere is a failure of the whole, and _make clears up.
+# The rules come first: there is no moment with internet and without them. bwrap makes the holder, as Ubuntu lets nobody else make user namespaces.
+# The holder waits without a child process (a read that never gets anything), so that nothing of it is left when it is killed.
 MAKE = r"""
 set -eu
-pid=$1 dns=$2; shift 2
-coproc H { exec unshare --user --map-root-user --net -- bash -c 'echo up; exec >/dev/null; while [ -d "$0" ]; do sleep 30; done' "${pid%/*}" 2>/dev/null; }
-h=$H_PID
-trap 'kill $h 2>/dev/null' ERR
-read -r -t 10 up <&"${H[0]}"; [ "$up" = up ]
+pid=$1 dns=$2 h=$3; shift 3
+rm -f "$pid"
+if [ -z "$h" ]; then
+  exec 8< <(exec bwrap --unshare-user --uid 0 --gid 0 --unshare-net --ro-bind / / --dev /dev -- \
+    bash -c 'exec 9<> <(:); echo $$; exec >/dev/null 2>&1; while [ -d "$0" ]; do read -t 30 -u 9; done' "${pid%/*}" 2>"$pid.err")
+  read -r -t 10 h <&8 || { cat "$pid.err" >&2; exit 1; }
+  own=$(ip -o addr | awk '$2 != "lo" && $4 !~ /^fe80/ { sub("/.*", "", $4); print $4 }')      # the machine's other addresses; its main one is "local" inside
+  for r in "$@" $own; do
+    case $r in *:*) v=-6 ;; *) v=-4 ;; esac
+    nsenter -t "$h" -U -n --preserve-credentials -- ip $v rule add pref 100 to "$r" prohibit || [ $v = -6 -a ! -e /proc/net/if_inet6 ]
+  done
+fi
 host=$(sed -n 's/^[[:space:]]*nameserver[[:space:]]\{1,\}\([0-9.]\{7,\}\)\([[:space:]].*\)\{0,1\}$/\1/p' /etc/resolv.conf | head -n 1)
+# A gateway is often in a private range itself, and then pasta couldn't set its route: it alone is allowed, only until pasta is up.
+# (pasta sets the default route before the one to the gateway, and tries again if the answer is "unreachable", but not if it is "prohibited".)
+gws=$( (ip -4 -o route show default; ip -6 -o route show default) | grep -oE 'via (inet6 )?[0-9a-f.:]+' | awk '{ print $NF }')
+inside() { nsenter -t "$h" -U -n --preserve-credentials -- ip "$@"; }
+close() { for v in -4 -6; do for n in 90 91; do while inside $v rule del pref $n 2>/dev/null; do :; done; done; done; }
+trap close EXIT
+for g in $gws; do
+  case $g in *:*) v=-6 ;; *) v=-4 ;; esac
+  inside $v rule add pref 90 to "$g" lookup main && inside $v rule add pref 91 to "$g" unreachable || [ $v = -6 ]
+done
 pasta --config-net -q --no-map-gw -t none -u none -T none -U none --dns-forward "$dns" --dns-host "${host:-127.0.0.53}" \
   --pid "$pid" --userns "/proc/$h/ns/user" --netns "/proc/$h/ns/net" </dev/null >/dev/null
-for r in "$@"; do
-  case $r in *:*) v=-6 ;; *) v=-4 ;; esac
-  nsenter -t "$h" -U -n --preserve-credentials -- ip $v rule add pref 100 to "$r" prohibit || [ $v = -6 -a ! -e /proc/net/if_inet6 ]
-done
+close
+[ -z "$( (inside -4 rule; inside -6 rule 2>/dev/null) | grep -E '^9[01]:')" ]
 echo "ok $h"
 """
 
@@ -49,19 +71,24 @@ class NetError(RuntimeError):
 
 
 def _start_ticks(pid: int) -> int | None:
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            return int(f.read().rsplit(")", 1)[1].split()[19])
-    except (OSError, IndexError, ValueError):
-        return None
+    from . import tools as T
+    return T._proc_start(pid)      # None for a zombie too
 
 
-def _parent(pid) -> int | None:
+def _kill(pid, start, sig=signal.SIGTERM) -> None:
+    if isinstance(pid, int) and start is not None and start == _start_ticks(pid):
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def _comm(pid: int) -> str:
     try:
-        with open(f"/proc/{pid}/stat") as f:
-            return int(f.read().rsplit(")", 1)[1].split()[1])
-    except (OSError, IndexError, ValueError):
-        return None
+        with open(f"/proc/{pid}/comm") as f:
+            return f.read().strip().lstrip(".")
+    except OSError:
+        return ""
 
 
 def _netns(pid) -> str | None:
@@ -81,8 +108,8 @@ class Nets:
     def unavailable(self) -> str | None:
         missing = [x for x in NEEDS if not shutil.which(x)]
         if missing:
-            return (f"a sandbox needs a network of its own, and {', '.join(missing)} isn't installed for the ligand worker (packages passt, util-linux, "
-                    "iproute2). Nothing was run on the machine's own network.")
+            return (f"a sandbox needs a network of its own, and {', '.join(missing)} isn't installed for the ligand worker (packages passt, bubblewrap, "
+                    "util-linux, iproute2). Nothing was run on the machine's own network.")
         return None
 
     def enter(self, cache: str) -> list[str]:
@@ -94,7 +121,7 @@ class Nets:
             lock = self.locks.setdefault(cache, threading.Lock())
         with lock:
             self.used[cache] = time.monotonic()
-            pid = self._alive(cache) or self._make(cache)
+            pid = self._alive(cache) or self._make(cache, self._holder(cache))
         self._watch()
         return [shutil.which("nsenter"), "-t", str(pid), "-U", "-n", "--preserve-credentials", "--"]
 
@@ -108,64 +135,94 @@ class Nets:
             os.replace(tmp, p)
         return p
 
-    def _alive(self, cache: str) -> int | None:
+    @staticmethod
+    def _read(cache: str) -> dict:
         try:
             with open(os.path.join(cache, "net.json")) as f:
                 d = json.load(f)
-            if d["start"] == _start_ticks(d["pid"]) and d["pasta_start"] == _start_ticks(d["pasta"]):      # both, or it has no internet
-                return d["pid"]
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-        return None
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
 
-    def _make(self, cache: str) -> int:
-        self._end(cache)      # one half may still be there
+    def _holder(self, cache: str) -> int | None:
+        """The network is there, with or without its internet."""
+        d = self._read(cache)
+        return d["pid"] if d.get("pid") and d.get("start") is not None and d["start"] == _start_ticks(d["pid"]) else None
+
+    def _alive(self, cache: str) -> int | None:
+        """Holder and pasta are both there."""
+        d = self._read(cache)
+        return self._holder(cache) if d.get("pasta") and d.get("pasta_start") is not None and d["pasta_start"] == _start_ticks(d["pasta"]) else None
+
+    def _make(self, cache: str, holder: int | None = None) -> int:
+        """A new network, or a new pasta for one that has lost it: the servers in it stay reachable for the next call."""
+        if not holder:
+            self._end(cache)      # one half may still be there
         from . import tools as T
         pf = os.path.join(cache, "pasta.pid")
-        argv, env = ["bash", "-c", MAKE, "ligand-net", pf, DNS, *REFUSED], dict(os.environ)
+        argv, env = ["bash", "-c", MAKE, "ligand-net", pf, DNS, str(holder or ""), *REFUSED], dict(os.environ)
         if T.job_systemd():      # its own scope: it stays when the worker restarts, as the jobs in it do
             env.update(T._user_bus_env())
-            argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no", "--", *argv]
+            argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no", f"--unit=ligand-net-{secrets.token_hex(6)}",
+                    "--", *argv]
+        p = None
         try:
-            p = subprocess.run(argv, cwd="/", env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, start_new_session=True)
-            said = p.stdout.split()
+            p = subprocess.Popen(argv, cwd="/", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 start_new_session=True)
+            out, err = p.communicate(timeout=30)
+            said = out.split()
             if p.returncode or len(said) != 2 or said[0] != "ok":
-                raise NetError(f"couldn't make the sandbox's network: {(p.stderr or p.stdout).strip()[-500:] or f'exit {p.returncode}'}")
-            pid = int(said[1])
-            with open(pf) as f:
-                pasta = int(f.read())
-        except (OSError, ValueError, subprocess.SubprocessError) as e:
+                raise NetError((err or out).strip()[-500:] or f"exit {p.returncode}")
+            pid, pasta = int(said[1]), self._pid_in(pf)
+            d = {"pid": pid, "start": _start_ticks(pid), "pasta": pasta, "pasta_start": _start_ticks(pasta) if pasta else None}
+            if d["start"] is None or d["pasta_start"] is None:
+                raise NetError("it ended at once")
+            tmp = os.path.join(cache, f"net.json.{os.getpid()}.{threading.get_ident()}")
+            with open(tmp, "w") as f:
+                json.dump(d, f)
+            os.replace(tmp, os.path.join(cache, "net.json"))
+            return pid
+        except (OSError, ValueError, subprocess.SubprocessError, NetError) as e:
+            self._abort(p, pf)
             raise NetError(f"couldn't make the sandbox's network: {e}") from None
-        d = {"pid": pid, "start": _start_ticks(pid), "pasta": pasta, "pasta_start": _start_ticks(pasta)}
-        tmp = os.path.join(cache, "net.json.new")
-        with open(tmp, "w") as f:
-            json.dump(d, f)
-        os.replace(tmp, os.path.join(cache, "net.json"))
-        return pid
+
+    @staticmethod
+    def _pid_in(pf: str) -> int | None:
+        try:
+            with open(pf) as f:
+                return int(f.read())
+        except (OSError, ValueError):
+            return None
+
+    def _abort(self, p: subprocess.Popen | None, pf: str) -> None:
+        """Nothing stays of one that failed: the script and a new holder are one process group, pasta has left it."""
+        if p:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                p.communicate(timeout=5)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+        pasta = self._pid_in(pf)      # (MAKE removes the file first, so it is of this attempt)
+        if pasta and _comm(pasta).startswith(("pasta", "passt")):
+            _kill(pasta, _start_ticks(pasta))
 
     def _end(self, cache: str) -> None:
-        p = os.path.join(cache, "net.json")
+        d = self._read(cache)
+        _kill(d.get("pid"), d.get("start"), signal.SIGKILL)      # (a bash that waits in read may take its time over a SIGTERM)
+        _kill(d.get("pasta"), d.get("pasta_start"))
         try:
-            with open(p) as f:
-                d = json.load(f)
-        except (OSError, ValueError):
-            return
-        for k in ("pid", "pasta"):
-            if d.get(k) and d.get(("start" if k == "pid" else "pasta_start")) == _start_ticks(d[k]) is not None:
-                try:
-                    os.kill(d[k], signal.SIGTERM)
-                except OSError:
-                    pass
-        try:
-            os.unlink(p)
+            os.unlink(os.path.join(cache, "net.json"))
         except OSError:
             pass
 
     # ---- the end ----------------------------------------------------------------------------------------------------
     def busy(self, pid: int) -> bool:
-        """Does anything but the holder and its sleep live in its network? (A job, above all. pasta itself isn't in it.)"""
+        """Does anything but the holder live in its network? (A job, above all. pasta itself isn't in it.)"""
         ns = _netns(pid)
-        return ns is not None and any(p.isdigit() and int(p) != pid and _netns(p) == ns and _parent(p) != pid for p in os.listdir("/proc"))
+        return ns is not None and any(p.isdigit() and int(p) != pid and _netns(p) == ns for p in os.listdir("/proc"))
 
     def adopt(self, root: str) -> None:
         """At worker start: those a previous worker made count as used now."""
@@ -189,7 +246,7 @@ class Nets:
             with lock:
                 if self.used.get(cache) != at:
                     continue
-                pid = self._alive(cache)
+                pid = self._holder(cache)      # (a job may well live in one that has lost its pasta)
                 if pid and self.busy(pid):
                     self.used[cache] = time.monotonic()
                     continue
