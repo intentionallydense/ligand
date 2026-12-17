@@ -646,7 +646,7 @@ class Git(SwitchBase):
             p.communicate(timeout=20)
         self.assertEqual((s["placement"], s["workspace_status"]), ({"kind": "tin", "path": os.path.realpath(r)}, None))
         rec = d["items"][-1]["receipt"]      # with a bwrap here: kept as a ref in the real repo
-        self.assertEqual(self.read(os.path.join(rec["trash"], "w.txt")) if rec["trash"] else git(r, "show", rec["kept_ref"] + ":w.txt") + "\n", "precious\n")
+        self.assertEqual(self.read(os.path.join(rec["trash"], "w.txt")) if rec["trash"] else TS.git(r, "show", rec["kept_ref"] + ":w.txt") + "\n", "precious\n")
 
     def test_worker_dies_after_moving_the_clone(self):
         """The clone is in the trash, half deleted, and the answer never came: the next try says where things are."""
