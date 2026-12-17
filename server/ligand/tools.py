@@ -576,7 +576,7 @@ def job_systemd() -> bool:
         env = {**os.environ, **_user_bus_env()}
         try:
             _systemd_ok = bool(shutil.which("systemd-run")) and os.path.exists(f"/run/user/{os.getuid()}/bus") and \
-                subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "true"], env=env,
+                subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no", "true"], env=env,
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                timeout=15).returncode == 0
         except (OSError, subprocess.SubprocessError):
@@ -711,7 +711,7 @@ def job_start(ctx: Ctx, dir: str, job: str, command: str) -> ToolResult:
     if job_systemd():   # systemd-run --scope execs argv itself, so the pid below is still the wrapper's
         unit = _job_unit(job)
         env.update(_user_bus_env())
-        argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--", *argv]
+        argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no", f"--unit={unit}", "--", *argv]      # (or systemd fills in ${...} itself)
     p = subprocess.Popen(argv, cwd="/" if prefix else ctx.cwd, env=env,   # bwrap goes to ctx.cwd itself: what has that name outside may be another folder
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)   # own session + process group (pgid = pid): outlives the call

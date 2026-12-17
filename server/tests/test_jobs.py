@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -117,6 +118,17 @@ class WorkerJobs(unittest.TestCase):
         self.assertEqual(T._job_state(self.jd, "job_nope")["state"], "lost")
         with self.assertRaises(ValueError):
             T._job_files(self.jd, "../etc")
+
+    def test_the_command_arrives_as_written(self):
+        """systemd-run fills in ${...} itself unless told not to: ${a[1]} became empty, ${x} the worker's x."""
+        out = os.path.join(self.d, "out")
+        with unittest.mock.patch.dict(os.environ, {"LIGAND_T": "outside"}):
+            T.job_start(self.ctx, self.jd, "job_V1", f"a=(x y); LIGAND_T=inside; echo \"${{a[1]}} ${{LIGAND_T}} $LIGAND_T ${{#a[@]}} $$\" > {out}.new; mv {out}.new {out}")
+            self.until_file(out)
+        with open(out) as f:
+            said = f.read().split()
+        self.assertEqual(said[:4], ["y", "inside", "inside", "2"])
+        self.assertTrue(said[4].isdigit(), said)
 
     @unittest.skipUnless(T.job_systemd(), "no systemd user manager here")
     def test_job_runs_in_its_own_user_scope(self):
