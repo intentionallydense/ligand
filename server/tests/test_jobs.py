@@ -197,7 +197,7 @@ class LostTheRace(unittest.TestCase):
         from test_e2e import tmpdir
         d = tmpdir()
         with open(os.path.join(d, "box"), "w") as f:
-            f.write(f"""#!/bin/bash
+            f.write(f"""#!/usr/bin/env bash
 echo x >>{d}/tries
 [ $(wc -l <{d}/tries) -gt {times} ] || {{ printf '%b' "{first}" >&2; exit 1; }}
 exec "$@"
