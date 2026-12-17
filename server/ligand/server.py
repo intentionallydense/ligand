@@ -446,9 +446,9 @@ class Api:
                 raise SwarmError(no[0], no[1]["error"])
             return s
 
-        def drop(s, stored):
+        def drop(s):
             from .tools import Ctx
-            if stored and self.store.session(s["id"]):
+            if self.store.session(s["id"]):
                 SW.discard(self.runner, me["id"], s)
                 self.store.update_session(s["id"], {"archived": {"by": me["id"], "at": now()}}, actor=me["id"])
             else:
@@ -1218,6 +1218,7 @@ def make_handler(api: Api):
             self.end_headers()
             self.close_connection = True
             visible: dict[str, bool] = {}
+            owner = bool(api.runner.board) and api.runner.board.participant_author(me, "x")[0] == "person"
             try:
                 while not store.closing.is_set():
                     top = store.last_seq  # everything <= top is committed, so the query below sees it
@@ -1230,7 +1231,8 @@ def make_handler(api: Api):
                                 visible[ses] = bool(s and api._visible(me, s))
                             if not visible[ses]:
                                 continue
-                        if not ses and typ not in ("participant.created", "wiki.edited", "prompt.updated", "board.posted", "board.delivered", "board.imported"):
+                        if not ses and typ not in ("participant.created", "wiki.edited", "prompt.updated", "board.posted", "board.delivered", "board.imported") \
+                                and not (typ in ("swarm.created", "swarm.updated") and owner):
                             continue
                         self.wfile.write(f"id: {seq}\nevent: {typ}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
                                          .encode())

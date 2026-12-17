@@ -6,12 +6,14 @@ import os
 import threading
 import time
 import unittest
+import urllib.request
 
 from ligand import delivery as D
+from ligand import sandbox as SB
 from ligand import swarm as SW
 from ligand.board import BoardError
 from ligand.loop import Runner
-from ligand.server import Api
+from ligand.server import Api, serve
 from tests.test_sandbox import Base, git
 
 
@@ -123,7 +125,7 @@ class Start(SwarmBase):
             others = [m["handle"] for j, m in enumerate(w["members"]) if j != i]
             for h in others:
                 self.assertIn("@" + h, system)
-            self.assertNotIn("@" + w["members"][i]["handle"], system)
+            self.assertIn(f"You are @{w['members'][i]['handle']}, working on one goal together with @{others[0]}, @{others[1]}.", system)
             self.assertIn("With care.", json.dumps(seen[sid][1:]))
         self.assertEqual(self.api.get_swarm(self.human, {}, {}, w["id"])[1]["swarm"]["used"]["tokens"], 3 * 110)
         # on the board and in the list
@@ -135,6 +137,29 @@ class Start(SwarmBase):
         made = [e for e in self.store.events_after(0, limit=5000) if "swarm.created" in json.dumps(e)]
         self.assertEqual(len(made), 1)
 
+    def test_the_page_hears_of_it(self):
+        guest = self.store.add_participant("guest", "human", "Guest")[1]
+        owner = self.store.add_participant("second", "human", "x")[1]
+        self.runner.project.owner = lambda: next(p for p in self.store.participants() if p["handle"] == "second")
+        self.human = self.runner.project.owner()
+        srv = serve(self.store, self.runner, [{"id": "m", "provider": "s", "label": "m"}], "127.0.0.1", 0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.start(models=["m", "m"])
+        self.settle()
+        for key, hears in ((owner, True), (guest, False)):
+            req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}/api/events?after=0", headers={"Authorization": "Bearer " + key})
+            text, end = "", time.time() + 3
+            with urllib.request.urlopen(req, timeout=1) as r:
+                try:
+                    while time.time() < end:
+                        text += r.readline().decode()
+                except OSError:
+                    pass
+            self.assertIn("event: board.posted", text)
+            for name in ("swarm.created", "swarm.updated"):
+                self.assertEqual(f"event: {name}" in text, hears, name)
+
     def test_same_again(self):
         a = self.start()
         code, b = self.ask()
@@ -143,7 +168,7 @@ class Start(SwarmBase):
         self.settle()
 
     def test_refusals(self):
-        for kw in ({"goal": " "}, {"goal": 3}, {"models": ["m"]}, {"models": ["m"] * 6}, {"models": ["m", "zzz"]}, {"models": "mm"}, {"path": None},
+        for kw in ({"goal": " "}, {"goal": 3}, {"subject": 0}, {"models": ["m", ""]}, {"models": ["m"]}, {"models": ["m"] * 6}, {"models": ["m", "zzz"]}, {"models": "mm"}, {"path": None},
                    {"path": "/no/such"}, {"client_id": None}, {"limits": {"tokens": 0}}, {"limits": {"tokens": True}}, {"limits": {"hours": "4"}},
                    {"limits": {"cents": 4}}, {"limits": {"tokens": 1.5}}, {"subject": "x" * 161}, {"goal": "x" * 16001}):
             with self.subTest(kw=kw):
@@ -192,6 +217,29 @@ class Start(SwarmBase):
         self.assertEqual(os.listdir(os.path.join(self.tmp, "cache", "sandboxes")), [])
         self.runner.executor = real
         self.start()     # the same request, now that it can be done
+        self.settle()
+
+    def test_one_that_cannot_be_undone(self):
+        real = self.runner.executor
+
+        def bad(name, args, ctx):
+            if name == "ws_discard" and not gone:
+                gone.append(1)
+                raise RuntimeError("busy")
+            return real(name, args, ctx)
+        gone, post = [], self.runner.board.post
+
+        def no(*a, **kw):
+            raise BoardError(503, "no")
+        self.runner.board.post, self.runner.executor = no, bad
+        with self.assertRaises(BoardError):
+            self.ask()
+        self.runner.board.post = post
+        self.assertEqual(sum(bool(s.get("archived")) for s in self.store.sessions()), 2)
+
+    def test_goal_after_empty_lines(self):
+        self.start(goal="\n  \n  Real goal \n\nmore")
+        self.assertEqual(self.runner.board.by_id[self.w["thread"]]["subject"], "Real goal")
         self.settle()
 
     def test_goal_that_cannot_be_posted(self):
@@ -354,6 +402,69 @@ class Pause(SwarmBase):
         self.member(0, name)
         self.settle()
         self.assertEqual(self.counts(), [1, 5, 1])
+
+    def test_a_word_while_the_stopped_turn_is_on_its_way_out(self):
+        """Paused and gone on already, when the owner ends the swarm or stops the member: that stands."""
+        real = SB.refresh
+        self.addCleanup(setattr, SB, "refresh", real)
+        for k, last in enumerate((lambda: self.do("end"), lambda: self.runner.interrupt(self.ids[0]))):
+            with self.subTest(k):
+                self.model.asked.clear()
+                self.running(client_id=f"c{k}")
+                first, there, go = self.ids[0], threading.Event(), threading.Event()
+
+                def slow(runner, sid, *a, **kw):
+                    if sid == first:
+                        there.set()
+                        go.wait(10)
+                    return real(runner, sid, *a, **kw)
+                SB.refresh = slow
+                self.do("pause")
+                self.assertTrue(there.wait(10))
+                self.do("resume")
+                last()
+                go.set()
+                SB.refresh = real
+                self.model.gate.set()
+                self.settle()
+                self.assertEqual(self.counts(), [0, 0, 0] if k == 0 else [0, 1, 1])
+                self.assertEqual(self.runner.jobs.wake_blocked(first), "interrupted")
+
+    def test_a_job_that_ended_meanwhile(self):
+        self.start()
+        self.settle()
+        self.do("pause")
+        self.runner.jobs.deliver(self.ids[2], "a job ended", {"id": "job_1", "state": "exited", "log": "x"})
+        self.do("resume")
+        self.settle()
+        self.assertEqual(self.counts(), [1, 1, 2])
+
+    def test_a_higher_limit_that_comes_just_then(self):
+        self.start()
+        self.settle()
+        row = self.sws.rows[self.w["id"]]
+        real = self.sws.pause
+
+        def slow(*a):       # another thread raises the limit between the look and the pause
+            threading.Thread(target=self.sws.resume, args=(row["id"], {"tokens": 10_000})).start()
+            time.sleep(0.2)
+            return real(*a)
+        self.sws._change(row, limits={"tokens": 100, "hours": 4})
+        self.sws.pause = slow
+        self.sws._limits(row)
+        self.until(lambda: self.state() == ("running", None))
+        self.assertEqual(row["limits"]["tokens"], 10_000)
+        self.settle()
+
+    def test_resume_skips_who_cannot(self):
+        self.start()
+        self.settle()
+        self.do("pause")
+        self.store.update_session(self.ids[0], {"archived": {"by": "x", "at": "x"}})
+        self.api.post_discard(self.human, {}, {}, self.ids[1])
+        self.do("resume")
+        self.settle()
+        self.assertEqual(self.counts(), [1, 1, 2])
 
     def test_resume_with_nothing_left(self):
         self.start()

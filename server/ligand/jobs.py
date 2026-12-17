@@ -252,6 +252,8 @@ class Jobs:
             if s["state"] == "ended" or why:
                 if why:
                     self.note_not_woken(sid, t["id"], why)
+                if why == "paused":
+                    r.swarms.kept(sid)
                 st.end_turn(t["id"])
                 return
             if self._backing_off(s) or sid in r.held:   # or its sandbox is being merged or discarded

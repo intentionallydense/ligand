@@ -30,7 +30,7 @@ LOOK_AGAIN = ("Everybody in the swarm is idle, and something has changed since t
               "committed: is the goal reached? If it is, post that in the thread with #done, what was done and what is open. If not, do what is missing, or "
               "name in the thread who should do what.")
 JOB_FRESH = 900          # seconds for which a running background job (tests, a build) means that its session waits for it; after that it is a server
-GO_ON = "The swarm was paused while you were working. It goes on now: pick up where you stopped."
+GO_ON = "The swarm was paused. It goes on now: pick up where you stopped, and see what came in meanwhile."
 
 
 class SwarmError(Exception):
@@ -85,7 +85,7 @@ class Swarms:
         return sw if sw and sw["state"] != "ended" else None
 
     def in_thread(self, thread: int) -> dict | None:
-        return next((sw for sw in self.rows.values() if sw["thread"] == thread), None)
+        return next((sw for sw in list(self.rows.values()) if sw["thread"] == thread), None)
 
     def members(self, thread: int) -> list[str]:
         """Sessions that a thread belongs to though they may not have posted in it (board.targets)."""
@@ -136,20 +136,25 @@ class Swarms:
 
     def start(self, me: dict, body: dict, make, drop) -> tuple[dict, list[dict], bool]:
         """(swarm, sessions, whether it is new). make(model, title) -> a session that isn't stored yet (or SwarmError), drop(session):
-        undo that. All members or none."""
-        goal, subject = body.get("goal"), body.get("subject") or ""
+        undo that, stored or not. All members or none."""
+        goal, subject = body.get("goal"), body.get("subject", "")
         if not isinstance(goal, str) or not goal.strip():
             raise SwarmError(400, "goal: what they are to do together")
-        if not isinstance(subject, str):
+        if not isinstance(subject, (str, type(None))):
             raise SwarmError(400, "subject must be text")
         goal = clean(goal).strip("\n").rstrip()
-        first = " ".join(goal.split("\n", 1)[0].split()) if goal.strip() else ""
-        subject = " ".join(clean(subject).split()) or (first if len(first) <= SUBJECT else first[:SUBJECT - 1].rstrip() + "…")
+        first = " ".join(goal.strip().split("\n", 1)[0].split())
+        if not first:
+            raise SwarmError(400, "goal: what they are to do together")
+        subject = " ".join(clean(subject or "").split()) or (first if len(first) <= SUBJECT else first[:SUBJECT - 1].rstrip() + "…")
         if len(goal) > BODY_MAX or len(subject) > SUBJECT_MAX:
             raise SwarmError(400, f"at most {BODY_MAX} characters for the goal and {SUBJECT_MAX} for the subject")
         models, client_id = body.get("models"), body.get("client_id")
         if not isinstance(models, list) or not MEMBERS[0] <= len(models) <= MEMBERS[1] or not all(isinstance(m, str) for m in models):
             raise SwarmError(400, f"models: a list of {MEMBERS[0]} to {MEMBERS[1]} model ids, one for each member")
+        unknown = [m for m in models if m not in {x["id"] for x in self.runner.model_list()}]
+        if unknown:         # before any sandbox is made
+            raise SwarmError(400, f"unknown model {unknown[0]!r}")
         if not isinstance(client_id, str) or not 0 < len(client_id) <= 100:
             raise SwarmError(400, "client_id: text of at most 100 characters, the same when you send the same again")
         limits = check_limits(body.get("limits"), LIMITS)
@@ -160,7 +165,6 @@ class Swarms:
             if self.board.importing:
                 raise SwarmError(503, f"nobody can post yet: {self.board.importing}")
             made: list[dict] = []
-            stored = False
             try:
                 for m in models:
                     made.append(make(m, subject))
@@ -183,12 +187,14 @@ class Swarms:
                     self.store._append("swarm.created", {"swarm": {**self.view(sw), "thread": p["id"]}}, actor=me["id"])
                 for s in made:
                     self.store.create_session(s, me["id"])
-                stored = True
                 self.board.post(self.board.participant_author(me), goal, subject, to=sw["sessions"], also=also,
                                 then=lambda: self.rows.__setitem__(wid, sw))
             except BaseException:
                 for s in made:
-                    drop(s, stored)
+                    try:
+                        drop(s)
+                    except Exception as e:  # noqa: BLE001 - the others have to go, too
+                        self.store.emit("swarm.error", {"session": s["id"], "error": f"{type(e).__name__}: {e}"[:300]})
                 raise
         self.watch()
         return sw, [self.store.session(s) for s in sw["sessions"]], True
@@ -204,7 +210,7 @@ class Swarms:
                     self._change(sw, why=why)
                 return sw
             busy = [s for s in sw["sessions"] if s in r.active or s in r.jobs.deferred]
-            self._change(sw, state="paused", why=why, stopped=busy, ran=sw["ran"] + time.time() - sw["since"])
+            self._change(sw, state="paused", why=why, stopped=busy, ran=sw["ran"] + max(time.time() - sw["since"], 0))
             for s in busy:
                 r.pause(s)
         return sw
@@ -232,8 +238,8 @@ class Swarms:
                 if s not in woken and s not in (posted_to or []) and self.board.pending(s) and self._go_on(s, KEPT):
                     woken.append(s)
             if not woken and posted_to is None:       # nobody had anything left: the owner wants it to go on all the same
-                self._go_on(sw["sessions"][0], "The person you work for has told the swarm to go on, and nobody had anything left to do. Look at the "
-                                               "thread and the goal: what is missing?")
+                any(self._go_on(s, "The person you work for has told the swarm to go on, and nobody had anything left to do. Look at the "
+                                   "thread and the goal: what is missing?") for s in sw["sessions"])
         self.watch()
         return sw
 
@@ -241,7 +247,8 @@ class Swarms:
         """A turn for a member, at the owner's word (person) or ligand's. The caller holds the runner's lock."""
         r, st = self.runner, self.store
         s = st.session(sid)
-        if not s or s["state"] == "ended" or sid in r.held or r.jobs.wake_blocked(sid) not in (None, *(["cap"] if person else [])):
+        sw = self.of(s)
+        if not sw or sw["state"] != "running" or s["state"] == "ended" or s.get("archived") or sid in r.held or sid in r.pressed or r.jobs.wake_blocked(sid) not in (None, *(["cap"] if person else [])):
             return False
         if sid in r.active:
             # it is still on its way out of the turn that was stopped: the stop is over, so that turn's end starts this one
@@ -272,6 +279,12 @@ class Swarms:
             except SwarmError:       # a limit was reached: that takes a higher one
                 pass
 
+    def kept(self, sid: str) -> None:
+        """Something came for a member while the swarm is paused, and only its history has it: it has a reason to go on. Under the runner's lock."""
+        sw = self.of(self.store.session(sid))
+        if sw and sw["state"] == "paused" and sid not in sw["stopped"]:
+            self._change(sw, stopped=[*sw["stopped"], sid])
+
     def spent(self, sid: str) -> None:
         """After a model call of a session's."""
         sw = self.of(self.store.session(sid))
@@ -279,11 +292,11 @@ class Swarms:
             self._limits(sw)
 
     def _limits(self, sw: dict) -> None:
-        used = self._used(sw)
-        for k in LIMITS:
-            if used[k] >= sw["limits"][k]:
-                self.pause(sw["id"], k)
-                return
+        with self.runner.lock:      # or a higher limit that comes just now would be answered with a pause
+            used = self._used(sw)
+            over = next((k for k in LIMITS if used[k] >= sw["limits"][k]), None)
+            if over and sw["state"] == "running":
+                self.pause(sw["id"], over)
 
     def turn_ended(self, sid: str) -> None:
         """The page's numbers move with the turns, not with every call."""
@@ -348,7 +361,7 @@ class Swarms:
 
     def watch(self) -> None:
         with self.lock:
-            if not (self.thread and self.thread.is_alive()) and any(sw["state"] == "running" for sw in self.rows.values()):
+            if not (self.thread and self.thread.is_alive()) and any(sw["state"] == "running" for sw in list(self.rows.values())):
                 self.thread = self.store.spawn(self._watch, name="swarms")
 
     def _watch(self) -> None:
@@ -376,16 +389,21 @@ def note(session: dict, swarms: Swarms | None, handle=lambda s: s) -> str | None
     names = ", ".join("@" + h for h in others)
     one = others[0] if others else "name"
     return f"""<swarm>
-You work on one goal together with {names}. You are equals: nobody is in charge, and each of you has an own copy of the project. The goal is post
+You are @{session.get('handle')}, working on one goal together with {names}. You are equals: nobody is in charge, and each of you has your own copy of the project. The goal is post
 #{sw['thread']} on the board, and that thread is where you talk: board_show({sw['thread']}) has all of it, and a post reaches a teammate who is named in it
 (@{one}), or everybody with @all.
 
 What works well:
-- Say in the thread what you take on before you start, and look what the others have taken. If two want the same thing, the earlier post has it.
+- You all start at the same moment. So look at the code briefly first, then say @all what you propose to take on. board_post returns the posts that came in just
+  ahead of yours: if two want the same thing, the earlier post has it, and you take something else.
 - `git fetch {one} && git merge {one}` brings in what @{one} has committed. Only commits travel that way, so commit before you say that something is ready. Merge
   rather than cherry-pick or rebase a teammate's work, so that it stays visible whose is in it. /run/peers/{one} is their folder, to read.
 - Agree on one of you who puts everything together and tests it; that one writes #integrate in a post. The person you work for reviews that one's changes, so it should end up with all the work.
-- Post what the others need to know: a result, a problem, a decision. You needn't confirm what you have read; every post wakes those it names.
-- When the goal is reached, the one who put it together says so in the thread with #done, what was done and what is still open. The swarm
+- Read each other's commits and question them plainly. A mistake or a simpler way that one of you finds before the person you work for reviews it is half the reason
+  there are several of you.
+- Post what the others need to know: a result, a problem, a decision. You needn't confirm what you have read; a post wakes those it names and the one it
+  replies to. A reply to #{sw['thread']} itself that names nobody wakes nobody: that is the way to write to the person you work for, with a question or a decision
+  that is theirs.
+- When the goal is reached, the one who put it together says so in the thread with #done, what was done and what is still open, naming nobody. The swarm
   rests then, until the person you work for answers.
 </swarm>"""

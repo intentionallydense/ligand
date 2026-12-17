@@ -565,9 +565,10 @@ class Runner:
     def interrupt(self, sid: str) -> bool:
         with self.lock:
             ev = self.active.get(sid)
-        if ev:
-            self.pressed[sid] = now()      # a second Stop counts, too: it is their last word
-            ev.set()
+            self.after_pause.pop(sid, None)
+            if ev:
+                self.pressed[sid] = now()      # a second Stop counts, too: it is their last word
+                ev.set()
         return bool(ev)
 
     def pause(self, sid: str) -> None:
@@ -962,7 +963,7 @@ class Runner:
 
     # ---- the loop ----------------------------------------------------------------------------
     def _run(self, sid: str, turn: dict, cancel: threading.Event):
-        st = self.store
+        st, paused = self.store, False
         try:
             st.update_session(sid, {"state": "running", "backoff_until": None})
             if self.delivery:
@@ -997,9 +998,10 @@ class Runner:
                 st.add_item(sid, turn["id"], session["agent"], "notice",
                             {"kind": "info", "text": f"stopped after {self.max_steps} steps (the limit for one turn); send a "
                                                       "message to go on"})
+            paused = sid in self.pausing and sid not in self.pressed
             if cancel.is_set():   # `interrupted` also tells jobs.py not to wake the session until a human writes
                 st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice",
-                            {"kind": "info", "text": "paused with the swarm", "paused": True} if sid in self.pausing and sid not in self.pressed else
+                            {"kind": "info", "text": "paused with the swarm", "paused": True} if paused else
                             {"kind": "info", "text": "interrupted", "interrupted": True,
                              **({"pressed": self.pressed[sid]} if sid in self.pressed else {})})      # what she writes after that counts
         except Exception as e:  # noqa: BLE001 - surface every loop failure in the session
@@ -1026,7 +1028,8 @@ class Runner:
             with self.lock:
                 self.active.pop(sid, None)
                 self.active_turn.pop(sid, None)
-                self.pressed.pop(sid, None)
+                if self.pressed.pop(sid, None) and paused:      # a Stop after that was written: it is their last word
+                    st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice", {"kind": "info", "text": "interrupted", "interrupted": True})
                 self.pausing.discard(sid)
                 go_on = self.after_pause.pop(sid, None)
                 queued = self.queue.pop(sid, [])
