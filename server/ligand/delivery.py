@@ -50,35 +50,45 @@ class Delivery:
             if self.store.closing.is_set():
                 return
             self._later(sid, RETRY)
-            if sid not in self.failed:
-                self.failed.add(sid)
-                try:
-                    self.store.emit("board.error", {"session": sid, "error": f"{type(e).__name__}: {e}"[:300]})
-                except Exception:  # noqa: BLE001 - what broke look() (a full disk) can break this, too
-                    pass
+            self._trouble(sid, e)
 
     def resume(self) -> None:
         """At server start: what was waiting still is, and a turn that posts had begun and the restart cut off begins again, once."""
-        r, st = self.runner, self.store
-        for t in getattr(st, "cut_off", []):
-            sid = t["session"]
-            with r.lock:
-                s = st.session(sid)
-                if t.get("wake") != "board" or t.get("again") or not s or s.get("archived") or s["state"] == "ended" or sid in r.active \
-                        or sid in r.held or r.jobs.wake_blocked(sid, but=t["id"]):
-                    continue
-                new = st.create_turn({"id": new_id("trn"), "session": sid, "actor": s["agent"], "client_id": None, "started": now(),
-                                      "ended": None, "wake": "board", "again": True})
-                live = M.live(st.items(sid))
-                person = any(i["turn"] == t["id"] and i.get("kind") == "board" and i.get("person") for i in live)
-                said = [i for i in live if i["type"] in ("message", "tool_call", "tool_result") or i.get("kind") in ("job", "board", "late")]
-                if person or said and said[-1]["type"] == "message" and said[-1].get("role") == "assistant":
-                    # a request can't end with the model's own words, and she is owed an answer
-                    st.add_item(sid, new["id"], s["agent"], "notice", {"kind": "late", "asked": person,
-                                                                       "text": "ligand restarted while you were working: go on with what you haven't finished."})
-                r.start_turn(sid, new)
+        for t in getattr(self.store, "cut_off", []):
+            try:
+                self._again(t)
+            except Exception as e:  # noqa: BLE001 - this turn doesn't go on then; ligand must start all the same
+                self._trouble(t["session"], e)
         for sid in self.board.waiting():
             self._later(sid, DELAY)
+
+    def _again(self, t: dict) -> None:
+        r, st, sid = self.runner, self.store, t["session"]
+        with r.lock:
+            s = st.session(sid)
+            if t.get("wake") != "board" or t.get("again") or not s or s.get("archived") or s["state"] == "ended" or sid in r.active \
+                    or sid in r.held or r.jobs.wake_blocked(sid, but=t["id"]):
+                return
+            new = st.create_turn({"id": new_id("trn"), "session": sid, "actor": s["agent"], "client_id": None, "started": now(),
+                                  "ended": None, "wake": "board", "again": True})
+            live = M.live(st.items(sid))
+            person = any(i["turn"] == t["id"] and i.get("kind") == "board" and i.get("person") for i in live)
+            said = [i for i in live if i["type"] in ("message", "tool_call", "tool_result") or i.get("kind") in ("job", "board", "late")]
+            if person or said and said[-1]["type"] == "message" and said[-1].get("role") == "assistant":
+                # a request can't end with the model's own words, and she is owed an answer
+                st.add_item(sid, new["id"], s["agent"], "notice", {"kind": "late", "asked": person,
+                                                                   "text": "ligand restarted while you were working: go on with what you haven't finished."})
+            r.start_turn(sid, new)
+
+    def _trouble(self, sid: str, e: Exception) -> None:
+        """On the record, once for each session until it goes well again."""
+        if sid in self.failed:
+            return
+        self.failed.add(sid)
+        try:
+            self.store.emit("board.error", {"session": sid, "error": f"{type(e).__name__}: {e}"[:300]})
+        except Exception:  # noqa: BLE001 - what broke before (a full disk) can break this, too
+            pass
 
     def _later(self, sid: str, seconds: float) -> None:
         with self.lock:
@@ -123,7 +133,8 @@ class Delivery:
                 self._tell(s, running, may, "steered")
                 return
             why = "ended" if s["state"] == "ended" else "archived" if s.get("archived") else r.jobs.wake_blocked(sid)
-            if why in ("interrupted", "cap") and any(p["origin"] == "person" and r.jobs.person_after(sid, p["created"]) for p in may):
+            hers = max((p["created"] for p in may if p["origin"] == "person"), default=None)
+            if why in ("interrupted", "cap") and hers and r.jobs.person_after(sid, hers, why):
                 why = None       # the person has written, if only on the board
             if why:
                 b.settle(sid, may, "recorded", WHY.get(why, why))

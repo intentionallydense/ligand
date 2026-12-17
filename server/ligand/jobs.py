@@ -282,13 +282,13 @@ class Jobs:
             return "cap"
         return None if s else "gone"
 
-    def person_after(self, sid: str, at: str) -> bool:
-        """Was `at` after the last Stop and the last thing a person wrote? Only then a post of theirs, which may have been kept for days,
-        is a new word that lifts the Stop or the cap."""
+    def person_after(self, sid: str, at: str, why: str) -> bool:
+        """Was `at` after what `why` ("interrupted", "cap") goes by: the last Stop, or the last thing a person wrote? Only then a post of
+        theirs, which may have been kept for days, is a new word that lifts it."""
         st = self.runner.store
         humans = {p["id"] for p in st.participants() if p["kind"] == "human"}
         return all(at >= (i.get("pressed") or i["at"]) for i in st.items(sid) if not (i.get("queued") or i.get("cancelled"))
-                   and (i["type"] == "notice" and i.get("interrupted") or self._from_person(i, humans)))
+                   and (i["type"] == "notice" and i.get("interrupted") if why == "interrupted" else self._from_person(i, humans)))
 
     @staticmethod
     def _from_person(i: dict, humans: set[str]) -> bool:

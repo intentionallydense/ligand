@@ -349,6 +349,78 @@ class Delivery(unittest.TestCase):
         self.settle()
         self.assertEqual(self.told(p), {b["id"]: ("woke", None)})
 
+    def test_an_old_word_of_hers_lifts_no_later_cap(self):
+        b = self.session(archived={"at": now()})
+        p = self.post(self.me, f"old {self.at(b)}")
+        time.sleep(0.01)
+        t = self.st.create_turn({"id": new_id("trn"), "session": b["id"], "actor": self.me["id"], "client_id": None, "started": now(), "ended": now()})
+        self.st.add_item(b["id"], t["id"], self.me["id"], "message", {"role": "user", "text": "never mind"})
+        for _ in range(5):
+            t = self.st.create_turn({"id": new_id("trn"), "session": b["id"], "actor": b["agent"], "client_id": None, "started": now(), "ended": now()})
+            self.st.add_item(b["id"], t["id"], b["agent"], "message", {"role": "assistant", "text": "x"})
+        self.st.update_session(b["id"], {"archived": None})
+        self.r.delivery.look(b["id"])
+        self.settle()
+        self.assertEqual((self.told(p), self.model.seen), ({b["id"]: ("recorded", "cap")}, []))
+
+    def test_after_the_stop_is_after_the_stop(self):
+        """A post between a Stop and a steer counts; one before a second Stop doesn't."""
+        for then, want in (("steer", ("woke", None)), ("stop", ("recorded", "stopped"))):
+            b = self.session()
+            in_, go = threading.Event(), threading.Event()
+
+            def say(msgs):
+                in_.set()
+                go.wait(10)
+                return "ok"
+            self.model.say = say
+            self.say(b, "work")
+            in_.wait(10)
+            self.r.interrupt(b["id"])
+            p = self.post(self.me, f"do Y {self.at(b)}")
+            time.sleep(0.01)
+            if then == "stop":
+                self.r.interrupt(b["id"])
+            else:
+                self.st.add_item(b["id"], self.r.active_turn[b["id"]], self.me["id"], "message", {"role": "user", "text": "and", "steered": True})
+            go.set()
+            self.settle()
+            self.assertEqual(self.told(p), {b["id"]: want}, then)
+            self.assertEqual(self.r.pressed, {})
+
+    def test_her_words_never_end_in_silence(self):
+        """_ended_oddly on histories in which a notice came in after what a person wrote."""
+        her, post = ("message", {"role": "user", "text": "x"}), ("notice", {"kind": "board", "text": "t", "posts": []})
+        hers, answer = ("notice", {**post[1], "person": True}), ("message", {"role": "assistant", "text": "done"})
+        late = ("notice", {"kind": "late", "text": "t", "asked": True})
+        for before, turn, want in (([her, answer, her], [post], True), ([her, answer, hers], [post], True), ([her, hers, answer], [late, post], True),
+                                   ([her, answer], [late, post], True), ([], [her, answer, post], True),
+                                   ([her, answer], [post], None), ([hers, answer], [post], None),
+                                   ([her, answer], [("notice", {**late[1], "asked": False})], None)):
+            b = self.session()
+            for items in (before, turn):
+                t = self.st.create_turn({"id": new_id("trn"), "session": b["id"], "actor": b["agent"], "client_id": None, "started": now(), "ended": None})
+                for type_, body in items:
+                    self.st.add_item(b["id"], t["id"], self.me["id"], type_, body)
+            self.assertIs(self.r._ended_oddly(b, t, "", {"finish": "stop"}), want, (before, turn))
+
+    def test_ligand_starts_whatever_happens(self):
+        b, c = self.session(), self.session()
+        for s in (b, c):
+            self.st.create_turn({"id": new_id("trn"), "session": s["id"], "actor": s["agent"], "client_id": None, "started": now(), "ended": None, "wake": "board"})
+        self.st.recover()
+        self.start()
+        real = self.r.delivery._again
+
+        def again(t):
+            if t["session"] == b["id"]:
+                raise OSError("disk full")
+            real(t)
+        with mock.patch.object(self.r.delivery, "_again", again):
+            self.r.delivery.resume()
+        self.settle()
+        self.assertEqual(len(self.model.seen), 1)
+
     def test_a_full_disk(self):
         a, b, c = self.session(), self.session(), self.session()
         full = [True]

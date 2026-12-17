@@ -560,8 +560,7 @@ class Runner:
         with self.lock:
             ev = self.active.get(sid)
         if ev:
-            if not ev.is_set():
-                self.pressed[sid] = now()
+            self.pressed[sid] = now()      # a second Stop counts, too: it is their last word
             ev.set()
         return bool(ev)
 
@@ -1239,12 +1238,13 @@ class Runner:
                 self._say(session, turn, f"The reply above isn't complete: {why}. Send a message to go on.")
                 return False      # not `failed`: what came in meanwhile still gets its answer
             return None
-        # the newest thing that wanted an answer: a message, or only a job's notice?
-        cause = next((i for i in reversed(M.live(self.store.items(sid))) if i["type"] == "message" and i.get("role") == "user"
-                      or i["type"] == "notice" and i.get("kind") in ("job", "board", "late")), None)
-        # (a message of this turn stays the cause when posts or a job's end came in after it)
-        asked = not cause or cause["type"] == "message" or cause.get("person") or cause.get("asked") or any(i["turn"] == turn["id"] and (
-            i["type"] == "message" and i.get("role") == "user" or i.get("kind") == "board" and i.get("person")) for i in M.live(self.store.items(sid)))
+        # did a person's words want an answer, or only a job's notice or an agent's post? Theirs may be in this turn, or have come in after the
+        # last answer of the turn before; that a notice came in after them changes nothing
+        live = M.live(self.store.items(sid))
+        answered = max((n for n, i in enumerate(live) if i["type"] == "message" and i.get("role") == "assistant"), default=-1)
+        asked = not any(i["type"] == "message" and i.get("role") == "user" or _is_input(i) or i.get("kind") == "late" for i in live) or any(
+            (n > answered or i["turn"] == turn["id"]) and (i["type"] == "message" and i.get("role") == "user" or i["type"] == "notice"
+                                                           and (i.get("person") or i.get("asked"))) for n, i in enumerate(live))
         if not why and not asked:      # woken by a notice, with nothing to say about it
             return None
         n = self.empty[sid] = self.empty.get(sid, 0) + 1
