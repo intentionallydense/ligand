@@ -7486,3 +7486,70 @@ test("Sandbox dev-server session.previews (#407): header 1-tap links, job & unat
   assert.equal(fakePopup.closed, true, "blank popup must close when ticket request returns 404");
   assert.match(errMsg, /Nothing is listening on port 5173/);
 });
+
+test("EventSource HTTP 401 CLOSED (readyState 2) self-heals via syncCookie() reconnect and stops on revoked 401 token (#412)", async () => {
+  const prevES = globalThis.EventSource;
+  const prevFetch = globalThis.fetch;
+  const instances = [];
+  class FakeEventSource {
+    constructor(url, opts) {
+      this.url = url;
+      this.opts = opts;
+      this.readyState = 0;
+      this.closed = false;
+      this.listeners = new Map();
+      instances.push(this);
+    }
+    addEventListener(t, fn) {
+      this.listeners.set(t, fn);
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 2;
+    }
+  }
+  let authCalls = 0;
+  let authStatus = 200;
+  globalThis.EventSource = FakeEventSource;
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).endsWith("/api/auth/session")) {
+      authCalls++;
+      return { ok: authStatus === 200, status: authStatus, headers: opts?.headers };
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+
+  try {
+    const api = new LigandApi("https://ligand.example.test");
+    api.token = "lgk_valid";
+    api.demoMode = false;
+    api.lastEventId = "42";
+    const statuses = [];
+    api.connectEvents({ onStatus: (s) => statuses.push(s), _retryBaseMs: 10 });
+    assert.equal(instances.length, 1);
+    assert.equal(instances[0].url, "https://ligand.example.test/api/events?after=42");
+
+    // Simulate HTTP 401 on /api/events after __Host-ligand_login rebuild: browser sets readyState = 2
+    instances[0].readyState = 2;
+    instances[0].onerror();
+    assert.deepEqual(statuses, ["reconnecting"]);
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(authCalls, 1, "must call POST /api/auth/session to mint __Host-ligand_login cookie");
+    assert.equal(instances.length, 2, "must open a fresh EventSource after syncCookie succeeds");
+    instances[1].onopen();
+    assert.equal(statuses.at(-1), "live");
+
+    // If token itself is revoked (POST /api/auth/session -> 401), stop retrying instead of looping
+    authStatus = 401;
+    instances[1].readyState = 2;
+    instances[1].onerror();
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(authCalls, 2);
+    assert.equal(instances.length, 2, "must not reconnect when token itself returned 401");
+    assert.equal(statuses.at(-1), "offline");
+    api.disconnectEvents();
+  } finally {
+    globalThis.EventSource = prevES;
+    globalThis.fetch = prevFetch;
+  }
+});

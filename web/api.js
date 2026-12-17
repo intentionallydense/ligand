@@ -1901,13 +1901,13 @@ export class LigandApi {
     return this.syncCookie();
   }
 
-  // EventSource can't send Authorization, so the server mirrors the key into an HttpOnly cookie.
+  // EventSource can't send Authorization, so the server exchanges the Bearer key for an HttpOnly login cookie.
   syncCookie() {
-    if (typeof fetch === "undefined" || this.demoMode) return Promise.resolve();
+    if (typeof fetch === "undefined" || this.demoMode) return Promise.resolve(null);
     const opts = this.token
       ? { method: "POST", headers: { Authorization: `Bearer ${this.token}`, "X-Ligand": "1" } }
       : { method: "DELETE", headers: { "X-Ligand": "1" } };
-    return fetch(`${this.baseUrl}/api/auth/session`, { ...opts, credentials: "same-origin" }).catch(() => {});
+    return fetch(`${this.baseUrl}/api/auth/session`, { ...opts, credentials: "same-origin" }).catch(() => null);
   }
 
   setDemoActor(actorId) {
@@ -2582,8 +2582,32 @@ export class LigandApi {
     if (typeof EventSource !== "undefined") {
       const es = new EventSource(sseUrl, { withCredentials: true });
       this.es = es;
-      es.onopen = () => handlers.onStatus?.("live");
-      es.onerror = () => handlers.onStatus?.("reconnecting");
+      es.onopen = () => {
+        this._sseRetryAttempt = 0;
+        handlers.onStatus?.("live");
+      };
+      es.onerror = () => {
+        handlers.onStatus?.("reconnecting");
+        // On HTTP 401 (e.g. open tab across a rebuild rotating to __Host-ligand_login), browsers permanently
+        // close EventSource (readyState === 2) instead of retrying. Re-mint the cookie and reconnect with backoff.
+        if (this.es === es && es.readyState === 2 && this.token && !this._sseRetryTimer) {
+          const attempt = (this._sseRetryAttempt = (this._sseRetryAttempt || 0) + 1);
+          const delayMs = handlers._retryBaseMs
+            ? Math.min(30000, handlers._retryBaseMs * Math.pow(2, attempt - 1))
+            : Math.min(30000, 1000 * Math.pow(2, attempt - 1));
+          this._sseRetryTimer = setTimeout(async () => {
+            this._sseRetryTimer = null;
+            if (this.es !== es || !this.token) return;
+            const resp = await this.syncCookie();
+            if (this.es !== es) return;
+            if (resp && (resp.status === 401 || resp.status === 403)) {
+              handlers.onStatus?.("offline");
+              return;
+            }
+            this.connectEvents(handlers);
+          }, delayMs);
+        }
+      };
       for (const type of eventTypes) {
         es.addEventListener(type, (evt) => {
           if (evt.lastEventId) {
@@ -2646,6 +2670,10 @@ export class LigandApi {
 
   disconnectEvents() {
     this._demoOnEvent = null;
+    if (this._sseRetryTimer) {
+      clearTimeout(this._sseRetryTimer);
+      this._sseRetryTimer = null;
+    }
     if (this.es) {
       this.es.close();
       this.es = null;
