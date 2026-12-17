@@ -204,7 +204,7 @@ exec "$@"
 """)
         os.chmod(os.path.join(d, "box"), 0o755)
         subprocess.run(["bash", "-c", T.JOB_WRAP, "ligand-job", "echo ran; exit 3", f"{d}/log", f"{d}/exit", *([f"{d}/box"] if sandboxed else [])], timeout=20)
-        return open(f"{d}/log").read(), open(f"{d}/exit").read().strip(), len(open(f"{d}/tries").readlines()) if sandboxed else 0
+        return open(f"{d}/log").read().replace("\x1b]0;\x07", ""), open(f"{d}/exit").read().strip(), len(open(f"{d}/tries").readlines()) if sandboxed else 0
 
     def test_only_a_lost_overlay_mount_is_tried_again(self):
         lost = "bwrap: Can't make overlay mount on (null) with options x: Invalid argument\\n"
