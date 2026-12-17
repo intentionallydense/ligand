@@ -497,7 +497,8 @@ class Previews:
         a, b = h.connection, up
         a.setblocking(False)
         b.setblocking(False)
-        pending = {b: h.rfile.read1(65536) or b"", a: fp.read1(65536) or b""}      # for whom; first what was read along with the headers
+        # for whom; first what was read along with the headers: all of it, in one go, so more than these files hold (128 KB in newer Pythons)
+        pending = {b: h.rfile.read1(2**20) or b"", a: fp.read1(2**20) or b""}
         other, gone = {a: b, b: a}, None
         try:
             while not gone or pending[other[gone]]:      # what it said before it left still goes

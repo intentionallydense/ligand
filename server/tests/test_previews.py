@@ -47,7 +47,7 @@ class Dev(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "Upgrade")
             self.end_headers()
             self.wfile.write(b"first;")
-            while b := self.rfile.read1(100):
+            while b := self.rfile.read1(65536):
                 self.wfile.write(b.upper())
             self.close_connection = True
         elif p == "/stream":
@@ -355,14 +355,13 @@ class Previews(unittest.TestCase):
         data = os.urandom(3_000_000).lower().replace(b"\0", b"1")
         with socket.create_connection(("127.0.0.1", self.port), 10) as s:
             s.sendall(f"GET /ws HTTP/1.1\r\nHost: {self.host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: {jar['Cookie']}\r\n\r\n".encode())
-            t = threading.Thread(target=s.sendall, args=(data,), daemon=True)
-            t.start()
-            got = b""
-            while len(got.partition(b"first;")[2]) < len(data):
+            threading.Thread(target=s.sendall, args=(data,), daemon=True).start()      # at once: some of it is read along with the headers
+            got = bytearray()
+            while b"first;" not in got[:1000] or len(got) < got.index(b"first;") + 6 + len(data):
                 b = s.recv(65536)
                 self.assertTrue(b, len(got))
                 got += b
-            self.assertEqual(got.partition(b"first;")[2], data.upper())
+            self.assertEqual(bytes(got).partition(b"first;")[2], data.upper())
 
     # ---- nothing there
     def test_nothing_listens(self):
