@@ -1408,15 +1408,11 @@ class Runner:
     def _starts_here(name: str, args: dict) -> bool:
         """Does it matter to this call which folder is the current one?"""
         if name == "bash":
-            return not re.match(r"""\s*cd\s+["']?(?:/|~/)[^;&|\n]*&&""", str(args.get("command") or ""))
+            c = str(args.get("command") or "")   # `cd <absolute> && ...` goes there or does nothing, if nothing in it runs regardless
+            return not (re.match(r"""\s*cd\s+["']?(?:/|~/)[^;&|\n]*&&""", c)
+                        and not re.search(r"[;\n]|\|\||(?<!&)&(?!&)|\bcd\s+-|OLDPWD|~-", re.sub(r"\d?>&\d|&>", "", c)))
         path = str(args.get("path") or "")
         return name in ("read_file", "write_file", "edit_file", "view_image") and not (path == "~" or path.startswith(("/", "~/")))
-
-    def _didnt_move(self, session: dict, name: str, args: dict) -> None:
-        """A command with a `cd` in it was refused, failed or lost track of, and the folder is the old one: an `rm -rf *` in the same reply was
-        written for the new one."""
-        if name == "bash" and not args.get("background") and T.CD.search(str(args.get("command") or "")):
-            self.folder_lost.add(session["id"])
 
     def _exec_call(self, session, turn, item, args, bad, cancel) -> bool:
         """Run one recorded call. True = a hook asked to end the turn (continue: false)."""
@@ -1426,6 +1422,8 @@ class Runner:
         if not bad:
             name, args, bad = PK.resolve(self.packs, name, args)
         if bad:
+            if name == "bash":   # nobody knows whether it would have gone somewhere
+                self.folder_lost.add(sid)
             st.update_item(sid, item["id"], patch={"status": "error"})
             st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": False, "summary": bad.split("\n")[0],
                                                                 "text": bad, "body_ref": None})
@@ -1448,7 +1446,8 @@ class Runner:
                                                        "denied_reason": pre.reason, **ran_in})
                 text = "\n\n".join([pre.reason] + [H.reminder(f"PreToolUse:{H.cc_name(name)}", c) for c in pre.context])
                 moved, patch, where = {}, None, ""
-                self._didnt_move(session, name, args)
+                if name == "bash" and not args.get("background") and T.CD.search(str(args.get("command") or "")):
+                    self.folder_lost.add(sid)
                 if session["cwd"]:   # the folder may be why, and then `cd` out of it would be refused as well
                     moved, patch, where, line = self._moved(session, "")
                     text += "\n" + line
@@ -1522,8 +1521,8 @@ class Runner:
             moved, patch, where, line = self._moved(session, res.cwd)
             text = f"{text.rstrip()}\n{line}".lstrip()
             res.summary += where
-        elif not res.ok or res.unsure:
-            self._didnt_move(session, name, args)
+        elif res.unsure or (name == "bash" and res.summary == "bad arguments"):   # still in the old folder: an `rm -rf *` in the same reply was written for the new one
+            self.folder_lost.add(sid)
         st.update_item(sid, item["id"], patch={"status": "done" if res.ok else "error"})
         st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": res.ok, "summary": res.summary,
                                                             "text": text, "body_ref": body_ref, "spill": spill,

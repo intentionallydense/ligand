@@ -34,7 +34,7 @@ class ToolResult:
     taints: bool = False
     attachments: list = field(default_factory=list)   # images for the model (view_image); not sent by the worker
     cwd: str | None = None   # bash: the folder it ended in, if another one; "": ctx.cwd is gone, so the call wasn't run
-    unsure: bool = False     # bash: a command with a `cd` in it, and no telling where it ended
+    unsure: bool = False     # bash: a `cd` in it probably didn't happen, so what was written along with this call may be meant for elsewhere
 
 
 @dataclass
@@ -134,6 +134,18 @@ def _path(ctx: Ctx, p: str) -> str:
 CWD_MAX = 4096
 # a `cd` of the shell itself: where a command can start, and not right after a parenthesis (a subshell's doesn't last)
 CD = re.compile(r"(?:^|[;&|{\n])\s*(?:(?:if|while|until|then|do|else|elif|!|time|builtin|command)\s+)*(?:cd|pushd|popd)(?=$|[\s;&|])")
+CD_FAILED = re.compile(r"^bash: line \d+: (?:cd|pushd|popd): ", re.M)   # whatever the exit code: `cd build; ls` ends well
+
+
+def _cd_lost(command: str, start: str, out: str, ok: bool) -> bool:
+    """The shell is where it started. Was it meant to go elsewhere?"""
+    if CD_FAILED.search(out):
+        return True
+    if ok or not CD.search(command):
+        return False
+    m = re.match(r"""\s*cd\s+("[^"$`\\]*"|'[^']*'|[^\s;&|"'$`\\]+)\s*&&""", command)   # `cd <where it is already> && grep ...`, out of habit
+    return not (m and len(CD.findall(command)) == 1
+                and os.path.realpath(os.path.join(start, os.path.expanduser(m[1].strip("\"'")))) == os.path.realpath(start))
 
 
 def _ends_in(env: dict) -> tuple[str, str]:
@@ -216,9 +228,10 @@ def bash(ctx: Ctx, command: str, timeout: float | None = None, background: bool 
     if unsure or now_in == os.path.realpath(start):
         now_in = None
     unsure = unsure and bool(CD.search(command))
+    lost = unsure or (now_in is None and _cd_lost(command, start, text, code == 0))
     still = f"\n[ligand: no telling which folder this ended in; still in {folder_name(start)}]" if unsure else ""
     return ToolResult(ok=code == 0, text=text + (f"\n[exit {code}]" if code else "") + still,
-                      summary=f"exit {code}, {len(text.splitlines())} lines", cwd=now_in, unsure=unsure)
+                      summary=f"exit {code}, {len(text.splitlines())} lines", cwd=now_in, unsure=lost)
 
 
 def read_file(ctx: Ctx, path: str, offset: int = 1, limit: int = 2000) -> ToolResult:

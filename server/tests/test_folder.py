@@ -238,13 +238,18 @@ class Session(unittest.TestCase):
     def test_the_rest_of_a_reply_after_a_cd_that_didnt_happen(self):
         sh = lambda c, **kw: ("bash", {"command": c, **kw})  # noqa: E731
         guard = "import json, sys\nif 'DENY' in json.load(sys.stdin)['tool_input'].get('command', ''): sys.exit(2)\n"
-        for first in (sh("cd nosuch"), sh("cd b # DENY"), sh("cd b; trap true EXIT"), sh("cd b; sleep 9", timeout=0.5), sh("true && cd nosuch; false")):
+        for first in (sh("cd nosuch"), sh("cd b # DENY"), sh("cd b; trap true EXIT"), sh("cd b; sleep 9", timeout=0.5), sh("true && cd nosuch; false"), sh("cd nosuch; ls"), sh("cd nosuch\nls"),
+                      sh("cd nosuch || true"), sh("X=1 cd nosuch; true"), sh("cd nosuch; echo 2>&1 | tail -3"), ("bash", {"cmd": "cd b"})):
             calls, res = self.go([first, sh("rm -rf *")], hook=guard)
             self.assertEqual((res[1]["ok"], os.listdir(self.w)), (False, ["b"]), first)
-        for first in (sh("cd b && false"), sh("grep cd nosuch"), sh("(cd b && false)"), sh("cd ."), sh("false")):
+        for first in (sh("cd b && false"), sh("grep cd nosuch"), sh("(cd b && false)"), sh("cd ."), sh("false"), sh("cd . && false"), sh("cd ../w && grep x /dev/null")):
             calls, res = self.go([first, sh("echo fine")])
             self.assertTrue(res[1]["ok"], first)
-        calls, res = self.go([sh("cd nosuch"), sh("cd /tmp && echo fine"), ("write_file", {"path": "~nosuch.txt", "content": ""})])
+        for then in ("cd /tmp && cd - && rm -rf *", "cd /nosuch && make; rm -rf *", "cd /nosuch && make\nrm -rf *", "cd /tmp && rm -rf $OLDPWD/b",
+                     "cd /nosuch && x || rm -rf *", "cd /nosuch && x & rm -rf *"):
+            calls, res = self.go([sh("cd nosuch"), sh(then)])
+            self.assertEqual((res[1]["ok"], os.listdir(self.w)), (False, ["b"]), then)
+        calls, res = self.go([sh("cd nosuch"), sh("cd /tmp && echo fine 2>&1 | tail -1"), ("write_file", {"path": "~nosuch.txt", "content": ""})])
         self.assertEqual([r["ok"] for r in res], [False, True, False])
 
     def test_locked_itself_out(self):
