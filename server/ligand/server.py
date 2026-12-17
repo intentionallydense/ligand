@@ -801,7 +801,8 @@ class Api:
             return 409, {**busy, "workspace_status": {**(s.get("workspace_status") or {}), "stale": True}}
         from .tools import Ctx
         from . import sandbox as SB
-        r = self.runner.executor("ws_diff", {"placement": s["placement"]}, Ctx(cwd="/", timeout=300))
+        r = self.runner.executor("ws_diff", {"placement": s["placement"], **SB.peers(self.runner, s)},
+                                 Ctx(cwd="/", timeout=300))
         if not r.ok:
             return 502, {"error": r.text}
         d = json.loads(r.text)
@@ -830,7 +831,8 @@ class Api:
         from . import sandbox as SB
         r = self.runner.executor("ws_merge", {"placement": s["placement"], "handle": s.get("handle") or sid,
                                               "session": sid, "title": s.get("title") or "", "expect": fp,
-                                              "force_truncated": body.get("force_truncated") is True},
+                                              "force_truncated": body.get("force_truncated") is True,
+                                              **SB.peers(self.runner, s)},
                                  Ctx(cwd="/", timeout=600))
         if not r.ok:
             return 502, {"error": r.text}
@@ -840,6 +842,11 @@ class Api:
             "merged", "reason", "merge_rev", "commit_rev", "target_branch")}}, session=sid, actor=me["id"])
         if not d.get("merged"):
             return 409, {**d, "workspace_status": st}
+        for x in d.get("went_in") or []:   # sessions whose work this merge had too
+            other = next((o["id"] for o in self.store.sessions() if o.get("handle") == x["handle"]), None)
+            if other:
+                x["session"] = other
+                SB.refresh(self.runner, other)
         return 200, {**d, "workspace_status": st}
 
     def post_discard(self, me, body, q, sid):

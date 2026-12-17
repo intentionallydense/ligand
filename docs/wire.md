@@ -911,6 +911,15 @@ change `session.updated` / list order):
   "note": null | "the sandbox's last merge isn't in the target branch's history ..., so its changes are offered again",
                                                   // worktree only: what the diff is measured from isn't what one would
                                                   // expect; show it above the diff (see Merge base)
+  "holds"?: ["brisk-heron", ...],                 // worktree, sessions of one swarm: whose newest commit is in this one's
+                                                  // history ("Includes commits from"); absent when none. It says whose
+                                                  // commits, not that all of their work is still there
+  "merged_via"?: "brisk-heron",                   // this one's work went into target_branch with that session's merge.
+                                                  // With pending: false, all of it. Absent once it has newer work,
+                                                  // or that merge is undone
+  "via_differs"?: ["b.txt", ...],                 // only with merged_via and pending: true: its commits were in that merge,
+                                                  // but these files not as it left them (dropped, or edited on the
+                                                  // way; at most 200). Stays to be merged or discarded
   "cleanup_error": null | "a merge was cut short and left files in the real folder; ...: /path/.ligand-merge-<16 hex>",
                                                   // overlay (and any discarded sandbox, see discard): files of a merge that
                                                   // crashed mid-swap, or versions saved while a merge was undone. Each may
@@ -978,6 +987,15 @@ While a merge or discard runs, nothing starts a turn in the session: `POST /inpu
 `/merge` and `/discard` answer `409 busy`. That the session is idle is checked in the same step that blocks it.
 The status recompute at the end of a turn gives up after 60 s (`workspace_status.error` says so, with the last
 counts); the session goes idle regardless.
+
+**Work of several sessions in one merge** (a swarm: they pass commits to each other). After a worktree merge ligand looks at
+every other sandbox of the swarm: its files, from ligand's own snapshot, are merged into the new target once more. If that
+changes nothing (and it would have before), all its work is in: it is recorded like a merge of its own and leaves
+the pending list. This holds for cherry-picked work too. If it isn't so but its commits are in the merged history, it stays pending
+with `via_differs`: history alone proves nothing (`merge -s ours`, a file deleted after merging). The answer of
+`/merge` then has `went_in: [{handle, session, differs: [path, ...]}]` (`differs: []`: all of it), and those sessions'
+`workspace_status` is updated. Looking gives up after a minute, skips sandboxes that are in the middle of a rebase or merge,
+and never fails the merge: what wasn't looked at stays pending unless a later look finds nothing to merge.
 
 **`POST /api/sessions/:id/discard`** (humans only; 409 `busy` as above, 409 if already discarded) -> `200
 {discarded: true, branch_rev, kept_ref, kept_rev, trash, kept_error, cleanup_error, lost, workspace_status}` (all also on

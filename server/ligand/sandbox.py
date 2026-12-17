@@ -579,6 +579,17 @@ def _bounded(runner, name: str, args: dict, seconds: float) -> T.ToolResult:
     return box[0]
 
 
+def peers(runner, s: dict) -> dict:
+    """{"peers": [{handle, placement}]} for ws_status, ws_diff and ws_merge: the other sandboxes of the session's
+    swarm. {} if there are none."""
+    swarm = (s.get("swarm") or {}).get("id")
+    out = [{"handle": x["handle"], "placement": x["placement"]} for x in runner.store.sessions()
+           if x["id"] != s["id"] and (x.get("swarm") or {}).get("id") == swarm and
+           (x.get("placement") or {}).get("kind") == "sandbox" and
+           (x.get("workspace_status") or {}).get("state") != "discarded"] if swarm else []
+    return {"peers": out} if out else {}
+
+
 def refresh(runner, sid: str, raw: dict | None = None, ending_turn: bool = False) -> dict | None:
     """Recompute (or take `raw` from a merge/diff) and store a sandbox session's workspace_status; emits
     session.updated. None for unsandboxed sessions. A failed recompute keeps the last counts and sets `error`.
@@ -596,7 +607,7 @@ def refresh(runner, sid: str, raw: dict | None = None, ending_turn: bool = False
         st = {**prev, "stale": True}
         return _put(runner, sid, pl, st) if prev and not prev.get("stale") else st
     if raw is None:
-        r = _bounded(runner, "ws_status", {"placement": pl}, REFRESH_SECONDS)
+        r = _bounded(runner, "ws_status", {"placement": pl, **peers(runner, s)}, REFRESH_SECONDS)
         if r.ok:
             raw = {**json.loads(r.text), "error": None}
         else:
