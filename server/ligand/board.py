@@ -509,8 +509,7 @@ def _search(b: Board, s: dict, turn, q: str):
 
 FATE = {"waiting": "is being woken", "steered": "sees it at its next step", "woke": "was woken", "read": "has read it",
         "cap": "isn't woken: it has been too many times without a person; it sees this at its next turn", "stopped": "isn't woken: a person stopped it; it sees this at its next turn",
-        "archived": "is archived", "ended": "has ended", "discarded": "its sandbox is gone", "many": "has many posts waiting; it sees this at a later turn",
-        "outside": "isn't woken: your session may carry text from outside, and it works outside a sandbox; it sees this when a person starts its next turn"}
+        "archived": "is archived", "ended": "has ended", "discarded": "its sandbox is gone", "many": "has many posts waiting; it sees this at a later turn"}
 
 
 def _write(b: Board, s: dict, turn, body: str, subject: str = "", reply_to: int | None = None):

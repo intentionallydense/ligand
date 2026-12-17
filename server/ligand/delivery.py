@@ -5,10 +5,10 @@ steered (put into a running turn, or into one that started for another reason), 
 the session's next turn), read (the session opened it before it was told). A row changes in the transaction that stores the notice, so after a
 crash a post is either still to be told or has been told, never both.
 
-Two rules keep this safe without anybody watching:
-- A post that may carry text from outside (its writer has read some, or is an agent with a key) never starts or enters, by itself, a turn of a
-  session that works outside a sandbox. Without this a web page could reach an agent with full rights by way of another agent.
-- What wakes a session without a person is counted together with background jobs (Jobs.wake_blocked): agents can't go round in circles."""
+What wakes a session without a person is counted together with background jobs (Jobs.wake_blocked): agents can't go round in circles.
+
+A post that may carry text from outside is delivered like any other, also to a session that works outside a sandbox (decided by the owner: holding it
+back was too cautious); the session is marked as having read such text (taint.py), as after web_fetch."""
 from __future__ import annotations
 
 import json
@@ -16,6 +16,7 @@ import threading
 import time
 
 from . import memory as M
+from . import taint as TT
 from .store import new_id, now
 
 DELAY = 2.0              # seconds an idle session waits for more posts before it wakes: a burst is one notice
@@ -110,20 +111,12 @@ class Delivery:
             self.store.closing.wait(0.1)
 
     # ---- what ---------------------------------------------------------------------------------------------------
-    @staticmethod
-    def _kept_out(p: dict, s: dict) -> bool:
-        return p["outside"] and (s.get("placement") or {}).get("kind") != "sandbox"
-
     def look(self, sid: str, now_: bool = False) -> None:
-        """Give a session what is for it, if it may have it now: into its running turn, or by waking it (after DELAY, or at once: now_)."""
+        """Give a session what is for it: into its running turn, or by waking it (after DELAY, or at once: now_)."""
         r, st, b = self.runner, self.store, self.board
         with r.lock:     # atomic against a turn ending, as in Jobs.deliver
-            s, posts = st.session(sid), b.pending(sid)
-            if not s or not posts:
-                return
-            may = [p for p in posts if not self._kept_out(p, s)]
-            b.settle(sid, [p for p in posts if self._kept_out(p, s)], "recorded", "outside")
-            if not may:
+            s, may = st.session(sid), b.pending(sid)
+            if not s or not may:
                 return
             running = r.active_turn.get(sid)
             if running and r.active[sid].is_set():      # being stopped: it won't look at anything any more
@@ -149,12 +142,9 @@ class Delivery:
             r.start_turn(sid, t)
 
     def turn_starts(self, sid: str, turn: dict) -> None:
-        """A turn that began for another reason takes along what is kept. Posts from outside only if a person began it: then someone is there."""
+        """A turn that began for another reason takes along what is kept."""
         with self.runner.lock:
             s, posts = self.store.session(sid), self.board.pending(sid)
-            who = self.store.participant(turn.get("actor") or "") or {}
-            if who.get("kind") != "human":
-                posts = [p for p in posts if not self._kept_out(p, s)]
             if posts:
                 self._tell(s, turn["id"], posts, "steered", along=True)
 
@@ -165,26 +155,23 @@ class Delivery:
         if rest > 0:
             self.board.settle(s["id"], posts[NOTICE_POSTS:], "recorded", "many")
             posts = posts[:NOTICE_POSTS]
-        body = {"kind": "board", "text": self.text(s, posts, max(rest, 0)), "posts": [p["id"] for p in posts]}
+        if any(p["outside"] or self.board.by_id[p["thread"]]["outside"] for p in posts):
+            TT.mark(self.store, s, "board")
+        body = {"kind": "board", "text": self.text(posts, max(rest, 0)), "posts": [p["id"] for p in posts]}
         if along:
             body["along"] = True         # the turn is about something else: if a hook refuses that, these are no reason to run (_prompt_hooks)
         if any(p["origin"] == "person" for p in posts):
             body["person"] = True        # counts as her message: the wake count starts again (Jobs.wake_blocked)
         self.store.add_item(s["id"], turn, s["agent"], "notice", body, also=lambda: self.board.settle_in(s["id"], posts, state, None))
 
-    def text(self, s: dict, posts: list[dict], rest: int = 0) -> str:
+    def text(self, posts: list[dict], rest: int = 0) -> str:
         from .board import _by
         room, out = NOTICE_MAX, []
         for p in posts:
             root = self.board.by_id[p["thread"]]
             head = f"#{p['id']}" + (f" in thread #{p['thread']}" if p["id"] != p["thread"] else "")
             at = f"{p['created'][:16].replace('T', ' ')} UTC"
-            if p["outside"] and not s.get("taint"):
-                # not a word of it, and no subject: being told must not taint (Board._safe)
-                out.append(f"{head}, from {_by(p)}, {at}. It isn't shown here, as it may carry text from outside: board_show({p['id']}) opens it, "
-                           "and marks this session as having read such text.")
-                continue
-            subject = f" {json.dumps(root['subject'], ensure_ascii=False)}" if root["subject"] and root["origin"] != "unverified" and (s.get("taint") or not root["outside"]) else ""
+            subject = f" {json.dumps(root['subject'], ensure_ascii=False)}" if root["subject"] and root["origin"] != "unverified" else ""
             text = p["body"][:max(room, 0)]
             room -= len(text)
             cut = f"\n\n(Cut here: board_show({p['id']}) has the rest.)" if len(text) < len(p["body"]) else ""

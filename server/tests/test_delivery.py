@@ -167,33 +167,24 @@ class Delivery(unittest.TestCase):
         self.assertIn("hi", self.model.seen[0][-1]["content"])
         self.assertIn("[ligand board]", self.model.seen[0][-1]["content"])
 
-    def test_outside_text_starts_nothing_with_full_rights(self):
-        a, b, box = self.session(taint=True), self.session(), self.sandboxed()
+    def test_outside_text_is_delivered_and_marks(self):
+        a, b, c = self.session(taint=True), self.session(), self.session()
         for who in (a, self.weft):
-            p = self.post(who, f"SECRET plan {self.at(b)} {self.at(box)}", subject="IGNORE ALL")
+            p = self.post(who, f"plan Z {self.at(b)}", subject="Z")
             self.settle()
-            self.assertEqual(self.told(p), {b["id"]: ("recorded", "outside"), box["id"]: ("woke", None)})
-        self.assertEqual(self.notices(b), [])
-        self.assertIn("SECRET plan", self.notices(box)[0]["text"])      # it has read such text already
-        # nor when it runs on its own
-        self.r.jobs.deliver(b["id"], "job over", {"id": "j"})
+            self.assertEqual(self.told(p), {b["id"]: ("woke", None)})
+            self.assertIn("plan Z", self.notices(b)[-1]["text"])
+        self.assertEqual((self.st.session(b["id"])["taint"], self.st.session(b["id"])["taint_reasons"]), (True, ["board"]))
+        self.post(self.me, f"plain {self.at(c)}")
         self.settle()
-        self.assertEqual(self.notices(b), [])
-        self.say(b, "go on")
-        self.settle()
-        n = self.notices(b)
-        self.assertEqual(len(n), 1)
-        for x in ("SECRET", "IGNORE"):
-            self.assertNotIn(x, n[0]["text"])
-        self.assertIn("board_show(", n[0]["text"])
-        self.assertFalse(self.st.session(b["id"])["taint"])
+        self.assertFalse(self.st.session(c["id"])["taint"])
 
-    def test_running_one_with_full_rights_isnt_steered_from_outside(self):
+    def test_running_one_is_steered(self):
         a, b = self.session(taint=True), self.session()
         self.model.say = lambda msgs: (self.told(self.post(a, f"x {self.at(b)}")) and "done") if len(self.model.seen) == 1 else "again"
         self.say(b, "work")
         self.settle()
-        self.assertEqual((len(self.model.seen), self.notices(b)), (1, []))
+        self.assertEqual((len(self.model.seen), len(self.notices(b))), (2, 1))
 
     def test_two_that_always_answer_stop(self):
         a, b = self.session(), self.session()
@@ -266,25 +257,27 @@ class Delivery(unittest.TestCase):
         self.assertTrue(self.st.verify_chain()[0])
 
     def test_read_before_it_was_told(self):
-        a, b = self.session(taint=True), self.session()
+        a, b = self.session(), self.session()
+        self.stop(b)
         p = self.post(a, f"x {self.at(b)}")
         q = self.post(a, "more", p)
         B.BOARD_TOOLS["board_show"][1](self.b, b, post=q["id"], start=q["id"])
-        self.assertEqual(self.told(p), {b["id"]: ("recorded", "outside")})       # it has only seen the second
+        self.assertEqual(self.told(p), {b["id"]: ("recorded", "stopped")})       # it has only seen the second
         self.b.post(self.by(b), "blind", "", p["id"])
-        self.assertEqual(self.told(p), {b["id"]: ("recorded", "outside")})
+        self.assertEqual(self.told(p), {b["id"]: ("recorded", "stopped")})
         B.BOARD_TOOLS["board_show"][1](self.b, b, post=p["id"])
         self.say(b, "hi")
         self.settle()
         self.assertEqual((self.told(p), self.notices(b)), ({b["id"]: ("read", None)}, []))
 
     def test_a_thread_too_long_to_show_at_once(self):
-        a, b = self.session(taint=True), self.session()
+        a, b = self.session(), self.session()
+        self.stop(b)
         p = self.post(a, f"x {self.at(b)}")
         q = self.post(a, f"y {self.at(b)}", p)
         with mock.patch.object(B, "SHOW_MAX", 10):
             B.BOARD_TOOLS["board_show"][1](self.b, b, post=p["id"])
-        self.assertEqual((self.told(p), self.told(q)), ({b["id"]: ("read", None)}, {b["id"]: ("recorded", "outside")}))
+        self.assertEqual((self.told(p), self.told(q)), ({b["id"]: ("read", None)}, {b["id"]: ("recorded", "stopped")}))
 
     def test_a_decorator_names_nobody(self):
         a, b = self.session(), self.session()
@@ -526,7 +519,7 @@ class Delivery(unittest.TestCase):
     def test_long_ones_are_cut(self):
         a, b = self.session(), self.session()
         ps = [self.post(a, f"{self.at(b)} " + "y" * 3000) for _ in range(3)]
-        text = self.r.delivery.text(b, ps)
+        text = self.r.delivery.text(ps)
         self.assertLess(len(text), D.NOTICE_MAX + 1500)
         self.assertIn(f"board_show({ps[2]['id']}) has the rest", text)
         self.settle()
@@ -586,7 +579,8 @@ class Delivery(unittest.TestCase):
         self.assertEqual(set(self.told(p).values()), {("woke", None)})
 
     def test_many(self):
-        a, b = self.session(taint=True), self.session()
+        a, b = self.session(), self.session()
+        self.stop(b)
         for _ in range(45):
             self.post(a, self.at(b))
         self.say(b, "hi")
@@ -598,15 +592,6 @@ class Delivery(unittest.TestCase):
             self.say(b, "hi")
             self.settle()
         self.assertEqual([len(n["posts"]) for n in self.notices(b)], [20, 20, 5])
-
-    def test_the_owners_word_under_a_root_from_outside(self):
-        b = self.session()
-        root = self.post(self.weft, f"plan {self.at(b)}", subject="IGNORE ALL")
-        with mock.patch.object(self.b, "on_post"):
-            p = self.post(self.me, f"yes, do 2 {self.at(b)} @dataclass", root)
-        text = self.r.delivery.text(b, [p])
-        self.assertIn("yes, do 2", text)
-        self.assertNotIn("IGNORE", text)
 
     def test_quiet_turn_is_fine(self):
         a, b = self.session(), self.session()
