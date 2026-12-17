@@ -256,7 +256,7 @@ def stamp(it: dict) -> str:
     return f"[sent {at:%a %Y-%m-%d %H:%M} UTC]\n"
 
 
-def exchange(r: dict, items: list[dict] | None = None) -> list[dict]:
+def exchange(r: dict, items: list[dict] | None = None, where: str | None = None) -> list[dict]:
     # said, not asked: put as a question, a model takes it for the user's, and the memory for an answer it gave just now
     q = (f"[ligand memory] (From ligand, not the user; nobody is asking you anything here. {turns(r['from_turn'], r['to_turn'])} "
          "left your context. What follows as your message are your own notes on that part, written when it left.)")
@@ -270,7 +270,22 @@ def exchange(r: dict, items: list[dict] | None = None) -> list[dict]:
     said = ledger(r, items) if items and not r.get("no_ledger") else ""
     if said:
         q += "\n(What the user wrote in those turns, verbatim, for reference:)\n" + said
+    if where:
+        q += f"\n(At the end of them your current folder was {where}.)"
     return [{"role": "user", "content": q}, {"role": "assistant", "content": r["text"]}]
+
+
+def folder_after(r: dict, items: list[dict]) -> str | None:
+    """The folder the agent had gone to when the stretch of a recall ended, if it had moved (a sandbox switch moves it back)."""
+    at = None
+    for it in items:
+        if it["seq"] > r["to_seq"]:
+            break
+        if it["type"] == "tool_result" and it.get("cwd_after"):
+            at = it["cwd_after"]
+        elif it["type"] == "notice" and it.get("kind") == "sandbox":
+            at = None
+    return at
 
 
 def changes(r: dict) -> str:
@@ -341,7 +356,7 @@ def remembered(recalls: list[dict], items: list[dict], trace=None, words: bool =
         if trace:
             trace.stretch("cut", [it for it in items if it["seq"] <= end and it["type"] != "recall"], tn)
     for r in recalls[len(gone):]:
-        ex = exchange(r, items if words else None)
+        ex = exchange(r, items if words else None, folder_after(r, items))
         out += ex
         if trace:
             trace.recall(r, ex)

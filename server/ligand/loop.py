@@ -220,7 +220,7 @@ def _view_image(runner, session: dict, path: str) -> T.ToolResult:
                                    "image-capable model.", "model can't see images")
     r = runner.executor("read_image", {"path": path, "max_bytes": media.VIEW_MAX}, runner.tool_ctx(session))
     if not r.ok:
-        return T.ToolResult(False, r.text, r.summary or "error")
+        return T.ToolResult(False, r.text, r.summary or "error", cwd=r.cwd)
     import base64
     d = json.loads(r.text)
     data = base64.b64decode(d["b64"])
@@ -399,7 +399,7 @@ class Runner:
     def tool_ctx(self, session: dict, **kw) -> T.Ctx:
         """Ctx for a call the session's agent makes: its folder, and its sandbox if it has one (sandbox.py)."""
         from . import sandbox as SB
-        return T.Ctx(cwd=session["placement"]["path"], sandbox=SB.spec(session, self.jobs.root, self.sandbox_ro_paths),
+        return T.Ctx(cwd=H.folder_of(session), sandbox=SB.spec(session, self.jobs.root, self.sandbox_ro_paths),
                      session=session["id"], **kw)
 
     def see_toolbox(self, session: dict, items: list[dict]) -> None:
@@ -1390,6 +1390,14 @@ class Runner:
         return {**p, "session": session["id"], "session_handle": self.store.session_handle(session["id"]),
                 "model": session.get("model")}
 
+    def _moved(self, session: dict, to: str) -> tuple[dict, str]:
+        """The session's next call starts in the folder `to` ("" = the session's own). -> (for the result item, the line that tells the model)"""
+        home = session["placement"]["path"]
+        to = to or home
+        session["cwd"] = None if to == home else to
+        self.store.update_session(session["id"], {"cwd": session["cwd"]})
+        return {"cwd_after": to}, f"[ligand: now in {to}{' (the session folder)' if to == home else ''}; the next commands and relative paths start here]"
+
     def _exec_call(self, session, turn, item, args, bad, cancel) -> bool:
         """Run one recorded call. True = a hook asked to end the turn (continue: false)."""
         st, sid, agent = self.store, session["id"], session["agent"]
@@ -1402,17 +1410,23 @@ class Runner:
             st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": False, "summary": bad.split("\n")[0],
                                                                 "text": bad, "body_ref": None})
             return False
+        session["cwd"] = st.session(sid).get("cwd")   # an earlier call of this turn may have moved it
+        ran_in = {"cwd": H.folder_of(session)}
         pre = None
         if self.hooks:
             pre, new_args = self.hooks.pre_tool(session, name, args, call_id, cancel.is_set)
             self._hook_notices(session, turn, "PreToolUse", pre)
             if pre.blocked:   # exit 2 / deny: the model gets the reason as the tool's error
                 st.update_item(sid, item["id"], patch={"status": "denied", "denied_by": "hook",
-                                                       "denied_reason": pre.reason})
+                                                       "denied_reason": pre.reason, **ran_in})
                 text = "\n\n".join([pre.reason] + [H.reminder(f"PreToolUse:{H.cc_name(name)}", c) for c in pre.context])
+                moved = {}
+                if session["cwd"]:   # the folder may be why, and then `cd` out of it would be refused as well
+                    moved, line = self._moved(session, "")
+                    text += "\n" + line
                 st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": False,
                                                                     "summary": pre.reason[:300], "text": text,
-                                                                    "body_ref": None})
+                                                                    "body_ref": None, **moved})
                 return pre.stop
             if cancel.is_set():   # Stop may have cut the hook off before it could say no: the call isn't run
                 return pre.stop
@@ -1421,7 +1435,7 @@ class Runner:
                 st.update_item(sid, item["id"], patch={"hook_args": {"pack": via.get("pack"), "tool": name, "args": args} if via else args})
         if name == "bash" and TT.bash_fetches(str(args.get("command") or "")):
             TT.mark(st, session, "bash:remote")   # heuristic (taint.py); args are what runs, after any hook rewrite
-        st.update_item(sid, item["id"], patch={"status": "running", "hooks_passed": True})
+        st.update_item(sid, item["id"], patch={"status": "running", "hooks_passed": True, **ran_in})
         t0 = time.monotonic()
         ctx = self.tool_ctx(session, cancelled=cancel.is_set)
         try:
@@ -1437,6 +1451,8 @@ class Runner:
                 res = B.BOARD_TOOLS[name][1](self.board, session, turn=turn["id"], **args)
             else:
                 res = self.executor(name, args, ctx)
+        except T.FolderGone as e:   # (from a worker in this process)
+            res = T.gone(e)
         except TypeError as e:
             res = T.ToolResult(False, f"bad arguments: {e}", "bad arguments")
         except Exception as e:  # noqa: BLE001 - every tool failure goes back to the model
@@ -1473,10 +1489,15 @@ class Runner:
             stop = stop or post.stop
         if extra:   # hook output rides along with the result the model sees
             text = "\n\n".join([text] + extra)
+        moved = {}
+        if res.cwd is not None and (res.cwd or session["cwd"]):
+            moved, line = self._moved(session, res.cwd)
+            text = f"{text.rstrip()}\n{line}".lstrip()
+            res.summary += f"; now in {moved['cwd_after']}"   # stays when the output is elided later
         st.update_item(sid, item["id"], patch={"status": "done" if res.ok else "error"})
         st.add_item(sid, turn["id"], agent, "tool_result", {"call_id": call_id, "ok": res.ok, "summary": res.summary,
                                                             "text": text, "body_ref": body_ref, "spill": spill,
-                                                            "bytes": len(raw), **({"shape": shape} if shape else {}),
+                                                            "bytes": len(raw), **moved, **({"shape": shape} if shape else {}),
                                                             **({"attachments": res.attachments} if res.attachments else {})})
         if res.taints:
             TT.mark(st, session, f"tool:{name}")

@@ -455,7 +455,7 @@ def run_sandboxed(name: str, args: dict, ctx: T.Ctx, tries: int = 5) -> T.ToolRe
         d = json.loads(out[-1])
         if unseen and d["text"].startswith("{"):   # for the message, should the hook fail
             d["text"] = json.dumps({**json.loads(d["text"]), "unseen": unseen})
-        return T.ToolResult(d["ok"], d["text"], d["summary"], d["taints"])
+        return T.ToolResult(d["ok"], d["text"], d["summary"], d["taints"], cwd=d.get("cwd"))
     except (IndexError, ValueError, KeyError, TypeError):
         if ctx.cancelled():
             return T.ToolResult(False, "[ligand: interrupted]", "interrupted")
@@ -496,11 +496,13 @@ def main() -> None:
     try:
         fn = T.TOOLS[name][1] if name in T.TOOLS else T.INTERNAL[name]
         res = fn(ctx, **(req.get("args") or {}))
+    except T.FolderGone as e:
+        res = T.gone(e)
     except TypeError as e:
         res = T.ToolResult(False, f"bad arguments: {e}", "bad arguments")
     except Exception as e:  # noqa: BLE001
         res = T.ToolResult(False, f"{type(e).__name__}: {e}", "error")
-    out.write(json.dumps({"ok": res.ok, "text": res.text, "summary": res.summary, "taints": res.taints}) + "\n")
+    out.write(json.dumps({"ok": res.ok, "text": res.text, "summary": res.summary, "taints": res.taints, "cwd": res.cwd}) + "\n")
     out.flush()
 
 

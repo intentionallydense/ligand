@@ -250,7 +250,7 @@ class Context(unittest.TestCase):
                                           "level": 0}])
 
     def test_fold_at_is_where_folding_starts(self):
-        self.due_at(4000)
+        self.due_at(6000)   # (with less, the tool descriptions fill most of the budget, and too little is left to fold)
         while True:
             v = self.ctx()
             will = self.runner.folder.plan(self.sid) is not None

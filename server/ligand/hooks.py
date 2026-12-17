@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import threading
 import time
 from dataclasses import dataclass, field
@@ -52,11 +53,22 @@ def _abs(path, cwd, home):
     return os.path.normpath(os.path.join(cwd, p))
 
 
-def _to_cc(name: str, args: dict, cwd: str, home: str) -> tuple[str, dict]:
+def _cd(session: dict) -> str:
+    """What a hook sees before a command that runs in another folder than the session's. A guard reads the command's text: were the
+    `cd` of an earlier call missing there, `cd <somewhere private>` and then `cat <a name>` would both look harmless."""
+    return f"cd {shlex.quote(session['cwd'])} && " if session.get("cwd") else ""
+
+
+def folder_of(session: dict) -> str:
+    """Where the session's next call starts."""
+    return session.get("cwd") or session["placement"]["path"]
+
+
+def _to_cc(name: str, args: dict, cwd: str, home: str, cd: str = "") -> tuple[str, dict]:
     """ligand tool call -> (Claude Code tool_name, tool_input). Unknown tools keep their ligand name and args."""
     a = args or {}
     if name == "bash":
-        d = {"command": a.get("command", "")}
+        d = {"command": cd + str(a.get("command", ""))}
         if a.get("timeout") is not None:
             try:
                 d["timeout"] = int(float(a["timeout"]) * 1000)   # ligand: seconds; Claude Code: ms
@@ -79,10 +91,10 @@ def _to_cc(name: str, args: dict, cwd: str, home: str) -> tuple[str, dict]:
     return name, dict(a)
 
 
-def _from_cc(name: str, inp: dict) -> dict:
+def _from_cc(name: str, inp: dict, cd: str = "") -> dict:
     """A PreToolUse hook's updatedInput (Claude Code shape) -> ligand args. It replaces the whole input."""
     if name == "bash":
-        d = {"command": inp.get("command", "")}
+        d = {"command": str(inp.get("command", "")).removeprefix(cd)}
         if isinstance(inp.get("timeout"), (int, float)):
             d["timeout"] = inp["timeout"] / 1000
         if inp.get("run_in_background"):
@@ -233,7 +245,7 @@ class Hooks:
 
     # ---- running ----
     def _common(self, session: dict, event: str) -> dict:
-        return {"session_id": session["id"], "transcript_path": "", "cwd": session["placement"]["path"],
+        return {"session_id": session["id"], "transcript_path": "", "cwd": folder_of(session),
                 "permission_mode": PERMISSION_MODE.get(session.get("mode"), "default"), "hook_event_name": event}
 
     def _run_one(self, h: dict, payload: dict, cwd: str, event: str, cancelled, sandbox: dict | None = None) -> dict:
@@ -376,16 +388,16 @@ class Hooks:
     # ---- event helpers used by the loop ----
     def pre_tool(self, session, name, args, call_id, cancelled=lambda: False) -> tuple[Outcome, dict | None]:
         """-> (outcome, new ligand args if a hook returned updatedInput)."""
-        cc, inp = _to_cc(name, args, session["placement"]["path"], self.home())
+        cc, inp = _to_cc(name, args, folder_of(session), self.home(), _cd(session))
         if not self.handlers("PreToolUse", cc):
             return Outcome(), None
         o = self.run(session, "PreToolUse", {"tool_name": cc, "tool_input": inp, "tool_use_id": call_id}, cc,
                      cancelled)
-        return o, (_from_cc(name, o.updated_input) if o.updated_input is not None and not o.blocked else None)
+        return o, (_from_cc(name, o.updated_input, _cd(session)) if o.updated_input is not None and not o.blocked else None)
 
     def post_tool(self, session, name, args, call_id, res: T.ToolResult, duration_ms: int,
                   cancelled=lambda: False) -> Outcome:
-        cc, inp = _to_cc(name, args, session["placement"]["path"], self.home())
+        cc, inp = _to_cc(name, args, folder_of(session), self.home(), _cd(session))
         if not self.handlers("PostToolUse", cc):
             return Outcome()
         return self.run(session, "PostToolUse", {"tool_name": cc, "tool_input": inp,

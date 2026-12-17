@@ -100,7 +100,7 @@ class Jobs:
             r = self.runner.executor("job_start", {"dir": self.job_dir(sid), "job": jid, "command": command},
                                      self.runner.tool_ctx(session))   # sandboxed sessions: the job runs in bwrap
             if not r.ok:
-                return T.ToolResult(False, f"could not start the job: {r.text}", "error")
+                return T.ToolResult(False, f"could not start the job: {r.text}", "error", cwd=r.cwd)
             info = json.loads(r.text)
             job = {"id": jid, "command": command[:500], "call_id": call_id, "state": "running", "exit_code": None,
                    "pid": info["pid"], "log": info["log"], "started": now(), "ended": None}

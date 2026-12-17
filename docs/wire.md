@@ -13,6 +13,19 @@ string id (prefix + ULID, e.g. `ses_01J...`) and timestamps in ISO-8601 UTC. Not
 Every message, tool call, approval and wiki edit carries an `actor` participant id (bound server-side from the caller's
 auth credential, never trusted from request body).
 
+## The current folder
+`cd` lasts: after a foreground `bash` call that ended by itself (also with an error), the next call starts in the folder where the shell ended, and
+relative paths of `read_file`, `write_file`, `edit_file` and `view_image` start there too. The result then ends with a line `[ligand: now in <path>; ...]`.
+- `session.cwd` says where; `session.updated` is sent when it changes. `placement.path` stays what it is: instruction files, skills, sandbox and hooks go by it.
+- Unchanged after a timeout or Stop, after a `cd` in a subshell or script, and when the command sets an EXIT trap of its own. Background jobs start in the
+  current folder and never change it.
+- The folder is gone: the call isn't run, says so, and the session is back in its own folder. Absolute paths don't need it.
+- A sandbox switch goes back to the session's own folder.
+- Hooks: a `Bash` command that runs elsewhere than in the session folder is shown to them as `cd <folder> && <command>`, so a guard that reads the command sees
+  it whole; file paths are absolute. When a hook denies a call made elsewhere, the session goes back to its own folder (it might be refused
+  everything there, `cd` included).
+- A session-wide approval, once there are any, counts for the folder it was given in.
+
 ## Session
 ```json
 { "id": "ses_...", "title": "...", "owner": "ptc_sylvia", "participants": ["ptc_..."],
@@ -23,6 +36,7 @@ auth credential, never trusted from request body).
   "placement": { "kind": "sandbox", "workspace": "worktree" | "overlay", "path": "/home/iodide/...",
                  "source": "/home/iodide/...", ... }   // see Sandboxes (12-15) for the full shape
              | { "kind": "tin", "path": "/home/iodide/..." },
+  "cwd": null | "/home/iodide/...",        // the folder the agent has gone to; null (or missing): placement.path. Read-only
   "workspace_status": null | WorkspaceStatus,   // sandbox sessions only (see Sandboxes); also on list items
   "mode": "bypass" | "default",
   "grants": [ { "kind": "spend", "budget_usd": 20, "spent_usd": 3.1 } ],
@@ -63,12 +77,14 @@ Items are an ordered, append-only list; the UI renders by `type`:
 - `thinking`: `{ "text": "...", "redacted": false }` (shown collapsed)
 - `tool_call`: `{ "call_id": "...", "tool": "bash" | "edit" | "web_fetch" | "wiki_patch" | ...,
   "args": {...}, "args_canonical": "...", "risk": ["outward", "spend", ...],
-  "status": "pending" | "running" | "done" | "error" | "denied" }`
+  "status": "pending" | "running" | "done" | "error" | "denied", "cwd": "/home/iodide/..." }`. `cwd`: the folder it started in
+  (set once it runs or is denied; missing on older items). See "The current folder".
 - `tool_result`: `{ "call_id": "...", "ok": true, "summary": "...", "text": "inline if <= 64 KB (bash: 16 KB)",
   "body_ref": null | { "blob_id": "blob_...", "sha256": "...", "size": 291044, "mime": "text/plain" },
   "spill": null | "/home/iodide/.cache/ligand/sessions/<sid>/spill/<call_id>-<hash>.txt", "bytes": 291044 }`. `spill` is a copy of
   outputs > 2 KB in the session user's home that agents can reopen; older outputs can be elided from the model's
   context (not from items) with a pointer to it and to the `session_recall` tool. Additive, optional fields.
+  `"cwd_after": "/home/iodide/..."` only when the agent's folder changed with this call.
 - `recall`: `{ "level": 1, "from_seq": 12, "to_seq": 80, "from_turn": 1, "to_turn": 6, "text": "I remember ...",
   "model": "deepseek-v4.1-flash" }`. A first-person memory, written by the session's own model, that stands in
   for items from_seq..to_seq in what the model sees (those items stay in the store and the UI). Level 2+ merges
@@ -324,7 +340,7 @@ path, or `false`) to also load the session user's `~/.claude/settings.json`. Fro
 `"claude_settings_events"` are imported (default `["PreToolUse", "PostToolUse"]`, so e.g. a SessionStart hook that
 injects news into Claude Code sessions stays out of ligand; list more events to opt in). ligand's own `hooks` keep
 every event. The worker reads that file as iodide and returns only its `hooks` and `disableAllHooks` keys. Hooks run through the worker as iodide (`bash -c command`, or exec
-form with `args`), cwd = session folder, `CLAUDE_PROJECT_DIR` set, JSON on stdin; timeout per hook (`timeout`
+form with `args`), run in the session folder (the payload's `cwd` is the agent's current folder), `CLAUDE_PROJECT_DIR` set, JSON on stdin; timeout per hook (`timeout`
 seconds), default 600 s (UserPromptSubmit 30 s). Identical commands run once; matching hooks run in parallel.
 
 **Events:** `PreToolUse`, `PostToolUse` (successful calls only), `UserPromptSubmit`, `SessionStart` (`source`

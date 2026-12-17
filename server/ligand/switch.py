@@ -130,7 +130,7 @@ def on(runner, me: dict, sid: str, allow_dirty: bool = False, allow_processes: b
             text += (f" {len(procs)} process(es) started before still run outside the sandbox and can change the real "
                      f"folder: {_procs(procs)}.")
         s = st.switch_sandbox(sid, {
-            "placement": pl, "workspace_status": SB.merge_status(None, {**made["status"], "error": None}, now()),
+            "placement": pl, "cwd": None, "workspace_status": SB.merge_status(None, {**made["status"], "error": None}, now()),
             "taint": True, "taint_reasons": reasons}, {
             "kind": "sandbox", "on": True, "text": text, "model_text": _on_text(pl, files, count, procs, nth),
             "workspace": pl["workspace"], "branch": pl.get("branch"), "path": pl["path"], "source": pl["source"],
@@ -268,7 +268,7 @@ def _finish(runner, sid: str, by: str) -> tuple[int, dict]:
         text += f" {replaced} older version(s) of commits that the agent amended or rebased weren't kept."
     if receipt["cleanup_error"]:
         text += f" Not everything could be cleaned up: {receipt['cleanup_error']}"
-    s = st.switch_sandbox(sid, {"placement": {"kind": "tin", "path": to}, "workspace_status": None,
+    s = st.switch_sandbox(sid, {"placement": {"kind": "tin", "path": to}, "cwd": None, "workspace_status": None,
                                 "sandbox_switch": None}, {
         "kind": "sandbox", "on": False, "text": text, "workspace": pl["workspace"], "branch": pl.get("branch"),
         "path": to, "source": pl["source"], "receipt": receipt,

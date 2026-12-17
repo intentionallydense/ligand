@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
+import shlex
 import signal
 import stat
 import subprocess
@@ -30,6 +32,7 @@ class ToolResult:
     summary: str = ""
     taints: bool = False
     attachments: list = field(default_factory=list)   # images for the model (view_image); not sent by the worker
+    cwd: str | None = None   # bash: the folder it ended in, if another one; "": ctx.cwd is gone, so the call wasn't run
 
 
 @dataclass
@@ -91,8 +94,62 @@ def _toolbox_ready(ctx: Ctx, command: str, env: dict) -> None:
             pass   # a file is in its place, say: the command will tell
 
 
+class FolderGone(Exception):
+    """The folder that relative paths start from isn't there. Nothing is run or written: what was meant for that folder must not
+    happen in another one, or make it anew."""
+
+    def __init__(self, cwd: str):
+        super().__init__(f"the current folder {cwd} isn't there any more, so this wasn't done")
+
+
+def gone(e: FolderGone) -> ToolResult:
+    return ToolResult(False, str(e), "folder gone", cwd="")
+
+
+def _here(ctx: Ctx) -> str:
+    if not os.path.isdir(ctx.cwd):
+        raise FolderGone(ctx.cwd)
+    return ctx.cwd
+
+
 def _path(ctx: Ctx, p: str) -> str:
-    return os.path.normpath(os.path.join(ctx.cwd, os.path.expanduser(p)))
+    p = os.path.expanduser(p)
+    return os.path.normpath(p if os.path.isabs(p) else os.path.join(_here(ctx), p))
+
+
+CWD_MAX = 4096
+
+
+def _ends_in(env: dict) -> tuple[str, str]:
+    """(shell code to put before a command, file): when the shell ends, also by `exit` or an error, it leaves its folder in
+    the file. A file, not a pipe: what the command left running would hold that open. On the command's own first line, so that
+    the line numbers in error messages stay right. A command with an EXIT trap of its own just isn't followed."""
+    out = os.path.join(env.get("TMPDIR") or ("/tmp" if IN_SANDBOX else tempfile.gettempdir()), f".cwd-{secrets.token_hex(8)}")
+    # no `exit` in it: bash keeps the command's status by itself, and in a login shell `exit` runs the logout scripts (NixOS's prints)
+    end = '{ set +xeu; builtin printf %s "$(builtin pwd -P)" >|' + shlex.quote(out) + '; } 2>/dev/null'
+    return f"trap {shlex.quote(end)} EXIT; ", out
+
+
+def _ended_in(out: str) -> str | None:
+    """The folder the shell wrote to that file, if it is one to start from."""
+    try:
+        fd = os.open(out, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        p = os.read(fd, CWD_MAX + 1).decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        os.close(fd)
+        try:
+            os.unlink(out)
+        except OSError:
+            pass
+    # control characters: the folder's name is shown to the model in a line of ligand's own
+    return p if os.path.isabs(p) and len(p) <= CWD_MAX and p.isprintable() and os.path.isdir(p) else None
 
 
 def bash(ctx: Ctx, command: str, timeout: float | None = None, background: bool = False) -> ToolResult:
@@ -101,7 +158,9 @@ def bash(ctx: Ctx, command: str, timeout: float | None = None, background: bool 
     t = min(float(timeout or ctx.timeout), ctx.timeout)
     env = _shell_env(ctx)
     _toolbox_ready(ctx, command, env)
-    p = subprocess.Popen(["bash", "-lc", command], cwd=ctx.cwd, env=env, stdout=subprocess.PIPE,
+    start = _here(ctx)
+    before, ended = _ends_in(env)
+    p = subprocess.Popen(["bash", "-lc", before + command], cwd=start, env=env, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     deadline = time.monotonic() + t
     chunks: list[bytes] = []
@@ -126,6 +185,7 @@ def bash(ctx: Ctx, command: str, timeout: float | None = None, background: bool 
             p.wait()
             break
         time.sleep(0.1)
+    stopped = bool(note)
     reader.join(2)
     done.set()
     if reader.is_alive() and not note:
@@ -134,9 +194,12 @@ def bash(ctx: Ctx, command: str, timeout: float | None = None, background: bool 
             ) + ". For servers and the like use background=true]"
     out = b"".join(chunks) + note.encode()
     code = p.returncode
-    text = out.decode("utf-8", errors="replace")
+    text = out.decode("utf-8", errors="replace").replace(before, "")   # bash quotes the line of a syntax error
+    now_in = _ended_in(ended)   # (removes the file in any case)
+    if stopped or now_in == os.path.realpath(start):
+        now_in = None
     return ToolResult(ok=code == 0, text=text + (f"\n[exit {code}]" if code else ""),
-                      summary=f"exit {code}, {len(text.splitlines())} lines")
+                      summary=f"exit {code}, {len(text.splitlines())} lines", cwd=now_in)
 
 
 def read_file(ctx: Ctx, path: str, offset: int = 1, limit: int = 2000) -> ToolResult:
@@ -597,6 +660,8 @@ def _job_state(dir: str, job: str, lines: int = 0) -> dict:
 def job_start(ctx: Ctx, dir: str, job: str, command: str) -> ToolResult:
     import json as _json
     d, meta_p, log, exit_p = _job_files(dir, job)
+    if not ctx.sandbox:
+        _here(ctx)
     from .sandbox import job_prefix
     try:
         prefix = job_prefix(ctx)   # sandboxed session: the job runs in bwrap too (never outside it)
@@ -616,7 +681,7 @@ def job_start(ctx: Ctx, dir: str, job: str, command: str) -> ToolResult:
         unit = _job_unit(job)
         env.update(_user_bus_env())
         argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--", *argv]
-    p = subprocess.Popen(argv, cwd=ctx.cwd, env=env,
+    p = subprocess.Popen(argv, cwd="/" if prefix else ctx.cwd, env=env,   # (bwrap goes to ctx.cwd itself)
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)   # own session + process group (pgid = pid): outlives the call
     meta = {"job": job, "pid": p.pid, "start_ticks": _proc_start(p.pid), "command": command, "cwd": ctx.cwd,
@@ -736,14 +801,16 @@ def _schema(name, desc, props, required):
 
 
 TOOLS = {
-    "bash": (_schema("bash", "Run a shell command in the session folder. Returns combined stdout/stderr. Foreground "
+    "bash": (_schema("bash", "Run a shell command. The current folder is kept between calls: after `cd` you stay there, so there's "
+                             "no need to repeat it. Returns combined stdout/stderr. Foreground "
                              "commands are killed after 10 minutes: for builds, training or anything long, set "
                              "background=true to get a job id at once (output goes to a log file); you get a notice "
                              "when it exits, and are woken if idle. See job_status / job_kill / job_list.",
                      {"command": {"type": "string"}, "timeout": {"type": "number", "description": "seconds"},
                       "background": {"type": "boolean", "description": "run as a background job"}},
                      ["command"]), bash),
-    "read_file": (_schema("read_file", "Read a text file with line numbers.",
+    "read_file": (_schema("read_file", "Read a text file with line numbers; `offset` (first line) and `limit` (number of lines) for a part of it. "
+                                       "Relative paths start in the current folder, as in bash.",
                           {"path": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}},
                           ["path"]), read_file),
     "write_file": (_schema("write_file", "Create or overwrite a file.",
