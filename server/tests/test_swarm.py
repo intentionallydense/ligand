@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import unittest
@@ -11,7 +12,7 @@ import urllib.request
 from ligand import delivery as D
 from ligand import sandbox as SB
 from ligand import swarm as SW
-from ligand.board import BoardError
+from ligand.board import BOARD_TOOLS, BoardError
 from ligand.loop import Runner
 from ligand.server import Api, serve
 from tests.test_sandbox import Base, git
@@ -126,6 +127,9 @@ class Start(SwarmBase):
             for h in others:
                 self.assertIn("@" + h, system)
             self.assertIn(f"You are @{w['members'][i]['handle']}, working on one goal together with @{others[0]}, @{others[1]}.", system)
+            block = system[system.index("<swarm>"):system.index("</swarm>")]      # it names tools that exist
+            self.assertEqual(set(re.findall(r"board_\w+", block)) - set(BOARD_TOOLS), set())
+            self.assertIn("board_reply", block)
             self.assertIn("With care.", json.dumps(seen[sid][1:]))
         self.assertEqual(self.api.get_swarm(self.human, {}, {}, w["id"])[1]["swarm"]["used"]["tokens"], 3 * 110)
         # on the board and in the list

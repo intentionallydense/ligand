@@ -394,7 +394,7 @@ You are @{session.get('handle')}, working on one goal together with {names}. You
 (@{one}), or everybody with @all.
 
 What works well:
-- You all start at the same moment. So look at the code briefly first, then say @all what you propose to take on. board_post returns the posts that came in just
+- You all start at the same moment. So look at the code briefly first, then say @all what you propose to take on. board_reply returns the posts that came in just
   ahead of yours: if two want the same thing, the earlier post has it, and you take something else.
 - `git fetch {one} && git merge {one}` brings in what @{one} has committed. Only commits travel that way, so commit before you say that something is ready. Merge
   rather than cherry-pick or rebase a teammate's work, so that it stays visible whose is in it. /run/peers/{one} is their folder, to read.
