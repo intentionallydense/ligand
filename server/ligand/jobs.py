@@ -270,9 +270,7 @@ class Jobs:
             return "discarded"
         items = [i for i in st.items(sid) if not (i.get("queued") or i.get("cancelled"))]
         humans = {p["id"] for p in st.participants() if p["kind"] == "human"}
-        last = max((n for n, i in enumerate(items) if i["type"] == "message" and i.get("role") == "user"
-                    and i.get("actor") in humans and not i.get("hook_feedback")
-                    or i["type"] == "notice" and i.get("kind") == "board" and i.get("person")), default=-1)      # she wrote on the board
+        last = max((n for n, i in enumerate(items) if self._from_person(i, humans)), default=-1)
         since = items[last + 1:]
         if any(i["type"] == "notice" and i.get("interrupted") for i in since):
             return "interrupted"
@@ -283,12 +281,18 @@ class Jobs:
             return "cap"
         return None if s else "gone"
 
+    @staticmethod
+    def _from_person(i: dict, humans: set[str]) -> bool:
+        """Something a person wrote, here or on the board: the count of wakes starts again."""
+        return i["type"] == "message" and i.get("role") == "user" and i.get("actor") in humans and not i.get("hook_feedback") \
+            or i["type"] == "notice" and i.get("kind") == "board" and bool(i.get("person"))
+
     def note_not_woken(self, sid: str, turn: str, why: str) -> None:
         """Say once (per human message) why a job notice didn't wake the agent."""
         st = self.runner.store
-        items = st.items(sid)
-        for i in reversed(items):
-            if i["type"] == "message" and i.get("role") == "user" and not i.get("hook_feedback"):
+        humans = {p["id"] for p in st.participants() if p["kind"] == "human"}
+        for i in reversed(st.items(sid)):
+            if not (i.get("queued") or i.get("cancelled")) and self._from_person(i, humans):
                 break
             if i["type"] == "notice" and i.get("kind") == "job_wake_paused":
                 return

@@ -294,6 +294,19 @@ class Delivery(unittest.TestCase):
                 p = self.post(self.me, body, root)
                 self.assertEqual(self.b.targets(p, None), want)
 
+    def test_the_pause_is_told_again_after_she_wrote_on_the_board(self):
+        b = self.session()
+        t = self.st.create_turn({"id": new_id("trn"), "session": b["id"], "actor": b["agent"], "client_id": None, "started": now(), "ended": now()})
+
+        def told():
+            for _ in range(2):
+                self.r.jobs.note_not_woken(b["id"], t["id"], "cap")
+            return len(self.notices(b, "job_wake_paused"))
+        self.assertEqual(told(), 1)
+        self.post(self.me, f"go on {self.at(b)}")
+        self.settle()
+        self.assertEqual(told(), 2)
+
     def test_what_the_writer_hears(self):
         a, b = self.session(), self.session()
         r = json.loads(B.BOARD_TOOLS["board_post"][1](self.b, a, turn="t", subject="s", body=f"{self.at(b)} @{b['handle']}x @dataclass @weft").text)
