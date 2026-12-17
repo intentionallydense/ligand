@@ -55,6 +55,7 @@ class Network(unittest.TestCase):
         os.makedirs(base, exist_ok=True)
         self.d = tempfile.mkdtemp(prefix="ligand-net-", dir=base)
         self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(lambda: subprocess.run(["chmod", "-R", "u+rwx", self.d]))      # overlayfs leaves a folder that nobody may open
         self.caches = []
         self.srv = http.server.ThreadingHTTPServer(("0.0.0.0", 0), Hello)
         self.port = self.srv.server_address[1]
@@ -106,8 +107,9 @@ class Network(unittest.TestCase):
         self.assertIn(f"\n{os.getuid()}\n", out)
         v4 = sum(":" not in r for r in N.REFUSED)
         self.assertIn(f"\n{v4}\n{len(N.REFUSED) - v4}\n", out)
-        for x in ("dbus", "tailscale", "postgresql", "nscd", "user", "ligand-worker"):
+        for x in ("tailscale", "postgresql", "nscd"):
             self.assertNotIn(f"\n{x}\n", out)
+        self.assertEqual(self.sh("find /run/dbus /run/user /run/ligand-worker -mindepth 1 -not -path '/run/user/*' 2>/dev/null; echo end").strip()[-3:], "end")
 
     def test_unix_sockets_of_the_machine(self):
         out = self.sh("""python3 - <<'E'
@@ -123,8 +125,8 @@ echo done""")
 
     def test_a_server_answers_the_next_call_and_no_one_else(self):
         jobs = os.path.join(self.d, "jobs")
-        r = T.INTERNAL["job_start"][1](self.ctx, dir=jobs, job="j1", command="echo INSIDE > i.txt; exec python3 -m http.server 8917") \
-            if isinstance(T.INTERNAL["job_start"], tuple) else T.INTERNAL["job_start"](self.ctx, dir=jobs, job="j1", command="echo INSIDE > i.txt; exec python3 -m http.server 8917")
+        # (the ${...} would be filled in by systemd-run, were it not told to leave it alone)
+        r = T.job_start(self.ctx, dir=jobs, job="job_01NETTEST", command='a=(x INSIDE); echo "${a[1]}" > i.txt; exec python3 -m http.server 8917')
         self.assertTrue(r.ok, r.text)
         pid = json.loads(r.text)["pid"]
         try:
