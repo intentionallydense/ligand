@@ -91,6 +91,9 @@ import {
   renderSessionRowBadgesHtml,
   renderSessionDynamicChipsHtml,
   renderInspectorJobsHtml,
+  getActivePreviews,
+  validatePreviewTicketUrl,
+  openSessionPreviewPort,
   renderInspectorToolboxHtml,
   renderInspectorUsageHtml,
   renderPendingMergesHtml,
@@ -7333,4 +7336,153 @@ test("Live server: Board Step (b) E2E (key + owner burst wake on tin, no taint/o
   } finally {
     rmSync(rootDir, { recursive: true, force: true });
   }
+});
+
+test("Sandbox dev-server session.previews (#407): header 1-tap links, job & unattached Inspector rows, SSE patching, and WebKit popup-safe ticket opener", async () => {
+  // 1. Normalization, dedup, and ascending port sort
+  const normalized = getActivePreviews({
+    previews: [
+      { port: 8000, job_id: "job_b", since: "2026-12-17T05:00:00Z" },
+      { port: 5173, job_id: "job_a", since: "2026-12-17T04:59:00Z" },
+      { port: 5173, job_id: "duplicate" },
+      { port: 0, job_id: "bad" },
+      { port: 70000, job_id: "bad2" },
+    ],
+  });
+  assert.deepEqual(normalized, [
+    { port: 5173, job_id: "job_a", since: "2026-12-17T04:59:00Z" },
+    { port: 8000, job_id: "job_b", since: "2026-12-17T05:00:00Z" },
+  ]);
+
+  // 2. Header 1-tap preview links (1-2 ports inline, >=3 ports compact +N inspector overflow)
+  const ses2 = {
+    id: "ses_prev",
+    handle: "amber-finch",
+    jobs: [{ id: "job_a", call_id: "call_dev_1", command: "npm run dev", state: "running", started: "2026-12-17T04:58:58Z" }],
+    previews: [
+      { port: 5173, job_id: "job_a", since: "2026-12-17T04:59:00Z" },
+      { port: 8000, job_id: null, since: "2026-12-17T05:00:00Z" },
+    ],
+  };
+  const hdr2 = renderHeaderJobsPillHtml(ses2);
+  assert.match(hdr2, /data-open-preview-port="5173"/);
+  assert.match(hdr2, /data-open-preview-port="8000"/);
+  assert.doesNotMatch(hdr2, /data-open-previews-inspector/);
+  assert.doesNotMatch(hdr2, /<iframe/i);
+
+  const hdr3 = renderHeaderJobsPillHtml({
+    ...ses2,
+    previews: [...ses2.previews, { port: 9000, job_id: null, since: "2026-12-17T05:01:00Z" }],
+  });
+  assert.match(hdr3, /data-open-preview-port="5173"/);
+  assert.match(hdr3, /data-open-previews-inspector="1"[^>]*>\+2</);
+
+  // 3. Inspector Background Jobs: attached job card + unattached `job_id: null` preview (even when jobs is empty)
+  const inspHtml = renderInspectorJobsHtml(ses2);
+  assert.match(inspHtml, /Listening in sandbox/);
+  assert.match(inspHtml, /Open :8000/);
+  assert.match(inspHtml, /Open :5173/);
+
+  const unattachedOnlyHtml = renderInspectorJobsHtml({
+    id: "ses_daemon",
+    jobs: [],
+    previews: [{ port: 3000, job_id: null, since: "2026-12-17T05:02:00Z" }],
+  });
+  assert.match(unattachedOnlyHtml, /1 port/);
+  assert.match(unattachedOnlyHtml, /data-open-preview-port="3000"/);
+
+  // 4. Transcript inline tool card slot renders preview button matching call_id -> job_id
+  const toolHtml = renderSingleItemHtml(
+    {
+      id: "itm_call_1",
+      type: "tool_call",
+      call_id: "call_dev_1",
+      tool: "bash",
+      args: { command: "npm run dev", background: true },
+      status: "done",
+      seq: 10,
+    },
+    {
+      participantById: new Map(),
+      knownSlugs: new Set(),
+      toolResultsByCallId: new Map([["call_dev_1", { ok: true, text: "started job_a" }]]),
+      openDetails: new Set(),
+      activeSession: ses2,
+    }
+  );
+  assert.match(toolHtml, /data-call-previews-slot="call_dev_1"/);
+  assert.match(toolHtml, /data-open-preview-port="5173"/);
+
+  // 5. Synchronous Safari/WebKit popup-safe opener, opener severing, URL scheme guard, and 404 cleanup
+  assert.equal(validatePreviewTicketUrl("javascript:alert(1)"), null);
+  assert.equal(validatePreviewTicketUrl("data:text/html,hi"), null);
+  assert.equal(
+    validatePreviewTicketUrl("https://p-amber-finch-5173.intentiondense.net/?_ticket=t1"),
+    "https://p-amber-finch-5173.intentiondense.net/?_ticket=t1"
+  );
+
+  const api = new LigandApi();
+  api.demoMode = true;
+
+  const timeline = [];
+  let fakePopup = null;
+  const fakeWindow = {
+    open(url, target) {
+      timeline.push(`window.open:${url}:${target}`);
+      fakePopup = {
+        opener: fakeWindow,
+        closed: false,
+        replacedUrl: null,
+        location: {
+          replace(u) {
+            timeline.push(`popup.replace:${u}`);
+            fakePopup.replacedUrl = u;
+          },
+        },
+        close() {
+          timeline.push("popup.close");
+          fakePopup.closed = true;
+        },
+      };
+      return fakePopup;
+    },
+  };
+  const wrappedApi = {
+    async createSessionPreviewTicket(sid, port) {
+      timeline.push(`ticket.await.start:${sid}:${port}`);
+      await new Promise((r) => setTimeout(r, 15));
+      const res = await api.createSessionPreviewTicket(sid, port);
+      timeline.push("ticket.await.done");
+      return res;
+    },
+  };
+
+  const openedUrl = await openSessionPreviewPort({ api: wrappedApi }, { id: "ses_01JFMOVE001" }, 5173, {
+    windowObj: fakeWindow,
+  });
+  assert.ok(openedUrl?.startsWith("https://p-amber-finch-5173.intentiondense.net/?_ticket="));
+  assert.equal(fakePopup.opener, null, "opener must be severed synchronously before untrusted navigation");
+  assert.equal(fakePopup.replacedUrl, openedUrl);
+  assert.equal(timeline[0], "window.open:about:blank:_blank", "window.open must fire synchronously before await");
+  assert.equal(timeline[1], "ticket.await.start:ses_01JFMOVE001:5173");
+
+  // Standalone mode fallback when window.open returns null
+  let assignedUrl = null;
+  const standaloneWin = {
+    open: () => null,
+    location: { assign: (u) => (assignedUrl = u) },
+  };
+  await openSessionPreviewPort({ api }, { id: "ses_01JFMOVE001" }, 5173, { windowObj: standaloneWin });
+  assert.ok(assignedUrl?.startsWith("https://p-amber-finch-5173.intentiondense.net/?_ticket="));
+
+  // Killing the demo job drops its preview and makes subsequent ticket requests 404 + close popup cleanly
+  await api.killSessionJob("ses_01JFMOVE001", "job_01JFDEMO01");
+  let errMsg = "";
+  const afterKill = await openSessionPreviewPort({ api }, { id: "ses_01JFMOVE001" }, 5173, {
+    windowObj: fakeWindow,
+    onError: (msg) => (errMsg = msg),
+  });
+  assert.equal(afterKill, null);
+  assert.equal(fakePopup.closed, true, "blank popup must close when ticket request returns 404");
+  assert.match(errMsg, /Nothing is listening on port 5173/);
 });

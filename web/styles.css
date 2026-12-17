@@ -6813,9 +6813,69 @@ details[open] > summary .disclosure-chevron {
 }
 
 /* Header Right Controls */
+.header-jobs-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
 .header-jobs-slot:empty,
-.header-context-slot:empty {
+.header-context-slot:empty,
+.tool-job-previews-slot:empty,
+.job-notice-previews-slot:empty {
   display: none;
+}
+
+.tool-job-previews-slot,
+.job-notice-previews-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.header-preview-btn,
+.header-preview-more-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--accent);
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.header-preview-btn:hover,
+.header-preview-more-btn:hover {
+  background: var(--accent-soft);
+  border-color: rgba(36, 87, 166, 0.32);
+}
+
+.job-preview-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--accent);
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.preview-open-icon {
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.inspector-preview-label {
+  font-size: 11.5px;
+  color: var(--muted);
 }
 
 .header-jobs-pill {

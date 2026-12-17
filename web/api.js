@@ -587,6 +587,7 @@ export function createDemoState() {
           ended: "2026-12-15T00:10:14.000Z",
         },
       ],
+      previews: [{ port: 5173, job_id: "job_01JFDEMO01", since: "2026-12-15T00:25:04.000Z" }],
       mode: "default",
       grants: [{ kind: "spend", budget_usd: 15, spent_usd: 1.4 }],
       state: "awaiting_approval",
@@ -617,6 +618,7 @@ export function createDemoState() {
       placement: { kind: "tin", path: "/home/iodide/notes" },
       workspace_status: null,
       jobs: [],
+      previews: [],
       mode: "bypass",
       grants: [],
       state: "idle",
@@ -2218,6 +2220,18 @@ export class LigandApi {
     );
   }
 
+  createSessionPreviewTicket(sessionId, port) {
+    const portNum = Number(port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return Promise.reject(Object.assign(new Error("invalid preview port"), { status: 400 }));
+    }
+    return this.request(
+      "POST",
+      `/api/sessions/${encodeURIComponent(sessionId)}/previews/${encodeURIComponent(String(portNum))}/ticket`,
+      {}
+    );
+  }
+
   decideApproval(approvalId, { choice, note = "" }) {
     return this.request("POST", `/api/approvals/${encodeURIComponent(approvalId)}`, { choice, note });
   }
@@ -3163,6 +3177,7 @@ export class LigandApi {
         placement,
         workspace_status,
         jobs: [],
+        previews: [],
         mode: body.mode || "bypass",
         grants: body.grants || [],
         state: "idle",
@@ -3414,7 +3429,34 @@ export class LigandApi {
         job.state = "killed";
         job.ended = new Date().toISOString();
       }
+      if (Array.isArray(ses.previews)) {
+        const nextPreviews = ses.previews.filter((pr) => pr && pr.job_id !== jid);
+        if (nextPreviews.length !== ses.previews.length) {
+          ses.previews = nextPreviews;
+          this._emitDemo("session.updated", { id: ses.id, patch: { previews: [...ses.previews] } });
+        }
+      }
       return { job: { ...job } };
+    }
+
+    const previewTicketMatch = p.match(/^\/api\/sessions\/([^/]+)\/previews\/([^/]+)\/ticket$/);
+    if (method === "POST" && previewTicketMatch) {
+      const sid = decodeURIComponent(previewTicketMatch[1]);
+      const portNum = Number(decodeURIComponent(previewTicketMatch[2]));
+      const ses = this.demo.sessions.find((s) => s.id === sid);
+      if (!ses) throw Object.assign(new Error("no such session"), { status: 404 });
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        throw Object.assign(new Error("invalid port"), { status: 400 });
+      }
+      const found = (ses.previews || []).find((pr) => pr && Number(pr.port) === portNum);
+      if (!found) {
+        throw Object.assign(new Error(`nothing listening on port ${portNum}`), { status: 404 });
+      }
+      const slug = String(ses.handle || ses.id)
+        .toLowerCase()
+        .replace(/[^a-z0-9-]/g, "-");
+      const ticket = makeClientId("tkt");
+      return { url: `https://p-${slug}-${portNum}.intentiondense.net/?_ticket=${encodeURIComponent(ticket)}` };
     }
 
     const jobGetMatch = p.match(/^\/api\/sessions\/([^/]+)\/jobs\/([^/]+)$/);

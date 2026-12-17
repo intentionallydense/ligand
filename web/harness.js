@@ -94,6 +94,112 @@ function getRunningJobs(session) {
   return (session?.jobs || []).filter((j) => j && j.state === "running");
 }
 
+const PREVIEW_OPEN_SVG = `<svg class="preview-open-icon" width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M4.25 2.75H9.25V7.75M9 3L3 9" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+export function getActivePreviews(session) {
+  if (!Array.isArray(session?.previews) || !session.previews.length) return [];
+  const byPort = new Map();
+  for (const raw of session.previews) {
+    if (!raw || typeof raw !== "object") continue;
+    const port = Number(raw.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
+    if (byPort.has(port)) continue;
+    byPort.set(port, {
+      port,
+      job_id: typeof raw.job_id === "string" && raw.job_id.trim() ? raw.job_id.trim() : null,
+      since: typeof raw.since === "string" && raw.since.trim() ? raw.since.trim() : null,
+    });
+  }
+  return Array.from(byPort.values()).sort((a, b) => a.port - b.port);
+}
+
+export function validatePreviewTicketUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    return parsed.toString();
+  } catch (_) {
+    return null;
+  }
+}
+
+// Open a sandbox dev-server preview in a new top-level tab (never an iframe), severing `opener`
+// synchronously inside the tap gesture before awaiting the one-time ticket so iOS/macOS Safari
+// WebKit popup blockers never swallow the tap.
+export async function openSessionPreviewPort(
+  ctx,
+  active,
+  port,
+  { windowObj = typeof window !== "undefined" ? window : null, onError = null } = {}
+) {
+  const portNum = Number(port);
+  if (!active?.id || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new Error("Invalid session or preview port");
+  }
+  let popup = null;
+  if (windowObj && typeof windowObj.open === "function") {
+    try {
+      popup = windowObj.open("about:blank", "_blank");
+      if (popup) {
+        try {
+          popup.opener = null;
+        } catch (_) {}
+      }
+    } catch (_) {
+      popup = null;
+    }
+  }
+  try {
+    const res = await ctx.api.createSessionPreviewTicket(active.id, portNum);
+    const safeUrl = validatePreviewTicketUrl(res?.url);
+    if (!safeUrl) {
+      throw new Error("Server returned an invalid preview URL");
+    }
+    if (popup && popup.location && typeof popup.location.replace === "function") {
+      popup.location.replace(safeUrl);
+    } else if (windowObj?.location && typeof windowObj.location.assign === "function") {
+      windowObj.location.assign(safeUrl);
+    }
+    return safeUrl;
+  } catch (err) {
+    if (popup && typeof popup.close === "function") {
+      try {
+        popup.close();
+      } catch (_) {}
+    }
+    const msg = err?.status === 404 ? `Nothing is listening on port ${portNum} anymore.` : `Could not open preview :${portNum}: ${err?.message || err}`;
+    if (typeof onError === "function") {
+      onError(msg, err);
+    } else if (windowObj && typeof windowObj.alert === "function") {
+      windowObj.alert(msg);
+    }
+    return null;
+  }
+}
+
+function renderInlinePreviewButtonsHtml(previews, { compact = false } = {}) {
+  if (!Array.isArray(previews) || !previews.length) return "";
+  return previews
+    .map((p) => {
+      const label = compact ? `:${p.port}` : `Open :${p.port}`;
+      return `<button type="button" class="ghost-btn compact-btn job-mini-btn job-preview-link" data-open-preview-port="${p.port}" title="Open dev server on port ${p.port} in a new tab"><span>${label}</span>${PREVIEW_OPEN_SVG}</button>`;
+    })
+    .join("");
+}
+
+function getPreviewsForJobId(session, jobId) {
+  if (!jobId) return [];
+  return getActivePreviews(session).filter((p) => p.job_id === jobId);
+}
+
+function getPreviewsForCallId(session, callId) {
+  if (!callId || !Array.isArray(session?.jobs)) return [];
+  const job = session.jobs.find((j) => j && j.call_id === callId);
+  if (!job?.id) return [];
+  return getPreviewsForJobId(session, job.id);
+}
+
 export function isSessionSwitchingSandbox(session) {
   return Boolean(session?.sandbox_switch);
 }
@@ -1585,12 +1691,16 @@ export function renderSingleItemHtml(
       : "";
     const displayVerb = safeBash ? safeBash.verb : tool || "tool";
     const verbTag = safeBash ? `<span class="tool-calm-verb"${toolTitleAttr}>${escapeHtml(displayVerb)}</span>` : `<code${toolTitleAttr}>${escapeHtml(displayVerb)}</code>`;
+    const callPreviewsHtml = renderInlinePreviewButtonsHtml(getPreviewsForCallId(activeSession, it.call_id));
+    const callPreviewsSlotHtml = it.call_id
+      ? `<span class="tool-job-previews-slot" data-call-previews-slot="${escapeHtml(it.call_id)}">${callPreviewsHtml}</span>`
+      : "";
     return `
       <details class="tool-box${isDenied ? " tool-denied" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr} data-call-id="${escapeHtml(it.call_id || "")}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
         <summary>
           <span class="tool-summary-head">
             <span class="tool-summary-title">${verbTag}${targetHint ? ` <code class="tool-target-code">${escapeHtml(targetHint)}</code>` : ""}${summaryNote}</span>
-            <span class="tool-summary-chips">${toolCwdHtml}${riskHtml}${hookRewrittenChipHtml}${imgCountChipHtml}${bytesChipHtml}${statusChipHtml}</span>
+            <span class="tool-summary-chips">${callPreviewsSlotHtml}${toolCwdHtml}${riskHtml}${hookRewrittenChipHtml}${imgCountChipHtml}${bytesChipHtml}${statusChipHtml}</span>
           </span>
           ${shapeHtml}
         </summary>
@@ -1689,6 +1799,10 @@ export function renderSingleItemHtml(
           rowTone = "";
         }
       }
+      const jobRefId = job?.id || it.job_id || "";
+      const jobPreviewsSlotHtml = jobRefId
+        ? `<span class="job-notice-previews-slot" data-job-previews-slot="${escapeHtml(jobRefId)}">${renderInlinePreviewButtonsHtml(getPreviewsForJobId(activeSession, jobRefId))}</span>`
+        : "";
       const logBtn = job?.id
         ? `<button type="button" class="ghost-btn compact-btn" data-open-job-log="${escapeHtml(job.id)}" title="Open full job log tail">Log</button>`
         : "";
@@ -1700,6 +1814,7 @@ export function renderSingleItemHtml(
               <span>${escapeHtml(headline || "Background job finished")}</span>
             </span>
             <span class="job-notice-actions">
+              ${jobPreviewsSlotHtml}
               ${logBtn}
               <span class="hook-feedback-time">${escapeHtml(formatClock(it.at))}</span>
             </span>
@@ -2184,9 +2299,29 @@ export function renderWorkspaceBarHtml(active, state) {
 // Option A: 1-Line Header Location Pill, Anchored Popover & Read-Only Footer
 // ============================================================================
 export function renderHeaderJobsPillHtml(active) {
+  const previews = getActivePreviews(active);
   const runningJobs = getRunningJobs(active);
-  if (!runningJobs.length) return "";
-  return `<button type="button" class="header-jobs-pill" id="btn-header-jobs" title="${runningJobs.length} running background job${runningJobs.length === 1 ? "" : "s"} — open in Inspector" aria-label="${runningJobs.length} running background job${runningJobs.length === 1 ? "" : "s"}">⚙ ${runningJobs.length}</button>`;
+  const parts = [];
+  if (previews.length > 0) {
+    const shown = previews.length <= 2 ? previews : previews.slice(0, 1);
+    for (const p of shown) {
+      parts.push(
+        `<button type="button" class="header-preview-btn" data-open-preview-port="${p.port}" title="Open dev server on port ${p.port} in a new tab" aria-label="Open preview on port ${p.port}"><span>:${p.port}</span>${PREVIEW_OPEN_SVG}</button>`
+      );
+    }
+    if (previews.length > shown.length) {
+      const extra = previews.length - shown.length;
+      parts.push(
+        `<button type="button" class="header-preview-more-btn" data-open-previews-inspector="1" title="${previews.length} listening preview ports — view all in Inspector">+${extra}</button>`
+      );
+    }
+  }
+  if (runningJobs.length > 0) {
+    parts.push(
+      `<button type="button" class="header-jobs-pill" id="btn-header-jobs" title="${runningJobs.length} running background job${runningJobs.length === 1 ? "" : "s"} — open in Inspector" aria-label="${runningJobs.length} running background job${runningJobs.length === 1 ? "" : "s"}">⚙ ${runningJobs.length}</button>`
+    );
+  }
+  return parts.join("");
 }
 
 export function renderRateLimitBannerHtml(active) {
@@ -2640,7 +2775,10 @@ export function renderInspectorToolboxHtml(active) {
 
 export function renderInspectorJobsHtml(active) {
   const jobs = Array.isArray(active?.jobs) ? active.jobs : [];
-  if (!jobs.length) return "";
+  const previews = getActivePreviews(active);
+  if (!jobs.length && !previews.length) return "";
+  const jobIds = new Set(jobs.map((j) => j?.id).filter(Boolean));
+  const unattachedPreviews = previews.filter((p) => !p.job_id || !jobIds.has(p.job_id));
   const running = jobs
     .filter((j) => j.state === "running")
     .sort((a, b) => String(b.started || "").localeCompare(String(a.started || "")));
@@ -2648,6 +2786,17 @@ export function renderInspectorJobsHtml(active) {
     .filter((j) => j.state !== "running")
     .sort((a, b) => String(b.ended || b.started || "").localeCompare(String(a.ended || a.started || "")));
   const ordered = [...running, ...finished];
+
+  const unattachedHtml = unattachedPreviews.length
+    ? `
+      <div class="inspector-job-card is-running" data-unattached-previews="1">
+        <div class="inspector-job-top">
+          <span class="inspector-preview-label">Listening in sandbox</span>
+          <span class="inspector-job-actions">${renderInlinePreviewButtonsHtml(unattachedPreviews)}</span>
+        </div>
+      </div>
+    `
+    : "";
 
   const rowsHtml = ordered
     .map((job) => {
@@ -2669,6 +2818,7 @@ export function renderInspectorJobsHtml(active) {
       }
       const dur = formatDuration(job.started, job.ended);
       const startedClk = formatClock(job.started);
+      const jobPreviewsHtml = renderInlinePreviewButtonsHtml(previews.filter((p) => p.job_id === job.id));
       return `
         <div class="inspector-job-card ${job.state === "running" ? "is-running" : ""}" data-job-id="${escapeHtml(job.id)}">
           <div class="inspector-job-top">
@@ -2678,6 +2828,7 @@ export function renderInspectorJobsHtml(active) {
           <div class="inspector-job-meta">
             <span><code>${escapeHtml(job.id)}</code>${startedClk ? ` · ${escapeHtml(startedClk)}` : ""}${dur ? ` · ${escapeHtml(dur)}` : ""}</span>
             <span class="inspector-job-actions">
+              ${jobPreviewsHtml}
               <button type="button" class="ghost-btn compact-btn job-mini-btn" data-open-job-log="${escapeHtml(job.id)}">Log</button>
               ${
                 job.state === "running"
@@ -2691,13 +2842,20 @@ export function renderInspectorJobsHtml(active) {
     })
     .join("");
 
+  const rightSummary =
+    running.length > 0
+      ? `${running.length} running`
+      : previews.length > 0
+      ? `${previews.length} port${previews.length === 1 ? "" : "s"}`
+      : "";
+
   return `
     <div class="inspector-section" id="inspector-jobs-section">
       <div class="inspector-heading">
         <span>Background Jobs</span>
-        ${running.length ? `<span class="inspector-meta-quiet is-accent">${running.length} running</span>` : ""}
+        ${rightSummary ? `<span class="inspector-meta-quiet is-accent">${escapeHtml(rightSummary)}</span>` : ""}
       </div>
-      <div class="inspector-jobs-list">${rowsHtml}</div>
+      <div class="inspector-jobs-list">${unattachedHtml}${rowsHtml}</div>
     </div>
   `;
 }
@@ -3238,8 +3396,40 @@ function wireItemSubtree(root, container, ctx, active) {
     });
   });
 
+  // Sandbox dev-server preview ticket buttons (`Open :5173 ↗`)
+  wirePreviewButtons(root, ctx, active);
+
   // Wire side-by-side recall reader & message pin buttons in stream/inspector subtrees
   wireStreamContextControls(root, container, ctx, active);
+}
+
+function wirePreviewButtons(root, ctx, active) {
+  root?.querySelectorAll?.("[data-open-preview-port]").forEach((btn) => {
+    if (btn._ligandPreviewWired) return;
+    btn._ligandPreviewWired = true;
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!active) return;
+      const port = Number(btn.getAttribute("data-open-preview-port"));
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return;
+      openSessionPreviewPort(ctx, active, port);
+    });
+  });
+}
+
+function syncStreamJobPreviewLinks(container, ctx, active) {
+  if (!container || !active) return;
+  container.querySelectorAll?.("[data-call-previews-slot]").forEach((slot) => {
+    const callId = slot.getAttribute("data-call-previews-slot") || "";
+    slot.innerHTML = renderInlinePreviewButtonsHtml(getPreviewsForCallId(active, callId));
+    wirePreviewButtons(slot, ctx, active);
+  });
+  container.querySelectorAll?.("[data-job-previews-slot]").forEach((slot) => {
+    const jobId = slot.getAttribute("data-job-previews-slot") || "";
+    slot.innerHTML = renderInlinePreviewButtonsHtml(getPreviewsForJobId(active, jobId));
+    wirePreviewButtons(slot, ctx, active);
+  });
 }
 
 export function buildRebasePromptText({ targetBranch = "main", conflicts = "", workspace = "worktree" } = {}) {
@@ -3280,28 +3470,35 @@ function populateRebasePrompt(container, ctx, opts = {}) {
 
 function wireHeaderDynamicChips(container, ctx, active) {
   const { state } = ctx;
+  const openInspectorJobs = () => {
+    if (!state.inspectorOpen) {
+      state.inspectorOpen = true;
+      ctx.setInspectorOpen?.(true);
+      container.querySelector(".harness-layout")?.classList.remove("inspector-collapsed");
+      container.querySelector("#harness-inspector")?.classList.remove("hidden");
+      const toggleBtn = container.querySelector("#btn-toggle-inspector");
+      toggleBtn?.classList.add("active-toggle");
+      toggleBtn?.setAttribute("aria-pressed", "true");
+    }
+    const sec = container.querySelector("#inspector-jobs-section");
+    if (sec && typeof sec.scrollIntoView === "function") {
+      sec.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } else {
+      const firstRunning = getRunningJobs(active)[0];
+      if (firstRunning && active) openJobLogModal(ctx, container, active, firstRunning.id);
+    }
+  };
   const jobsBtn = container?.querySelector("#btn-header-jobs");
   if (jobsBtn && !jobsBtn._ligandWired) {
     jobsBtn._ligandWired = true;
-    jobsBtn.addEventListener("click", () => {
-      if (!state.inspectorOpen) {
-        state.inspectorOpen = true;
-        ctx.setInspectorOpen?.(true);
-        container.querySelector(".harness-layout")?.classList.remove("inspector-collapsed");
-        container.querySelector("#harness-inspector")?.classList.remove("hidden");
-        const toggleBtn = container.querySelector("#btn-toggle-inspector");
-        toggleBtn?.classList.add("active-toggle");
-        toggleBtn?.setAttribute("aria-pressed", "true");
-      }
-      const sec = container.querySelector("#inspector-jobs-section");
-      if (sec && typeof sec.scrollIntoView === "function") {
-        sec.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      } else {
-        const firstRunning = getRunningJobs(active)[0];
-        if (firstRunning && active) openJobLogModal(ctx, container, active, firstRunning.id);
-      }
-    });
+    jobsBtn.addEventListener("click", openInspectorJobs);
   }
+  container?.querySelectorAll?.("[data-open-previews-inspector]").forEach((btn) => {
+    if (btn._ligandWired) return;
+    btn._ligandWired = true;
+    btn.addEventListener("click", openInspectorJobs);
+  });
+  wirePreviewButtons(container?.querySelector("#header-jobs-slot"), ctx, active);
 }
 
 function updatePendingMergesDom(container, ctx, active) {
@@ -4911,6 +5108,9 @@ export function patchHarnessStream(container, ctx, evt) {
       if (fileInp) fileInp.disabled = composerLocked;
       updateComposerTray(container, ctx, active);
       updateInspectorDom(container, ctx, active, items);
+      if (!evt.patch || "previews" in evt.patch || "jobs" in evt.patch) {
+        syncStreamJobPreviewLinks(container, ctx, active);
+      }
       // Pin buttons depend on the state too: a finished turn's reply can be pinned, an ended session's can't.
       if (!evt.patch || "state" in evt.patch || "workspace_status" in evt.patch || "sandbox_switch" in evt.patch) {
         syncStreamContextBadges(container, ctx, active);
