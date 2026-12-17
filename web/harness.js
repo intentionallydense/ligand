@@ -551,33 +551,19 @@ export function renderPendingMergesHtml(state, active) {
 
 export function renderSessionRowBadgesHtml(s) {
   const badges = [];
+  if (s.state === "awaiting_approval") {
+    badges.push(`<span class="chip warn">awaiting approval</span>`);
+  } else if (s.state === "running") {
+    badges.push(`<span class="session-quiet-meta is-running"><span class="session-live-dot" aria-hidden="true"></span>running</span>`);
+  }
   const runningJobs = getRunningJobs(s).length;
   if (runningJobs > 0) {
     badges.push(
-      `<span class="chip accent" title="Running background shell jobs">⚙ ${runningJobs} job${runningJobs > 1 ? "s" : ""}</span>`
+      `<span class="session-quiet-meta" title="Running background shell jobs">⚙ ${runningJobs} job${runningJobs > 1 ? "s" : ""}</span>`
     );
-  }
-  if (s.state === "awaiting_approval") {
-    badges.push(`<span class="chip warn">approval</span>`);
-  } else if (s.state === "running") {
-    badges.push(`<span class="chip accent">running</span>`);
   }
   if (s.workspace_status?.state === "discarded") {
-    badges.push(`<span class="chip muted-chip">discarded</span>`);
-  } else if (s.workspace_status?.pending === true) {
-    badges.push(`<span class="chip warn" title="Unmerged sandbox changes">unmerged</span>`);
-  }
-  const pendingProps = Number(s.project_status?.pending_proposals || 0);
-  if (pendingProps > 0) {
-    badges.push(
-      `<span class="chip accent" title="Pending AGENTS.md proposals">${pendingProps} proposal${pendingProps > 1 ? "s" : ""}</span>`
-    );
-  }
-  const staleRefs = Number(s.project_status?.stale_refs || 0);
-  if (staleRefs > 0) {
-    badges.push(
-      `<span class="chip warn" title="Missing file references in AGENTS.md">${staleRefs} stale</span>`
-    );
+    badges.push(`<span class="session-quiet-meta">discarded</span>`);
   }
   return badges.join("");
 }
@@ -618,7 +604,6 @@ export function renderSidebarGroupsHtml(state, active) {
     .map((proj) => {
       const collapsed = state.collapsedProjects?.has(proj.path);
       const chevron = collapsed ? "▸" : "▾";
-      const gitBadge = proj.is_git ? `<span class="project-git-badge">git</span>` : "";
       const countBadge = collapsed && proj.sessions.length ? `<span class="project-count">${proj.sessions.length}</span>` : "";
       const sesHtml = !collapsed
         ? proj.sessions.map((s) => renderSidebarSessionRowHtml(s, active, isHuman)).join("")
@@ -630,7 +615,6 @@ export function renderSidebarGroupsHtml(state, active) {
             <button type="button" class="project-toggle" data-toggle-project="${escapeHtml(proj.path)}" title="${escapeHtml(proj.path)}">
               <span class="project-chevron" aria-hidden="true">${chevron}</span>
               <span class="project-name">${escapeHtml(proj.name)}</span>
-              ${gitBadge}
               ${countBadge}
             </button>
             <button type="button" class="project-new-btn" data-new-in-project="${escapeHtml(proj.path)}" title="New session in ${escapeHtml(proj.name)} (${areSandboxesEnabled(state) && state?.preferSandbox ? "isolated copy" : "direct in folder"})" aria-label="New session in ${escapeHtml(proj.name)}">+</button>
@@ -666,6 +650,482 @@ export function renderSidebarGroupsHtml(state, active) {
   `;
 
   return `${groupsHtml}${archivedHtml}`;
+}
+
+const CHEVRON_DOWN_SVG = `<svg class="disclosure-chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25L8 9.75L11.5 6.25"/></svg>`;
+
+function tokenizeSafeShell(raw) {
+  if (typeof raw !== "string") return null;
+  if (/[\r\n\0]/.test(raw)) return null;
+  const s = raw.trim();
+  if (!s || s.length > 600) return null;
+
+  const tokens = [];
+  let cur = "";
+  let inToken = false;
+
+  const flush = () => {
+    if (inToken) {
+      tokens.push({ word: cur });
+      cur = "";
+      inToken = false;
+    }
+  };
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === " " || ch === "\t") {
+      flush();
+      continue;
+    }
+    if (ch === "'") {
+      inToken = true;
+      i++;
+      while (i < s.length && s[i] !== "'") {
+        cur += s[i++];
+      }
+      if (i >= s.length) return null; // unclosed single quote
+      continue;
+    }
+    if (ch === '"') {
+      inToken = true;
+      i++;
+      while (i < s.length && s[i] !== '"') {
+        const c = s[i];
+        if (c === "$" || c === "`") return null; // no expansion/subshell inside double quotes
+        if (c === "\\") {
+          if (i + 1 >= s.length) return null;
+          const nxt = s[++i];
+          if (nxt === "$" || nxt === "`" || nxt === "\n") return null;
+          cur += nxt === '"' || nxt === "\\" ? nxt : `\\${nxt}`;
+        } else {
+          cur += c;
+        }
+        i++;
+      }
+      if (i >= s.length) return null; // unclosed double quote
+      continue;
+    }
+    if (ch === ";" || ch === ">" || ch === "<" || ch === "$" || ch === "`" || ch === "(" || ch === ")" || ch === "{" || ch === "}") {
+      return null;
+    }
+    if (ch === "#" && !inToken) {
+      return null; // trailing shell comment — keep raw
+    }
+    if (ch === "&") {
+      if (s[i + 1] === "&" && s[i + 2] !== "&") {
+        flush();
+        tokens.push({ op: "&&" });
+        i++;
+        continue;
+      }
+      return null; // background `&` or `&&&`
+    }
+    if (ch === "|") {
+      if (s[i + 1] === "|" || s[i + 1] === "&") return null; // `||` or `|&`
+      flush();
+      tokens.push({ op: "|" });
+      continue;
+    }
+    if (ch === "\\") {
+      if (i + 1 >= s.length) return null;
+      inToken = true;
+      cur += s[++i];
+      continue;
+    }
+    inToken = true;
+    cur += ch;
+  }
+  flush();
+  return tokens.length ? tokens : null;
+}
+
+function parseSliceStage(words) {
+  if (!words.length) return null;
+  const cmd = words[0];
+  if (cmd === "head" || cmd === "tail") {
+    let count = "10";
+    let fromLine = null;
+    let idx = 1;
+    while (idx < words.length) {
+      const w = words[idx];
+      if (w === "-n" && idx + 1 < words.length && /^\+?\d+$/.test(words[idx + 1])) {
+        const v = words[++idx];
+        if (cmd === "tail" && v.startsWith("+")) fromLine = v.slice(1);
+        else count = v.replace(/^\+/, "");
+      } else if (/^-n\+?\d+$/.test(w)) {
+        const v = w.slice(2);
+        if (cmd === "tail" && v.startsWith("+")) fromLine = v.slice(1);
+        else count = v.replace(/^\+/, "");
+      } else if (/^-\d+$/.test(w)) {
+        count = w.slice(1);
+      } else {
+        return null; // reject -f, -F, files in pipe slice, unknown flags
+      }
+      idx++;
+    }
+    if (fromLine) return `from line ${fromLine}`;
+    return cmd === "head" ? `first ${count} lines` : `last ${count} lines`;
+  }
+  if (cmd === "sed" && words.length === 3 && words[1] === "-n") {
+    const m = words[2].match(/^(\d+)(?:,(\d+|\$))?p$/);
+    if (!m) return null;
+    return m[2] ? `lines ${m[1]}–${m[2] === "$" ? "end" : m[2]}` : `line ${m[1]}`;
+  }
+  return null;
+}
+
+const RG_BOOL_SHORT = new Set(["n", "i", "w", "F", "l", "c", "H", "h", "v", "S", "u"]);
+const RG_BOOL_LONG = new Set([
+  "--line-number",
+  "--ignore-case",
+  "--smart-case",
+  "--word-regexp",
+  "--fixed-strings",
+  "--files-with-matches",
+  "--count",
+  "--hidden",
+  "--no-heading",
+  "--no-ignore",
+  "--vimgrep",
+]);
+const GREP_BOOL_SHORT = new Set(["n", "r", "R", "i", "w", "F", "E", "l", "c", "H", "h", "v", "I"]);
+const GREP_BOOL_LONG = new Set([
+  "--line-number",
+  "--recursive",
+  "--ignore-case",
+  "--word-regexp",
+  "--fixed-strings",
+  "--extended-regexp",
+  "--files-with-matches",
+  "--count",
+]);
+const SEARCH_VAL_FLAGS = new Set([
+  "-C",
+  "-A",
+  "-B",
+  "-m",
+  "-g",
+  "--glob",
+  "-t",
+  "--type",
+  "-T",
+  "--type-not",
+  "--max-count",
+  "--max-depth",
+  "--color",
+  "--include",
+  "--exclude",
+  "--exclude-dir",
+]);
+const SEARCH_EQ_PREFIXES = [
+  "--glob=",
+  "--type=",
+  "--type-not=",
+  "--max-count=",
+  "--max-depth=",
+  "--color=",
+  "--include=",
+  "--exclude=",
+  "--exclude-dir=",
+];
+
+/**
+ * Strictly parse a read-only `bash` command into a calm human header `{ kind, verb, detail }`.
+ * Returns `null` for anything with redirects, extra chaining, subshells, `$` expansion, env assignments,
+ * unknown flags (`rg --pre`, `sed -i`, `find -exec/-delete/-fprint`), or unknown pipe stages.
+ */
+export function parseSafeReadOnlyBashCommand(rawCommand) {
+  const tokens = tokenizeSafeShell(rawCommand);
+  if (!tokens) return null;
+
+  const andClauses = [[]];
+  for (const t of tokens) {
+    if (t.op === "&&") {
+      andClauses.push([]);
+      if (andClauses.length > 2) return null;
+    } else {
+      andClauses[andClauses.length - 1].push(t);
+    }
+  }
+  if (andClauses.some((c) => c.length === 0)) return null;
+
+  let cwdPrefix = "";
+  let mainTokens = andClauses[0];
+  if (andClauses.length === 2) {
+    const cdClause = andClauses[0];
+    if (cdClause.some((t) => t.op)) return null;
+    const cdWords = cdClause.map((t) => t.word);
+    if (cdWords[0] !== "cd") return null;
+    if (cdWords.length === 2 && cdWords[1] && !cdWords[1].startsWith("-")) {
+      cwdPrefix = cdWords[1];
+    } else if (cdWords.length === 3 && (cdWords[1] === "-P" || cdWords[1] === "-L") && cdWords[2] && !cdWords[2].startsWith("-")) {
+      cwdPrefix = cdWords[2];
+    } else {
+      return null;
+    }
+    mainTokens = andClauses[1];
+  }
+
+  const pipeStages = [[]];
+  for (const t of mainTokens) {
+    if (t.op === "|") {
+      pipeStages.push([]);
+      if (pipeStages.length > 2) return null;
+    } else if (t.op) {
+      return null;
+    } else {
+      pipeStages[pipeStages.length - 1].push(t.word);
+    }
+  }
+  if (pipeStages.some((st) => st.length === 0)) return null;
+
+  let sliceDesc = "";
+  if (pipeStages.length === 2) {
+    const parsedSlice = parseSliceStage(pipeStages[1]);
+    if (!parsedSlice) return null;
+    sliceDesc = parsedSlice;
+  }
+
+  const words = pipeStages[0];
+  const cmd = words[0];
+  if (!cmd || cmd.includes("=") || cmd.includes("/")) return null;
+
+  const cwdNote = cwdPrefix ? ` (in ${cwdPrefix})` : "";
+  const sliceNote = sliceDesc ? ` · ${sliceDesc}` : "";
+
+  if (cmd === "sed") {
+    if (words.length !== 4 || words[1] !== "-n") return null;
+    const m = words[2].match(/^(\d+)(?:,(\d+|\$))?p$/);
+    const file = words[3];
+    if (!m || !file || file === "-" || file.startsWith("-")) return null;
+    const rangeLabel = m[2] ? `lines ${m[1]}–${m[2] === "$" ? "end" : m[2]}` : `line ${m[1]}`;
+    return { kind: "read", verb: "Read", detail: `${file} · ${rangeLabel}${sliceNote}${cwdNote}` };
+  }
+
+  if (cmd === "head" || cmd === "tail") {
+    let count = "10";
+    let fromLine = null;
+    const files = [];
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i];
+      if (w === "-n" && i + 1 < words.length && /^\+?\d+$/.test(words[i + 1])) {
+        const v = words[++i];
+        if (cmd === "tail" && v.startsWith("+")) fromLine = v.slice(1);
+        else count = v.replace(/^\+/, "");
+      } else if (/^-n\+?\d+$/.test(w)) {
+        const v = w.slice(2);
+        if (cmd === "tail" && v.startsWith("+")) fromLine = v.slice(1);
+        else count = v.replace(/^\+/, "");
+      } else if (/^-\d+$/.test(w)) {
+        count = w.slice(1);
+      } else if (w.startsWith("-")) {
+        return null;
+      } else {
+        files.push(w);
+      }
+    }
+    if (files.length !== 1 || files[0] === "-") return null;
+    const rangeLabel = fromLine ? `from line ${fromLine}` : cmd === "head" ? `first ${count} lines` : `last ${count} lines`;
+    return { kind: "read", verb: "Read", detail: `${files[0]} · ${rangeLabel}${sliceNote}${cwdNote}` };
+  }
+
+  if (cmd === "cat" || cmd === "nl") {
+    const files = [];
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i];
+      if (cmd === "cat" && (w === "-n" || w === "-b")) continue;
+      if (cmd === "nl" && (w === "-ba" || w === "-bt" || (w === "-b" && words[i + 1] === "a" && ++i))) continue;
+      if (cmd === "nl" && w === "-n" && /^(?:ln|rn|rz)$/.test(words[i + 1] || "") && ++i) continue;
+      if (w.startsWith("-")) return null;
+      files.push(w);
+    }
+    if (files.length !== 1 || files[0] === "-") return null;
+    return { kind: "read", verb: "Read", detail: `${files[0]}${sliceNote}${cwdNote}` };
+  }
+
+  if (cmd === "rg" || cmd === "grep") {
+    const boolShort = cmd === "rg" ? RG_BOOL_SHORT : GREP_BOOL_SHORT;
+    const boolLong = cmd === "rg" ? RG_BOOL_LONG : GREP_BOOL_LONG;
+    let filesMode = false;
+    let isRecursive = cmd === "rg";
+    let endOfFlags = false;
+    const patterns = [];
+    const positionals = [];
+    const globs = [];
+
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i];
+      if (!endOfFlags && w === "--") {
+        endOfFlags = true;
+        continue;
+      }
+      if (!endOfFlags && cmd === "rg" && w === "--files") {
+        filesMode = true;
+        continue;
+      }
+      if (!endOfFlags && w === "-e") {
+        if (i + 1 >= words.length) return null;
+        patterns.push(words[++i]);
+        continue;
+      }
+      if (!endOfFlags && SEARCH_VAL_FLAGS.has(w)) {
+        if (i + 1 >= words.length) return null;
+        const val = words[++i];
+        if (w === "-g" || w === "--glob") globs.push(val);
+        continue;
+      }
+      if (!endOfFlags && SEARCH_EQ_PREFIXES.some((p) => w.startsWith(p))) {
+        if (w.startsWith("--glob=")) globs.push(w.slice("--glob=".length));
+        continue;
+      }
+      if (!endOfFlags && boolLong.has(w)) {
+        if (w === "--recursive") isRecursive = true;
+        continue;
+      }
+      if (!endOfFlags && /^-[A-Za-z0-9]+$/.test(w)) {
+        const chars = w.slice(1).split("");
+        if (!chars.every((c) => boolShort.has(c))) return null;
+        if (chars.includes("r") || chars.includes("R")) isRecursive = true;
+        continue;
+      }
+      if (!endOfFlags && w.startsWith("-")) {
+        return null;
+      }
+      positionals.push(w);
+    }
+
+    if (filesMode) {
+      if (patterns.length > 0) return null;
+      const where = positionals.length ? positionals.join(", ") : ".";
+      const globSuffix = globs.length ? ` (${globs.join(", ")})` : "";
+      return { kind: "list", verb: "List files", detail: `${where}${globSuffix}${sliceNote}${cwdNote}` };
+    }
+
+    if (!patterns.length) {
+      if (!positionals.length) return null;
+      patterns.push(positionals.shift());
+    }
+    if (cmd === "grep" && !isRecursive && positionals.length === 0) {
+      return null;
+    }
+    const rawPat = patterns.join(" | ");
+    const shortPat = rawPat.length > 44 ? `${rawPat.slice(0, 41)}…` : rawPat;
+    const where = positionals.length ? ` in ${positionals.slice(0, 3).join(", ")}${positionals.length > 3 ? "…" : ""}` : "";
+    return { kind: "search", verb: "Search", detail: `‘${shortPat}’${where}${sliceNote}${cwdNote}` };
+  }
+
+  if (cmd === "ls") {
+    const paths = [];
+    let endOfFlags = false;
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i];
+      if (!endOfFlags && w === "--") {
+        endOfFlags = true;
+        continue;
+      }
+      if (!endOfFlags && /^-[lahtr1FSdG]+$/.test(w)) continue;
+      if (!endOfFlags && w.startsWith("-")) return null;
+      paths.push(w);
+    }
+    if (paths.length > 4) return null;
+    return { kind: "list", verb: "List", detail: `${paths.length ? paths.join(", ") : "."}${sliceNote}${cwdNote}` };
+  }
+
+  if (cmd === "find") {
+    const paths = [];
+    let i = 1;
+    while (i < words.length && !words[i].startsWith("-") && words[i] !== "!" && words[i] !== "(" && words[i] !== ")") {
+      paths.push(words[i++]);
+    }
+    if (!paths.length || paths.length > 3) return null;
+    const namePats = [];
+    while (i < words.length) {
+      const w = words[i];
+      if ((w === "-maxdepth" || w === "-mindepth") && /^\d+$/.test(words[i + 1] || "")) {
+        i += 2;
+      } else if ((w === "-name" || w === "-iname" || w === "-path" || w === "-ipath") && i + 1 < words.length) {
+        namePats.push(words[i + 1]);
+        i += 2;
+      } else if (w === "-type" && /^[fdl]$/.test(words[i + 1] || "")) {
+        i += 2;
+      } else if (w === "-not" || w === "!" || w === "-a" || w === "-and" || w === "-o" || w === "-or" || w === "-print") {
+        i += 1;
+      } else {
+        return null;
+      }
+    }
+    const what = namePats.length ? `${namePats.join(" | ")} in ` : "";
+    return { kind: "list", verb: "Find", detail: `${what}${paths.join(", ")}${sliceNote}${cwdNote}` };
+  }
+
+  return null;
+}
+
+export function formatRelativeSessionFolder(targetCwd, activeSession) {
+  if (!targetCwd || typeof targetCwd !== "string") return "";
+  const normTarget = targetCwd.replace(/\/+$/, "") || "/";
+  const base = String(activeSession?.placement?.path || "").replace(/\/+$/, "");
+  if (!base || normTarget === base) return "";
+  if (normTarget.startsWith(base + "/")) {
+    return normTarget.slice(base.length);
+  }
+  const srcBase = String(activeSession?.placement?.source || "").replace(/\/+$/, "");
+  if (srcBase && normTarget === srcBase) return "";
+  if (srcBase && normTarget.startsWith(srcBase + "/")) {
+    return normTarget.slice(srcBase.length);
+  }
+  return tildePath(normTarget);
+}
+
+export function formatSessionSubfolder(activeSession) {
+  return formatRelativeSessionFolder(activeSession?.cwd, activeSession);
+}
+
+export function isBareHomeFolder(rawPath) {
+  const norm = String(rawPath || "").trim().replace(/\/+$/, "");
+  if (!norm || norm === "~" || norm === "/home/iodide") return true;
+  return /^\/(?:home|Users)\/[^/]+$/.test(norm);
+}
+
+export function saveLastProjectPath(rawPath) {
+  const norm = String(rawPath || "").trim().replace(/\/+$/, "");
+  if (!norm || isBareHomeFolder(norm)) return;
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("ligand_last_project_path", norm);
+    }
+  } catch (_) {
+    // ignore
+  }
+}
+
+export function pickDefaultProjectPath(state, active, draftPath = "") {
+  if (draftPath && String(draftPath).trim()) return String(draftPath).trim();
+  const activeFolder = active?.placement?.source || active?.placement?.path || "";
+  if (activeFolder && !isBareHomeFolder(activeFolder)) return activeFolder;
+
+  const recentSessions = [...(state?.sessions || [])].sort((a, b) =>
+    String(b?.updated || b?.created || "").localeCompare(String(a?.updated || a?.created || ""))
+  );
+  for (const s of recentSessions) {
+    const candidate = s?.placement?.source || s?.placement?.path || "";
+    if (candidate && !isBareHomeFolder(candidate)) return candidate;
+  }
+
+  try {
+    const saved = typeof localStorage !== "undefined" ? localStorage.getItem("ligand_last_project_path") : "";
+    if (saved && !isBareHomeFolder(saved)) return saved;
+  } catch (_) {
+    // ignore
+  }
+
+  for (const p of [...(state?.projects || []), ...(state?.pinnedProjects || [])]) {
+    const candidate = typeof p === "string" ? p : p?.path || "";
+    if (candidate && !isBareHomeFolder(candidate)) return candidate;
+  }
+
+  return activeFolder || "/home/iodide/ligand";
 }
 
 export function isImageAttachment(a) {
@@ -857,11 +1317,23 @@ export function renderSingleItemHtml(
   const actorName = actor
     ? actor.display
     : activeSession?.handle || it.actor || "session";
+  const isVerifiedOwner = Boolean(
+    actor &&
+      actor.kind === "human" &&
+      ((state?.me?.kind === "human" && state.me.id === actor.id) ||
+        (activeSession?.owner && activeSession.owner === actor.id))
+  );
+  const replyModel = it.model || activeSession?.model || "";
+  const isDefaultSessionModel = !actor && Boolean(replyModel && activeSession?.model && replyModel === activeSession.model);
   const actorKind = actor
-    ? actor.kind === "agent"
+    ? isVerifiedOwner
+      ? ""
+      : actor.kind === "agent"
       ? it.model || actor.model || "agent"
       : "human"
-    : it.model || activeSession?.model || "";
+    : isDefaultSessionModel
+    ? ""
+    : replyModel;
 
   if (it.type === "message") {
     // Stop-hook feedback arrives as a user-role message with hook_feedback: "Stop" (docs/wire.md:334).
@@ -1018,9 +1490,15 @@ export function renderSingleItemHtml(
     } = unwrapToolCall(it);
     const cmdText = String(effectiveArgs.command || effectiveArgs.cmd || "").replace(/\s+/g, " ").trim();
     const isBgBash = tool === "bash" && Boolean(effectiveArgs.background || effectiveArgs.run_in_background);
+    const safeBash =
+      tool === "bash" && !isBgBash && !(it.risk && it.risk.length) && !hasHookArgs && typeof (effectiveArgs.command ?? effectiveArgs.cmd) === "string"
+        ? parseSafeReadOnlyBashCommand(String(effectiveArgs.command ?? effectiveArgs.cmd))
+        : null;
     const recallQuery = typeof effectiveArgs.query === "string" ? effectiveArgs.query.trim() : "";
     const wikiQuery = typeof effectiveArgs.q === "string" ? effectiveArgs.q.trim() : "";
-    const targetHint = cmdText
+    const targetHint = safeBash
+      ? safeBash.detail
+      : cmdText
       ? `${isBgBash ? "[bg] " : ""}$ ${cmdText.length > 78 ? cmdText.slice(0, 75) + "…" : cmdText}`
       : tool === "job_status" || tool === "job_kill"
       ? effectiveArgs.job || origArgs.job || ""
@@ -1048,17 +1526,27 @@ export function renderSingleItemHtml(
     const hookRewrittenChipHtml = hasHookArgs
       ? `<span class="chip warn" title="PreToolUse hook modified tool arguments">hook-rewritten</span>`
       : "";
+    const relToolCwd = typeof it.cwd === "string" ? formatRelativeSessionFolder(it.cwd, activeSession) : "";
+    const toolCwdTipBase = tildePath(activeSession?.placement?.source || activeSession?.placement?.path || "");
+    const toolCwdTip = relToolCwd.startsWith("/") ? `${toolCwdTipBase}${relToolCwd}` : relToolCwd;
+    const toolCwdHtml = relToolCwd
+      ? `<span class="tool-quiet-meta" title="Ran in ${escapeHtml(toolCwdTip)}">in ${escapeHtml(relToolCwd.startsWith("/") ? `.${relToolCwd}` : relToolCwd)}</span>`
+      : "";
     const toolAtts = Array.isArray(res?.attachments) ? res.attachments : [];
     const imgCountChipHtml = toolAtts.length
-      ? `<span class="chip" title="Attached image${toolAtts.length > 1 ? "s" : ""}">🖼 ${toolAtts.length}</span>`
+      ? `<span class="tool-quiet-meta" title="Attached image${toolAtts.length > 1 ? "s" : ""}">${toolAtts.length} img</span>`
       : "";
     const bytesChipHtml =
       typeof res?.bytes === "number" && res.bytes >= 2048
-        ? `<span class="chip" title="${res.bytes} bytes">${escapeHtml(formatBytes(res.bytes))}</span>`
+        ? `<span class="tool-quiet-meta" title="${res.bytes} bytes">${escapeHtml(formatBytes(res.bytes))}</span>`
         : "";
+    const statusChipHtml =
+      status === "done"
+        ? ""
+        : `<span class="chip ${statusCls}">${escapeHtml(statusLabel)}</span>`;
     const shapeText = typeof res?.shape === "string" ? res.shape.trim() : "";
     const shapeHtml = shapeText
-      ? `<span class="tool-shape" title="${escapeHtml(shapeText)}"><span class="tool-shape-label">Shape</span><span class="tool-shape-text">${escapeHtml(shapeText)}</span></span>`
+      ? `<span class="tool-shape" title="${escapeHtml(shapeText)}"><span class="tool-shape-text">${escapeHtml(shapeText)}</span></span>`
       : "";
     const spillHtml = res?.spill
       ? `<div class="tool-spill-meta">Full output (${escapeHtml(formatBytes(res.bytes || 0))}) saved at <code>${escapeHtml(res.spill)}</code></div>`
@@ -1079,13 +1567,19 @@ export function renderSingleItemHtml(
       : "";
     const detailKey = `tool:${it.id}`;
     const isOpen = openDetails?.has(detailKey);
-    const toolTitleAttr = viaPack && pack ? ` title="via pack_call (${escapeHtml(pack)})"` : "";
+    const toolTitleAttr = safeBash
+      ? ` title="${escapeHtml(`bash $ ${cmdText}`)}"`
+      : viaPack && pack
+      ? ` title="via pack_call (${escapeHtml(pack)})"`
+      : "";
+    const displayVerb = safeBash ? safeBash.verb : tool || "tool";
+    const verbTag = safeBash ? `<span class="tool-calm-verb"${toolTitleAttr}>${escapeHtml(displayVerb)}</span>` : `<code${toolTitleAttr}>${escapeHtml(displayVerb)}</code>`;
     return `
       <details class="tool-box${isDenied ? " tool-denied" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr} data-call-id="${escapeHtml(it.call_id || "")}" data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
         <summary>
           <span class="tool-summary-head">
-            <span class="tool-summary-title"><code${toolTitleAttr}>${escapeHtml(tool || "tool")}</code>${targetHint ? ` <code style="color:var(--text-secondary);font-weight:400;">${escapeHtml(targetHint)}</code>` : ""}${summaryNote}</span>
-            <span class="tool-summary-chips">${riskHtml}${hookRewrittenChipHtml}${imgCountChipHtml}${bytesChipHtml}<span class="chip ${statusCls}">${escapeHtml(statusLabel)}</span></span>
+            <span class="tool-summary-title">${verbTag}${targetHint ? ` <code class="tool-target-code">${escapeHtml(targetHint)}</code>` : ""}${summaryNote}</span>
+            <span class="tool-summary-chips">${toolCwdHtml}${riskHtml}${hookRewrittenChipHtml}${imgCountChipHtml}${bytesChipHtml}${statusChipHtml}</span>
           </span>
           ${shapeHtml}
         </summary>
@@ -1118,10 +1612,8 @@ export function renderSingleItemHtml(
     return `
       <details class="recall-box" data-item-id="${escapeHtml(it.id)}"${seqAttr} data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? "open" : ""}>
         <summary>
-          <span class="recall-summary-title">Memory: ${escapeHtml(turnSpan)} <span class="chip">L${lvl}</span>${isEdited ? ` <span class="chip accent">edited</span>` : ""}${isPendingPass ? ` <span class="chip accent recall-pending-chip" title="Ready, takes effect when this pass finishes">ready, takes effect when this pass finishes</span>` : ""}</span>
-          <span style="display:inline-flex;gap:6px;align-items:center;"><button type="button" class="ghost-btn compact-btn job-mini-btn recall-sbs-btn" data-open-recall="${escapeHtml(it.id)}" title="Compare memory side-by-side with original turns">Side-by-side</button>${
-            it.model ? `<code>${escapeHtml(it.model)}</code>` : ""
-          }<span>${escapeHtml(formatClock(it.at))}</span></span>
+          <span class="recall-summary-title">Memory updated <span class="recall-quiet-meta">· ${escapeHtml(turnSpan)} · L${lvl}</span>${isEdited ? ` <span class="recall-quiet-meta">·</span> <span class="recall-edited-tag">edited</span>` : ""}${isPendingPass ? ` <span class="chip accent recall-pending-chip" title="Ready, takes effect when this pass finishes">ready, takes effect when this pass finishes</span>` : ""}</span>
+          <span class="recall-summary-right"><button type="button" class="ghost-btn compact-btn job-mini-btn recall-sbs-btn" data-open-recall="${escapeHtml(it.id)}" title="Compare memory side-by-side with original turns">Side-by-side</button><span>${escapeHtml(formatClock(it.at))}</span>${CHEVRON_DOWN_SVG}</span>
         </summary>
         <div class="recall-content">${renderMarkdown(it.text || "", { knownSlugs })}</div>
       </details>
@@ -1227,10 +1719,10 @@ export function renderSingleItemHtml(
       <section class="approval-card ${decided ? "resolved" : ""}" data-item-id="${escapeHtml(it.id)}"${seqAttr} data-approval-id="${escapeHtml(it.id)}">
         <div class="approval-head">
           <div class="approval-title">
-            <span>${decided ? "✓ Approval resolved" : "🔒 Approval requested"}</span>
-            <span style="font-weight:400;color:var(--text-secondary);">— ${escapeHtml(it.reason || "")}</span>
+            <span class="approval-title-lead">${decided ? "✓ Approval resolved" : "🔒 Approval requested"}</span>
+            ${it.reason ? `<span class="approval-title-reason">${escapeHtml(it.reason)}</span>` : ""}
           </div>
-          <span class="chip ${decided ? "good" : "warn"}">${decided ? escapeHtml(it.decision.choice) : "awaiting decision"}</span>
+          ${decided ? `<span class="chip good">${escapeHtml(it.decision.choice)}</span>` : ""}
         </div>
         ${renderApprovalPreview(it.preview)}
         ${
@@ -1241,8 +1733,8 @@ export function renderSingleItemHtml(
             : `
               <div class="approval-actions">
                 <button type="button" class="good-btn" data-apr-choice="allow_once" data-apr-id="${escapeHtml(it.id)}">Approve once</button>
-                <button type="button" class="primary-btn" data-apr-choice="allow_session" data-apr-id="${escapeHtml(it.id)}">${escapeHtml(scopeLabel)}</button>
-                <button type="button" class="danger-btn" data-apr-toggle-steer="${escapeHtml(it.id)}">Deny / Steer…</button>
+                <button type="button" class="secondary-btn" data-apr-choice="allow_session" data-apr-id="${escapeHtml(it.id)}">${escapeHtml(scopeLabel)}</button>
+                <button type="button" class="secondary-btn approval-deny-quiet" data-apr-toggle-steer="${escapeHtml(it.id)}">Deny / Steer…</button>
               </div>
               <div class="approval-steer-row hidden" id="steer-row-${escapeHtml(it.id)}">
                 <input type="text" class="approval-steer-input" id="steer-note-${escapeHtml(it.id)}" placeholder="Optional redirect note (e.g. 'Don't push yet — add router return first')">
@@ -1271,12 +1763,57 @@ function renderCompactStepsHtml(latestSteps, state) {
   return `
     <details class="steps-pinned" data-detail-key="steps-pinned" ${isOpen ? "open" : ""}>
       <summary class="steps-summary">
-        <span>Steps (${doneCount}/${latestSteps.steps.length})${doing ? ` — ${escapeHtml(doing.text)}` : ""}</span>
-        <span style="font-size:11.5px;color:var(--muted);">toggle</span>
+        <span class="steps-summary-text">Steps (${doneCount}/${latestSteps.steps.length})${doing ? ` — ${escapeHtml(doing.text)}` : ""}</span>
+        ${CHEVRON_DOWN_SVG}
       </summary>
       <ul class="steps-list">${rows}</ul>
     </details>
   `;
+}
+
+export function renderStreamItemsListHtml(items, itemOpts) {
+  if (!Array.isArray(items) || !items.length) return "";
+  const out = [];
+  let i = 0;
+  while (i < items.length) {
+    const it = items[i];
+    if (it && it.type === "recall") {
+      const run = [it];
+      while (i + 1 < items.length && items[i + 1]?.type === "recall") {
+        run.push(items[++i]);
+      }
+      if (run.length >= 2) {
+        const groupKey = `recall-group:${run[0].id}`;
+        const isOpen = Boolean(itemOpts?.openDetails?.has?.(groupKey));
+        const firstSeq = typeof run[0].seq === "number" && Number.isFinite(run[0].seq) ? ` data-item-seq="${run[0].seq}"` : "";
+        const lastTime = formatClock(run[run.length - 1].at);
+        const anyPending = run.some((r) => {
+          const cr = Array.isArray(itemOpts?.contextData?.recalls)
+            ? itemOpts.contextData.recalls.find((x) => x && x.id === r.id)
+            : null;
+          return Boolean(cr?.pending || r.pending);
+        });
+        const pendingHtml = anyPending
+          ? ` <span class="chip accent recall-pending-chip" title="Ready, takes effect when this pass finishes">ready, takes effect when this pass finishes</span>`
+          : "";
+        const innerHtml = run.map((r) => renderSingleItemHtml(r, itemOpts)).join("");
+        out.push(`
+          <details class="recall-group-box"${firstSeq} data-detail-key="${escapeHtml(groupKey)}" ${isOpen ? "open" : ""}>
+            <summary>
+              <span class="recall-summary-title">Memory updated, ${run.length} notes${pendingHtml}</span>
+              <span class="recall-summary-right"><span>${escapeHtml(lastTime)}</span>${CHEVRON_DOWN_SVG}</span>
+            </summary>
+            <div class="recall-group-items">${innerHtml}</div>
+          </details>
+        `);
+        i++;
+        continue;
+      }
+    }
+    out.push(renderSingleItemHtml(it, itemOpts));
+    i++;
+  }
+  return out.join("");
 }
 
 export function extractActivityEntries(items, toolResultsByCallId) {
@@ -1356,10 +1893,7 @@ function renderInspectorNotesHtml(active, state) {
   return `
     <div class="inspector-heading">
       <span>Notes</span>
-      <span style="display:inline-flex;align-items:center;gap:6px;">
-        ${notesText.trim() ? `<span class="chip" title="${notesText.length} / 6000 chars">${notesText.length}c</span>` : ""}
-        <button type="button" class="ghost-btn compact-btn" id="btn-edit-session-notes">${notesText.trim() ? "Edit" : "+ Add"}</button>
-      </span>
+      <button type="button" class="ghost-btn compact-btn" id="btn-edit-session-notes">${notesText.trim() ? "Edit" : "+ Add"}</button>
     </div>
     ${bodyHtml}
   `;
@@ -1693,12 +2227,19 @@ export function renderLocationPillHtml(active, state) {
 
   const pathHtml = renderResponsiveLocationPathHtml(sourcePath);
   const fullPath = tildePath(sourcePath);
+  const cwdSub = formatSessionSubfolder(active);
+  const cwdTip = cwdSub.startsWith("/") ? `${fullPath}${cwdSub}` : cwdSub;
+  const cwdSubHtml = cwdSub
+    ? `<span class="loc-cwd-sub" title="Current shell folder: ${escapeHtml(cwdTip)}">${escapeHtml(
+        cwdSub.startsWith("/") ? cwdSub : ` → ${cwdSub}`
+      )}</span>`
+    : "";
 
   if (place.kind === "tin") {
     return `
       <button type="button" class="location-pill location-pill-direct${openCls}" id="btn-location-pill" aria-haspopup="dialog" aria-expanded="${expandedAttr}" title="Editing ${escapeHtml(fullPath)} directly — click for workspace options">
         <span class="loc-dot-direct" aria-hidden="true"></span>
-        <span class="loc-label">Editing ${pathHtml}</span>
+        <span class="loc-label">Editing ${pathHtml}${cwdSubHtml}</span>
         <span class="loc-caret" aria-hidden="true">▾</span>
       </button>
     `;
@@ -1720,7 +2261,7 @@ export function renderLocationPillHtml(active, state) {
   return `
     <button type="button" class="location-pill location-pill-copy${extraCls}${openCls}" id="btn-location-pill" aria-haspopup="dialog" aria-expanded="${expandedAttr}" title="${escapeHtml(tip)}">
       <span class="loc-icon-copy" aria-hidden="true">${BRANCH_ICON_SVG}</span>
-      <span class="loc-label"><span class="loc-prefix">Copy of </span>${pathHtml}</span>
+      <span class="loc-label"><span class="loc-prefix">Copy of </span>${pathHtml}${cwdSubHtml}</span>
       ${badgeHtml}
       <span class="loc-caret" aria-hidden="true">▾</span>
     </button>
@@ -2099,7 +2640,6 @@ export function renderInspectorToolboxHtml(active) {
     <div class="inspector-section" id="inspector-toolbox-section">
       <div class="inspector-heading">
         <span title="Session-local scripts in $TOOLBOX (headers count under Notes in Context)">Toolbox</span>
-        <span class="chip">${entries.length}</span>
       </div>
       <ul class="inspector-toolbox-list">${rowsHtml}</ul>
     </div>
@@ -2121,23 +2661,19 @@ export function renderInspectorJobsHtml(active) {
     .map((job) => {
       const cmd = String(job.command || "").replace(/\s+/g, " ").trim();
       const shortCmd = cmd.length > 52 ? `${cmd.slice(0, 49)}…` : cmd || job.id;
-      let chipCls = "";
-      let chipLabel = job.state || "unknown";
+      let statusHtml = "";
       if (job.state === "running") {
-        chipCls = "accent";
-        chipLabel = "running";
+        statusHtml = `<span class="job-status-quiet is-running"><span class="job-status-dot is-running" aria-hidden="true"></span>running</span>`;
       } else if (job.state === "exited" && job.exit_code === 0) {
-        chipCls = "good";
-        chipLabel = "exit 0";
+        statusHtml = `<span class="job-status-quiet is-ok"><span class="job-status-dot is-ok" aria-hidden="true"></span>exit 0</span>`;
       } else if (job.state === "exited") {
-        chipCls = "bad";
-        chipLabel = `exit ${job.exit_code ?? "?"}`;
+        statusHtml = `<span class="chip bad">exit ${escapeHtml(String(job.exit_code ?? "?"))}</span>`;
       } else if (job.state === "killed") {
-        chipCls = "warn";
-        chipLabel = "killed";
+        statusHtml = `<span class="chip warn">killed</span>`;
       } else if (job.state === "lost") {
-        chipCls = "bad";
-        chipLabel = "lost";
+        statusHtml = `<span class="chip bad">lost</span>`;
+      } else {
+        statusHtml = `<span class="job-status-quiet">${escapeHtml(job.state || "unknown")}</span>`;
       }
       const dur = formatDuration(job.started, job.ended);
       const startedClk = formatClock(job.started);
@@ -2145,15 +2681,15 @@ export function renderInspectorJobsHtml(active) {
         <div class="inspector-job-card ${job.state === "running" ? "is-running" : ""}" data-job-id="${escapeHtml(job.id)}">
           <div class="inspector-job-top">
             <code class="inspector-job-cmd" title="${escapeHtml(cmd)}">${escapeHtml(shortCmd)}</code>
-            <span class="chip ${chipCls}">${escapeHtml(chipLabel)}</span>
+            ${statusHtml}
           </div>
           <div class="inspector-job-meta">
             <span><code>${escapeHtml(job.id)}</code>${startedClk ? ` · ${escapeHtml(startedClk)}` : ""}${dur ? ` · ${escapeHtml(dur)}` : ""}</span>
             <span class="inspector-job-actions">
-              <button type="button" class="secondary-btn compact-btn job-mini-btn" data-open-job-log="${escapeHtml(job.id)}">Log</button>
+              <button type="button" class="ghost-btn compact-btn job-mini-btn" data-open-job-log="${escapeHtml(job.id)}">Log</button>
               ${
                 job.state === "running"
-                  ? `<button type="button" class="danger-btn compact-btn job-mini-btn" data-kill-job="${escapeHtml(job.id)}">Kill</button>`
+                  ? `<button type="button" class="ghost-btn compact-btn job-mini-btn approval-deny-quiet" data-kill-job="${escapeHtml(job.id)}">Kill</button>`
                   : ""
               }
             </span>
@@ -2167,7 +2703,7 @@ export function renderInspectorJobsHtml(active) {
     <div class="inspector-section" id="inspector-jobs-section">
       <div class="inspector-heading">
         <span>Background Jobs</span>
-        <span class="chip ${running.length ? "accent" : ""}">${running.length ? `${running.length} running · ${jobs.length}` : jobs.length}</span>
+        ${running.length ? `<span class="inspector-meta-quiet is-accent">${running.length} running</span>` : ""}
       </div>
       <div class="inspector-jobs-list">${rowsHtml}</div>
     </div>
@@ -4362,6 +4898,7 @@ export function patchHarnessStream(container, ctx, evt) {
       }
       if (
         !evt.patch ||
+        "cwd" in evt.patch ||
         "workspace_status" in evt.patch ||
         "sandbox_switch" in evt.patch ||
         "state" in evt.patch ||
@@ -4630,21 +5167,17 @@ export function renderHarnessView(container, ctx) {
 
     const contextData = state.contextBySession?.get?.(active.id) || null;
     const activeTurnId = getActiveRunningTurnId(active, items);
-    const streamItemsHtml = items
-      .map((it) =>
-        renderSingleItemHtml(it, {
-          participantById,
-          knownSlugs,
-          toolResultsByCallId,
-          openDetails: state.openDetails,
-          activeSession: active,
-          contextData,
-          state,
-          items,
-          activeTurnId,
-        })
-      )
-      .join("");
+    const streamItemsHtml = renderStreamItemsListHtml(items, {
+      participantById,
+      knownSlugs,
+      toolResultsByCallId,
+      openDetails: state.openDetails,
+      activeSession: active,
+      contextData,
+      state,
+      items,
+      activeTurnId,
+    });
 
     // Model list for inline composer picker
     const availableModels = state.models?.length ? [...state.models] : [];
@@ -5822,7 +6355,7 @@ export function openNewSessionModal(ctx, container, draft = {}) {
   const defaultModel = draft.model || state.preferredModel || active?.model || state.models?.[0]?.id || "deepseek-v4.1-flash";
   const modelList = state.models?.length ? state.models : [{ id: defaultModel, label: defaultModel }];
   const modelOpts = renderModelOptionsHtml(modelList, state.connections, defaultModel);
-  const defaultPath = draft.path || active?.placement?.source || active?.placement?.path || "/home/iodide/ligand";
+  const defaultPath = pickDefaultProjectPath(state, active, draft.path);
   const sbEnabled = areSandboxesEnabled(state);
   let selectedSandbox =
     sbEnabled && (draft.sandbox !== undefined ? Boolean(draft.sandbox) : Boolean(state.preferSandbox));
@@ -5949,6 +6482,7 @@ export function openNewSessionModal(ctx, container, draft = {}) {
   document.querySelector("#new-ses-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const path = normalizeProjectPath(document.querySelector("#ns-path").value.trim() || "/home/iodide/ligand");
+    saveLastProjectPath(path);
     const sandbox = sbEnabled && Boolean(selectedSandbox);
     if (sbEnabled) {
       ctx.setPreferSandbox?.(sandbox);

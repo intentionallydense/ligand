@@ -76,6 +76,11 @@ import {
   patchHarnessStream,
   selectRecalls,
   renderSingleItemHtml,
+  renderStreamItemsListHtml,
+  parseSafeReadOnlyBashCommand,
+  formatRelativeSessionFolder,
+  formatSessionSubfolder,
+  pickDefaultProjectPath,
   renderModelOptionsHtml,
   renderComposerTrayHtml,
   renderSessionRowBadgesHtml,
@@ -1609,10 +1614,11 @@ test("Background Jobs UI: demo getSessionJob/killSessionJob, badges, inspector, 
     (err) => err.status === 404
   );
 
-  // 2. Running-jobs chips & Inspector Jobs section rendering
+  // 2. Running-jobs indicator & Inspector Jobs section rendering (sidebar keeps awaiting approval in color, job count quiet)
   const rowBadges = renderSessionRowBadgesHtml(snap.session);
   assert.match(rowBadges, /⚙ 1 job/);
-  assert.match(rowBadges, /unmerged/);
+  assert.match(rowBadges, /awaiting approval/);
+  assert.doesNotMatch(rowBadges, /unmerged/);
 
   const hdrChips = renderSessionDynamicChipsHtml(snap.session);
   assert.match(hdrChips, /⚙ 1 job running/);
@@ -2131,13 +2137,13 @@ test("Project-State proposals (pending/tainted/accept/dismiss/revert), badges, u
   const api = new LigandApi();
   api.demoMode = true;
 
-  // 1. project_status badges in sidebar, header button, and Inspector
+  // 1. project_status badges live on the Prompts header button and Inspector (omitted from sidebar session rows)
   const snap = await api.getSession("ses_01JFOODO002");
   const ses = snap.session;
   assert.deepEqual(ses.project_status, { pending_proposals: 2, stale_refs: 1 });
   const rowBadges = renderSessionRowBadgesHtml(ses);
-  assert.match(rowBadges, /2 proposal/);
-  assert.match(rowBadges, /1 stale/);
+  assert.doesNotMatch(rowBadges, /proposal/);
+  assert.doesNotMatch(rowBadges, /stale/);
   assert.match(renderPromptButtonBadgeHtml(ses), /prompt-btn-badge accent/);
 
   // Usage kind 'project' is ordered in USAGE_KIND_ORDER and rendered in Inspector Usage
@@ -5482,7 +5488,7 @@ test("Session Toolbox (session.toolbox): rendering, empty hiding, XSS escaping, 
   const tbHtml = renderInspectorToolboxHtml(ses);
   assert.match(tbHtml, /id="inspector-toolbox-section"/);
   assert.match(tbHtml, />Toolbox</);
-  assert.match(tbHtml, /<span class="chip">2<\/span>/);
+  assert.doesNotMatch(tbHtml, /<span class="chip">2<\/span>/);
   assert.match(tbHtml, /class="inspector-toolbox-name"[^>]*>rows\.sh<\/code>/);
   assert.match(tbHtml, /Counts rows in CSV files\nUsage: rows\.sh &lt;file&gt;/);
   assert.match(tbHtml, /class="inspector-toolbox-name"[^>]*>quick_grep\.py<\/code>/);
@@ -6801,4 +6807,130 @@ test("Live server: Board E2E (unconfigured 404, 4 origins incl. door key 'sylvia
   } finally {
     rmSync(rootDir, { recursive: true, force: true });
   }
+});
+
+test("Wave 2: strict read-only bash parser, consecutive memory grouping, session.cwd / tool_call.cwd, and last-project default", () => {
+  // 1. Positive safe read/search/list bash commands
+  assert.deepEqual(parseSafeReadOnlyBashCommand("rg -n 'Move_Checklist|old_eval' web/ server/"), {
+    kind: "search",
+    verb: "Search",
+    detail: "‘Move_Checklist|old_eval’ in web/, server/",
+  });
+  assert.deepEqual(parseSafeReadOnlyBashCommand("cd ~/projects/ligand && sed -n '1,60p' server/ligand/loop.py"), {
+    kind: "read",
+    verb: "Read",
+    detail: "server/ligand/loop.py · lines 1–60 (in ~/projects/ligand)",
+  });
+  assert.deepEqual(parseSafeReadOnlyBashCommand("nl -ba server.py | sed -n '10,40p'"), {
+    kind: "read",
+    verb: "Read",
+    detail: "server.py · lines 10–40",
+  });
+  assert.deepEqual(parseSafeReadOnlyBashCommand("head -n 50 README.md"), {
+    kind: "read",
+    verb: "Read",
+    detail: "README.md · first 50 lines",
+  });
+  assert.deepEqual(parseSafeReadOnlyBashCommand("rg --files -g '*.py' server/"), {
+    kind: "list",
+    verb: "List files",
+    detail: "server/ (*.py)",
+  });
+  assert.deepEqual(parseSafeReadOnlyBashCommand("find . -maxdepth 2 -name '*.py'"), {
+    kind: "list",
+    verb: "Find",
+    detail: "*.py in .",
+  });
+
+  // 2. Adversarial or ambiguous commands MUST return null (always rendered raw!)
+  const unsafeCommands = [
+    "sed -i 's/a/b/' foo.py",
+    "sed -n '1,10p;1e id' foo.py",
+    "sed -n '1,10w /tmp/out' foo.py",
+    "rg --pre=sh pattern .",
+    "rg --pre-glob='*.py' pattern .",
+    "find . -name '*.tmp' -delete",
+    "find . -name '*.py' -exec rm {} +",
+    "find . -fprint /tmp/list",
+    "cat foo.py > bar.py",
+    "cat foo.py >> bar.py",
+    "grep -rn foo src/ && rm -rf build",
+    "grep -rn foo src/ ; echo pwn",
+    "grep -rn foo src/ || true",
+    "cat $(whoami)",
+    "cat `id`",
+    'cat "$HOME/.ssh/id_ed25519"',
+    "LD_PRELOAD=/tmp/evil.so ls",
+    "/tmp/rg pattern .",
+    "tail -f server.log",
+    "rg pattern . | sh",
+  ];
+  for (const cmd of unsafeCommands) {
+    assert.equal(parseSafeReadOnlyBashCommand(cmd), null, `must reject unsafe command: ${cmd}`);
+  }
+
+  // 3. Consecutive recall grouping into "Memory updated, 2 notes" + tool_call.cwd + no [done] pill
+  const activeSession = {
+    id: "ses_w2",
+    owner: "ptc_sylvia",
+    handle: "amber-finch",
+    model: "deepseek-v4.1-flash",
+    placement: {
+      kind: "sandbox",
+      workspace: "worktree",
+      path: "/home/iodide/.cache/ligand/sandboxes/amber-finch",
+      source: "/home/iodide/projects/ligand",
+    },
+    cwd: "/home/iodide/.cache/ligand/sandboxes/amber-finch/server",
+    workspace_status: { pending: false },
+  };
+  assert.equal(formatSessionSubfolder(activeSession), "/server");
+  const locHtml = renderLocationPillHtml(activeSession, { locationPopoverOpen: false });
+  assert.match(locHtml, /loc-cwd-sub[^>]*>\/server</);
+  assert.doesNotMatch(locHtml, /\.cache\/ligand\/sandboxes/);
+
+  const items = [
+    { id: "r1", seq: 1, type: "recall", level: 1, from_turn: 1, to_turn: 1, text: "Note 1", at: "2026-12-17T00:01:00Z" },
+    { id: "r2", seq: 2, type: "recall", level: 2, from_turn: 1, to_turn: 1, text: "Note 2", at: "2026-12-17T00:02:00Z" },
+    {
+      id: "tc1",
+      seq: 3,
+      type: "tool_call",
+      call_id: "c1",
+      tool: "bash",
+      args: { command: "sed -n '1,25p' loop.py" },
+      cwd: "/home/iodide/.cache/ligand/sandboxes/amber-finch/server",
+      status: "done",
+    },
+  ];
+  const trMap = new Map([["c1", { id: "tr1", type: "tool_result", call_id: "c1", ok: true, text: "1: ...", bytes: 4096 }]]);
+  const streamHtml = renderStreamItemsListHtml(items, {
+    participantById: new Map([["ptc_sylvia", { id: "ptc_sylvia", kind: "human", display: "Sylvia" }]]),
+    knownSlugs: new Set(),
+    toolResultsByCallId: trMap,
+    openDetails: new Set(),
+    activeSession,
+    contextData: null,
+    state: { me: { id: "ptc_sylvia", kind: "human" } },
+    items,
+  });
+  assert.match(streamHtml, /Memory updated, 2 notes/);
+  assert.match(streamHtml, /data-open-recall="r1"/);
+  assert.match(streamHtml, /data-open-recall="r2"/);
+  assert.match(streamHtml, /tool-calm-verb[^>]*>Read<\/span>/);
+  assert.match(streamHtml, /loop\.py · lines 1–25/);
+  assert.match(streamHtml, /in \.\/server/);
+  assert.doesNotMatch(streamHtml, />done<\/span>/);
+
+  // 4. pickDefaultProjectPath skips bare /home/iodide one-offs and remembers most recent real project
+  const picked = pickDefaultProjectPath(
+    {
+      sessions: [
+        { id: "s_home", updated: "2026-12-17T00:10:00Z", placement: { kind: "tin", path: "/home/iodide" } },
+        { id: "s_proj", updated: "2026-12-17T00:05:00Z", placement: { kind: "tin", path: "/home/iodide/projects/ligand" } },
+      ],
+    },
+    { id: "s_home", placement: { kind: "tin", path: "/home/iodide" } }
+  );
+  assert.equal(picked, "/home/iodide/projects/ligand");
 });

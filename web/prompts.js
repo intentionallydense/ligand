@@ -878,18 +878,15 @@ export function renderInspectorProjectStateHtml(active, state) {
   const pendingCount = Math.max(Number(ps.pending_proposals || 0), pending.length);
   const staleCount = ps.stale_refs;
 
-  const statusChips = [
+  const statusParts = [
     pendingCount > 0
-      ? `<span class="chip accent" title="Pending AGENTS.md proposals">${pendingCount} pending</span>`
+      ? `<span class="inspector-meta-quiet is-accent" title="Pending AGENTS.md proposals">${pendingCount} pending</span>`
       : "",
     typeof staleCount === "number" && staleCount > 0
-      ? `<span class="chip warn" title="Missing file references in AGENTS.md">${staleCount} stale</span>`
-      : typeof staleCount === "number" && staleCount === 0 && !isSandboxed
-      ? `<span class="chip good" title="No missing file refs in AGENTS.md">clean</span>`
+      ? `<span class="inspector-meta-quiet is-warn" title="Missing file references in AGENTS.md">${staleCount} stale</span>`
       : "",
-  ]
-    .filter(Boolean)
-    .join("");
+  ].filter(Boolean);
+  const statusChips = statusParts.length ? statusParts.join(`<span class="inspector-meta-dot" aria-hidden="true">·</span>`) : "";
 
   const runDisabled = isSandboxed || active.state === "running";
   const runTitle = isSandboxed
@@ -907,9 +904,7 @@ export function renderInspectorProjectStateHtml(active, state) {
     `
     : "";
 
-  const sandboxNoteHtml = isSandboxed
-    ? `<div class="inspector-empty">Auto project-state pass is disabled in sandboxed sessions (edits to <code>AGENTS.md</code> merge with your sandbox).</div>`
-    : "";
+  const sandboxNoteHtml = "";
 
   const pendingCardsHtml = pending
     .map((p) => {

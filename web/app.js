@@ -49,6 +49,17 @@ function loadInspectorOpen() {
   }
 }
 
+function loadInitialOpenDetails() {
+  try {
+    if (typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth <= 820) {
+      return new Set();
+    }
+  } catch (_) {
+    // ignore
+  }
+  return new Set(["steps-pinned"]);
+}
+
 function loadPreferSandbox() {
   try {
     if (typeof localStorage !== "undefined") {
@@ -103,7 +114,7 @@ const state = {
   pendingInputClientId: null,
   pendingAttachments: [],
   stepsExpanded: true,
-  openDetails: new Set(["steps-pinned"]),
+  openDetails: loadInitialOpenDetails(),
   streamPinnedToBottom: true,
   inspectorOpen: loadInspectorOpen(),
   mobileSidebarOpen: false,

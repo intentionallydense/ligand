@@ -849,8 +849,9 @@ export function renderInspectorContextHtml(active, items, state) {
     ? `Estimated from session tokens-per-char ratio (${formatExactTokens(layout.used)} tokens)`
     : `Exact prompt token count reported by provider (${formatExactTokens(layout.used)} tokens)`;
 
+  const cachePctNum = ctxData.cache ? Math.round(Number(ctxData.cache.hit_rate || 0) * 100) : null;
   const cacheChipHtml = ctxData.cache
-    ? `<span class="chip good ctx-cache-chip" title="${Number(ctxData.cache.cached_tokens || 0).toLocaleString("en-US")} / ${Number(ctxData.cache.prompt_tokens || 0).toLocaleString("en-US")} prompt tokens cached">cache ${Math.round(Number(ctxData.cache.hit_rate || 0) * 100)}%</span>`
+    ? `<span class="ctx-cache-meta" title="${Number(ctxData.cache.cached_tokens || 0).toLocaleString("en-US")} / ${Number(ctxData.cache.prompt_tokens || 0).toLocaleString("en-US")} prompt tokens cached"><span class="ctx-cache-dot" aria-hidden="true"></span>cache ${cachePctNum}%</span>`
     : "";
 
   const foldDisabled = Boolean(ctxData.folding || active.state === "running" || !writable);

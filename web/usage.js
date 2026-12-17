@@ -133,12 +133,11 @@ function renderGroupKeyCell(g, group, sessionMap) {
   }
   if (group === "model") {
     const connHtml = g.connection
-      ? `<span class="chip usage-conn-chip">${escapeHtml(g.connection)}</span>`
+      ? `<span class="usage-conn-meta" title="Connection: ${escapeHtml(g.connection)}">${escapeHtml(g.connection)}</span>`
       : "";
     return `
       <div class="usage-key-cell">
-        <code class="usage-key-code">${escapeHtml(g.key || "—")}</code>
-        ${connHtml}
+        <code class="usage-key-code">${escapeHtml(g.key || "—")}</code>${connHtml}
       </div>
     `;
   }
@@ -202,21 +201,37 @@ export async function renderUsageView(container, ctx, route = {}) {
     const maxTotal = groups.reduce((acc, g) => Math.max(acc, g.total_tokens || 0), 0);
 
     const cachePct = formatCachePct(totals.cached_tokens, totals.prompt_tokens);
+    const cacheRatio =
+      totals.cached_tokens != null && totals.prompt_tokens > 0
+        ? Math.min(100, Math.max(0, (Number(totals.cached_tokens) / Number(totals.prompt_tokens)) * 100))
+        : null;
+    const promptMiniBarHtml =
+      cacheRatio !== null
+        ? `<div class="usage-kpi-bar" aria-hidden="true"><div class="usage-kpi-bar-fill seg-cached" style="width:${cacheRatio.toFixed(1)}%;"></div></div>`
+        : "";
     const promptSubHtml =
       totals.cached_tokens !== null && totals.cached_tokens !== undefined
-        ? `Cached ${renderTokenSpan(totals.cached_tokens)}${cachePct ? ` <span class="usage-kpi-pct">(${escapeHtml(cachePct)} hit)</span>` : ""}`
+        ? `Cached ${renderTokenSpan(totals.cached_tokens)}${cachePct ? ` <span class="usage-kpi-pct">· ${escapeHtml(cachePct)}</span>` : ""}`
         : `Cached <span class="tok-num tok-null">—</span>`;
 
+    const reasoningRatio =
+      totals.reasoning_tokens != null && totals.completion_tokens > 0
+        ? Math.min(100, Math.max(0, (Number(totals.reasoning_tokens) / Number(totals.completion_tokens)) * 100))
+        : null;
+    const completionMiniBarHtml =
+      reasoningRatio !== null
+        ? `<div class="usage-kpi-bar" aria-hidden="true"><div class="usage-kpi-bar-fill seg-completion" style="width:${reasoningRatio.toFixed(1)}%;"></div></div>`
+        : "";
     const completionSubHtml =
       totals.reasoning_tokens !== null && totals.reasoning_tokens !== undefined
         ? `Reasoning ${renderTokenSpan(totals.reasoning_tokens)}`
-        : `reasoning <span class="tok-num tok-null">—</span>`;
+        : `Reasoning <span class="tok-num tok-null">—</span>`;
 
     const callsSubHtml =
       totals.unreported > 0
-        ? `<span class="chip warn usage-unrep-chip">${totals.unreported} unreported</span>`
+        ? `<span class="usage-unrep-text" title="${totals.unreported} call(s) reported no token counts">${totals.unreported} unreported*</span>`
         : totals.calls > 0
-        ? `All calls reported`
+        ? `All reported`
         : `No calls in range`;
 
     const groupUnit = group === "day" ? "day" : group === "model" ? "model" : "session";
@@ -264,16 +279,16 @@ export async function renderUsageView(container, ctx, route = {}) {
       const rowsHtml = groups
         .map((g) => {
           const rowCachePct = formatCachePct(g.cached_tokens, g.prompt_tokens);
-          const unrepHtml =
+          const unrepMarkHtml =
             g.unreported > 0
-              ? ` <span class="chip warn usage-unrep-chip" title="${g.unreported} call(s) reported no token counts">${g.unreported} unreported</span>`
-              : "";
+              ? `<span class="usage-unrep-mark" title="${g.unreported} call${g.unreported === 1 ? "" : "s"} reported no token counts" aria-label="${g.unreported} unreported">*</span>`
+              : `<span class="usage-unrep-spacer" aria-hidden="true"></span>`;
           return `
             <tr>
               <td class="usage-col-key">${renderGroupKeyCell(g, group, sessionMap)}</td>
               <td class="usage-col-bar">${renderProportionBarHtml(g, maxTotal)}</td>
-              <td class="usage-col-num">
-                <span class="tok-num">${g.calls.toLocaleString("en-US")}</span>${unrepHtml}
+              <td class="usage-col-num usage-col-calls">
+                <span class="tok-num">${g.calls.toLocaleString("en-US")}</span>${unrepMarkHtml}
               </td>
               <td class="usage-col-num">${renderTokenSpan(g.prompt_tokens)}</td>
               <td class="usage-col-num">
@@ -288,6 +303,8 @@ export async function renderUsageView(container, ctx, route = {}) {
         })
         .join("");
 
+      const unrepHint = totals.unreported > 0 ? `<span class="usage-unrep-legend">* ${totals.unreported} unreported</span> · ` : "";
+
       bodyContentHtml = `
         <section class="usage-table-card">
           <div class="usage-table-head">
@@ -296,7 +313,7 @@ export async function renderUsageView(container, ctx, route = {}) {
               <span class="usage-legend-item"><span class="usage-swatch seg-uncached"></span>Uncached prompt</span>
               <span class="usage-legend-item"><span class="usage-swatch seg-completion"></span>Completion</span>
             </div>
-            <span class="usage-table-hint">Hover counts for exact integers · <code>—</code> = not reported</span>
+            <span class="usage-table-hint">${unrepHint}Hover for exact counts · <code>—</code> not reported</span>
           </div>
           <div class="usage-table-wrap">
             <table class="usage-table">
@@ -341,10 +358,10 @@ export async function renderUsageView(container, ctx, route = {}) {
               <button type="button" class="usage-seg-btn ${group === "session" ? "active" : ""}" data-usage-group="session">By Session</button>
             </div>
 
-            <div class="usage-quick-pills" role="group" aria-label="Quick date ranges">
-              <button type="button" class="usage-pill-btn ${isAllTime ? "active" : ""}" data-usage-range="all">All time</button>
-              <button type="button" class="usage-pill-btn ${isLast7d ? "active" : ""}" data-usage-range="7d">Last 7d</button>
-              <button type="button" class="usage-pill-btn ${isToday ? "active" : ""}" data-usage-range="today">Today UTC</button>
+            <div class="usage-segmented" role="group" aria-label="Quick date ranges">
+              <button type="button" class="usage-seg-btn ${isAllTime ? "active" : ""}" data-usage-range="all">All time</button>
+              <button type="button" class="usage-seg-btn ${isLast7d ? "active" : ""}" data-usage-range="7d">7d</button>
+              <button type="button" class="usage-seg-btn ${isToday ? "active" : ""}" data-usage-range="today">Today</button>
             </div>
           </div>
 
@@ -377,11 +394,13 @@ export async function renderUsageView(container, ctx, route = {}) {
           <div class="usage-kpi-card">
             <div class="usage-kpi-label">Prompt Tokens</div>
             <div class="usage-kpi-value">${renderTokenSpan(totals.prompt_tokens)}</div>
+            ${promptMiniBarHtml}
             <div class="usage-kpi-sub">${promptSubHtml}</div>
           </div>
           <div class="usage-kpi-card">
             <div class="usage-kpi-label">Completion Tokens</div>
             <div class="usage-kpi-value">${renderTokenSpan(totals.completion_tokens)}</div>
+            ${completionMiniBarHtml}
             <div class="usage-kpi-sub">${completionSubHtml}</div>
           </div>
           <div class="usage-kpi-card">
