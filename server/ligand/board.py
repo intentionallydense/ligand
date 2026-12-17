@@ -68,6 +68,7 @@ class Board:
         self.store, self.owner = store, owner
         self.importing: str | None = None      # why nobody can post yet (see load_old)
         self._still: tuple[int, dict[str, bool]] = (-1, {})      # see paused
+        self.members = lambda thread: []       # swarm.py: the sessions of the swarm whose thread it is
         self.on_post = lambda p: None          # delivery.py: called after a new post, without any lock
         with store.lock:
             store.db.executescript(TABLES)
@@ -94,9 +95,10 @@ class Board:
     # ---- writing ----------------------------------------------------------------------------------------------
     def post(self, who: tuple[str, dict], body: str, subject: str = "", reply_to: int | None = None,
              client_id: str | None = None, turn: str | None = None, seen_id: int | None = None,
-             show: int | None = None) -> tuple[dict, list[dict], bool]:
+             show: int | None = None, to: list[str] = (), also=None, then=None) -> tuple[dict, list[dict], bool]:
         """(the post, what others wrote in the thread that this writer hadn't seen, whether it is new). Posts have one order:
         whatever is in `missed` came first. seen_id: the newest post of the thread that the writer had in view (else: what is stored).
+        to: sessions it is for besides those it says itself. also(post): more to store in the same step; then(): what to do right after it.
         show: only so many of `missed` will be shown (the oldest, as the first claim holds), so the rest still counts as unread."""
         origin, author = who
         if not isinstance(body, str) or not isinstance(subject, str):
@@ -147,9 +149,13 @@ class Board:
                 st.db.execute("INSERT INTO board_posts VALUES(?,?,?)", (pid, thread, canon(p)))
                 st._append("board.posted", {"post": p, "thread_subject": subject if reply_to is None else self.subject(thread)}, actor=author.get("participant") or author.get("session"))
                 self._see(key, thread, missed[show - 1]["id"] if show and len(missed) > show else pid)
-                st.db.executemany("INSERT INTO board_for VALUES(?,?,'waiting',NULL)", [(pid, sid) for sid in self.targets(p, parent)])
+                st.db.executemany("INSERT INTO board_for VALUES(?,?,'waiting',NULL)", [(pid, sid) for sid in dict.fromkeys([*to, *self.targets(p, parent)])])
+                if also:
+                    also(p)
             self.posts.append(p)
             self.by_id[pid] = p
+            if then:
+                then()
             st.cv.notify_all()
         self.on_post(p)
         return p, missed, True
@@ -157,7 +163,8 @@ class Board:
     # ---- who it is for (delivery.py brings it there) ------------------------------------------------------------
     def targets(self, p: dict, parent: dict | None) -> list[str]:
         """Sessions a post is for: those it names, the one it directly answers, and for a post of the owner that names nobody
-        (or @all) every session that has posted in the thread."""
+        (or @all) every session that has posted in the thread. In a swarm's thread its members belong to it from the start, and they
+        may say @all, too."""
         if p["origin"] == "unverified":
             return []      # anyone on the machine can be that: it is news, nothing more
         handles = {str(self.store.session_handle(s["id"])).lower(): s["id"] for s in self.store.sessions()} if p["mentions"] else {}
@@ -165,6 +172,9 @@ class Board:
         others = {x["handle"].lower() for x in self.store.participants()} & set(p["mentions"])      # (@dataclass names nobody)
         if p["origin"] == "person" and ("all" in p["mentions"] or not out and not others):
             out += [x["author"]["session"] for x in self.posts if x["thread"] == p["thread"] and x["author"].get("session")]
+            out += self.members(p["thread"])
+        elif "all" in p["mentions"] and p["author"].get("session") in (team := self.members(p["thread"])):
+            out += team
         if parent and parent["author"].get("session"):
             out.append(parent["author"]["session"])
         return [s for s in dict.fromkeys(out) if s != p["author"].get("session") and self.store.session(s)]

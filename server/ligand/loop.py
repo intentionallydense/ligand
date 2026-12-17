@@ -26,6 +26,7 @@ from . import toolbox as TB
 from . import transcript as TR
 from . import packs as PK
 from . import board as B
+from . import swarm as SWM
 from .delivery import Delivery
 from . import tools as T
 from . import usage as U
@@ -301,7 +302,8 @@ class Runner:
         self.board = B.Board(store, lambda: self.project.owner()) if board else None
         self.delivery = Delivery(self, self.board) if board else None
         if board:
-            self.board.on_post = self.delivery.posted
+            self.board.on_post = self._posted
+        self.swarms = SWM.Swarms(self, self.board) if board else None
         self.packs = {**({"wiki": WIKI_PACK} if wiki else {}), **({"board": BOARD_PACK} if board else {})} \
             if tool_packs else {}   # config `tool_packs`: false = every tool in full
         self.transcript = TR.Writer(self)
@@ -329,6 +331,8 @@ class Runner:
         self.executor = executor or local_executor   # RemoteExecutor(socket) in production
         self.hooks: H.Hooks | None = None             # Claude-Code-compatible hooks (__main__ sets them up)
         self.hook_started: set[str] = set()           # sessions whose SessionStart hooks ran in this process
+        self.pausing: set[str] = set()                # sessions whose turn is being stopped because their swarm is paused
+        self.after_pause: dict[str, str] = {}         # session -> what to tell it when that turn has ended, as the swarm goes on already
         self.pressed: dict[str, str] = {}            # session -> when a person pressed Stop, until that turn has ended
         self.saw: dict[str, int] = {}                 # session -> last item seq in the running turn's latest request
         self.empty: dict[str, int] = {}               # session -> empty replies in a row in the running turn
@@ -397,6 +401,8 @@ class Runner:
                     self.store.record_usage({"session": sid, "turn": turn, "kind": kind, "model": model,
                                              "connection": conn, "started": started, "ended": now(),
                                              "finish": finish, **U.normalize(raw), **size})
+                    if self.swarms and sid:
+                        self.swarms.spent(sid)
                     if kind == "turn":
                         M.changed(self.store, sid)
                 except Exception:  # noqa: BLE001 - accounting must never break a turn
@@ -563,6 +569,23 @@ class Runner:
             self.pressed[sid] = now()      # a second Stop counts, too: it is their last word
             ev.set()
         return bool(ev)
+
+    def pause(self, sid: str) -> None:
+        """Stop the session's turn as its swarm is paused. Not the owner's Stop: it may be woken again once the swarm goes on."""
+        with self.lock:
+            self.after_pause.pop(sid, None)
+            ev = self.active.get(sid)
+            if ev and not ev.is_set():
+                self.pausing.add(sid)
+                ev.set()
+
+    def _posted(self, p: dict) -> None:
+        """After every post on the board, with no lock held."""
+        try:
+            self.swarms.posted(p)
+        except Exception as e:  # noqa: BLE001 - the post is stored and has to reach whom it is for
+            self.store.emit("swarm.error", {"thread": p["thread"], "error": f"{type(e).__name__}: {e}"[:300]})
+        self.delivery.posted(p)
 
     def busy(self, sid: str) -> bool:
         with self.lock:
@@ -976,6 +999,7 @@ class Runner:
                                                       "message to go on"})
             if cancel.is_set():   # `interrupted` also tells jobs.py not to wake the session until a human writes
                 st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice",
+                            {"kind": "info", "text": "paused with the swarm", "paused": True} if sid in self.pausing and sid not in self.pressed else
                             {"kind": "info", "text": "interrupted", "interrupted": True,
                              **({"pressed": self.pressed[sid]} if sid in self.pressed else {})})      # what she writes after that counts
         except Exception as e:  # noqa: BLE001 - surface every loop failure in the session
@@ -994,6 +1018,8 @@ class Runner:
             s = st.session(sid)
             if s["state"] != "rate_limited":
                 st.update_session(sid, {"state": "idle"})
+            if self.swarms:
+                self.swarms.turn_ended(sid)
             nxt = None
             if self.hooks:
                 self.hooks.stop_blocks.pop(sid, None)
@@ -1001,6 +1027,8 @@ class Runner:
                 self.active.pop(sid, None)
                 self.active_turn.pop(sid, None)
                 self.pressed.pop(sid, None)
+                self.pausing.discard(sid)
+                go_on = self.after_pause.pop(sid, None)
                 queued = self.queue.pop(sid, [])
                 failed = self.failed.pop(sid, None)
                 self.empty.pop(sid, None)
@@ -1028,6 +1056,8 @@ class Runner:
                     if live and live[-1]["type"] == "message" and live[-1].get("role") == "assistant":
                         say_late(nxt["id"])
                     self.start_turn(sid, nxt)
+                elif go_on and self.swarms._go_on(sid, go_on):
+                    pass
                 else:
                     # a steer or a job's exit notice that came after the model's last call, or during it (its answer is
                     # recorded after it then), would go unanswered: answer it now. Never again and again: only if the

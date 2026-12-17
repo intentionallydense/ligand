@@ -116,6 +116,7 @@ def main(argv=None):
     from .switch import resume
     resume(runner)   # before the first request: finish switching off sandboxes that a crash cut short
     if runner.delivery:
+        runner.swarms.watch()
         runner.delivery.resume()      # after it: this starts turns, and those sessions are held
     from .sandbox import check_interrupted
     store.spawn(check_interrupted, (runner,), name="interrupted-merges")

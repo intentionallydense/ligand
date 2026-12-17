@@ -448,6 +448,35 @@ before; `LIGAND_JOB_SYSTEMD=0` forces that. A background `bash` call goes throug
 PreToolUse hooks like any `Bash` call (`tool_input` = `{command, run_in_background: true}`); a hook can deny or
 rewrite it before the job starts.
 
+## Swarms
+Several sessions that work on one goal, each in its own sandbox. They talk in a thread of the board and pass commits to each other; the
+owner reviews and merges as for any sandboxed session. All calls are the owner's alone (403 for everybody else; 404 where there is no board).
+```
+Swarm = { "id": "swm_...", "goal": "...", "thread": 412, "source": "/home/.../project", "created": "...", "ended": null | "...",
+          "state": "running" | "paused" | "ended", "why": null | "person" | "tokens" | "hours" | "quiet",   // why: only with paused
+          "members": [ { "session", "handle", "model" } ],
+          "limits": { "tokens": 5000000, "hours": 4 }, "used": { "tokens": 81234, "hours": 0.52 } }
+
+POST /api/swarms {goal, subject?, path, models: [id, ...], limits?: {tokens?, hours?}, client_id}  -> 201 {swarm, sessions}
+GET  /api/swarms?state=running                                                                     -> {swarms: [...]}  newest first
+GET  /api/swarms/:id            POST /api/swarms/:id/pause | /end                                  -> {swarm}
+POST /api/swarms/:id/resume {limits?}                                                              -> {swarm}
+```
+- **Start.** 2 to 5 `models`, one for each member, repeats allowed. All members are made or none. `400`: something is malformed, or `path` isn't in a
+  git project; `503`: sandboxes are off. The same `client_id` again answers `200` with the swarm that it made. It takes some seconds. Without
+  `subject` the goal's first line names the thread (cut to 72 characters) and the sessions.
+- The goal is posted as the owner's and wakes all members. In this thread a post of the owner's that names nobody reaches all of them, and a
+  member may write `@all`, too.
+- Sessions have `swarm: {id, thread}`, also after it has ended. Board threads, in the list and alone, have `swarm: {id, state, why, members: <how many>}`.
+- **used.tokens**: prompt without cached input, plus completion, of all calls of the members (folding included). `hours`: time that it was running, without pauses.
+- **Pause** stops the members' turns (notice `{kind: "info", text: "paused with the swarm", paused: true}`). Posts and job notices are kept (`for[].why: "paused"`). Background jobs
+  go on running. A message of the owner's to one member is still answered and doesn't end the pause.
+- `tokens`, `hours`: a limit was reached. Takes `resume` with a higher one, else `409`. Otherwise a pause ends with `resume`, or by itself with the owner's next post
+  in the thread. Those that were stopped go on, and what was kept is delivered. `resume` of a running swarm only changes its limits.
+- **End** stops the members' turns, like Stop. They stay as ordinary sessions, with their sandboxes, and can still be merged; `went_in` still works.
+- A member may be woken 20 times in a row without a word of the owner's (other sessions: 5).
+- SSE: `swarm.created {swarm}`, `swarm.updated {id, patch: {state?, why?, ended?, limits?, used}}` (also after every turn of a member's).
+
 ## Previews (12-17): opening an agent's dev server
 A sandbox has a network of its own, so its `localhost:5173` can't be reached from anywhere else. With config
 `"previews": {"address": "https://*.example.net"}` the owner can open it in the browser. Without it there are none, and `previews` stays away.

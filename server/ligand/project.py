@@ -24,6 +24,7 @@ import time
 
 from . import memory as M
 from . import skills as SK
+from . import swarm as SWM
 from . import toolbox as TB
 from . import transcript as TR
 from .store import new_id, now
@@ -326,6 +327,9 @@ class Project:
         note = sandbox_note(session.get("placement") or {})
         if note:
             parts.append(("base", note))
+        team = SWM.note(session, self.runner.swarms, self.store.session_handle)
+        if team:
+            parts.append(("base", team))
         for f in self.in_prompt(snap.get("files")):
             if f["kind"] == "house":
                 parts.append(("house", f'<house path="{f["path"]}">\n(Shared by every agent on tin.)\n'

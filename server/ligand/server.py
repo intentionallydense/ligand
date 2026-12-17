@@ -23,6 +23,7 @@ from . import search as S
 from .loop import Runner
 from .wiki import WikiError
 from .board import BoardError
+from .swarm import SwarmError
 from . import skills as SK
 from .previews import Previews, cookies
 from .project import ProjectError
@@ -90,6 +91,10 @@ class Api:
             ("GET", r"/api/board/search", self.board_search),
             ("GET", r"/api/board/posts", self.board_posts),
             ("POST", r"/api/board/posts", self.board_post),
+            ("GET", r"/api/swarms", self.list_swarms),
+            ("POST", r"/api/swarms", self.start_swarm),
+            ("GET", r"/api/swarms/(swm_\w+)", self.get_swarm),
+            ("POST", r"/api/swarms/(swm_\w+)/(pause|resume|end)", self.change_swarm),
             # system prompt: base text (DB), house rules + project instructions (real files, via the worker)
             ("GET", r"/api/prompt/base", self.get_base_prompt),
             ("PUT", r"/api/prompt/base", self.put_base_prompt),
@@ -393,13 +398,15 @@ class Api:
         r = self.board.threads(me["id"], self._q(q, "q", ""), self._q(q, "tag", ""), int(before) if before else None, limit)
         paused = self.board.paused(self.runner.jobs.wake_blocked, [t["id"] for t in r["threads"]])
         last = {p["id"]: p for p in self.board.with_for([t["last"] for t in r["threads"]])}
-        return 200, {**r, "threads": [{**t, "last": last[t["last"]["id"]], "wakes_paused": paused.get(t["id"], [])} for t in r["threads"]],
+        return 200, {**r, "threads": [{**t, "last": last[t["last"]["id"]], "wakes_paused": paused.get(t["id"], []),
+                                              **self.runner.swarms.mark(t["id"])} for t in r["threads"]],
                      **({"closed": self.board.importing} if self.board.importing else {})}
 
     def board_thread(self, me, body, q, n):
         posts = self.board.thread(int(n))
         return 200, {"thread": {"id": posts[0]["id"], "subject": posts[0]["subject"],
-                                "wakes_paused": self.board.paused(self.runner.jobs.wake_blocked, [posts[0]["id"]]).get(posts[0]["id"], [])}, "posts": self.board.with_for(posts),
+                                "wakes_paused": self.board.paused(self.runner.jobs.wake_blocked, [posts[0]["id"]]).get(posts[0]["id"], []),
+                                **self.runner.swarms.mark(posts[0]["id"])}, "posts": self.board.with_for(posts),
                      "seen_id": self.board.seen(me["id"], posts[0]["id"])}
 
     def board_seen(self, me, body, q, n):
@@ -416,6 +423,46 @@ class Api:
         p, missed, new = self.board.post(self.board.participant_author(me, body.get("says")), body.get("body", ""), body.get("subject", ""),
                                          body.get("reply_to"), body.get("client_id"), seen_id=body.get("seen_id"))
         return 201 if new else 200, {"post": self.board.with_for([p])[0], "missed": missed}
+
+    # ---- swarms (swarm.py) ------------------------------------------------------------------------------------------
+    def _swarms(self, me):
+        """Starting some agents and spending on them is the owner's alone."""
+        self.board      # 404 if there is none
+        if self.board.participant_author(me)[0] != "person":
+            raise SwarmError(403, "only the owner of this ligand can do that")
+        return self.runner.swarms
+
+    def list_swarms(self, me, body, q):
+        return 200, {"swarms": [w for w in self._swarms(me).list(self._q(q, "state"))]}
+
+    def get_swarm(self, me, body, q, wid):
+        sws = self._swarms(me)
+        return 200, {"swarm": sws.view(sws.get(wid))}
+
+    def start_swarm(self, me, body, q):
+        def make(model, title):
+            no, s = self._new_session(me, {"model": model, "title": title, "sandbox": True, "placement": {"kind": "tin", "path": body.get("path")}})
+            if no:
+                raise SwarmError(no[0], no[1]["error"])
+            return s
+
+        def drop(s, stored):
+            from .tools import Ctx
+            if stored and self.store.session(s["id"]):
+                SW.discard(self.runner, me["id"], s)
+                self.store.update_session(s["id"], {"archived": {"by": me["id"], "at": now()}}, actor=me["id"])
+            else:
+                self.runner.executor("ws_discard", {"placement": s["placement"], "handle": ""}, Ctx(cwd="/", timeout=300))
+        sws = self._swarms(me)
+        if not isinstance(body.get("path"), str) or not body["path"]:
+            return 400, {"error": "path: the project's folder"}
+        sw, sessions, new = sws.start(me, body, make, drop)
+        return 201 if new else 200, {"swarm": sws.view(sw), "sessions": [self._with_status(s) for s in sessions]}
+
+    def change_swarm(self, me, body, q, wid, what):
+        sws = self._swarms(me)
+        sw = sws.resume(wid, body.get("limits")) if what == "resume" else getattr(sws, what)(wid)
+        return 200, {"swarm": sws.view(sw)}
 
     # each handler: (me, body, query, *groups) -> (status, json)
     def get_models(self, me, body, q):
@@ -493,6 +540,11 @@ class Api:
     def create_session(self, me, body, q):
         if me["kind"] != "human":
             return 403, {"error": "only humans create sessions in v0"}
+        no, s = self._new_session(me, body)
+        return no or (201, self.store.create_session(s, me["id"]))
+
+    def _new_session(self, me, body):
+        """(refusal, None) or (None, the session), which isn't stored yet, though its sandbox is there."""
         # sessions are the actors now; `agent` is accepted only for older clients naming a built-in agent
         agent = self.store.participant(body["agent"]) if body.get("agent") else None
         if not agent or agent["kind"] != "agent" or agent.get("home") != "ligand" or agent.get("internal"):
@@ -500,18 +552,18 @@ class Api:
         models = self.runner.model_list()
         model = body.get("model") or models[0]["id"]
         if model not in {m["id"] for m in models}:
-            return 400, {"error": f"unknown model {model}"}
+            return (400, {"error": f"unknown model {model}"}), None
         pl = body.get("placement") or {}
         if pl.get("kind") not in ("tin", "sandbox"):
-            return 400, {"error": "placement.kind must be \"tin\" (with sandbox: true for a sandboxed session)"}
+            return (400, {"error": "placement.kind must be \"tin\" (with sandbox: true for a sandboxed session)"}), None
         sandboxed = body.get("sandbox") is True or pl.get("kind") == "sandbox"
         if sandboxed and not self.runner.sandboxes:
-            return 503, dict(SANDBOXES_OFF)
+            return (503, dict(SANDBOXES_OFF)), None
         # the folder is checked by the worker, as the session user (the server can't see /home)
         from .tools import Ctx
         chk = self.runner.executor("check_dir", {"path": pl.get("path") or "~"}, Ctx(cwd="/"))
         if not chk.ok:
-            return 400, {"error": chk.text}
+            return (400, {"error": chk.text}), None
         path = chk.text
         sid, t, handle, ws = new_id("ses"), now(), None, None
         placement = {"kind": "tin", "path": path}
@@ -520,7 +572,7 @@ class Api:
             r = self.runner.executor("ws_create", {"path": path, "handle": handle, "session": sid},
                                      Ctx(cwd="/", timeout=600))
             if not r.ok:
-                return (503 if r.summary == "no sandbox" else 400), {"error": r.text}
+                return ((503 if r.summary == "no sandbox" else 400), {"error": r.text}), None
             made = json.loads(r.text)
             placement, ws = made["placement"], made["status"]
         s = {"id": sid, "title": (body.get("title") or "").strip() or UNTITLED, "owner": me["id"],
@@ -531,7 +583,7 @@ class Api:
         if ws is not None:
             from .sandbox import merge_status
             s["workspace_status"] = merge_status(None, {**ws, "error": None}, t)
-        return 201, self.store.create_session(s, me["id"])
+        return None, s
 
     def get_session(self, me, body, q, sid):
         s = self.store.session(sid)
@@ -1052,7 +1104,7 @@ def make_handler(api: Api):
                 if m == method and mt:
                     try:
                         code, obj = fn(me, body, q, *mt.groups())
-                    except (WikiError, BoardError) as e:
+                    except (WikiError, BoardError, SwarmError) as e:
                         code, obj = e.status, {"error": str(e)}
                     except ProjectError as e:   # the worker couldn't read/write the file
                         code, obj = 502, {"error": str(e)}

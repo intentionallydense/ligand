@@ -264,7 +264,7 @@ class Jobs:
     def wake_blocked(self, sid: str, but: str | None = None) -> str | None:
         """Why a job notice must not start a turn now (None = it may). Worked out from the session's items, so it
         holds across restarts: since the last human message, the user interrupted the session, or the agent has
-        already been woken WAKE_CAP times (an agent looping on short jobs must not run forever unattended).
+        already been woken cap() times (an agent looping on short jobs must not run forever unattended).
         `but`: a turn that doesn't count."""
         st = self.runner.store
         s = st.session(sid)
@@ -272,6 +272,9 @@ class Jobs:
             return "sandboxes_disabled"
         if ((s or {}).get("workspace_status") or {}).get("state") == "discarded":
             return "discarded"
+        sw = self.runner.swarms.of(s) if self.runner.swarms else None
+        if sw and sw["state"] == "paused":
+            return "paused"
         items = [i for i in st.items(sid) if not (i.get("queued") or i.get("cancelled"))]
         humans = {p["id"] for p in st.participants() if p["kind"] == "human"}
         last = max((n for n, i in enumerate(items) if self._from_person(i, humans)), default=-1)
@@ -281,9 +284,14 @@ class Jobs:
         own = items[last]["turn"] if last >= 0 else None
         woken = {i["turn"] for i in since if i["turn"] not in (own, but) and (
             i["type"] == "tool_call" or (i["type"] == "message" and i.get("role") == "assistant"))}
-        if len(woken) >= WAKE_CAP:
+        if len(woken) >= self.cap(s):
             return "cap"
         return None if s else "gone"
+
+    def cap(self, s: dict | None) -> int:
+        """More for a member of a swarm: they are meant to go back and forth, and the swarm has limits of its own."""
+        from .swarm import WAKE_CAP as more
+        return more if self.runner.swarms and self.runner.swarms.of(s) else WAKE_CAP
 
     def person_after(self, sid: str, at: str, why: str) -> bool:
         """Was `at` after what `why` ("interrupted", "cap") goes by: the last Stop, or the last thing a person wrote? Only then a post of
@@ -297,7 +305,7 @@ class Jobs:
     def _from_person(i: dict, humans: set[str]) -> bool:
         """Something a person wrote, here or on the board: the count of wakes starts again."""
         return i["type"] == "message" and i.get("role") == "user" and i.get("actor") in humans and not i.get("hook_feedback") \
-            or i["type"] == "notice" and i.get("kind") == "board" and bool(i.get("person"))
+            or i["type"] == "notice" and i.get("kind") in ("board", "late") and bool(i.get("person"))
 
     def note_not_woken(self, sid: str, turn: str, why: str) -> None:
         """Say once (per human message) why a job notice didn't wake the agent."""
@@ -313,7 +321,8 @@ class Jobs:
                 "discarded": "Background job notices won't wake the agent: the session's sandbox was discarded.",
                 "interrupted": "Background job notices won't wake the agent: the session was interrupted. "
                                "They will be seen with your next message.",
-                "cap": f"Background job notices won't wake the agent: it has been woken {WAKE_CAP} times in a "
+                "paused": "Background job notices won't wake the agent: its swarm is paused. They will be seen when it goes on.",
+                "cap": f"Background job notices won't wake the agent: it has been woken {self.cap(st.session(sid))} times in a "
                        "row without a message from you. They will be seen with your next message."}.get(why, why)
         st.add_item(sid, turn, st.session(sid)["agent"], "notice", {"kind": "job_wake_paused", "reason": why,
                                                                     "text": text})
