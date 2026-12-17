@@ -663,12 +663,14 @@ function tokenizeSafeShell(raw) {
   const tokens = [];
   let cur = "";
   let inToken = false;
+  let startsUnquotedGlob = false;
 
   const flush = () => {
     if (inToken) {
-      tokens.push({ word: cur });
+      tokens.push({ word: cur, startsUnquotedGlob });
       cur = "";
       inToken = false;
+      startsUnquotedGlob = false;
     }
   };
 
@@ -733,10 +735,14 @@ function tokenizeSafeShell(raw) {
       cur += s[++i];
       continue;
     }
+    if (!inToken && (ch === "*" || ch === "?" || ch === "[")) {
+      startsUnquotedGlob = true;
+    }
     inToken = true;
     cur += ch;
   }
   flush();
+  if (tokens.some((t) => t.startsUnquotedGlob)) return null; // unquoted `*`/`?`/`[` at word start can expand to `--pre=...`
   return tokens.length ? tokens : null;
 }
 

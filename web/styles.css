@@ -637,7 +637,7 @@ button:disabled {
 }
 
 .session-item-name {
-  flex: 1 1 96px;
+  flex: 1 1 100%;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -648,10 +648,19 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 4px;
+  justify-content: flex-start;
+  gap: 6px;
   flex-shrink: 0;
   max-width: 100%;
+}
+
+.session-item-badge:empty {
+  display: none;
+}
+
+.session-item-badge .chip {
+  font-size: 11px;
+  padding: 1px 7px;
 }
 
 /* Pending Merges Sidebar Card */
@@ -3490,23 +3499,23 @@ details[open] > summary .disclosure-chevron {
   color: var(--muted);
 }
 
-.usage-date-input,
-.usage-session-select {
-  height: 31px;
-  padding: 2px 8px;
-  line-height: 1.2;
-  font-size: 12px;
+.usage-filter-bar .usage-date-input,
+.usage-filter-bar .usage-session-select {
+  height: 32px;
+  padding: 4px 8px;
+  line-height: 1.25;
+  font-size: 12.5px;
 }
 
-.usage-date-input {
+.usage-filter-bar .usage-date-input {
   font-family: var(--mono);
   width: 136px;
 }
 
-.usage-session-select {
-  padding-right: 22px;
-  min-width: 120px;
-  max-width: 158px;
+.usage-filter-bar .usage-session-select {
+  padding-right: 24px;
+  min-width: 124px;
+  max-width: 162px;
 }
 
 .usage-active-filter {

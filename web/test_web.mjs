@@ -6841,9 +6841,18 @@ test("Wave 2: strict read-only bash parser, consecutive memory grouping, session
     verb: "Find",
     detail: "*.py in .",
   });
+  assert.deepEqual(parseSafeReadOnlyBashCommand("rg -n foo src/* ./*"), {
+    kind: "search",
+    verb: "Search",
+    detail: "‘foo’ in src/*, ./*",
+  });
 
   // 2. Adversarial or ambiguous commands MUST return null (always rendered raw!)
   const unsafeCommands = [
+    "rg foo *",
+    "rg foo ?bar",
+    "rg foo [-a]*",
+    "ls *",
     "sed -i 's/a/b/' foo.py",
     "sed -n '1,10p;1e id' foo.py",
     "sed -n '1,10w /tmp/out' foo.py",
