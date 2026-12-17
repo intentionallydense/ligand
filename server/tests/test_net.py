@@ -46,6 +46,8 @@ class Missing(unittest.TestCase):
         self.assertNotIn("--unshare-net", a)
         for x in ("--unshare-user", "--cap-drop"):
             self.assertIn(x, a)
+        for x in ("--no-map-gw", "-t none", "-u none", "-T none", "-U none"):
+            self.assertIn(f" {x} ", N.MAKE)
 
 
 @unittest.skipUnless(works(), "needs bwrap, pasta and user namespaces")
@@ -57,7 +59,12 @@ class Network(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.d, True)
         self.addCleanup(lambda: subprocess.run(["chmod", "-R", "u+rwx", self.d]))      # overlayfs leaves a folder that nobody may open
         self.caches = []
-        self.srv = http.server.ThreadingHTTPServer(("0.0.0.0", 0), Hello)
+        for port in range(18700, 18800):      # not one the system picks: pasta's "auto" leaves those out, so the test would pass with the door open
+            try:
+                self.srv = http.server.ThreadingHTTPServer(("0.0.0.0", port), Hello)
+                break
+            except OSError:
+                continue
         self.port = self.srv.server_address[1]
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.server_close)
@@ -100,6 +107,35 @@ class Network(unittest.TestCase):
             self.assertNotIn("OUTSIDE", got, h)
             self.assertIn("REFUSED", got, h)
 
+    def test_every_private_range_is_refused_by_rule(self):
+        """EACCES is the rule's answer. Without it: a timeout, a refusal or no route, depending on what is out there."""
+        out = self.sh("""python3 - <<'E'
+import socket
+for a in ("100.64.0.1", "100.100.100.100", "100.127.255.254", "10.0.0.1", "10.255.1.1", "172.16.0.1", "172.31.255.1", "192.168.0.1", "192.168.255.1",
+          "169.254.169.254", "fd7a:115c:a1e0::1", "fc00::1", "::ffff:10.0.0.1"):
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        s = socket.socket(socket.AF_INET6 if ":" in a else socket.AF_INET, kind)
+        s.settimeout(1)
+        try: s.connect((a, 80)); print("OPEN", a)
+        except OSError as e: print("ok" if e.errno == 13 else f"NOT BY RULE {e}", a)
+E""")
+        self.assertNotIn("OPEN", out)
+        self.assertNotIn("NOT BY RULE", out)
+        self.assertEqual(out.count("ok "), 26, out)
+
+    def test_goes_with_its_folder(self):
+        with mock.patch.object(N, "MAKE", N.MAKE.replace("sleep 30", "sleep 0.1")):
+            self.sh("true")
+        holder = N.NETS._alive(self.caches[0])
+        self.assertFalse(N.NETS.busy(holder))      # its own sleep doesn't count
+        with open(os.path.join(self.caches[0], "net.json")) as f:
+            pasta = json.load(f)["pasta"]
+        os.rename(self.caches[0], self.caches[0] + ".gone")
+        end = time.time() + 5
+        while (N._netns(holder) or os.path.exists(f"/proc/{pasta}")) and time.time() < end:
+            time.sleep(0.05)
+        self.assertFalse(N._netns(holder) or os.path.exists(f"/proc/{pasta}"))
+
     def test_the_block_cant_be_undone(self):
         out = self.sh("export PATH=$PATH:/sbin:/usr/sbin; grep CapEff /proc/self/status; id -u; ip rule del pref 100; unshare -Ur ip rule del pref 100; "
                       "unshare -Ur ip route add 100.64.0.0/10 dev lo; ip rule | grep -c prohibit; ip -6 rule | grep -c prohibit; ls -A /run")
@@ -134,6 +170,9 @@ echo done""")
             while "INSIDE" not in (got := self.sh(self.GET + "http://127.0.0.1:8917/i.txt")) and time.time() < end:
                 time.sleep(0.2)
             self.assertIn("INSIDE", got)
+            time.sleep(1.5)      # (pasta looks for new ports once a second)
+            with self.assertRaises(OSError):      # nor is it on the machine's own localhost
+                __import__("socket").create_connection(("127.0.0.1", 8917), 2)
             self.assertIn("REFUSED", self.sh(self.GET + "http://127.0.0.1:8917/i.txt", self.box("b")))
             holder = N.NETS._alive(self.caches[0])
             self.assertTrue(N.NETS.busy(holder))

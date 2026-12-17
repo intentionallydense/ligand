@@ -25,11 +25,11 @@ DNS = "192.0.2.53"          # inside: questions to this address (reserved for do
 REFUSED = ("100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10")
 IDLE = 600.0
 NEEDS = ("pasta", "nsenter", "unshare", "ip", "bash")
-# $1 pid file of pasta, $2 dns, $3... refused ranges. Says "ok <holder>" when all of it is up; a failure anywhere is a failure of the whole.
+# $1 pid file of pasta (in the cache dir: the holder goes when that dir does), $2 dns, $3... refused ranges. Says "ok <holder>" when all of it is up; a failure anywhere is a failure of the whole.
 MAKE = r"""
 set -eu
 pid=$1 dns=$2; shift 2
-coproc H { exec unshare --user --map-root-user --net -- bash -c 'echo up; exec sleep infinity >/dev/null' 2>/dev/null; }
+coproc H { exec unshare --user --map-root-user --net -- bash -c 'echo up; exec >/dev/null; while [ -d "$0" ]; do sleep 30; done' "${pid%/*}" 2>/dev/null; }
 h=$H_PID
 trap 'kill $h 2>/dev/null' ERR
 read -r -t 10 up <&"${H[0]}"; [ "$up" = up ]
@@ -52,6 +52,14 @@ def _start_ticks(pid: int) -> int | None:
     try:
         with open(f"/proc/{pid}/stat") as f:
             return int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _parent(pid) -> int | None:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[1])
     except (OSError, IndexError, ValueError):
         return None
 
@@ -155,9 +163,9 @@ class Nets:
 
     # ---- the end ----------------------------------------------------------------------------------------------------
     def busy(self, pid: int) -> bool:
-        """Does anything but the holder live in its network? (A job, above all. pasta itself isn't in it.)"""
+        """Does anything but the holder and its sleep live in its network? (A job, above all. pasta itself isn't in it.)"""
         ns = _netns(pid)
-        return ns is not None and any(p.isdigit() and int(p) != pid and _netns(p) == ns for p in os.listdir("/proc"))
+        return ns is not None and any(p.isdigit() and int(p) != pid and _netns(p) == ns and _parent(p) != pid for p in os.listdir("/proc"))
 
     def adopt(self, root: str) -> None:
         """At worker start: those a previous worker made count as used now."""

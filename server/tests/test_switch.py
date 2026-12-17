@@ -611,7 +611,7 @@ class Git(SwitchBase):
                 self.assertEqual(SW.resume(self.runner), [])
 
     def test_the_real_server_finishes_it_at_startup(self):
-        """`ligand serve` on a database that says a switch was under way (no bwrap: the clone goes to the trash whole)."""
+        """`ligand serve` on a database that says a switch was under way (without bwrap the clone goes to the trash whole)."""
         r = self.repo()
         sid = self.plain(r)
         pl = self.ok(self.switch(sid, True))["session"]["placement"]
@@ -645,7 +645,8 @@ class Git(SwitchBase):
             p.terminate()
             p.communicate(timeout=20)
         self.assertEqual((s["placement"], s["workspace_status"]), ({"kind": "tin", "path": os.path.realpath(r)}, None))
-        self.assertEqual(self.read(os.path.join(d["items"][-1]["receipt"]["trash"], "w.txt")), "precious\n")
+        rec = d["items"][-1]["receipt"]      # with a bwrap here: kept as a ref in the real repo
+        self.assertEqual(self.read(os.path.join(rec["trash"], "w.txt")) if rec["trash"] else git(r, "show", rec["kept_ref"] + ":w.txt") + "\n", "precious\n")
 
     def test_worker_dies_after_moving_the_clone(self):
         """The clone is in the trash, half deleted, and the answer never came: the next try says where things are."""
