@@ -10,7 +10,6 @@ import mimetypes
 import os
 import re
 import threading
-from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -25,13 +24,15 @@ from .loop import Runner
 from .wiki import WikiError
 from .board import BoardError
 from . import skills as SK
+from .previews import Previews, cookies
 from .project import ProjectError
 from .loop import NOTES_MAX
 from .store import Store, clean, new_id, now
 
 SSE_PAGE = 500
 WEB_DIR = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "..", "web"))
-COOKIE = "ligand_key"
+COOKIE = "ligand_login"      # over https "__Host-ligand_login", which no other name under the domain can set
+OLD_COOKIE = "ligand_key"      # held the key itself; only cleared now
 UNTITLED = "New session"
 SANDBOXES_OFF = SW.SANDBOXES_OFF
 HEARTBEAT = 15.0
@@ -41,6 +42,7 @@ class Api:
     def __init__(self, store: Store, runner: Runner, models: list[dict]):
         self.store, self.runner, self.models = store, runner, models
         self.search = S.Index(store)
+        self.previews: Previews | None = None      # config `previews`
         self.routes = [
             ("GET", r"/api/models", self.get_models),
             ("GET", r"/api/connections", self.get_connections),
@@ -68,6 +70,7 @@ class Api:
             ("POST", r"/api/sessions/(ses_\w+)/merge", self.post_merge),
             ("POST", r"/api/sessions/(ses_\w+)/discard", self.post_discard),
             ("POST", r"/api/sessions/(ses_\w+)/sandbox", self.post_sandbox),
+            ("POST", r"/api/sessions/(ses_\w+)/previews/(\d{1,5})/ticket", self.preview_ticket),
             ("GET", r"/api/pending-merges", self.pending_merges),
             ("POST", r"/api/sessions/(ses_\w+)/jobs/(job_\w+)/kill", self.kill_job),
             ("GET", r"/api/fs/dirs", self.fs_dirs),
@@ -891,6 +894,15 @@ class Api:
         out.sort(key=lambda x: -x["age_seconds"])
         return 200, {"pending": out, "count": len(out)}
 
+    def preview_ticket(self, me, body, q, sid, port):
+        s = self._session_for(me, sid)
+        if not s:
+            return 404, {"error": "no such session"}
+        if not self._is_owner(me):
+            return 403, {"error": "only the owner of this ligand can open previews"}
+        url = self.previews.ticket(s, int(port)) if self.previews else None
+        return (200, {"url": url}) if url else (404, {"error": f"nothing is listening on port {port}" if self.previews else "previews aren't set up here"})
+
     def post_interrupt(self, me, body, q, sid):
         s = self.store.session(sid)
         if not s or not self._visible(me, s):
@@ -922,16 +934,31 @@ def make_handler(api: Api):
             self.end_headers()
             self.wfile.write(data)
 
-        def _key(self):
-            auth = self.headers.get("Authorization", "")
-            if auth.startswith("Bearer "):
-                return auth[7:].strip()
-            c = SimpleCookie(self.headers.get("Cookie", ""))  # EventSource can't send headers
-            return c[COOKIE].value if COOKIE in c else None
+        def send_response(self, code, message=None):
+            super().send_response(code, message)
+            # A preview (previews.py) is a page an agent wrote, under the same domain, so the browser sends it ligand's cookie along:
+            # it must not put ligand in a frame or load anything from it.
+            self.send_header("Content-Security-Policy", "frame-ancestors 'self'")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+
+        def _https(self):
+            return self.headers.get("X-Forwarded-Proto") == "https"
+
+        def _login(self):
+            return cookies(self.headers.get("Cookie", "")).get(("__Host-" if self._https() else "") + COOKIE)
+
+        def _set_login(self, value, age):
+            secure = "; Secure" if self._https() else ""
+            self.send_header("Set-Cookie", f"{'__Host-' if secure else ''}{COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{secure}")
+            if OLD_COOKIE in cookies(self.headers.get("Cookie", "")):
+                self.send_header("Set-Cookie", f"{OLD_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}")
 
         def _me(self):
-            k = self._key()
-            return store.participant_by_key(k) if k else None
+            auth = self.headers.get("Authorization", "")
+            if auth.startswith("Bearer "):
+                return store.participant_by_key(auth[7:].strip())
+            c = self._login()  # EventSource can't send headers
+            return store.participant_by_login(c) if c else None
 
         def _static(self, path):
             rel = "index.html" if path in ("", "/") else path.lstrip("/")
@@ -953,9 +980,12 @@ def make_handler(api: Api):
 
         def _session_cookie(self, method):
             """POST: Bearer key -> HttpOnly cookie for EventSource. DELETE: clear it."""
+            c = self._login()
             if method == "DELETE":
+                if c:
+                    store.logout(c)
                 self.send_response(204)
-                self.send_header("Set-Cookie", f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")
+                self._set_login("", 0)
                 self.end_headers()
                 return
             auth = self.headers.get("Authorization", "")
@@ -964,11 +994,11 @@ def make_handler(api: Api):
                 return self._send(401, {"error": "need Bearer key and X-Ligand: 1"})
             if me.get("trust") == "door":
                 return self._send(403, {"error": "this key is only for the board"})
-            secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
             data = json.dumps({"participant": me}).encode()
+            if not c or (store.participant_by_login(c) or {}).get("id") != me["id"]:      # every page load comes by here
+                c = store.login(me["id"])
             self.send_response(200)
-            self.send_header("Set-Cookie", f"{COOKIE}={auth[7:].strip()}; Path=/; HttpOnly; SameSite=Strict;"
-                                           f" Max-Age=31536000{secure}")
+            self._set_login(c, 31536000)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -1070,8 +1100,14 @@ def make_handler(api: Api):
                 self.close_connection = True
                 return self._send(411, {"error": "need a plain Content-Length"})
             self.unread = int(n)
+            preview = api.previews and api.previews.name(self.headers.get("Host"))
             try:
-                self._dispatch(method)
+                if preview:
+                    api.previews.serve(self, method, *preview)
+                elif method in ("HEAD", "OPTIONS"):
+                    self.send_error(501)
+                else:
+                    self._dispatch(method)
             finally:
                 if 0 < self.unread <= 2_000_000 and not self.close_connection:      # it was refused before its body was read
                     self.rfile.read(self.unread)
@@ -1080,6 +1116,12 @@ def make_handler(api: Api):
 
         def do_GET(self):
             self._handle("GET")
+
+        def do_HEAD(self):
+            self._handle("HEAD")
+
+        def do_OPTIONS(self):
+            self._handle("OPTIONS")
 
         def do_POST(self):
             self._handle("POST")
@@ -1142,9 +1184,12 @@ def make_handler(api: Api):
     return H
 
 
-def serve(store: Store, runner: Runner, models: list[dict], host: str, port: int) -> ThreadingHTTPServer:
+def serve(store: Store, runner: Runner, models: list[dict], host: str, port: int, previews: str | None = None) -> ThreadingHTTPServer:
     api = Api(store, runner, models)
     store.spawn(api.search.run, name="search-index")
+    if previews:
+        api.previews = Previews(runner, previews)
+        store.spawn(api.previews.watch, name="previews")
     httpd = ThreadingHTTPServer((host, port), make_handler(api))
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, daemon=True, name="http").start()

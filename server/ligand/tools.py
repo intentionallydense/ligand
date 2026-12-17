@@ -548,7 +548,16 @@ def hook_settings(ctx: Ctx, path: str | None = None) -> ToolResult:
 # is "lost" (e.g. the machine rebooted).
 # Arguments after $3 are a sandbox prefix (bwrap ... --) for the command itself; the wrapper stays outside it.
 # The exit file is written with noclobber (O_EXCL: never through a planted symlink) and renamed into place.
-JOB_WRAP = '"${@:4}" bash -lc "$1" >>"$2" 2>&1 </dev/null; c=$?; set -C; echo $c >"$3.$$"; mv -f "$3.$$" "$3"'
+# Two sandboxes of a session that mount its overlay at the same moment (a job and the next command): one can lose that race. bwrap says so
+# before it runs anything, so it is started again (sandbox.run_sandboxed does the same).
+JOB_WRAP = r"""for n in 1 2 3 4 5; do
+"${@:4}" bash -lc "$1" >>"$2" 2>&1 </dev/null; c=$?
+mapfile -n 2 l <"$2"
+[[ $# -gt 3 && $c -ne 0 && ${#l[@]} = 1 && ${l[0]} = "bwrap: Can't make overlay mount"* && $n -lt 5 ]] || break
+sleep 0.$n; : >"$2"
+done
+set -C; echo $c >"$3.$$"; mv -f "$3.$$" "$3"
+"""
 JOB_ID = re.compile(r"job_[A-Za-z0-9]{1,40}")
 TAIL_BYTES = 64 * 1024
 

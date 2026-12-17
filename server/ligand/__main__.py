@@ -119,7 +119,7 @@ def main(argv=None):
         runner.delivery.resume()      # after it: this starts turns, and those sessions are held
     from .sandbox import check_interrupted
     store.spawn(check_interrupted, (runner,), name="interrupted-merges")
-    httpd = serve(store, runner, cfg["models"], cfg["host"], cfg["port"])
+    httpd = serve(store, runner, cfg["models"], cfg["host"], cfg["port"], (cfg.get("previews") or {}).get("address"))
     print(f"ligand on http://{cfg['host']}:{cfg['port']}", flush=True)
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())

@@ -163,6 +163,62 @@ class Network(unittest.TestCase):
            "try: print(u.build_opener(u.ProxyHandler({})).open(sys.argv[1],timeout=4).read().decode()[:40])\n"
            "except Exception as e: print(\"REFUSED\",type(e).__name__)' ")
 
+    def test_previews(self):
+        """The ports of a sandbox's servers are seen from outside, and reached over the worker's socket; nobody else's."""
+        from ligand import previews as PV
+        from ligand.worker import RemoteExecutor, make_server
+        path = os.path.join(self.d, "w.sock")
+        srv = make_server(path, {os.getuid()})
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        ex, jobs, cache = RemoteExecutor(path), os.path.join(self.d, "jobs"), os.path.realpath(self.caches[0])
+        serve = """exec python3 -c '
+import socket, threading
+def one(fam, addr, port):
+    s = socket.create_server((addr, port), family=fam)
+    while True:
+        c = s.accept()[0]; c.recv(1000); c.sendall(b"%d here" % port); c.close()
+for a in ((2, "127.0.0.1", 5171), (2, "0.0.0.0", 5172), (10, "::1", 5173), (10, "::", 5174), (2, "127.0.0.9", 5175)): threading.Thread(target=one, args=a).start()
+'"""
+        r = T.job_start(self.ctx, jobs, "job_PREVIEW1", serve)
+        self.assertTrue(r.ok, r.text)
+        self.addCleanup(lambda: T.job_kill(self.ctx, jobs, "job_PREVIEW1", 0.2))
+
+        def seen():
+            r = ex("preview_ports", {}, T.Ctx(cwd="/", timeout=15))
+            self.assertTrue(r.ok, r.text)
+            return json.loads(r.text).get(os.path.basename(cache)) or []
+        end = time.monotonic() + 10
+        while len(seen()) < 4 and time.monotonic() < end:
+            time.sleep(0.1)
+        got = seen()
+        self.assertEqual([x["port"] for x in got], [5171, 5172, 5173, 5174])
+        self.assertEqual({x["job"] for x in got}, {"job_PREVIEW1" if T.job_systemd() else None})
+        for p in (5171, 5172, 5173, 5174):
+            with ex.connect(cache, p) as s:
+                self.assertIsNone(s.gettimeout())
+                s.sendall(b"hello")
+                self.assertEqual(s.recv(100), b"%d here" % p)
+        helper = PV._helpers[cache]
+        helper.p.kill()      # it ends now and then: a new one, unnoticed
+        with ex.connect(cache, 5171) as s:
+            s.sendall(b"hello")
+            self.assertEqual(s.recv(100), b"5171 here")
+        self.assertIsNot(PV._helpers[cache], helper)
+        self.assertIsNone(ex.connect(cache, 5999))
+        self.assertIsNone(ex.connect(cache, self.port), "this machine's server isn't in there")
+        self.sh("true", self.box("b"))
+        self.assertIsNone(ex.connect(self.caches[1], 5171), "another sandbox")
+        self.assertIsNone(ex.connect(os.path.join(self.d, "none"), 5171))
+        self.assertTrue(T.job_kill(self.ctx, jobs, "job_PREVIEW1", 0.2).ok)
+        self.assertEqual(seen(), [])
+        self.assertIsNone(ex.connect(cache, 5171))
+        for h in list(PV._helpers.values()):
+            h.close()
+        PV._helpers.clear()
+        self.assertFalse(N.NETS.busy(N.NETS._holder(cache)))
+
     def test_nothing_of_this_machine(self):
         own = subprocess.run(["ip", "-o", "addr"], capture_output=True, text=True).stdout
         hosts = {"127.0.0.1", "[::1]", "localhost", "[::ffff:127.0.0.1]", "0.0.0.0"}

@@ -190,6 +190,33 @@ class WorkerJobs(unittest.TestCase):
         self.assertIn("done", st["job_R1"]["tail"])
 
 
+class LostTheRace(unittest.TestCase):
+    def run_it(self, first, times, sandboxed=True):
+        """The wrapper itself, with a "sandbox" that says `first` and fails the first `times` times."""
+        import subprocess
+        from test_e2e import tmpdir
+        d = tmpdir()
+        with open(os.path.join(d, "box"), "w") as f:
+            f.write(f"""#!/bin/bash
+echo x >>{d}/tries
+[ $(wc -l <{d}/tries) -gt {times} ] || {{ printf '%b' "{first}" >&2; exit 1; }}
+exec "$@"
+""")
+        os.chmod(os.path.join(d, "box"), 0o755)
+        subprocess.run(["bash", "-c", T.JOB_WRAP, "ligand-job", "echo ran; exit 3", f"{d}/log", f"{d}/exit", *([f"{d}/box"] if sandboxed else [])], timeout=20)
+        return open(f"{d}/log").read(), open(f"{d}/exit").read().strip(), len(open(f"{d}/tries").readlines()) if sandboxed else 0
+
+    def test_only_a_lost_overlay_mount_is_tried_again(self):
+        lost = "bwrap: Can't make overlay mount on (null) with options x: Invalid argument\\n"
+        self.assertEqual(self.run_it(lost, 0), ("ran\n", "3", 1))      # its own failure is its own
+        self.assertEqual(self.run_it(lost, 2), ("ran\n", "3", 3))
+        log, code, n = self.run_it(lost, 99)
+        self.assertEqual((log.count("bwrap"), code, n), (1, "1", 5))
+        for other in ("something else\\n", "said something\\n" + lost, lost + "and more\\n", ""):
+            self.assertEqual(self.run_it(other, 1)[1:], ("1", 1), other)
+        self.assertEqual(self.run_it("", 0, sandboxed=False)[:2], ("ran\n", "3"))
+
+
 class Shutdown(unittest.TestCase):
     """Store.close(): every thread shares one SQLite connection; closing it under a running query is a segfault."""
 
@@ -663,6 +690,12 @@ if "rewrite-me" in cmd:
         time.sleep(0.3)
         self.assertEqual(self.notices(s["id"]), [], "a requested kill shouldn't wake the agent")
         self.assertFalse(self.runner.jobs.status(self.store.session(s["id"]), "job_nope").ok)
+
+    def test_an_overlays_job_is_told_what_it_wont_see(self):
+        s = self.session()
+        for pl, told in ((s["placement"], False), ({**s["placement"], "workspace": "worktree"}, False), ({**s["placement"], "workspace": "overlay"}, True)):
+            r = self.runner.jobs.start({**s, "placement": pl}, "true")
+            self.assertEqual((r.ok, "Restart a server" in r.text), (True, told), r.text)
 
     def test_http_job_view_and_kill(self):
         import urllib.request

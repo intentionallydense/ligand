@@ -26,6 +26,9 @@ POLL_SECS = 2.0
 MAX_RUNNING = 8          # per session
 KEEP_FINISHED = 20       # finished jobs kept on session.jobs (their logs stay on disk)
 NOTICE_LINES = 20        # output lines quoted in the exit notice
+# each call mounts the overlay anew, and the kernel keeps what a mount has looked up (found 12-17, with a dev server)
+OVERLAY_NOTE = ("\nThis folder isn't a git project, so its sandbox is an overlay: a running job doesn't see files that are changed after it started. "
+                "Restart a server or a watcher after an edit.")
 WAKE_CAP = 5             # job-woken turns in a row without a human message; past that, notices don't wake
 
 
@@ -108,7 +111,7 @@ class Jobs:
         self.ensure_watcher()
         return T.ToolResult(True, f"started background job {jid} (pid {info['pid']}).\nOutput: {info['log']}\n"
                                   "You'll get a notice when it exits (and be woken if idle). job_status shows its "
-                                  "output so far; job_kill stops it.", f"job {jid} started")
+                                  "output so far; job_kill stops it." + (OVERLAY_NOTE if (session.get("placement") or {}).get("workspace") == "overlay" else ""), f"job {jid} started")
 
     def status(self, session: dict, job: str, lines: int = 40) -> T.ToolResult:
         j = self._find(session, job)

@@ -4,6 +4,7 @@ The server (system user `ligand`) owns the database and log; the worker owns not
 Protocol on a unix socket: one connection per call. Client sends one JSON line
   {"tool": "bash", "args": {...}, "cwd": "/home/iodide/x", "timeout": 600, "sandbox": null | {...}, "session": "ses_..."}
 and the worker answers with one JSON line {"ok", "text", "summary"}.
+"preview_connect" (args dir, port) is answered with one byte, "+" and the open connection itself (SCM_RIGHTS), or "-" (previews.py).
 Closing the connection early cancels the call (the process group is killed).
 Only peers whose uid is in --allow-uid may connect (SO_PEERCRED), on top of the socket's file mode.
 With "sandbox" set (a sandboxed session), the call runs inside bubblewrap (sandbox.py).
@@ -20,6 +21,7 @@ import struct
 import threading
 import time
 
+from . import previews as PV
 from . import sandbox as SB
 from .net import NETS
 from . import tools as T
@@ -39,6 +41,8 @@ def make_server(path: str, allow_uids: set[int], mode: int = 0o660):
             try:
                 req = json.loads(line)
                 name, args, cwd = req["tool"], req.get("args") or {}, req["cwd"]
+                if name == "preview_connect":
+                    return self._connect(str(args["dir"]), int(args["port"]))
                 if name not in T.TOOLS and name not in T.INTERNAL:
                     raise KeyError(name)
                 sandbox = req.get("sandbox")
@@ -71,6 +75,17 @@ def make_server(path: str, allow_uids: set[int], mode: int = 0o660):
             if not cancelled.is_set():
                 self._reply(res)
             cancelled.set()
+
+        def _connect(self, dir: str, port: int):
+            s = None
+            try:
+                s = PV.connect(dir, port)
+                socket.send_fds(self.request, [b"+" if s else b"-"], [s.fileno()] if s else [])
+            except OSError:
+                pass
+            finally:
+                if s:
+                    s.close()
 
         def _reply(self, res: T.ToolResult):
             try:
@@ -139,6 +154,18 @@ class RemoteExecutor:
             return T.ToolResult(False, f"ligand-worker error: {e}", "worker error")
         finally:
             s.close()
+
+    def connect(self, dir: str, port: int) -> socket.socket | None:
+        """A connection to localhost:<port> in a sandbox (previews.py)."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(20)
+            try:
+                s.connect(self.path)
+                s.sendall((json.dumps({"tool": "preview_connect", "args": {"dir": dir, "port": port}, "cwd": "/"}) + "\n").encode())
+                _, fds, _, _ = socket.recv_fds(s, 1, 1)
+            except OSError:
+                return None
+        return socket.socket(fileno=fds[0]) if fds else None
 
 
 def local_executor(name: str, args: dict, ctx: T.Ctx) -> T.ToolResult:

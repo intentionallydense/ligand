@@ -92,6 +92,7 @@ CREATE INDEX IF NOT EXISTS usage_started ON usage(started);
 CREATE INDEX IF NOT EXISTS usage_session ON usage(session, started);
 CREATE TABLE IF NOT EXISTS blob_uploads (
   blob_id TEXT NOT NULL, actor TEXT NOT NULL, name TEXT, at TEXT NOT NULL, PRIMARY KEY(blob_id, actor));
+CREATE TABLE IF NOT EXISTS logins (hash TEXT PRIMARY KEY, participant TEXT NOT NULL, key_hash TEXT NOT NULL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS proposals (id TEXT PRIMARY KEY, session TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS proposals_session ON proposals(session);
@@ -289,6 +290,25 @@ class Store:
         with self.lock:
             r = self.db.execute("SELECT data FROM participants WHERE key_hash=?", (key_hash(key),)).fetchone()
         return json.loads(r[0]) if r else None
+
+    # A browser's login: a secret of its own in the cookie, not the key. It ends with the key, or when the browser logs out.
+    def login(self, pid: str) -> str:
+        secret = secrets.token_urlsafe(32)
+        with self.lock:
+            with self._tx():
+                self.db.execute("INSERT INTO logins SELECT ?, id, key_hash, ? FROM participants WHERE id=?", (key_hash(secret), now(), pid))
+        return secret
+
+    def participant_by_login(self, secret: str) -> dict | None:
+        with self.lock:
+            r = self.db.execute("SELECT p.data FROM logins l JOIN participants p ON p.id=l.participant AND p.key_hash=l.key_hash WHERE l.hash=?",
+                                (key_hash(secret),)).fetchone()
+        return json.loads(r[0]) if r else None
+
+    def logout(self, secret: str) -> None:
+        with self.lock:
+            with self._tx():
+                self.db.execute("DELETE FROM logins WHERE hash=?", (key_hash(secret),))
 
     def participant(self, pid: str) -> dict | None:
         with self.lock:

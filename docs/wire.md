@@ -448,6 +448,35 @@ before; `LIGAND_JOB_SYSTEMD=0` forces that. A background `bash` call goes throug
 PreToolUse hooks like any `Bash` call (`tool_input` = `{command, run_in_background: true}`); a hook can deny or
 rewrite it before the job starts.
 
+## Previews (12-17): opening an agent's dev server
+A sandbox has a network of its own, so its `localhost:5173` can't be reached from anywhere else. With config
+`"previews": {"address": "https://*.example.net"}` the owner can open it in the browser. Without it there are none, and `previews` stays away.
+
+Additive session field, the whole list in each `session.updated` patch, sorted by port, at most 20:
+```json
+"previews": [ { "port": 5173, "job_id": null | "job_01J...", "since": "2026-12-17T05:20:00.000Z" } ]
+```
+A port is listed once it has been there at two looks in a row (one a second), and goes after two without. Only what `localhost` reaches counts.
+
+- `POST /api/sessions/:id/previews/:port/ticket` (owner, `X-Ligand: 1`) -> `{"url": "https://p-<handle>-<port>.example.net/?_ticket=..."}`. Good for 60 s and for one
+  use. 404 when nothing listens there.
+- The preview's name swaps the ticket for a cookie of its own (`__Host-ligand-preview`, for that session and port, 12 h after the last use, gone when ligand restarts) and answers
+  303 to the same address without it. Without ticket or cookie: one 403 page, the same for every reason. Ligand's API is never served on such a name.
+- The dev server sees `Host: localhost:<port>`, and `Origin` and `Referer` to match when they are the preview's own; the real name is in `X-Forwarded-Host`. Redirects to
+  `http://localhost:<port>` come back as the preview's address; `Domain=` is dropped from its cookies. WebSockets (hot reload) and streams work.
+- Other pages may link to a preview, but not load from it, frame it or post to it. So a page on one port can't call an API on another: let the dev server proxy that (`server.proxy`
+  in Vite).
+- In an overlay sandbox (a folder outside git) a running job doesn't see files that later calls change, as each call mounts the overlay anew: the agent is told at the job's start
+  to restart its server after an edit. In a git project's clone hot reload works (tried with Vite and Chromium).
+- Nothing listens: 502, with the last 20 lines of the job that did.
+
+**A preview is a page that an agent wrote, in the owner's browser.** If its name is under the same domain as ligand, the browser sends ligand's cookie along with what the page asks of
+ligand. What keeps it out: writes need `X-Ligand: 1`, which no other origin can send; answers can't be read by other origins; ligand can't be framed
+(`frame-ancestors 'self'`) or loaded from elsewhere (`Cross-Origin-Resource-Policy`). Other services under the domain need the same: a header of their own on writes, or a check of `Origin`.
+
+**Ligand's login cookie** is a secret of its own per browser (`__Host-ligand_login` over https), no longer the key. It ends with the key, and on the server too when the browser
+logs out.
+
 ## Long outputs and the toolbox (12-15) — server only so far
 
 Sylvia's principle: give the model the material and what it needs to know about it, and let it build the tool it needs.
