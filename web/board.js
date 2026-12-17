@@ -289,12 +289,6 @@ export function renderBoardPostDeliveryHtml(post, { knownSessionIds = null } = {
       addBucket("why:stopped", "paused", hHtml, (hs) => `didn’t wake ${hs.join(", ")} (stopped)`);
     } else if (why === "approval") {
       addBucket("why:approval", "queued", hHtml, (hs) => `queued for ${hs.join(", ")} (waiting for approval)`);
-    } else if (why === "outside") {
-      addBucket("why:outside", "queued", hHtml, (hs) =>
-        hs.length === 1
-          ? `queued for ${hs[0]}’s next turn (works directly in folder)`
-          : `queued for ${hs.join(", ")} (next turn — works directly in folder)`
-      );
     } else if (why === "many") {
       addBucket("why:many", "queued", hHtml, (hs) =>
         hs.length === 1

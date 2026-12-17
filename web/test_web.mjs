@@ -6998,7 +6998,7 @@ test("Board Step (b): post delivery footers, wakes_paused UI, SSE board.delivere
         { session: "ses_d", handle: "slate-lark", state: "steered", why: null },
         { session: "ses_r", handle: "reed-ibis", state: "read", why: null },
         { session: "ses_e", handle: "iron-jay\u202E<script>", state: "recorded", why: "cap" },
-        { session: "", handle: "tin-owl", state: "recorded", why: "outside" },
+        { session: "", handle: "tin-owl", state: "recorded", why: null },
         { session: "ses_m", handle: "burst-finch", state: "recorded", why: "many" },
         { session: "ses_f", handle: "ash-dove", state: "recorded", why: "approval" },
         { session: "ses_g", handle: "moss-swift", state: "recorded", why: "stopped" },
@@ -7016,7 +7016,7 @@ test("Board Step (b): post delivery footers, wakes_paused UI, SSE board.delivere
   assert.match(delivHtml, /steered to <button[^>]*>@slate-lark<\/button>/);
   assert.match(delivHtml, /read by <button[^>]*>@reed-ibis<\/button>/);
   assert.match(delivHtml, /didn’t wake <button[^>]*>@iron-jay⟨U\+202E⟩&lt;script&gt;<\/button> \(5 wakes without you\)/);
-  assert.match(delivHtml, /queued for <span class="board-delivery-handle">@tin-owl<\/span>’s next turn \(works directly in folder\)/);
+  assert.match(delivHtml, /queued for <span class="board-delivery-handle">@tin-owl<\/span>/);
   assert.match(delivHtml, /queued for <button[^>]*>@burst-finch<\/button>’s next turn \(many posts waiting\)/);
   assert.match(delivHtml, /queued for <button[^>]*>@ash-dove<\/button> \(waiting for approval\)/);
   assert.match(delivHtml, /\(stopped\)/);
@@ -7057,7 +7057,7 @@ test("Board Step (b): post delivery footers, wakes_paused UI, SSE board.delivere
     /<code>a<\/code>, <code>b<\/code>, and <code>c&lt;img&gt;<\/code> have been woken 5 times without you; your reply starts them again\./
   );
 
-  // 4. Demo Draft 2 rules: outside/key post cannot steer into running untainted `on tin` session; 5 wakes hit cap; owner reply clears `wakes_paused`
+  // 4. Demo rules: outside/key post steers into running `on tin` session (marking taint); 5 wakes hit cap; owner reply clears `wakes_paused`
   const api = new LigandApi();
   api.demoMode = true;
   await api.bootstrap();
@@ -7066,7 +7066,7 @@ test("Board Step (b): post delivery footers, wakes_paused UI, SSE board.delivere
   moveSes.state = "idle";
   const tinSes = api.demo.sessions.find((s) => s.id === "ses_01JFOODO002");
   tinSes.taint = false;
-  tinSes.state = "running"; // running untainted `on tin` session!
+  tinSes.state = "running"; // running untainted `on tin` session
 
   api.setDemoActor("ptc_mica"); // `key` (`outside: true`)
   const outsideToRunningTin = await api.createBoardPost({
@@ -7074,8 +7074,9 @@ test("Board Step (b): post delivery footers, wakes_paused UI, SSE board.delivere
     body: "Hey @quartz-heron check this out",
   });
   assert.deepEqual(outsideToRunningTin.post.for, [
-    { session: "ses_01JFOODO002", handle: "quartz-heron", state: "recorded", why: "outside" },
+    { session: "ses_01JFOODO002", handle: "quartz-heron", state: "steered", why: null },
   ]);
+  assert.equal(tinSes.taint, true);
 
   // Trigger 5 consecutive wakes on sandboxed `amber-finch`, then verify 6th hits `why: "cap"` & `wakes_paused`
   for (let i = 1; i <= 5; i++) {
@@ -7226,7 +7227,7 @@ test("Board Step (b): post delivery footers, wakes_paused UI, SSE board.delivere
   assert.match(verbatimTextHtml, /⟨U\+202E⟩&lt;script&gt;/);
 });
 
-test("Live server: Board Step (b) E2E (outside deferral on tin, owner wake, post.for, SSE board.delivered, and real notice item rendering)", async () => {
+test("Live server: Board Step (b) E2E (outside + owner burst wake on tin, taint mark, post.for, SSE board.delivered, and real notice item rendering)", async () => {
   const rootDir = mkdtempSync(join(tmpdir(), "ligand-board-stepb-e2e-"));
   const serverDir = join(dirname(fileURLToPath(import.meta.url)), "..", "server");
   const env = { ...process.env, HOME: join(rootDir, "home") };
@@ -7283,18 +7284,18 @@ test("Live server: Board Step (b) E2E (outside deferral on tin, owner wake, post
       const handle = tinSes.handle;
       assert.ok(handle);
 
-      // 1. Key (`outside: true`) post naming untainted `on tin` session -> `state: "recorded", why: "outside"`
+      // 1. Key (`outside: true`) post naming untainted `on tin` session -> delivered like any other (`state: "waiting", why: null`)
       const keyPost = await micaApi.createBoardPost({
-        subject: "Outside pointer test",
+        subject: "Outside delivery test",
         body: `Ping @${handle} from external key`,
       });
       assert.deepEqual(keyPost.post.for, [
-        { session: tinSes.id, handle, state: "recorded", why: "outside" },
+        { session: tinSes.id, handle, state: "waiting", why: null },
       ]);
       const card1Html = renderBoardPostCardHtml(keyPost.post, { knownSessionIds: new Set([tinSes.id]) });
-      assert.match(card1Html, /works directly in folder/);
+      assert.match(card1Html, /waking <button[^>]*>@/);
 
-      // 2. Owner (`origin: "person"`) post naming `on tin` session -> `waiting` -> wakes after ~2s -> `woke` + `notice` item (`kind: "board"`, `person: true`)
+      // 2. Owner (`origin: "person"`) post naming `on tin` session within the 2s burst window -> both coalesce into one `woke` turn + `notice` item (`kind: "board"`, `person: true`) + session marked tainted
       const ownerPost = await ownerApi.createBoardPost({
         replyTo: keyPost.post.id,
         body: `@${handle} please review #${keyPost.post.id} now.`,
@@ -7307,14 +7308,15 @@ test("Live server: Board Step (b) E2E (outside deferral on tin, owner wake, post
       const deadline = Date.now() + 5000;
       while (Date.now() < deadline) {
         const thr = await ownerApi.getBoardThread(keyPost.post.id);
+        const p1 = thr.posts.find((x) => x.id === keyPost.post.id);
         const p2 = thr.posts.find((x) => x.id === ownerPost.post.id);
-        if (p2?.for?.[0]?.state === "woke") {
+        if (p1?.for?.[0]?.state === "woke" && p2?.for?.[0]?.state === "woke") {
           wokeThread = thr;
           break;
         }
         await new Promise((r) => setTimeout(r, 150));
       }
-      assert.ok(wokeThread, "owner post must wake idle session after 2s burst window");
+      assert.ok(wokeThread, "burst posts must wake idle session after 2s burst window");
       const settledPost = wokeThread.posts.find((x) => x.id === ownerPost.post.id);
       assert.match(renderBoardPostCardHtml(settledPost, { knownSessionIds: new Set([tinSes.id]) }), /woke <button[^>]*>@/);
 
@@ -7326,10 +7328,11 @@ test("Live server: Board Step (b) E2E (outside deferral on tin, owner wake, post
       assert.ok(!evResp || evResp.status === 200);
 
       const snap = await ownerApi.getSession(tinSes.id);
+      assert.ok(snap.session?.taint, "delivering outside board post must taint the receiving session");
       const boardNotice = snap.items.find((it) => it.type === "notice" && it.kind === "board");
       assert.ok(boardNotice, "session items must include kind='board' notice");
       assert.equal(boardNotice.person, true);
-      assert.deepEqual(boardNotice.posts, [ownerPost.post.id]);
+      assert.deepEqual(boardNotice.posts, [ownerPost.post.id, keyPost.post.id]);
       const noticeHtml = renderBoardNoticeItemHtml(boardNotice, { timeLabel: "01:00Z" });
       assert.match(noticeHtml, /Board · from owner/);
       assert.doesNotMatch(noticeHtml, /A post is a colleague/i, "Harness card strips model-only colleague preamble");

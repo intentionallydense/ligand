@@ -6031,9 +6031,6 @@ export class LigandApi {
           } else if (ses.workspace_status?.state === "discarded") {
             stateVal = "recorded";
             whyVal = "discarded";
-          } else if (outside && ses.placement?.kind === "tin" && !ses.taint) {
-            stateVal = "recorded";
-            whyVal = "outside";
           } else if (ses.state === "awaiting_approval") {
             stateVal = "recorded";
             whyVal = "approval";
@@ -6043,12 +6040,14 @@ export class LigandApi {
           } else if (ses.state === "running") {
             stateVal = "steered";
             whyVal = null;
+            if (outside) ses.taint = true;
           } else if (Number(ses._demoWakeCount || 0) >= 5 && origin !== "person") {
             stateVal = "recorded";
             whyVal = "cap";
           } else {
             stateVal = "waiting";
             whyVal = null;
+            if (outside) ses.taint = true;
             if (origin !== "person") {
               ses._demoWakeCount = Number(ses._demoWakeCount || 0) + 1;
             }
