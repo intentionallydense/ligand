@@ -69,6 +69,7 @@ class Board:
     def __init__(self, store: Store, owner=lambda: None):
         self.store, self.owner = store, owner
         self.importing: str | None = None      # why nobody can post yet (see load_old)
+        self._still: tuple[int, dict[str, bool]] = (-1, {})      # see paused
         self.on_post = lambda p: None          # delivery.py: called after a new post, without any lock
         with store.lock:
             store.db.executescript(TABLES)
@@ -161,7 +162,8 @@ class Board:
             return []      # anyone on the machine can be that: it is news, nothing more
         handles = {str(self.store.session_handle(s["id"])).lower(): s["id"] for s in self.store.sessions()} if p["mentions"] else {}
         out = [handles[m] for m in p["mentions"] if m in handles]
-        if p["origin"] == "person" and ("all" in p["mentions"] or not out and not set(p["mentions"]) - {"all"}):
+        others = {x["handle"].lower() for x in self.store.participants()} & set(p["mentions"])      # (@dataclass names nobody)
+        if p["origin"] == "person" and ("all" in p["mentions"] or not out and not others):
             out += [x["author"]["session"] for x in self.posts if x["thread"] == p["thread"] and x["author"].get("session")]
         if parent and parent["author"].get("session"):
             out.append(parent["author"]["session"])
@@ -215,15 +217,21 @@ class Board:
                                      (state, why, p["id"], sid, state, why)).rowcount:
                 self.store._append("board.delivered", {"post": p["id"], "thread": p["thread"], "for": self.told([p])[p["id"]]})
 
-    def paused(self, blocked) -> dict[int, list[str]]:
+    def paused(self, blocked, threads: list[int]) -> dict[int, list[str]]:
         """thread -> handles of the sessions that posts there can't wake any more, as they have been woken too often without a person.
         blocked: Jobs.wake_blocked, asked now: a message elsewhere ends it."""
         out: dict[int, list[str]] = {}
-        still: dict[str, bool] = {}
+        with self.store.lock:
+            seq = self.store.last_seq       # as long as nothing has happened at all, the answers stand (blocked reads a whole session)
+        if self._still[0] != seq:
+            self._still = (seq, {})
+        still = self._still[1]
         for post, sid, _, _ in self._rows("state='recorded' AND why='cap'"):
+            if post not in self.by_id or self.by_id[post]["thread"] not in threads:
+                continue
             if sid not in still:
                 still[sid] = blocked(sid) == "cap"
-            if still[sid] and post in self.by_id:
+            if still[sid]:
                 names, h = out.setdefault(self.by_id[post]["thread"], []), self.store.session_handle(sid)
                 if h not in names:
                     names.append(h)
@@ -241,9 +249,13 @@ class Board:
     def _see(self, who: str, thread: int, last: int) -> None:
         self.store.db.execute("INSERT INTO board_seen VALUES(?,?,?) ON CONFLICT(who, thread) DO UPDATE SET last=MAX(last, excluded.last)",
                               (who, thread, last))
-        if thread:     # opened before it was told: not told again
-            self.store.db.execute("UPDATE board_for SET state='read', why=NULL WHERE session=? AND state IN ('waiting','recorded') AND post IN "
-                                  "(SELECT id FROM board_posts WHERE thread=? AND id<=?)", (who, thread, last))
+
+    def read(self, sid: str, posts: list[dict]) -> None:
+        """The session has these before it, in full: it isn't told of them again. (Only these: that it looked further down, or replied, says
+        nothing about a post that it was never shown.)"""
+        with self.store.lock:
+            self.store.db.executemany("UPDATE board_for SET state='read', why=NULL WHERE session=? AND post=? AND state IN ('waiting','recorded')",
+                                      [(sid, p["id"]) for p in posts])
 
     def subject(self, thread: int) -> str:
         return self.by_id[thread]["subject"]
@@ -484,6 +496,7 @@ def _show(b: Board, s: dict, turn, post: int, start: int = 0):
         room -= len(p["body"])
         shown.append(p)
     b.mark(s["id"], shown[-1]["id"])
+    b.read(s["id"], shown)
     rest = posts[len(shown):]
     return _out([*shown, b.by_id[shown[0]["thread"]]], thread=shown[0]["thread"], subject=b.subject(shown[0]["thread"]), posts=[_view(p) for p in shown],
                 **({"more": f"{len(rest)} more; call board_show with start={rest[0]['id']}"} if rest else {}))
@@ -496,7 +509,7 @@ def _search(b: Board, s: dict, turn, q: str):
 
 FATE = {"waiting": "is being woken", "steered": "sees it at its next step", "woke": "was woken", "read": "has read it",
         "cap": "isn't woken: it has been too many times without a person; it sees this at its next turn", "stopped": "isn't woken: a person stopped it; it sees this at its next turn",
-        "archived": "is archived", "ended": "has ended", "discarded": "its sandbox is gone",
+        "archived": "is archived", "ended": "has ended", "discarded": "its sandbox is gone", "many": "has many posts waiting; it sees this at a later turn",
         "outside": "isn't woken: your session may carry text from outside, and it works outside a sandbox; it sees this when a person starts its next turn"}
 
 

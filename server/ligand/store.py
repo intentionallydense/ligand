@@ -545,6 +545,7 @@ class Store:
         with self.lock:
             open_turns = [json.loads(r[0]) for r in self.db.execute("SELECT data FROM turns")]
             open_turns = [t for t in open_turns if not t.get("ended")]
+        self.cut_off = open_turns      # for delivery.py, which begins again what a post had begun
         for t in open_turns:
             for it in self.items(t["session"]):   # the next turn's prompt hooks look at what this one's hadn't yet
                 if it["turn"] == t["id"] and it["type"] == "message" and it.get("role") == "user" \

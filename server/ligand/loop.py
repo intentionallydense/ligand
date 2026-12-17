@@ -1235,7 +1235,9 @@ class Runner:
         # the newest thing that wanted an answer: a message, or only a job's notice?
         cause = next((i for i in reversed(M.live(self.store.items(sid))) if i["type"] == "message" and i.get("role") == "user"
                       or i["type"] == "notice" and i.get("kind") in ("job", "board", "late")), None)
-        asked = not cause or not _is_input(cause)
+        # (a message of this turn stays the cause when posts or a job's end came in after it)
+        asked = not cause or not _is_input(cause) or any(i["turn"] == turn["id"] and (
+            i["type"] == "message" and i.get("role") == "user" or i.get("kind") == "board" and i.get("person")) for i in M.live(self.store.items(sid)))
         if not why and not asked:      # woken by a notice, with nothing to say about it
             return None
         n = self.empty[sid] = self.empty.get(sid, 0) + 1

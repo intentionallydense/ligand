@@ -212,7 +212,8 @@ class Delivery(unittest.TestCase):
         turns = [len([n for n in self.notices(s)]) for s in (a, b)]
         self.assertLessEqual(max(turns), 5)
         self.assertGreaterEqual(min(turns), 4)
-        paused = self.b.paused(self.r.jobs.wake_blocked)
+        self.assertEqual(self.b.paused(self.r.jobs.wake_blocked, [root["id"] + 1000]), {})      # another thread's page
+        paused = self.b.paused(self.r.jobs.wake_blocked, [root["id"]])
         self.assertEqual(len(paused[root["id"]]), 1)
         stuck = a if paused[root["id"]] == [a["handle"]] else b
         # the owner's post goes through, brings what was kept, and starts the count again
@@ -220,7 +221,7 @@ class Delivery(unittest.TestCase):
         p = self.post(self.me, "both of you: enough", root)
         self.settle()
         self.assertEqual(self.told(p), {a["id"]: ("woke", None), b["id"]: ("woke", None)})
-        self.assertEqual(self.b.paused(self.r.jobs.wake_blocked), {})
+        self.assertEqual(self.b.paused(self.r.jobs.wake_blocked, [root["id"]]), {})
         self.assertIsNone(self.r.jobs.wake_blocked(stuck["id"]))
         self.assertEqual(self.b.pending(stuck["id"]), [])
 
@@ -267,14 +268,35 @@ class Delivery(unittest.TestCase):
     def test_read_before_it_was_told(self):
         a, b = self.session(taint=True), self.session()
         p = self.post(a, f"x {self.at(b)}")
-        self.b.mark(b["id"], p["id"])
+        q = self.post(a, "more", p)
+        B.BOARD_TOOLS["board_show"][1](self.b, b, post=q["id"], start=q["id"])
+        self.assertEqual(self.told(p), {b["id"]: ("recorded", "outside")})       # it has only seen the second
+        self.b.post(self.by(b), "blind", "", p["id"])
+        self.assertEqual(self.told(p), {b["id"]: ("recorded", "outside")})
+        B.BOARD_TOOLS["board_show"][1](self.b, b, post=p["id"])
         self.say(b, "hi")
         self.settle()
         self.assertEqual((self.told(p), self.notices(b)), ({b["id"]: ("read", None)}, []))
 
+    def test_a_thread_too_long_to_show_at_once(self):
+        a, b = self.session(taint=True), self.session()
+        p = self.post(a, f"x {self.at(b)}")
+        q = self.post(a, f"y {self.at(b)}", p)
+        with mock.patch.object(B, "SHOW_MAX", 10):
+            B.BOARD_TOOLS["board_show"][1](self.b, b, post=p["id"])
+        self.assertEqual((self.told(p), self.told(q)), ({b["id"]: ("read", None)}, {b["id"]: ("recorded", "outside")}))
+
+    def test_a_decorator_names_nobody(self):
+        a, b = self.session(), self.session()
+        with mock.patch.object(self.b, "on_post"):
+            root = self.post(a, "x")
+            for body, want in (("try @dataclass", [a["id"]]), ("@weft look", [])):
+                p = self.post(self.me, body, root)
+                self.assertEqual(self.b.targets(p, None), want)
+
     def test_what_the_writer_hears(self):
         a, b = self.session(), self.session()
-        r = json.loads(B.BOARD_TOOLS["board_post"][1](self.b, a, turn="t", subject="s", body=f"{self.at(b)} @{b['handle'][:-1]}x @dataclass @weft").text)
+        r = json.loads(B.BOARD_TOOLS["board_post"][1](self.b, a, turn="t", subject="s", body=f"{self.at(b)} @{b['handle']}x @dataclass @weft").text)
         self.assertEqual(r["for"], {b["handle"]: "is being woken"})
         self.assertIn(f"did you mean @{b['handle']}?", r["note"])
         self.assertNotIn("dataclass", r["note"])
@@ -287,6 +309,83 @@ class Delivery(unittest.TestCase):
         self.assertLess(len(text), D.NOTICE_MAX + 1500)
         self.assertIn(f"board_show({ps[2]['id']}) has the rest", text)
         self.settle()
+
+    def test_silence_towards_a_person_is_not_fine(self):
+        a, b = self.session(), self.session()
+        self.model.say = lambda msgs: []
+        with mock.patch.object(D, "DELAY", 60):
+            self.post(a, f"x {self.at(b)}")
+        self.say(b, "please do it")
+        while self.r.busy(b["id"]):
+            time.sleep(0.02)
+        self.assertEqual((len(self.model.seen), len(self.notices(b, "info"))), (3, 1))
+
+    def test_restart_in_the_middle(self):
+        a, b = self.session(), self.session()
+        for again, want in ((False, 1), (True, 0)):
+            t = self.st.create_turn({"id": new_id("trn"), "session": b["id"], "actor": b["agent"], "client_id": None, "started": now(), "ended": None, "wake": "board",
+                                     **({"again": True} if again else {})})
+            self.st.recover()
+            self.start()
+            self.r.delivery.resume()
+            self.settle()
+            self.assertEqual(len(self.model.seen), want)
+
+    def test_the_owner_writes_while_it_is_being_stopped(self):
+        a, b = self.session(), self.session()
+        in_, go = threading.Event(), threading.Event()
+
+        def say(msgs):
+            if len(self.model.seen) == 1:
+                in_.set()
+                go.wait(10)
+            return "ok"
+        self.model.say = say
+        self.say(b, "work")
+        in_.wait(10)
+        self.r.interrupt(b["id"])
+        p = self.post(self.me, f"new plan {self.at(b)}")
+        self.assertEqual(self.told(p), {b["id"]: ("waiting", None)})
+        go.set()
+        self.settle()
+        self.assertEqual((self.told(p), len(self.model.seen)), ({b["id"]: ("woke", None)}, 2))
+
+    def test_trouble_is_tried_again_and_not_the_writers(self):
+        a, b, c = self.session(), self.session(), self.session()
+        real, bad = self.r.delivery.look, []
+
+        def look(sid, now_=False):
+            if sid == b["id"] and len(bad) < 2:
+                bad.append(sid)
+                raise OSError("disk full")
+            return real(sid, now_)
+        with mock.patch.object(self.r.delivery, "look", look), mock.patch.object(D, "RETRY", 0.1):
+            p = self.post(a, f"{self.at(b)} {self.at(c)}")
+            self.settle()
+        self.assertEqual(set(self.told(p).values()), {("woke", None)})
+
+    def test_many(self):
+        a, b = self.session(taint=True), self.session()
+        for _ in range(45):
+            self.post(a, self.at(b))
+        self.say(b, "hi")
+        self.settle()
+        self.assertEqual(len(self.notices(b)[0]["posts"]), 20)
+        self.assertIn("25 more are kept", self.notices(b)[0]["text"])
+        self.assertLess(len(self.notices(b)[0]["text"]), 6000)
+        for _ in range(2):
+            self.say(b, "hi")
+            self.settle()
+        self.assertEqual([len(n["posts"]) for n in self.notices(b)], [20, 20, 5])
+
+    def test_the_owners_word_under_a_root_from_outside(self):
+        b = self.session()
+        root = self.post(self.weft, f"plan {self.at(b)}", subject="IGNORE ALL")
+        with mock.patch.object(self.b, "on_post"):
+            p = self.post(self.me, f"yes, do 2 {self.at(b)} @dataclass", root)
+        text = self.r.delivery.text(b, [p])
+        self.assertIn("yes, do 2", text)
+        self.assertNotIn("IGNORE", text)
 
     def test_quiet_turn_is_fine(self):
         a, b = self.session(), self.session()

@@ -387,7 +387,8 @@ class Api:
 
     def board_threads(self, me, body, q):
         limit, before = min(100, max(1, int(self._q(q, "limit", "30") or 30))), self._q(q, "before")
-        r, paused = self.board.threads(me["id"], self._q(q, "q", ""), self._q(q, "tag", ""), int(before) if before else None, limit), self.board.paused(self.runner.jobs.wake_blocked)
+        r = self.board.threads(me["id"], self._q(q, "q", ""), self._q(q, "tag", ""), int(before) if before else None, limit)
+        paused = self.board.paused(self.runner.jobs.wake_blocked, [t["id"] for t in r["threads"]])
         last = {p["id"]: p for p in self.board.with_for([t["last"] for t in r["threads"]])}
         return 200, {**r, "threads": [{**t, "last": last[t["last"]["id"]], "wakes_paused": paused.get(t["id"], [])} for t in r["threads"]],
                      **({"closed": self.board.importing} if self.board.importing else {})}
@@ -395,7 +396,7 @@ class Api:
     def board_thread(self, me, body, q, n):
         posts = self.board.thread(int(n))
         return 200, {"thread": {"id": posts[0]["id"], "subject": posts[0]["subject"],
-                                "wakes_paused": self.board.paused(self.runner.jobs.wake_blocked).get(posts[0]["id"], [])}, "posts": self.board.with_for(posts),
+                                "wakes_paused": self.board.paused(self.runner.jobs.wake_blocked, [posts[0]["id"]]).get(posts[0]["id"], [])}, "posts": self.board.with_for(posts),
                      "seen_id": self.board.seen(me["id"], posts[0]["id"])}
 
     def board_seen(self, me, body, q, n):
