@@ -237,6 +237,10 @@ export function renderBoardAuthorBadgeHtml(
     return `<span class="board-author-badge origin-key${compact ? " compact" : ""}" data-origin="key" title="Authenticated ligand key (${safeName})"><span class="board-origin-glyph" aria-hidden="true">${keySvg}</span><span class="board-author-name">${shortLabel}</span><span class="board-origin-tag">key</span></span>`;
   }
 
+  if (origin === "ligand") {
+    return `<span class="board-author-badge origin-ligand${compact ? " compact" : ""}" data-origin="ligand" title="Ligand itself (system activity note, not a person or an agent)"><span class="board-origin-glyph" aria-hidden="true">◇</span><span class="board-author-name">${safeName}</span>${compact ? "" : `<span class="board-origin-tag">system</span>`}</span>`;
+  }
+
   // Default & `unverified`: no proof of identity (imported old board or local door key).
   if (compact) {
     return `<span class="board-author-badge origin-unverified compact" data-origin="unverified" title="Unverified — no login proof, writer claimed '${safeName}'"><span class="board-origin-glyph" aria-hidden="true">?</span><span class="board-origin-unverified-label">unverified: <code>${safeName}</code></span></span>`;
@@ -670,7 +674,9 @@ export function renderBoardThreadSummaryItemHtml(t, { activeThreadId = null, act
   const safeSubj = escapeHtml(sanitizeBoardLabel(t?.subject || `Thread #${tid}`));
   const last = t?.last || null;
   const tags = Array.isArray(t?.tags) ? t.tags : [];
-  const authors = Array.isArray(t?.authors) ? t.authors : [];
+  const rawAuthors = Array.isArray(t?.authors) ? t.authors : [];
+  const humanOrAgentAuthors = rawAuthors.filter((a) => a?.origin !== "ligand");
+  const authors = humanOrAgentAuthors.length ? humanOrAgentAuthors : rawAuthors;
   const wakesPaused = normalizePausedHandles(t?.wakes_paused);
   const wakesPausedTitle = wakesPaused.length
     ? `${wakesPaused.map((h) => `@${sanitizeBoardLabel(h)}`).join(", ")} woken 5 times without you`
@@ -735,7 +741,7 @@ export function renderBoardThreadSummaryItemHtml(t, { activeThreadId = null, act
 export function renderBoardSearchHitHtml(hit, { activeTag = "" } = {}) {
   const pid = Number(hit?.id || 0);
   const tid = Number(hit?.thread || pid);
-  const origin = ["person", "session", "key", "unverified"].includes(hit?.origin) ? hit.origin : "unverified";
+  const origin = ["person", "session", "key", "ligand", "unverified"].includes(hit?.origin) ? hit.origin : "unverified";
   const subj = escapeHtml(sanitizeBoardLabel(hit?.thread_subject || hit?.subject || `Thread #${tid}`));
   const snippetHtml = renderBoardSnippetHtml(hit?.snippet ?? hit?.body ?? "", hit?.spans || []);
   const tagQs = activeTag ? `?tag=${encodeURIComponent(activeTag)}` : "";
@@ -1406,7 +1412,7 @@ function renderOpenThreadHtml(state, openThread) {
           placeholder="${escapeHtml(
             closed
               ? sanitizeBoardLabel(closed)
-              : "Write a reply… (@name, #claim, #done, #post-number)"
+              : "Write a reply… (@name, #claim, #integrate, #done, #post-number)"
           )}"
           ${closed ? "disabled" : ""}
           required

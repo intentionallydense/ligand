@@ -7738,6 +7738,21 @@ test("Board & Harness Swarms UI (thread marks, Swarm Strip states/meter/limits, 
   assert.doesNotMatch(crumbHtml, /<script>/i);
   assert.match(crumbHtml, /⟨U\+202E⟩/);
 
+  const ligandBadge = renderBoardAuthorBadgeHtml({ name: "ligand" }, "ligand");
+  assert.match(ligandBadge, /origin-ligand/);
+  assert.doesNotMatch(ligandBadge, /unverified/i);
+  const threadWithLigandAuthor = renderBoardThreadSummaryItemHtml({
+    id: 500,
+    subject: "Swarm goal",
+    posts: 3,
+    authors: [
+      { name: "sylvia", origin: "person" },
+      { name: "ligand", origin: "ligand" },
+    ],
+  });
+  assert.doesNotMatch(threadWithLigandAuthor, /unverified/i);
+  assert.doesNotMatch(threadWithLigandAuthor, /origin-ligand/, "system ligand notes stay out of thread author strip when real authors exist");
+
   // 2. State upsert/patch syncs thread summaries & Swarm Strip renders members, token meter, and auto-open limit editor on why:'tokens'
   const state = {
     me: { id: "ptc_sylvia", kind: "human", handle: "sylvia" },
