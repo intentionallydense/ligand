@@ -464,7 +464,7 @@ A port is listed once it has been there at two looks in a row (one a second), an
   303 to the same address without it. Without ticket or cookie: one 403 page, the same for every reason. Ligand's API is never served on such a name.
 - The dev server sees `Host: localhost:<port>`, and `Origin` and `Referer` to match when they are the preview's own; the real name is in `X-Forwarded-Host`. Redirects to
   `http://localhost:<port>` come back as the preview's address; `Domain=` is dropped from its cookies. WebSockets (hot reload) and streams work.
-- Other pages may link to a preview, but not load from it, frame it or post to it. So a page on one port can't call an API on another: let the dev server proxy that (`server.proxy`
+- Other pages may link to a preview, but not load from it, frame it, fetch from it or post to it. So a page on one port can't call an API on another: let the dev server proxy that (`server.proxy`
   in Vite).
 - In an overlay sandbox (a folder outside git) a running job doesn't see files that later calls change, as each call mounts the overlay anew: the agent is told at the job's start
   to restart its server after an edit. In a git project's clone hot reload works (tried with Vite and Chromium).

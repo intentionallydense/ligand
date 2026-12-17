@@ -934,23 +934,26 @@ def make_handler(api: Api):
             self.end_headers()
             self.wfile.write(data)
 
-        def send_response(self, code, message=None):
+        def send_response(self, code, message=None, csp="frame-ancestors 'self'"):
             super().send_response(code, message)
             # A preview (previews.py) is a page an agent wrote, under the same domain, so the browser sends it ligand's cookie along:
             # it must not put ligand in a frame or load anything from it.
-            self.send_header("Content-Security-Policy", "frame-ancestors 'self'")
+            self.send_header("Content-Security-Policy", csp)
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
 
         def _https(self):
             return self.headers.get("X-Forwarded-Proto") == "https"
 
+        def _cookies(self):
+            return cookies("; ".join(self.headers.get_all("Cookie") or []))
+
         def _login(self):
-            return cookies(self.headers.get("Cookie", "")).get(("__Host-" if self._https() else "") + COOKIE)
+            return self._cookies().get(("__Host-" if self._https() else "") + COOKIE)
 
         def _set_login(self, value, age):
             secure = "; Secure" if self._https() else ""
             self.send_header("Set-Cookie", f"{'__Host-' if secure else ''}{COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{secure}")
-            if OLD_COOKIE in cookies(self.headers.get("Cookie", "")):
+            if OLD_COOKIE in self._cookies():
                 self.send_header("Set-Cookie", f"{OLD_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}")
 
         def _me(self):
@@ -982,6 +985,8 @@ def make_handler(api: Api):
             """POST: Bearer key -> HttpOnly cookie for EventSource. DELETE: clear it."""
             c = self._login()
             if method == "DELETE":
+                if self.headers.get("X-Ligand") != "1":
+                    return self._send(403, {"error": "missing X-Ligand: 1"})
                 if c:
                     store.logout(c)
                 self.send_response(204)
@@ -996,9 +1001,12 @@ def make_handler(api: Api):
                 return self._send(403, {"error": "this key is only for the board"})
             data = json.dumps({"participant": me}).encode()
             if not c or (store.participant_by_login(c) or {}).get("id") != me["id"]:      # every page load comes by here
+                if c:
+                    store.logout(c)
                 c = store.login(me["id"])
             self.send_response(200)
             self._set_login(c, 31536000)
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -1083,10 +1091,9 @@ def make_handler(api: Api):
                 return self._send(404, {"error": "no such blob"})
             data = store.read_blob(bid)
             image = info["mime"] in media.IMAGE_MIMES and media.sniff(data) == info["mime"]
-            self.send_response(200)
+            self.send_response(200, csp="sandbox; default-src 'none'; frame-ancestors 'self'")
             self.send_header("Content-Type", info["mime"] if image else "application/octet-stream")
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Disposition", f'{"inline" if image else "attachment"}; filename="{bid}"')
             self.send_header("Cache-Control", "private, max-age=31536000, immutable")   # content-addressed

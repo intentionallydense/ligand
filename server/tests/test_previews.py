@@ -70,6 +70,17 @@ class Dev(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"only this")
             self.close_connection = True
+        elif p == "/unasked":
+            self.send_response_only(101)
+            self.end_headers()
+            self.close_connection = True
+        elif p == "/deaf":      # a WebSocket that says nothing and takes nothing
+            self.send_response_only(101)
+            self.send_header("Upgrade", "websocket")
+            self.end_headers()
+            Dev.sock = self.connection
+            Dev.release.wait(20)
+            self.close_connection = True
         elif p == "/until-close":
             self.send_response(200)
             self.send_header("Connection", "close")
@@ -81,7 +92,7 @@ class Dev(http.server.BaseHTTPRequestHandler):
         elif p == "/away":
             self.answer(302, Location=f"http://localhost:{self.server.server_port}0/")
         elif p == "/cookies":
-            self.answer(200, b"ok", Set_Cookie=["a=1; Domain=example.net; Path=/", "ligand-preview=mine; Path=/", "b=2; HttpOnly"], Clear_Site_Data='"cookies"')
+            self.answer(200, b"ok", Set_Cookie=["a=1; Domain=example.net; Path=/", "domain=mine; domain = .example.net", "ligand-preview=mine; Path=/", "b=2; HttpOnly"], Clear_Site_Data='"cookies"')
         elif p == "/unchanged":
             self.send_response(304)
             self.end_headers()
@@ -149,7 +160,11 @@ class Previews(unittest.TestCase):
     def http(self, method, path, headers=None, body=None, host=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         try:
-            c.request(method, path, body, {**({"Host": host} if host else {}), **(headers or {})})
+            c.putrequest(method, path, skip_host=bool(host), skip_accept_encoding=True)
+            for k, v in ([("Host", host)] if host else []) + (headers if isinstance(headers, list) else list((headers or {}).items())) + (
+                    [("Content-Length", str(len(body)))] if body is not None else []):
+                c.putheader(k, v)
+            c.endheaders(body)
             r = c.getresponse()
             return r.status, r.msg, r.read()
         finally:
@@ -218,8 +233,8 @@ class Previews(unittest.TestCase):
         ws = {"Connection": "Upgrade", "Upgrade": "websocket"}
         for m, h, code in (("GET", {}, 200), ("GET", {"Sec-Fetch-Site": "same-origin"}, 200), ("GET", {"Sec-Fetch-Site": "none"}, 200), ("GET", {**nav, "Sec-Fetch-Dest": "document"}, 200),
                            ("POST", {"Origin": self.own, "Sec-Fetch-Site": "same-origin"}, 200), ("GET", {"Sec-Fetch-Site": "same-site"}, 403), ("GET", other, 403),
-                           ("GET", {**nav, "Sec-Fetch-Dest": "iframe"}, 403), ("POST", {**nav, "Sec-Fetch-Dest": "document"}, 403), ("POST", {"Origin": "null"}, 403),
-                           ("POST", {"Origin": other["Origin"]}, 403), ("GET", {**ws, "Origin": other["Origin"]}, 403), ("GET", {**ws, "Origin": self.own + ".evil"}, 403)):
+                           ("GET", {**nav, "Sec-Fetch-Dest": "iframe"}, 403), ("POST", {**nav, "Sec-Fetch-Dest": "document"}, 403), ("POST", {"Origin": "null"}, 403), ("GET", {"Origin": other["Origin"]}, 403),
+                           ("POST", {"Origin": other["Origin"]}, 403), ("GET", {**ws, "Origin": other["Origin"]}, 403), ("GET", {**ws, "Origin": self.own + ".evil"}, 403), ("GET", {"Origin": self.own + "/x"}, 403)):
             self.assertEqual(self.get("/", jar, m, h)[0], code, (m, h))
 
     # ---- what goes through
@@ -236,8 +251,8 @@ class Previews(unittest.TestCase):
         self.assertNotIn("x-hop", h)
         self.assertEqual(len(hs), len(h), "nothing twice")
         self.assertNotIn(jar["Cookie"].partition("=")[2], json.dumps(got))
-        got = json.loads(self.get("/", jar, "GET", {"Origin": "http://elsewhere.example"})[2])
-        self.assertEqual(dict(got["headers"])["origin"], "http://elsewhere.example")      # the dev server decides, knowing
+        got = json.loads(self.get("/", jar, "GET", {"Referer": "http://elsewhere.example/"})[2])
+        self.assertEqual(dict(got["headers"])["referer"], "http://elsewhere.example/")
         self.assertNotIn("cookie", dict(got["headers"]))
 
     def test_from_the_dev_server(self):
@@ -245,7 +260,7 @@ class Previews(unittest.TestCase):
         self.assertEqual(self.get("/go", jar)[1]["Location"], self.own + "/there?x=1")
         self.assertEqual(self.get("/away", jar)[1]["Location"], f"http://localhost:{self.dport}0/")
         _, h, _ = self.get("/cookies", jar)
-        self.assertEqual(h.get_all("Set-Cookie"), ["a=1; Path=/", "b=2; HttpOnly"])
+        self.assertEqual(h.get_all("Set-Cookie"), ["a=1; Path=/", "domain=mine", "b=2; HttpOnly"])
         self.assertIsNone(h["Clear-Site-Data"])
         self.assertEqual(self.get("/until-close", jar)[2], b"all of it")
         code, h, b = self.get("/unchanged", jar)
@@ -317,6 +332,38 @@ class Previews(unittest.TestCase):
             s.shutdown(socket.SHUT_WR)
             self.assertEqual(s.recv(100), b"")
 
+    def test_a_websockets_browser_leaves(self):
+        """Also while the dev server takes nothing: no thread stays behind for it."""
+        jar = self.enter()
+        for said in (b"", b"x" * 300000):
+            Dev.release.clear()
+            with socket.create_connection(("127.0.0.1", self.port), 5) as s:
+                s.sendall(f"GET /deaf HTTP/1.1\r\nHost: {self.host}\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: x=1\r\n"
+                          f"Cookie: {jar['Cookie']}\r\n\r\n".encode())
+                self.assertTrue(s.recv(1000).startswith(b"HTTP/1.1 101"))
+                busy = threading.active_count()
+                s.sendall(said)
+            end = time.monotonic() + 5
+            while threading.active_count() >= busy and time.monotonic() < end:
+                time.sleep(0.02)
+            self.assertLess(threading.active_count(), busy)
+            Dev.release.set()
+            time.sleep(0.1)
+
+    def test_a_lot_through_a_websocket(self):
+        jar = self.enter()
+        data = os.urandom(3_000_000).lower().replace(b"\0", b"1")
+        with socket.create_connection(("127.0.0.1", self.port), 10) as s:
+            s.sendall(f"GET /ws HTTP/1.1\r\nHost: {self.host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: {jar['Cookie']}\r\n\r\n".encode())
+            t = threading.Thread(target=s.sendall, args=(data,), daemon=True)
+            t.start()
+            got = b""
+            while len(got.partition(b"first;")[2]) < len(data):
+                b = s.recv(65536)
+                self.assertTrue(b, len(got))
+                got += b
+            self.assertEqual(got.partition(b"first;")[2], data.upper())
+
     # ---- nothing there
     def test_nothing_listens(self):
         jar = self.enter()
@@ -342,6 +389,7 @@ class Previews(unittest.TestCase):
         self.assertNotIn(b"<script>", b)
         self.assertIn("default-src 'none'", h["Content-Security-Policy"])
         self.assertEqual(self.get("/garbage", jar)[0], 502)
+        self.assertEqual(self.get("/unasked", jar)[0], 502)
 
     # ---- which there are
     def looks(self, *ports):
@@ -382,7 +430,11 @@ class Previews(unittest.TestCase):
         for bad in ("https://preview.test", "*.x.test", "https://*.x.test/a", ""):
             with self.assertRaises(ValueError):
                 PV.Previews(self.runner, bad)
-        self.assertEqual(PV.Previews(self.runner, "https://*.x.test").cookie, "__Host-ligand-preview")
+        pv = PV.Previews(self.runner, "https://*.x.test")
+        self.assertEqual(pv.cookie, "__Host-ligand-preview")
+        for host, want in (("p-a-1.x.test", ("a", 1)), ("p-a-1.x.test:443", ("a", 1)), ("p-a-1.x.test.", ("", 0)), ("p-a-1.x.test.:443", ("", 0)), ("ligand.x.test:443", None),
+                           ("p-a-1.y.test.", None)):
+            self.assertEqual(pv.name(host), want, host)
 
     # ---- ligand's own login
     def test_login_cookie_is_not_the_key(self):
@@ -400,6 +452,9 @@ class Previews(unittest.TestCase):
         _, h, _ = self.http("POST", "/api/auth/session", {**auth, "X-Forwarded-Proto": "https"}, b"")
         self.assertRegex(h["Set-Cookie"], r"^__Host-ligand_login=\S+; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000; Secure$")
         self.assertEqual(self.http("GET", "/api/me", {"Cookie": h["Set-Cookie"].split(";")[0], "X-Forwarded-Proto": "https"})[0], 200)
+        self.assertEqual(self.http("GET", "/api/me", [("Cookie", "a=1"), ("Cookie", c)])[0], 200)      # in two lines
+        self.assertEqual(self.http("DELETE", "/api/auth/session", {"Cookie": c})[0], 403)
+        self.assertEqual(self.http("GET", "/api/me", {"Cookie": c})[0], 200)
         self.http("DELETE", "/api/auth/session", {"Cookie": c, "X-Ligand": "1"})
         self.assertEqual(self.http("GET", "/api/me", {"Cookie": c})[0], 401)      # gone on the server too
 

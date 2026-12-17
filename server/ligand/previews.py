@@ -70,8 +70,11 @@ class _Helper:
         return socket.socket(fileno=fds[0]) if fds else None
 
     def close(self) -> None:
-        self.sock.close()
+        """Not under _helpers_lock: somebody may be asking, and is woken first."""
         self.p.kill()
+        _hang_up(self.sock)
+        with self.lock:
+            self.sock.close()
         self.p.wait()
 
 
@@ -86,19 +89,22 @@ def connect(dir: str, port: int) -> socket.socket | None:
     if not holder or not 0 < port < 65536:
         return None
     for _ in range(2):      # it may have ended just now
+        old = None
         with _helpers_lock:
             h = _helpers.get(cache)
             if h and (h.holder != holder or h.p.poll() is not None):
-                _helpers.pop(cache).close()
-                h = None
+                old, h = h, None
             if not h:
                 h = _helpers[cache] = _Helper(holder)
+        if old:
+            old.close()
         try:
             return h.ask(port)
         except OSError:
             with _helpers_lock:
-                if _helpers.get(cache) is h:
-                    _helpers.pop(cache).close()
+                mine = _helpers.get(cache) is h and _helpers.pop(cache)
+            if mine:
+                h.close()
     return None
 
 
@@ -164,8 +170,9 @@ def ports() -> dict[str, list[dict]]:
     _jobs.clear()
     _jobs.update(known)
     with _helpers_lock:
-        for c in [c for c, h in _helpers.items() if h.p.poll() is not None]:
-            _helpers.pop(c).close()
+        ended = [_helpers.pop(c) for c in [c for c, h in _helpers.items() if h.p.poll() is not None]]
+    for h in ended:
+        h.close()
     return out
 
 
@@ -228,7 +235,10 @@ class _Up(io.RawIOBase):
             except OSError as e:
                 raise _Gone(str(e)) from None
             self.client = None      # it said something more: that is for later, and there's no telling any longer
-        return self.sock.recv_into(b)
+        try:
+            return self.sock.recv_into(b)
+        except BlockingIOError:      # (_both_ways)
+            return None
 
 
 class Previews:
@@ -240,6 +250,7 @@ class Previews:
             raise ValueError("previews.address must look like https://*.example.net")
         self.scheme, self.domain = u.scheme, u.netloc[1:].lower()      # ".example.net"
         self.cookie = "__Host-ligand-preview" if u.scheme == "https" else "ligand-preview"
+        self.port = "" if ":" in u.netloc else {"https": ":443", "http": ":80"}[u.scheme]      # may be said, and means the same
         self.interval = 1.0
         self.lock = threading.Lock()
         self.shown = True      # some session may have previews on its record: from before a restart, at first
@@ -324,6 +335,10 @@ class Previews:
     def name(self, host: str | None) -> tuple[str, int] | None:
         """(handle, port) of a preview's name, ("", 0) for one that can't be, None for any other name: those are ligand's."""
         host = (host or "").strip().lower()
+        if self.port:
+            host = host.removesuffix(self.port)
+        if host.startswith("p-") and host.endswith("."):      # the same name to DNS, another one to the browser
+            return ("", 0) if host[:-1].endswith(self.domain) else None
         if not (host.startswith("p-") and host.endswith(self.domain)):
             return None
         m = re.fullmatch(r"p-([a-z0-9][a-z0-9-]*)-([1-9][0-9]{0,4})", host[:-len(self.domain)])
@@ -352,7 +367,7 @@ class Previews:
         tickets = [x[len(PARAM) + 1:] for x in query.split("&") if x.startswith(PARAM + "=")]
         if tickets and method == "GET":
             new = self._session(self.tickets, tickets[0], handle, port, once=True)
-            if not (new or s):
+            if not (new or s and self._from_itself(h, method, own)):
                 return self._refuse(h)
             h.send_response_only(303)
             h.send_header("Location", own + path + ("?" + "&".join(left) if any(left) else ""))
@@ -362,18 +377,23 @@ class Previews:
             for k, v in (("Referrer-Policy", "no-referrer"), ("Cache-Control", "no-store"), ("Content-Length", "0")):
                 h.send_header(k, v)
             return h.end_headers()
-        upgrade = "upgrade" in {x.strip().lower() for x in h.headers.get("Connection", "").split(",")} and h.headers.get("Upgrade", "")
-        if not s or tickets or not self._from_itself(h, method, own, bool(upgrade)):
+        named = {x.strip().lower() for v in h.headers.get_all("Connection") or [] for x in v.split(",")}
+        upgrade = h.headers.get("Upgrade", "") if "upgrade" in named else ""
+        if not s or tickets or not self._from_itself(h, method, own):
             return self._refuse(h)
         up = self.connect(s["id"], port)
         if not up:
             return self._nothing(h, s, port)
         with up:
             try:
-                self._request(h, up, method, own, port, jar, upgrade)
+                up.settimeout(60)      # for taking it; the answer may take as long as it likes
+                self._request(h, up, method, own, port, jar, upgrade, named)
+                up.settimeout(None)
                 raw = _Up(up, h.connection)
                 resp = http.client.HTTPResponse(raw, method=method)
                 resp.begin()
+                if resp.status == 101 and not upgrade:
+                    raise ValueError("nobody asked for that")
                 if resp.status == 101:
                     raw.client = None      # from here on it talks
             except _Gone:
@@ -385,26 +405,25 @@ class Previews:
             return self._answer(h, up, resp, method, own, port)
 
     @staticmethod
-    def _from_itself(h, method: str, own: str, upgrade: bool) -> bool:
+    def _from_itself(h, method: str, own: str) -> bool:
         """Other pages under the domain, other previews above all, get the cookie sent along by the browser. They may link to this one, not use it."""
-        origin = h.headers.get("Origin")
-        if origin not in (None, own) and (upgrade or method not in ("GET", "HEAD")):
+        if h.headers.get("Origin") not in (None, own):
             return False
         opened = method == "GET" and h.headers.get("Sec-Fetch-Mode") == "navigate" and h.headers.get("Sec-Fetch-Dest") == "document"
         return opened or h.headers.get("Sec-Fetch-Site") in (None, "same-origin", "none")
 
-    def _request(self, h, up, method: str, own: str, port: int, jar: dict, upgrade: str) -> None:
+    def _request(self, h, up, method: str, own: str, port: int, jar: dict, upgrade: str, named: set) -> None:
         """To the dev server, as if she had opened localhost:<port>: many refuse any other name."""
         local = f"http://localhost:{port}"
-        named = {x.strip().lower() for x in h.headers.get("Connection", "").split(",")}
         out = [f"{method} {h.path} HTTP/1.1", f"Host: localhost:{port}", f"X-Forwarded-Host: {own.partition('://')[2]}", f"X-Forwarded-Proto: {self.scheme}"]
         for k, v in h.headers.items():
             if k.lower() not in NOT_UP | named and not k.lower().startswith("x-forwarded-"):
                 out.append(f"{k}: {_line(v)}")
-        for k in ("Origin", "Referer"):
-            v = h.headers.get(k)
-            if v:
-                out.append(f"{k}: {_line(local + v[len(own):] if v == own or v.startswith(own + '/') else v)}")
+        if "Origin" in h.headers:      # its own, then (_from_itself): the dev server checks it, or knows who asks
+            out.append(f"Origin: {local}")
+        v = h.headers.get("Referer")
+        if v:
+            out.append(f"Referer: {_line(local + v[len(own):] if v.startswith(own + '/') else v)}")
         rest = "; ".join(f"{k}={v}" for k, v in jar.items() if k != self.cookie)
         if rest:
             out.append(f"Cookie: {_line(rest)}")
@@ -425,7 +444,9 @@ class Previews:
     def _answer(self, h, up, resp, method: str, own: str, port: int) -> None:
         switched = resp.status == 101
         bare = switched or method == "HEAD" or resp.status in (204, 304)
-        size = resp.getheader("Content-Length") if bare and not switched else resp.length
+        size = resp.length if not bare else resp.getheader("Content-Length") if method == "HEAD" or resp.status == 304 else None
+        if size is not None and not re.fullmatch(r"[0-9]{1,18}", str(size)):
+            size = None
         chunked = not bare and size is None and h.request_version == "HTTP/1.1"
         local = re.compile(rf"https?://(localhost|127\.0\.0\.1|\[::1\]):{port}(?=[/?#]|$)", re.I)
         try:
@@ -437,7 +458,8 @@ class Previews:
                 if low == "set-cookie":      # for this name only, and not ours
                     if v.partition("=")[0].strip() == self.cookie:
                         continue
-                    v = ";".join(x for x in v.split(";") if x.strip().partition("=")[0].strip().lower() != "domain")
+                    first, *rest = v.split(";")
+                    v = ";".join([first, *(x for x in rest if x.partition("=")[0].strip().lower() != "domain")])
                 elif low == "location":
                     v = local.sub(own, v, count=1) if local.match(v) else v
                 h.send_header(k, v)
@@ -470,25 +492,34 @@ class Previews:
 
     @staticmethod
     def _both_ways(h, up, fp) -> None:
+        """A WebSocket: what one says goes to the other, until either leaves or both are silent for hours."""
         h.close_connection = True
-
-        def to_up():
-            try:
-                while b := h.rfile.read1(65536):
-                    up.sendall(b)
-            except (OSError, ValueError):
-                pass
-            _hang_up(up)
-        t = threading.Thread(target=to_up, daemon=True, name="preview-ws")
-        t.start()
+        a, b = h.connection, up
+        a.setblocking(False)
+        b.setblocking(False)
+        pending = {b: h.rfile.read1(65536) or b"", a: fp.read1(65536) or b""}      # for whom; first what was read along with the headers
+        other, gone = {a: b, b: a}, None
         try:
-            while b := fp.read1(65536):
-                h.wfile.write(b)
+            while not gone or pending[other[gone]]:      # what it said before it left still goes
+                # somebody who doesn't take what is for them gets no more read for them, but up to 1 MB: so that it's seen when the other side leaves
+                r, w, _ = select.select([x for x in (a, b) if x is not gone and len(pending[other[x]]) < 2**20], [x for x in (a, b) if x is not gone and pending[x]], [], 10 if gone else 7200)
+                if not (r or w):
+                    break
+                for x in w:
+                    pending[x] = pending[x][x.send(pending[x]):]
+                for x in r:
+                    said = x.recv(65536)
+                    if said:
+                        pending[other[x]] += said
+                    else:
+                        if gone:
+                            return
+                        gone = x
         except (OSError, ValueError):
             pass
-        _hang_up(h.connection)
-        _hang_up(up)
-        t.join(5)
+        finally:
+            _hang_up(a)
+            _hang_up(b)
 
     # ---- pages of our own ----------------------------------------------------------------------------------------
     def _refuse(self, h) -> None:

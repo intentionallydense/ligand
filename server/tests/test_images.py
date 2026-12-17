@@ -170,7 +170,7 @@ class Images(unittest.TestCase):
         self.assertEqual(code, 201)
         code, h, data = self.raw("GET", f"/api/blobs/{b['blob_id']}")
         self.assertEqual((code, data, h["Content-Type"]), (200, png(5, 5), "image/png"))
-        self.assertIn("sandbox", ", ".join(h.get_all("Content-Security-Policy")))
+        self.assertIn("sandbox", h["Content-Security-Policy"])
         self.assertEqual(h["X-Content-Type-Options"], "nosniff")
         self.assertEqual(self.raw("GET", f"/api/blobs/{b['blob_id']}", key=self.mkey)[0], 200)   # uploader
         self.assertEqual(self.raw("GET", f"/api/blobs/{b['blob_id']}", key=self.okey)[0], 404)   # someone else

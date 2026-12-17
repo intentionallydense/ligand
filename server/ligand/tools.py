@@ -552,8 +552,9 @@ def hook_settings(ctx: Ctx, path: str | None = None) -> ToolResult:
 # before it runs anything, so it is started again (sandbox.run_sandboxed does the same).
 JOB_WRAP = r"""for n in 1 2 3 4 5; do
 "${@:4}" bash -lc "$1" >>"$2" 2>&1 </dev/null; c=$?
-mapfile -n 2 l <"$2"
-[[ $# -gt 3 && $c -ne 0 && ${#l[@]} = 1 && ${l[0]} = "bwrap: Can't make overlay mount"* && $n -lt 5 ]] || break
+[[ $# -gt 3 && $c -ne 0 && $n -lt 5 ]] || break
+mapfile -n 2 l < <(head -c 4096 "$2")
+[[ ${#l[@]} = 1 && ${l[0]} = "bwrap: Can't make overlay mount"* ]] || break
 sleep 0.$n; : >"$2"
 done
 set -C; echo $c >"$3.$$"; mv -f "$3.$$" "$3"
