@@ -1,11 +1,17 @@
 import { LigandApi, applyItemUpdate, insertItemBySeq, sortItemsBySeq } from "./api.js";
 import { escapeHtml, normalizeSlug, slugToTitle } from "./markdown.js";
-import { renderHarnessView, patchHarnessStream } from "./harness.js";
+import { renderHarnessView, patchHarnessStream, openNewSwarmModal } from "./harness.js";
 import { openPromptsModal, notifyPromptUpdated, upsertSessionProposal, patchSessionProposal } from "./prompts.js";
 import { ensureSessionContext, invalidateSessionContext } from "./context.js";
 import { openSearchModal, toggleSearchModal } from "./search.js";
 import { renderWikiView } from "./wiki.js";
-import { renderBoardView, handleBoardSseEvent, totalBoardUnread } from "./board.js";
+import {
+  renderBoardView,
+  handleBoardSseEvent,
+  totalBoardUnread,
+  upsertSwarmInState,
+  patchSwarmInState,
+} from "./board.js";
 import { renderCalendarView } from "./calendar.js";
 import { renderUsageView } from "./usage.js";
 
@@ -108,6 +114,10 @@ const state = {
   boardNewDraft: { subject: "", body: "", clientId: "" },
   boardReplyDrafts: new Map(),
   boardOpenThread: null,
+  swarms: [],
+  swarmLimitsOpenId: null,
+  swarmConfirmEndId: null,
+  swarmStripError: null,
   presence: new Map(),
   composerContext: null,
   composerDraft: "",
@@ -728,7 +738,7 @@ async function refreshSession(sessionId) {
 }
 
 async function fullSync() {
-  const [sessions, wikiIdx, projects, pendingRes, boardRes] = await Promise.all([
+  const [sessions, wikiIdx, projects, pendingRes, boardRes, swarmsRes] = await Promise.all([
     api.listSessions().catch(() => []),
     api.listWikiIndex().catch(() => []),
     api.listProjects().catch(() => []),
@@ -737,10 +747,17 @@ async function fullSync() {
       .listBoardThreads({ limit: 30 })
       .then((res) => ({ ok: true, res }))
       .catch((err) => ({ ok: false, status: err?.status || 0 })),
+    state.me?.kind === "human" ? api.listSwarms().catch(() => null) : Promise.resolve(null),
   ]);
   state.sessions = Array.isArray(sessions) ? sessions : sessions?.sessions || [];
   state.projects = Array.isArray(projects) ? projects : projects?.projects || [];
   state.pendingMerges = Array.isArray(pendingRes?.pending) ? pendingRes.pending : [];
+  if (swarmsRes && Array.isArray(swarmsRes.swarms)) {
+    state.swarms = [];
+    for (const sw of swarmsRes.swarms) {
+      upsertSwarmInState(state, sw);
+    }
+  }
   if (boardRes?.ok) {
     state.boardAvailable = true;
     const incoming = Array.isArray(boardRes.res?.threads) ? boardRes.res.threads : [];
@@ -761,6 +778,9 @@ async function fullSync() {
     state.boardThreads = merged;
     state.boardMore = Boolean(boardRes.res?.more);
     state.boardClosed = boardRes.res?.closed ? String(boardRes.res.closed) : "";
+    for (const sw of state.swarms || []) {
+      upsertSwarmInState(state, sw);
+    }
   } else if (boardRes?.status === 404) {
     state.boardAvailable = false;
     state.boardThreads = [];
@@ -817,6 +837,9 @@ function buildCtx() {
       if (mainView) renderHarnessView(mainView, buildCtx());
     },
     openSearchModal: (opts) => openSearchModal(buildCtx(), opts),
+    openNewSwarmModal: (draft) => openNewSwarmModal(buildCtx(), mainView, draft),
+    upsertSwarm: (sw) => upsertSwarmInState(state, sw),
+    patchSwarm: (id, patch) => patchSwarmInState(state, id, patch),
     setContextPill,
     setPreferredModel,
     setPreferSandbox,
@@ -922,13 +945,20 @@ function handleSseEvent(type, data) {
       }
       updateApprovalBadges();
       updateMergeBadges();
-      if (parseHashRoute(window.location.hash).tab === "harness") {
+      const curTab = parseHashRoute(window.location.hash).tab;
+      if (curTab === "harness") {
         const ctx = buildCtx();
         if (!patchHarnessStream(mainView, ctx, { kind: "session.updated", session: ses, patch: data.patch })) {
           if (state.activeSessionId === ses.id) {
             renderHarnessView(mainView, ctx);
           }
         }
+      } else if (
+        curTab === "board" &&
+        ses.swarm?.id &&
+        ("state" in data.patch || "workspace_status" in data.patch || "model" in data.patch)
+      ) {
+        handleBoardSseEvent(mainView, buildCtx(), "swarm.member_session_updated", { session: ses });
       }
     }
     return;
@@ -1027,6 +1057,28 @@ function handleSseEvent(type, data) {
 
   if (type === "board.posted" || type === "board.imported" || type === "board.delivered") {
     handleBoardSseEvent(mainView, buildCtx(), type, data);
+    return;
+  }
+
+  if (type === "swarm.created" && data?.swarm) {
+    upsertSwarmInState(state, data.swarm);
+    const curTab = parseHashRoute(window.location.hash).tab;
+    if (curTab === "board") {
+      handleBoardSseEvent(mainView, buildCtx(), type, data);
+    } else if (curTab === "harness") {
+      patchHarnessStream(mainView, buildCtx(), { kind: "swarm.updated", swarm: data.swarm });
+    }
+    return;
+  }
+
+  if (type === "swarm.updated" && data?.id && data?.patch) {
+    patchSwarmInState(state, data.id, data.patch);
+    const curTab = parseHashRoute(window.location.hash).tab;
+    if (curTab === "board") {
+      handleBoardSseEvent(mainView, buildCtx(), type, data);
+    } else if (curTab === "harness") {
+      patchHarnessStream(mainView, buildCtx(), { kind: "swarm.updated", id: data.id, patch: data.patch });
+    }
     return;
   }
 

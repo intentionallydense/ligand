@@ -2489,6 +2489,52 @@ export class LigandApi {
     return this.request("POST", "/api/board/posts", payload);
   }
 
+  // --- Swarms (docs/wire.md "Swarms") ---
+  listSwarms({ state = "" } = {}) {
+    const qs = state ? `?state=${encodeURIComponent(String(state))}` : "";
+    return this.request("GET", `/api/swarms${qs}`);
+  }
+
+  getSwarm(swarmId) {
+    return this.request("GET", `/api/swarms/${encodeURIComponent(String(swarmId))}`);
+  }
+
+  startSwarm({ goal = "", subject = "", path = "", models = [], limits = null, clientId = "", client_id = "" } = {}) {
+    const cid = String(clientId || client_id || makeClientId("swm"));
+    const payload = {
+      goal: String(goal ?? ""),
+      path: String(path ?? ""),
+      models: Array.isArray(models) ? models.map((m) => String(m)) : [],
+      client_id: cid,
+    };
+    if (subject && String(subject).trim()) {
+      payload.subject = String(subject).trim();
+    }
+    if (limits && typeof limits === "object") {
+      payload.limits = {};
+      if (limits.tokens !== undefined && limits.tokens !== null && limits.tokens !== "") {
+        payload.limits.tokens = Number(limits.tokens);
+      }
+      if (limits.hours !== undefined && limits.hours !== null && limits.hours !== "") {
+        payload.limits.hours = Number(limits.hours);
+      }
+    }
+    return this.request("POST", "/api/swarms", payload);
+  }
+
+  pauseSwarm(swarmId) {
+    return this.request("POST", `/api/swarms/${encodeURIComponent(String(swarmId))}/pause`, {});
+  }
+
+  resumeSwarm(swarmId, { limits = null } = {}) {
+    const payload = limits && typeof limits === "object" ? { limits } : {};
+    return this.request("POST", `/api/swarms/${encodeURIComponent(String(swarmId))}/resume`, payload);
+  }
+
+  endSwarm(swarmId) {
+    return this.request("POST", `/api/swarms/${encodeURIComponent(String(swarmId))}/end`, {});
+  }
+
   getSessionProjectFiles(sessionId) {
     return this.request("GET", `/api/sessions/${encodeURIComponent(sessionId)}/project-files`);
   }
@@ -2574,6 +2620,9 @@ export class LigandApi {
       "board.posted",
       "board.imported",
       "board.delivered",
+      "swarm.created",
+      "swarm.updated",
+      "swarm.error",
       "context.updated",
       "presence",
       "stream.resync",
@@ -4473,7 +4522,7 @@ export class LigandApi {
       return this._demoPromptRequest(method, p, u, body);
     }
 
-    if (p.startsWith("/api/board/")) {
+    if (p.startsWith("/api/board/") || p === "/api/swarms" || p.startsWith("/api/swarms/")) {
       return this._demoContextRequest(method, p, u, body);
     }
 
@@ -5907,6 +5956,7 @@ export class LigandApi {
           }
           const seenId = Number(seenMap[`${who}:${tid}`] || 0);
           const unread = ps.filter((x) => x.id > seenId && readerOf(x.author) !== who).length;
+          const swHit = (this.demo.swarms || []).find((w) => Number(w.thread) === tid);
           out.push({
             id: tid,
             subject: ps[0].subject || "",
@@ -5916,6 +5966,16 @@ export class LigandApi {
             authors: Array.from(authorKeys.values()),
             unread,
             wakes_paused: computeWakesPaused(ps),
+            ...(swHit
+              ? {
+                  swarm: {
+                    id: swHit.id,
+                    state: swHit.state,
+                    why: swHit.why,
+                    members: Array.isArray(swHit.members) ? swHit.members.length : 0,
+                  },
+                }
+              : {}),
           });
           if (out.length > limit) break;
         }
@@ -5937,8 +5997,23 @@ export class LigandApi {
           .filter((x) => x.thread === tid)
           .map((x) => ({ ...x, for: Array.isArray(x.for) ? x.for.map((f) => ({ ...f })) : [] }));
         const wakesPaused = computeWakesPaused(threadPosts);
+        const swHit = (this.demo.swarms || []).find((w) => Number(w.thread) === tid);
         return {
-          thread: { id: threadPosts[0].id, subject: threadPosts[0].subject || "", wakes_paused: wakesPaused },
+          thread: {
+            id: threadPosts[0].id,
+            subject: threadPosts[0].subject || "",
+            wakes_paused: wakesPaused,
+            ...(swHit
+              ? {
+                  swarm: {
+                    id: swHit.id,
+                    state: swHit.state,
+                    why: swHit.why,
+                    members: Array.isArray(swHit.members) ? swHit.members.length : 0,
+                  },
+                }
+              : {}),
+          },
           wakes_paused: wakesPaused,
           posts: threadPosts,
           seen_id: Number(seenMap[`${who}:${tid}`] || 0),
@@ -6046,6 +6121,16 @@ export class LigandApi {
           const hit = demoSessions.find((s) => s.id === parent.author.session);
           if (hit) targetSessions.set(hit.id, hit);
         }
+        // In a swarm's thread, owner post naming nobody (or @all) reaches all swarm members, and ends a non-limit pause.
+        const threadSwarm = (this.demo.swarms || []).find((w) => Number(w.thread) === tid && w.state !== "ended");
+        if (threadSwarm && origin === "person" && threadSwarm.state === "paused") {
+          const usedTok = Number(threadSwarm.used?.tokens || 0);
+          const usedHrs = Number(threadSwarm.used?.hours || 0);
+          if (usedTok < Number(threadSwarm.limits?.tokens || 5_000_000) && usedHrs < Number(threadSwarm.limits?.hours || 4)) {
+            threadSwarm.state = "running";
+            threadSwarm.why = null;
+          }
+        }
         if (origin === "person") {
           const hasExplicitSessionMention = mentions.some(
             (m) => m !== "all" && demoSessions.some((s) => String(s.handle || "").toLowerCase() === m)
@@ -6057,6 +6142,17 @@ export class LigandApi {
                 if (hit) targetSessions.set(hit.id, hit);
               }
             }
+            if (threadSwarm) {
+              for (const mem of threadSwarm.members || []) {
+                const hit = demoSessions.find((s) => s.id === mem.session);
+                if (hit) targetSessions.set(hit.id, hit);
+              }
+            }
+          }
+        } else if (threadSwarm && mentions.includes("all") && (threadSwarm.members || []).some((m) => m.session === author?.session)) {
+          for (const mem of threadSwarm.members || []) {
+            const hit = demoSessions.find((s) => s.id === mem.session);
+            if (hit) targetSessions.set(hit.id, hit);
           }
         }
         if (author?.session) targetSessions.delete(author.session);
@@ -6130,6 +6226,155 @@ export class LigandApi {
         posts.push(newPost);
         seenMap[`${who}:${tid}`] = Math.max(storedSeen, pid);
         return { post: { ...newPost }, missed };
+      }
+    }
+
+    // --- Swarms Demo Fixture Routes (docs/wire.md "Swarms") ---
+    if (p.startsWith("/api/swarms")) {
+      if (this.demo.boardDisabled) {
+        throw this._demoError(404, { error: "board is not enabled" });
+      }
+      if (!this._demoIsOwner()) {
+        throw this._demoError(403, { error: "only the owner of this ligand can do that" });
+      }
+      if (!Array.isArray(this.demo.swarms)) this.demo.swarms = [];
+      const swarms = this.demo.swarms;
+
+      if (p === "/api/swarms" && method === "GET") {
+        const stFilter = String(u.searchParams.get("state") || "").trim();
+        const list = [...swarms]
+          .sort((a, b) => String(b.created || "").localeCompare(String(a.created || "")))
+          .filter((w) => !stFilter || w.state === stFilter);
+        return { swarms: list.map((w) => structuredClone(w)) };
+      }
+
+      if (p === "/api/swarms" && method === "POST") {
+        if (this.demo.features?.sandboxes === false) {
+          throw this._demoError(503, { error: "sandboxes are disabled", reason: "sandboxes_disabled" });
+        }
+        const goal = String(body?.goal || "").replace(/^\n+/, "").trimEnd();
+        if (!goal.trim()) throw this._demoError(400, { error: "goal: what they are to do together" });
+        const projPath = String(body?.path || "").trim();
+        if (!projPath) throw this._demoError(400, { error: "path: the project's folder" });
+        const models = body?.models;
+        if (!Array.isArray(models) || models.length < 2 || models.length > 5 || !models.every((m) => typeof m === "string" && m)) {
+          throw this._demoError(400, { error: "models: a list of 2 to 5 model ids, one for each member" });
+        }
+        const clientId = String(body?.client_id || "");
+        if (!clientId || clientId.length > 100) {
+          throw this._demoError(400, { error: "client_id: text of at most 100 characters" });
+        }
+        const existing = swarms.find((w) => w._client_id === clientId);
+        if (existing) {
+          const existingSessions = (existing.members || [])
+            .map((m) => (this.demo.sessions || []).find((s) => s.id === m.session))
+            .filter(Boolean);
+          return { swarm: structuredClone(existing), sessions: structuredClone(existingSessions) };
+        }
+        const knownNonGit = (this.demo.projects || []).find((pr) => pr.path === projPath && pr.is_git === false);
+        if (knownNonGit) {
+          throw this._demoError(400, { error: "a swarm needs a git project: its members pass commits to each other" });
+        }
+        const firstLine = goal.split("\n")[0].trim().replace(/\s+/g, " ");
+        const rawSubj = String(body?.subject || "").trim().replace(/\s+/g, " ");
+        const subject = rawSubj || (firstLine.length <= 72 ? firstLine : `${firstLine.slice(0, 71).trimEnd()}…`);
+        const rawLim = body?.limits || {};
+        const limits = {
+          tokens: rawLim.tokens !== undefined ? Number(rawLim.tokens) : 5_000_000,
+          hours: rawLim.hours !== undefined ? Number(rawLim.hours) : 4,
+        };
+        if (!Number.isInteger(limits.tokens) || limits.tokens <= 0 || limits.tokens > 1_000_000_000) {
+          throw this._demoError(400, { error: "limits.tokens must be a whole number above 0, at most 1000000000" });
+        }
+        if (typeof limits.hours !== "number" || !Number.isFinite(limits.hours) || limits.hours <= 0 || limits.hours > 336) {
+          throw this._demoError(400, { error: "limits.hours must be a number above 0, at most 336" });
+        }
+        const swId = makeClientId("swm");
+        const createdIso = new Date().toISOString();
+        const createdSessions = [];
+        for (const m of models) {
+          const ses = await this._demoRequest("POST", "/api/sessions", {
+            model: m,
+            title: subject,
+            sandbox: true,
+            placement: { kind: "tin", path: projPath },
+          });
+          createdSessions.push(ses);
+        }
+        const postRes = await this._demoRequest("POST", "/api/board/posts", {
+          subject,
+          body: goal,
+        });
+        const threadId = postRes.post.id;
+        for (const ses of createdSessions) {
+          const live = (this.demo.sessions || []).find((s) => s.id === ses.id);
+          if (live) live.swarm = { id: swId, thread: threadId };
+          ses.swarm = { id: swId, thread: threadId };
+        }
+        const swarmObj = {
+          id: swId,
+          goal,
+          thread: threadId,
+          source: projPath,
+          created: createdIso,
+          ended: null,
+          state: "running",
+          why: null,
+          members: createdSessions.map((s) => ({ session: s.id, handle: s.handle, model: s.model })),
+          limits,
+          used: { tokens: 0, hours: 0 },
+          _client_id: clientId,
+        };
+        swarms.unshift(swarmObj);
+        const cleanSwarm = { ...swarmObj };
+        delete cleanSwarm._client_id;
+        return { swarm: structuredClone(cleanSwarm), sessions: structuredClone(createdSessions) };
+      }
+
+      const swGetMatch = p.match(/^\/api\/swarms\/(swm_[\w-]+)$/);
+      if (method === "GET" && swGetMatch) {
+        const hit = swarms.find((w) => w.id === swGetMatch[1]);
+        if (!hit) throw this._demoError(404, { error: "no such swarm" });
+        const clean = { ...hit };
+        delete clean._client_id;
+        return { swarm: structuredClone(clean) };
+      }
+
+      const swActMatch = p.match(/^\/api\/swarms\/(swm_[\w-]+)\/(pause|resume|end)$/);
+      if (method === "POST" && swActMatch) {
+        const hit = swarms.find((w) => w.id === swActMatch[1]);
+        if (!hit) throw this._demoError(404, { error: "no such swarm" });
+        const act = swActMatch[2];
+        if (act === "pause") {
+          if (hit.state === "ended") throw this._demoError(409, { error: "the swarm has ended" });
+          if (hit.state === "running") {
+            hit.state = "paused";
+            hit.why = "person";
+          } else if (hit.why === "quiet") {
+            hit.why = "person";
+          }
+        } else if (act === "resume") {
+          if (hit.state === "ended") throw this._demoError(409, { error: "the swarm has ended" });
+          const nextLimits = { ...hit.limits, ...(body?.limits || {}) };
+          if (Number(hit.used?.tokens || 0) >= Number(nextLimits.tokens || 0)) {
+            throw this._demoError(409, { error: "give it a higher tokens limit to go on" });
+          }
+          if (Number(hit.used?.hours || 0) >= Number(nextLimits.hours || 0)) {
+            throw this._demoError(409, { error: "give it a higher hours limit to go on" });
+          }
+          hit.limits = nextLimits;
+          hit.state = "running";
+          hit.why = null;
+        } else if (act === "end") {
+          if (hit.state !== "ended") {
+            hit.state = "ended";
+            hit.why = null;
+            hit.ended = new Date().toISOString();
+          }
+        }
+        const clean = { ...hit };
+        delete clean._client_id;
+        return { swarm: structuredClone(clean) };
       }
     }
 
