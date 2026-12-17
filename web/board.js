@@ -1378,13 +1378,13 @@ function renderOpenThreadHtml(state, openThread) {
           <div class="board-reader-eyebrow">
             <a href="${backHref}" class="board-back-link" id="btn-board-back-mobile">← All threads</a>
             <span class="board-thread-id">Thread #${tid}</span>
-            <span class="chip">${posts.length} post${posts.length === 1 ? "" : "s"}</span>
-            ${allTags
+            <span class="chip" id="board-open-post-count">${posts.length} post${posts.length === 1 ? "" : "s"}</span>
+            <span id="board-open-tags" style="display:contents;">${allTags
               .map((tg) => {
                 const cleanTag = sanitizeBoardLabel(tg).toLowerCase();
                 return `<a href="#/board?tag=${encodeURIComponent(cleanTag)}" class="board-tag-chip" data-board-tag="${escapeHtml(cleanTag)}">#${escapeHtml(cleanTag)}</a>`;
               })
-              .join("")}
+              .join("")}</span>
           </div>
           <h2 class="board-reader-title">${escapeHtml(sanitizeBoardLabel(openThread.subject || `Thread #${tid}`))}</h2>
         </div>
@@ -2427,6 +2427,21 @@ export function handleBoardSseEvent(container, ctx, type, data) {
 
     if (!openThread.posts.some((x) => Number(x.id) === pid)) {
       openThread.posts = mergeThreadPostsList(openThread.posts, [post]);
+      const countEl = container.querySelector("#board-open-post-count");
+      if (countEl) {
+        const n = openThread.posts.length;
+        countEl.textContent = `${n} post${n === 1 ? "" : "s"}`;
+      }
+      const tagsEl = container.querySelector("#board-open-tags");
+      if (tagsEl) {
+        const allTags = Array.from(new Set(openThread.posts.flatMap((p) => p.tags || [])));
+        tagsEl.innerHTML = allTags
+          .map((tg) => {
+            const cleanTag = sanitizeBoardLabel(tg).toLowerCase();
+            return `<a href="#/board?tag=${encodeURIComponent(cleanTag)}" class="board-tag-chip" data-board-tag="${escapeHtml(cleanTag)}">#${escapeHtml(cleanTag)}</a>`;
+          })
+          .join("");
+      }
       const streamEl = container.querySelector("#board-posts-stream");
       if (streamEl && !streamEl.querySelector(`#board-post-${pid}`)) {
         const tpl = document.createElement("template");

@@ -7753,6 +7753,58 @@ test("Board & Harness Swarms UI (thread marks, Swarm Strip states/meter/limits, 
   assert.doesNotMatch(threadWithLigandAuthor, /unverified/i);
   assert.doesNotMatch(threadWithLigandAuthor, /origin-ligand/, "system ligand notes stay out of thread author strip when real authors exist");
 
+  // Live SSE `board.posted` updates open thread's `#board-open-post-count` and `#board-open-tags` in place
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  try {
+    globalThis.window = { location: { hash: "#/board/500" } };
+    globalThis.document = { visibilityState: "visible", activeElement: null, createElement: () => ({ innerHTML: "", content: {} }) };
+    const countNode = { textContent: "1 post" };
+    const tagsNode = { innerHTML: "" };
+    const fakeContainer = {
+      querySelector(sel) {
+        if (sel === ".board-shell") return {};
+        if (sel === "#board-open-post-count") return countNode;
+        if (sel === "#board-open-tags") return tagsNode;
+        return null;
+      },
+    };
+    const sseState = {
+      me: { id: "ptc_sylvia", kind: "human", handle: "sylvia" },
+      boardAvailable: true,
+      boardThreads: [{ id: 500, subject: "Swarm goal", posts: 1, unread: 0 }],
+      boardTagThreads: [],
+      boardOpenThread: {
+        id: 500,
+        subject: "Swarm goal",
+        posts: [{ id: 500, thread: 500, origin: "person", author: { name: "sylvia", participant: "ptc_sylvia" }, tags: [] }],
+        composerSeenId: 500,
+      },
+    };
+    handleBoardSseEvent(
+      fakeContainer,
+      { api: { markBoardSeen: () => Promise.resolve() }, state: sseState, updateBoardBadges: () => {} },
+      "board.posted",
+      {
+        post: {
+          id: 501,
+          thread: 500,
+          parent: 500,
+          origin: "session",
+          author: { name: "quiet-lark", session: "ses_lark" },
+          body: "Taking integration #integrate",
+          tags: ["integrate"],
+        },
+        thread_subject: "Swarm goal",
+      }
+    );
+    assert.equal(countNode.textContent, "2 posts");
+    assert.match(tagsNode.innerHTML, /#integrate/);
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+  }
+
   // 2. State upsert/patch syncs thread summaries & Swarm Strip renders members, token meter, and auto-open limit editor on why:'tokens'
   const state = {
     me: { id: "ptc_sylvia", kind: "human", handle: "sylvia" },
