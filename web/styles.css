@@ -7859,6 +7859,129 @@ details[open] > summary .disclosure-chevron {
   margin-top: 8px;
 }
 
+/* Step (b): calm pill-free post delivery footers, wakes-paused lines, & Harness board notices */
+.board-thread-wakes-paused {
+  color: var(--warn);
+  font-weight: 500;
+}
+
+.board-post-delivery {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed color-mix(in srgb, var(--line) 75%, transparent);
+  display: block;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.board-post-delivery.hidden {
+  display: none;
+}
+
+.board-delivery-seg.is-paused {
+  color: var(--warn);
+}
+
+.board-delivery-seg.is-active {
+  color: var(--accent);
+}
+
+.board-delivery-seg.is-queued {
+  color: var(--text-secondary);
+}
+
+.board-delivery-sep {
+  color: var(--muted);
+  opacity: 0.7;
+}
+
+.board-delivery-handle {
+  appearance: none;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: inherit;
+  font-weight: 500;
+}
+
+button.board-delivery-handle {
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 38%, transparent);
+  text-underline-offset: 2px;
+}
+
+button.board-delivery-handle:hover {
+  color: var(--accent);
+  text-decoration-color: currentColor;
+}
+
+.board-wakes-paused-banner {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--warn);
+  padding: 2px 0;
+}
+
+.board-wakes-paused-banner code {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  background: var(--surface-2);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.board-notice {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.board-notice-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.board-notice-label {
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--text-secondary);
+}
+
+.board-notice-body {
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.board-notice-details {
+  margin-top: 2px;
+}
+
+.board-notice-details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--accent);
+  user-select: none;
+}
+
+.board-notice-details > .board-notice-full {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
 /* Composers */
 .board-composer-form {
   display: flex;

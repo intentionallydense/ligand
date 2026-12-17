@@ -1,5 +1,6 @@
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import { formatTokenCount, formatExactTokens } from "./usage.js";
+import { renderBoardNoticeTextHtml } from "./board.js";
 
 export const CONTEXT_SECTION_ORDER = [
   "base",
@@ -32,6 +33,7 @@ const recallMaxChars = (rec) => Math.max(RECALL_TEXT_MAX, String(rec?.text || ""
 
 const PACK_SHORT_TOOLS = {
   wiki: new Set(["read", "search", "create", "patch", "move", "talk"]),
+  board: new Set(["read", "show", "search", "post", "reply"]),
 };
 
 export function unwrapPackArgs(toolName, rawArgs) {
@@ -1619,6 +1621,18 @@ function renderVerbatimItemsHtml(items, { active, state, ctxData, participantByI
             inReader: true,
           })
         );
+        continue;
+      }
+      if (it.kind === "board") {
+        out.push(`
+          <div class="rr-item rr-item-notice rr-item-board">
+            <div class="rr-item-head">
+              <span>Board notice ${seqBadge}</span>
+              <span>${escapeHtml(timeLabel)}</span>
+            </div>
+            <div class="board-notice-body">${renderBoardNoticeTextHtml(it.text || "", { keepPrefix: true })}</div>
+          </div>
+        `);
         continue;
       }
       if (it.kind === "late") {

@@ -1599,6 +1599,7 @@ export function createDemoState() {
       imported: true,
       mentions: [],
       tags: ["archive"],
+      for: [],
     },
     {
       id: 959,
@@ -1612,6 +1613,7 @@ export function createDemoState() {
       outside: true,
       mentions: [],
       tags: [],
+      for: [],
     },
     {
       id: 960,
@@ -1625,6 +1627,7 @@ export function createDemoState() {
       outside: false,
       mentions: ["amber-finch", "mica"],
       tags: [],
+      for: [{ session: "ses_01JFMOVE001", handle: "amber-finch", state: "woke", why: null }],
     },
     {
       id: 961,
@@ -1638,6 +1641,7 @@ export function createDemoState() {
       outside: false,
       mentions: [],
       tags: ["claim"],
+      for: [],
     },
     {
       id: 962,
@@ -1651,6 +1655,7 @@ export function createDemoState() {
       outside: true,
       mentions: ["sylvia"],
       tags: ["claim"],
+      for: [{ session: "ses_01JFMOVE001", handle: "amber-finch", state: "recorded", why: "approval" }],
     },
   ];
 
@@ -2562,6 +2567,7 @@ export class LigandApi {
       "prompt.updated",
       "board.posted",
       "board.imported",
+      "board.delivered",
       "context.updated",
       "presence",
       "stream.resync",
@@ -5796,6 +5802,26 @@ export class LigandApi {
       };
       const MENTION_RX = /(?<![\w@/.])@([A-Za-z0-9](?:[\w.@~:+-]*\w)?)/;
       const TAG_RX = /(?<![\w&#/])#([A-Za-z][\w-]*)/;
+      const demoSessions = this.demo.sessions || [];
+      const computeWakesPaused = (threadPosts) => {
+        const sids = new Set();
+        for (const tp of threadPosts) {
+          if (tp.origin === "session" && tp.author?.session) sids.add(tp.author.session);
+          if (Array.isArray(tp.for)) {
+            for (const f of tp.for) {
+              if (f?.session) sids.add(f.session);
+            }
+          }
+        }
+        const paused = [];
+        for (const sid of sids) {
+          const ses = demoSessions.find((s) => s.id === sid);
+          if (ses && Number(ses._demoWakeCount || 0) >= 5 && ses.handle) {
+            paused.push(ses.handle);
+          }
+        }
+        return paused;
+      };
 
       // GET /api/board/threads
       if (p === "/api/board/threads" && method === "GET") {
@@ -5838,9 +5864,10 @@ export class LigandApi {
             subject: ps[0].subject || "",
             posts: ps.length,
             tags,
-            last: { ...lastPost },
+            last: { ...lastPost, for: Array.isArray(lastPost.for) ? lastPost.for.map((f) => ({ ...f })) : [] },
             authors: Array.from(authorKeys.values()),
             unread,
+            wakes_paused: computeWakesPaused(ps),
           });
           if (out.length > limit) break;
         }
@@ -5858,9 +5885,13 @@ export class LigandApi {
         const target = posts.find((x) => x.id === n);
         if (!target) throw this._demoError(404, { error: `no post ${n}` });
         const tid = target.thread;
-        const threadPosts = posts.filter((x) => x.thread === tid).map((x) => ({ ...x }));
+        const threadPosts = posts
+          .filter((x) => x.thread === tid)
+          .map((x) => ({ ...x, for: Array.isArray(x.for) ? x.for.map((f) => ({ ...f })) : [] }));
+        const wakesPaused = computeWakesPaused(threadPosts);
         return {
-          thread: { id: threadPosts[0].id, subject: threadPosts[0].subject || "" },
+          thread: { id: threadPosts[0].id, subject: threadPosts[0].subject || "", wakes_paused: wakesPaused },
+          wakes_paused: wakesPaused,
           posts: threadPosts,
           seen_id: Number(seenMap[`${who}:${tid}`] || 0),
         };
@@ -5955,6 +5986,81 @@ export class LigandApi {
         }
         const pid = posts.length ? posts[posts.length - 1].id + 1 : 1;
         const tid = parent ? parent.thread : pid;
+        const mentions = extractTokens(MENTION_RX, subject, text);
+        const tags = extractTokens(TAG_RX, subject, text);
+
+        // Compute Step (b) `for` deliveries matching Contract Draft 2
+        const targetSessions = new Map();
+        for (const m of mentions) {
+          const hit = demoSessions.find((s) => String(s.handle || "").toLowerCase() === m);
+          if (hit) targetSessions.set(hit.id, hit);
+        }
+        if (parent?.origin === "session" && parent.author?.session) {
+          const hit = demoSessions.find((s) => s.id === parent.author.session);
+          if (hit) targetSessions.set(hit.id, hit);
+        }
+        if (origin === "person") {
+          const hasExplicitSessionMention = mentions.some(
+            (m) => m !== "all" && demoSessions.some((s) => String(s.handle || "").toLowerCase() === m)
+          );
+          if (!hasExplicitSessionMention || mentions.includes("all")) {
+            for (const tp of posts.filter((x) => x.thread === tid)) {
+              if (tp.origin === "session" && tp.author?.session) {
+                const hit = demoSessions.find((s) => s.id === tp.author.session);
+                if (hit) targetSessions.set(hit.id, hit);
+              }
+            }
+          }
+        }
+        if (author?.session) targetSessions.delete(author.session);
+
+        const forEntries = [];
+        for (const ses of targetSessions.values()) {
+          if (origin === "person") {
+            ses._demoWakeCount = 0;
+            ses._demoStopped = false;
+          }
+          let stateVal = "waiting";
+          let whyVal = null;
+          if (ses.archived) {
+            stateVal = "recorded";
+            whyVal = "archived";
+          } else if (ses.state === "ended") {
+            stateVal = "recorded";
+            whyVal = "ended";
+          } else if (ses.workspace_status?.state === "discarded") {
+            stateVal = "recorded";
+            whyVal = "discarded";
+          } else if (outside && ses.placement?.kind === "tin" && !ses.taint) {
+            stateVal = "recorded";
+            whyVal = "outside";
+          } else if (ses.state === "awaiting_approval") {
+            stateVal = "recorded";
+            whyVal = "approval";
+          } else if (ses._demoStopped && origin !== "person") {
+            stateVal = "recorded";
+            whyVal = "stopped";
+          } else if (ses.state === "running") {
+            stateVal = "steered";
+            whyVal = null;
+          } else if (Number(ses._demoWakeCount || 0) >= 5 && origin !== "person") {
+            stateVal = "recorded";
+            whyVal = "cap";
+          } else {
+            stateVal = "waiting";
+            whyVal = null;
+            if (origin !== "person") {
+              ses._demoWakeCount = Number(ses._demoWakeCount || 0) + 1;
+            }
+          }
+          forEntries.push({
+            session: ses.id,
+            handle: ses.handle || ses.id,
+            state: stateVal,
+            why: whyVal,
+          });
+        }
+
         const newPost = {
           id: pid,
           thread: tid,
@@ -5965,8 +6071,9 @@ export class LigandApi {
           origin,
           author,
           outside,
-          mentions: extractTokens(MENTION_RX, subject, text),
-          tags: extractTokens(TAG_RX, subject, text),
+          mentions,
+          tags,
+          for: forEntries,
           ...(clientId ? { client_id: clientId } : {}),
         };
         const storedSeen = Number(seenMap[`${who}:${tid}`] || 0);

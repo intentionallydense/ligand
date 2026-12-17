@@ -35,6 +35,7 @@ import {
   unwrapToolCall,
 } from "./context.js";
 import { openSearchModal } from "./search.js";
+import { renderBoardNoticeItemHtml } from "./board.js";
 
 export {
   renderUnifiedDiffHtml,
@@ -1518,10 +1519,14 @@ export function renderSingleItemHtml(
       ? recallQuery
         ? `"${recallQuery.length > 48 ? recallQuery.slice(0, 45) + "…" : recallQuery}"`
         : effectiveArgs.call_id || ""
-      : tool === "wiki_search"
+      : tool === "wiki_search" || tool === "board_search"
       ? wikiQuery
         ? `"${wikiQuery.length > 48 ? wikiQuery.slice(0, 45) + "…" : wikiQuery}"`
         : ""
+      : (tool === "board_show" || tool === "board_reply") && (effectiveArgs.post !== undefined || origArgs.post !== undefined)
+      ? `#${effectiveArgs.post ?? origArgs.post}`
+      : tool === "board_post" && typeof effectiveArgs.subject === "string" && effectiveArgs.subject.trim()
+      ? `"${effectiveArgs.subject.trim().length > 48 ? effectiveArgs.subject.trim().slice(0, 45) + "…" : effectiveArgs.subject.trim()}"`
       : tool === "view_image"
       ? effectiveArgs.path || origArgs.path || ""
       : effectiveArgs.slug && effectiveArgs.new_slug
@@ -1632,6 +1637,13 @@ export function renderSingleItemHtml(
         openDetails,
         seqAttr,
         timeLabel: formatClock(it.at),
+      });
+    }
+    if (it.kind === "board") {
+      return renderBoardNoticeItemHtml(it, {
+        seqAttr,
+        timeLabel: formatClock(it.at),
+        openDetails,
       });
     }
     if (it.kind === "hook") {

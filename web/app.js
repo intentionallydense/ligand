@@ -1025,7 +1025,7 @@ function handleSseEvent(type, data) {
     return;
   }
 
-  if (type === "board.posted" || type === "board.imported") {
+  if (type === "board.posted" || type === "board.imported" || type === "board.delivered") {
     handleBoardSseEvent(mainView, buildCtx(), type, data);
     return;
   }

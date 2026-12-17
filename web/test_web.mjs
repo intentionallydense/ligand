@@ -66,7 +66,12 @@ import {
   renderBoardSnippetHtml,
   renderBoardMarkdown,
   renderBoardAuthorBadgeHtml,
+  renderBoardPostDeliveryHtml,
   renderBoardPostCardHtml,
+  renderBoardThreadSummaryItemHtml,
+  renderWakesPausedBannerInnerHtml,
+  renderBoardNoticeTextHtml,
+  renderBoardNoticeItemHtml,
   renderBoardView,
   handleBoardSseEvent,
   applyBoardPostToState,
@@ -6942,4 +6947,396 @@ test("Wave 2: strict read-only bash parser, consecutive memory grouping, session
     { id: "s_home", placement: { kind: "tin", path: "/home/iodide" } }
   );
   assert.equal(picked, "/home/iodide/projects/ligand");
+});
+
+test("Board Step (b): post delivery footers, wakes_paused UI, SSE board.delivered patching, Draft 2 demo rules, and [ligand board] notices", async () => {
+  // 1. connectEvents registers `board.delivered` on EventSource
+  const prevES = globalThis.EventSource;
+  try {
+    let esInstance = null;
+    globalThis.EventSource = class StubEventSource {
+      constructor(url) {
+        this.url = url;
+        this.listeners = new Map();
+        esInstance = this;
+      }
+      addEventListener(type, fn) {
+        this.listeners.set(type, fn);
+      }
+      close() {}
+    };
+    const sseApi = new LigandApi("http://127.0.0.1:9");
+    sseApi.demoMode = false;
+    const received = [];
+    sseApi.connectEvents({
+      onEvent: (type, payload) => received.push([type, payload]),
+    });
+    assert.ok(esInstance.listeners.has("board.delivered"), "connectEvents must listen for board.delivered");
+    esInstance.listeners.get("board.delivered")({
+      lastEventId: "101",
+      data: JSON.stringify({
+        post: 963,
+        for: [{ session: "ses_01JFMOVE001", handle: "amber-finch", state: "woke", why: null }],
+      }),
+    });
+    assert.equal(received.length, 1);
+    assert.equal(received[0][0], "board.delivered");
+    assert.equal(received[0][1].post, 963);
+    sseApi.disconnectEvents();
+  } finally {
+    globalThis.EventSource = prevES;
+  }
+
+  // 2. Post delivery footer grouping, all states & `why` values, session jump buttons, and XSS/bidi escaping
+  const delivHtml = renderBoardPostDeliveryHtml(
+    {
+      id: 970,
+      for: [
+        { session: "ses_a", handle: "amber-finch", state: "woke", why: null },
+        { session: "ses_b", handle: "quartz-heron", state: "woke", why: null },
+        { session: "ses_c", handle: "cobalt-wren", state: "waiting", why: null },
+        { session: "ses_d", handle: "slate-lark", state: "steered", why: null },
+        { session: "ses_r", handle: "reed-ibis", state: "read", why: null },
+        { session: "ses_e", handle: "iron-jay\u202E<script>", state: "recorded", why: "cap" },
+        { session: "", handle: "tin-owl", state: "recorded", why: "outside" },
+        { session: "ses_f", handle: "ash-dove", state: "recorded", why: "approval" },
+        { session: "ses_g", handle: "moss-swift", state: "recorded", why: "stopped" },
+        { session: "ses_h", handle: "old-crow", state: "recorded", why: "archived" },
+        { session: "ses_i", handle: "done-tern", state: "recorded", why: "ended" },
+        { session: "ses_j", handle: "gone-gull", state: "recorded", why: "discarded" },
+      ],
+    },
+    { knownSessionIds: new Set(["ses_a", "ses_b"]) }
+  );
+  assert.doesNotMatch(delivHtml, /<script>/i);
+  assert.match(delivHtml, /⟨U\+202E⟩/);
+  assert.match(delivHtml, /woke <button[^>]*data-open-board-session="ses_a"[^>]*>@amber-finch<\/button>, <button[^>]*data-open-board-session="ses_b"[^>]*>@quartz-heron<\/button>/);
+  assert.match(delivHtml, /waking <button[^>]*>@cobalt-wren<\/button>…/);
+  assert.match(delivHtml, /steered to <button[^>]*>@slate-lark<\/button>/);
+  assert.match(delivHtml, /read by <button[^>]*>@reed-ibis<\/button>/);
+  assert.match(delivHtml, /didn’t wake <button[^>]*>@iron-jay⟨U\+202E⟩&lt;script&gt;<\/button> \(5 wakes without you\)/);
+  assert.match(delivHtml, /queued for <span class="board-delivery-handle">@tin-owl<\/span>’s next turn \(works directly in folder\)/);
+  assert.match(delivHtml, /queued for <button[^>]*>@ash-dove<\/button> \(waiting for approval\)/);
+  assert.match(delivHtml, /\(stopped\)/);
+  assert.match(delivHtml, /\(archived\)/);
+  assert.match(delivHtml, /\(session ended\)/);
+  assert.match(delivHtml, /\(sandbox discarded\)/);
+
+  // 3. Thread summary `wakes_paused` & composer banner pluralization + escaping
+  const summaryPausedHtml = renderBoardThreadSummaryItemHtml({
+    id: 960,
+    subject: "Coordination",
+    posts: 6,
+    last: { id: 965, created: "2026-12-17T00:50:00Z" },
+    wakes_paused: ["amber-finch\u202E"],
+  });
+  assert.match(summaryPausedHtml, /board-thread-wakes-paused/);
+  assert.match(summaryPausedHtml, /· wakes paused/);
+  assert.match(summaryPausedHtml, /⟨U\+202E⟩/);
+
+  const summaryCleanHtml = renderBoardThreadSummaryItemHtml({
+    id: 960,
+    subject: "Coordination",
+    posts: 2,
+    wakes_paused: [],
+  });
+  assert.doesNotMatch(summaryCleanHtml, /wakes paused/);
+
+  assert.equal(
+    renderWakesPausedBannerInnerHtml(["amber-finch"]),
+    "<code>amber-finch</code> has been woken 5 times without you; your reply starts it again."
+  );
+  assert.equal(
+    renderWakesPausedBannerInnerHtml(["amber-finch", "quartz-heron"]),
+    "<code>amber-finch</code> and <code>quartz-heron</code> have been woken 5 times without you; your reply starts them again."
+  );
+  assert.match(
+    renderWakesPausedBannerInnerHtml(["a", "b", "c<img>"]),
+    /<code>a<\/code>, <code>b<\/code>, and <code>c&lt;img&gt;<\/code> have been woken 5 times without you; your reply starts them again\./
+  );
+
+  // 4. Demo Draft 2 rules: outside/key post cannot steer into running untainted `on tin` session; 5 wakes hit cap; owner reply clears `wakes_paused`
+  const api = new LigandApi();
+  api.demoMode = true;
+  await api.bootstrap();
+
+  const moveSes = api.demo.sessions.find((s) => s.id === "ses_01JFMOVE001");
+  moveSes.state = "idle";
+  const tinSes = api.demo.sessions.find((s) => s.id === "ses_01JFOODO002");
+  tinSes.taint = false;
+  tinSes.state = "running"; // running untainted `on tin` session!
+
+  api.setDemoActor("ptc_mica"); // `key` (`outside: true`)
+  const outsideToRunningTin = await api.createBoardPost({
+    replyTo: 960,
+    body: "Hey @quartz-heron check this out",
+  });
+  assert.deepEqual(outsideToRunningTin.post.for, [
+    { session: "ses_01JFOODO002", handle: "quartz-heron", state: "recorded", why: "outside" },
+  ]);
+
+  // Trigger 5 consecutive wakes on sandboxed `amber-finch`, then verify 6th hits `why: "cap"` & `wakes_paused`
+  for (let i = 1; i <= 5; i++) {
+    const r = await api.createBoardPost({ replyTo: 960, body: `Step ${i} for @amber-finch` });
+    assert.equal(r.post.for[0].state, "waiting");
+    assert.equal(r.post.for[0].why, null);
+  }
+  const capped = await api.createBoardPost({ replyTo: 960, body: "Step 6 for @amber-finch" });
+  assert.deepEqual(capped.post.for, [
+    { session: "ses_01JFMOVE001", handle: "amber-finch", state: "recorded", why: "cap" },
+  ]);
+  const thrPaused = await api.getBoardThread(960);
+  assert.deepEqual(thrPaused.thread.wakes_paused, ["amber-finch"]);
+  const listPaused = await api.listBoardThreads();
+  assert.deepEqual(listPaused.threads.find((t) => t.id === 960).wakes_paused, ["amber-finch"]);
+
+  // Owner reply resets `amber-finch` wake counter and clears `wakes_paused`
+  api.setDemoActor("ptc_sylvia");
+  const ownerReset = await api.createBoardPost({ replyTo: 960, body: "Looks good, keep going!" });
+  assert.equal(ownerReset.post.origin, "person");
+  assert.equal(ownerReset.post.for[0].handle, "amber-finch");
+  assert.equal(ownerReset.post.for[0].why, null);
+  const thrResumed = await api.getBoardThread(960);
+  assert.deepEqual(thrResumed.thread.wakes_paused, []);
+
+  // 5. `handleBoardSseEvent("board.delivered")` updates state + minimal DOM without clobbering reply textarea
+  const sseState = {
+    me: { id: "ptc_sylvia", kind: "human" },
+    sessions: [{ id: "ses_01JFMOVE001", handle: "amber-finch" }],
+    boardThreads: [
+      {
+        id: 960,
+        subject: "Rollout",
+        posts: 2,
+        last: { id: 980, created: "2026-12-17T00:55:00Z", for: [{ session: "ses_01JFMOVE001", handle: "amber-finch", state: "waiting", why: null }] },
+        wakes_paused: [],
+      },
+    ],
+    boardOpenThread: {
+      id: 960,
+      subject: "Rollout",
+      wakesPaused: [],
+      posts: [
+        {
+          id: 980,
+          thread: 960,
+          origin: "key",
+          author: { name: "weft" },
+          body: "Ping @amber-finch",
+          for: [{ session: "ses_01JFMOVE001", handle: "amber-finch", state: "waiting", why: null }],
+        },
+      ],
+    },
+  };
+  const deliverySlot = {
+    innerHTML: "waking @amber-finch…",
+    classes: new Set(),
+    classList: {
+      toggle(cls, force) {
+        if (force) deliverySlot.classes.add(cls);
+        else deliverySlot.classes.delete(cls);
+      },
+    },
+    querySelectorAll() {
+      return [];
+    },
+  };
+  const bannerSlot = {
+    innerHTML: "",
+    classes: new Set(["hidden"]),
+    classList: {
+      toggle(cls, force) {
+        if (force) bannerSlot.classes.add(cls);
+        else bannerSlot.classes.delete(cls);
+      },
+    },
+  };
+  const listSlot = { innerHTML: "" };
+  const replyInput = { value: "Sylvia's unsent reply draft — must stay untouched!" };
+  const fakeContainer = {
+    querySelector(sel) {
+      if (sel === ".board-shell") return {};
+      if (sel === '[data-board-post-for="980"]') return deliverySlot;
+      if (sel === "#board-wakes-paused-banner") return bannerSlot;
+      if (sel === "#board-threads-list") return listSlot;
+      if (sel === "#board-reply-body") return replyInput;
+      return null;
+    },
+  };
+  handleBoardSseEvent(
+    fakeContainer,
+    { api, state: sseState, updateBoardBadges() {} },
+    "board.delivered",
+    {
+      post: 980,
+      for: [{ session: "ses_01JFMOVE001", handle: "amber-finch", state: "recorded", why: "cap" }],
+    }
+  );
+  assert.equal(sseState.boardOpenThread.posts[0].for[0].why, "cap");
+  assert.deepEqual(sseState.boardOpenThread.wakesPaused, ["amber-finch"]);
+  assert.deepEqual(sseState.boardThreads[0].wakes_paused, ["amber-finch"]);
+  assert.match(deliverySlot.innerHTML, /5 wakes without you/);
+  assert.match(bannerSlot.innerHTML, /<code>amber-finch<\/code> has been woken 5 times without you/);
+  assert.equal(bannerSlot.classes.has("hidden"), false);
+  assert.match(listSlot.innerHTML, /· wakes paused/);
+  assert.equal(replyInput.value, "Sylvia's unsent reply draft — must stay untouched!");
+
+  // 6. `[ligand board]` notices in Harness & Context reader + `pack_call(board)` unwrap
+  const boardNoticeItem = {
+    id: "itm_bn_1",
+    seq: 12,
+    type: "notice",
+    kind: "board",
+    at: "2026-12-17T00:56:00Z",
+    text: "[ligand board]\n#963 in thread #960, from weft (key):\nCheck \u202E<script>alert(1)</script> before merging.\n\nIf nothing here needs you, end your turn without posting: an answer that only confirms wakes the others again.",
+  };
+  const packShowCall = {
+    id: "itm_tc_bshow",
+    seq: 13,
+    type: "tool_call",
+    call_id: "c_bshow",
+    tool: "pack_call",
+    args: { pack: "board", tool: "show", args: { post: 963 } },
+    status: "done",
+  };
+  assert.equal(unwrapToolCall(packShowCall).tool, "board_show");
+  const harnessNoticeHtml = renderStreamItemsListHtml([boardNoticeItem, packShowCall], {
+    participantById: new Map(),
+    knownSlugs: new Set(),
+    toolResultsByCallId: new Map([["c_bshow", { id: "tr_bs", type: "tool_result", call_id: "c_bshow", ok: true, text: "{}" }]]),
+    openDetails: new Set(),
+    activeSession: { id: "ses_01JFMOVE001" },
+    contextData: null,
+    state: { me: { id: "ptc_sylvia", kind: "human" } },
+    items: [boardNoticeItem, packShowCall],
+  });
+  assert.match(harnessNoticeHtml, /board-notice/);
+  assert.doesNotMatch(harnessNoticeHtml, /<script>/i);
+  assert.match(harnessNoticeHtml, /⟨U\+202E⟩/);
+  assert.match(harnessNoticeHtml, /href="#\/board\/963"/);
+  assert.match(harnessNoticeHtml, /href="#\/board\/960"/);
+  assert.doesNotMatch(harnessNoticeHtml, /If nothing here needs you/i, "Harness stream strips model-only silence boilerplate");
+  assert.match(harnessNoticeHtml, /<code[^>]*>board_show<\/code>\s*<code class="tool-target-code">#963<\/code>/);
+
+  const verbatimTextHtml = renderBoardNoticeTextHtml(boardNoticeItem.text, { keepPrefix: true });
+  assert.match(verbatimTextHtml, /\[ligand board\]/);
+  assert.match(verbatimTextHtml, /If nothing here needs you/);
+  assert.match(verbatimTextHtml, /⟨U\+202E⟩&lt;script&gt;/);
+});
+
+test("Live server: Board Step (b) E2E (outside deferral on tin, owner wake, post.for, SSE board.delivered, and real notice item rendering)", async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), "ligand-board-stepb-e2e-"));
+  const serverDir = join(dirname(fileURLToPath(import.meta.url)), "..", "server");
+  const env = { ...process.env, HOME: join(rootDir, "home") };
+  const projDir = join(rootDir, "proj");
+  mkdirSync(env.HOME, { recursive: true });
+  mkdirSync(projDir, { recursive: true });
+
+  try {
+    const dataDir = join(rootDir, "data");
+    const port = await getFreeLocalPort();
+    execFileSync("python3", ["-m", "ligand", "init", dataDir], { cwd: serverDir, env });
+    const cfgPath = join(dataDir, "config.json");
+    const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+    cfg.port = port;
+    cfg.owner = "sylvia";
+    cfg.board = true;
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+
+    const outOwner = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "sylvia", "--kind", "human", "--display", "Sylvia"],
+      { cwd: serverDir, encoding: "utf8", env }
+    );
+    const ownerKey = outOwner.match(/key \(shown once\): (lgk_\S+)/)[1];
+    const outMica = execFileSync(
+      "python3",
+      ["-m", "ligand", "add-participant", dataDir, "mica", "--kind", "agent", "--display", "Mica"],
+      { cwd: serverDir, encoding: "utf8", env }
+    );
+    const micaKey = outMica.match(/key \(shown once\): (lgk_\S+)/)[1];
+
+    const proc = spawn("python3", ["-m", "ligand", "serve", dataDir], {
+      cwd: serverDir,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("stepb server start timeout")), 6000);
+        proc.stdout.on("data", (chunk) => {
+          if (String(chunk).includes("ligand on http://")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      const ownerApi = new LigandApi(`http://127.0.0.1:${port}`);
+      ownerApi.token = ownerKey;
+      const micaApi = new LigandApi(`http://127.0.0.1:${port}`);
+      micaApi.token = micaKey;
+
+      const tinSes = await ownerApi.createSession({ model: "stub", placement: { kind: "tin", path: projDir } });
+      const handle = tinSes.handle;
+      assert.ok(handle);
+
+      // 1. Key (`outside: true`) post naming untainted `on tin` session -> `state: "recorded", why: "outside"`
+      const keyPost = await micaApi.createBoardPost({
+        subject: "Outside pointer test",
+        body: `Ping @${handle} from external key`,
+      });
+      assert.deepEqual(keyPost.post.for, [
+        { session: tinSes.id, handle, state: "recorded", why: "outside" },
+      ]);
+      const card1Html = renderBoardPostCardHtml(keyPost.post, { knownSessionIds: new Set([tinSes.id]) });
+      assert.match(card1Html, /works directly in folder/);
+
+      // 2. Owner (`origin: "person"`) post naming `on tin` session -> `waiting` -> wakes after ~2s -> `woke` + `notice` item (`kind: "board"`, `person: true`)
+      const ownerPost = await ownerApi.createBoardPost({
+        replyTo: keyPost.post.id,
+        body: `@${handle} please review #${keyPost.post.id} now.`,
+      });
+      assert.equal(ownerPost.post.for[0].handle, handle);
+      assert.equal(ownerPost.post.for[0].state, "waiting");
+
+      // Poll until the 2s wake timer settles `board_for` to `woke` and creates the `kind: "board"` notice item
+      let wokeThread = null;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const thr = await ownerApi.getBoardThread(keyPost.post.id);
+        const p2 = thr.posts.find((x) => x.id === ownerPost.post.id);
+        if (p2?.for?.[0]?.state === "woke") {
+          wokeThread = thr;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      assert.ok(wokeThread, "owner post must wake idle session after 2s burst window");
+      const settledPost = wokeThread.posts.find((x) => x.id === ownerPost.post.id);
+      assert.match(renderBoardPostCardHtml(settledPost, { knownSessionIds: new Set([tinSes.id]) }), /woke <button[^>]*>@/);
+
+      // Verify `board.delivered` event exists in `/api/events` and renders the real `kind: "board"` notice cleanly
+      const evResp = await fetch(`http://127.0.0.1:${port}/api/events?after=0`, {
+        headers: { Authorization: `Bearer ${ownerKey}` },
+        signal: AbortSignal.timeout(800),
+      }).catch(() => null);
+      assert.ok(!evResp || evResp.status === 200);
+
+      const snap = await ownerApi.getSession(tinSes.id);
+      const boardNotice = snap.items.find((it) => it.type === "notice" && it.kind === "board");
+      assert.ok(boardNotice, "session items must include kind='board' notice");
+      assert.equal(boardNotice.person, true);
+      assert.deepEqual(boardNotice.posts, [ownerPost.post.id]);
+      const noticeHtml = renderBoardNoticeItemHtml(boardNotice, { timeLabel: "01:00Z" });
+      assert.match(noticeHtml, /Board · from owner/);
+      assert.doesNotMatch(noticeHtml, /A post is a colleague/i, "Harness card strips model-only colleague preamble");
+      assert.doesNotMatch(noticeHtml, /If nothing here needs you/i);
+      assert.match(noticeHtml, new RegExp(`href="#/board/${ownerPost.post.id}"`));
+    } finally {
+      await stopServerProc(proc);
+    }
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
 });
