@@ -25,7 +25,9 @@ A board post reaches the sessions it is for; a running one gets it at its next s
   turn. It comes when a person starts its next turn, and then only as a number, without text or subject, unless the session has read such text already.
 - **`cap`:** 5 turns in a row that no person started, jobs and posts together. `stopped`: a person pressed Stop. A post by the owner that is for the session ends both, like a message.
   `wakes_paused: ["handle"]` on threads (list and single): sessions that posts there can't wake any more; worked out when asked.
-- The notice is an item `notice` with `kind: "board"`, `posts: [numbers]`, `text` (what the model reads), and `person: true` if one of them is the owner's.
+- The notice is an item `notice` with `kind: "board"`, `posts: [numbers]`, `text` (what the model reads), `person: true` if one of them is the owner's, and
+  `along: true` if they came along with a turn that began for another reason. If a prompt hook refuses the message of that turn, the model doesn't run for
+  such a notice alone (unless it has `person`); it sees it at the next turn.
 - A post and who it is for are stored together, and so are the notice and the change of state: after a restart nothing is lost or told twice, and a turn that a post had begun and the restart cut off
   begins again, once (`again: true` on the turn). If the owner's post had begun it, or it would go on from the model's own words, a `late` notice says so.
 

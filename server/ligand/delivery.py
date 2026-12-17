@@ -156,9 +156,9 @@ class Delivery:
             if who.get("kind") != "human":
                 posts = [p for p in posts if not self._kept_out(p, s)]
             if posts:
-                self._tell(s, turn["id"], posts, "steered")
+                self._tell(s, turn["id"], posts, "steered", along=True)
 
-    def _tell(self, s: dict, turn: str, posts: list[dict], state: str) -> None:
+    def _tell(self, s: dict, turn: str, posts: list[dict], state: str, along: bool = False) -> None:
         # the person's own come first: they must not wait behind, or be cut off after, forty posts of agents
         posts = sorted(posts, key=lambda p: p["origin"] != "person")
         rest = len(posts) - NOTICE_POSTS
@@ -166,6 +166,8 @@ class Delivery:
             self.board.settle(s["id"], posts[NOTICE_POSTS:], "recorded", "many")
             posts = posts[:NOTICE_POSTS]
         body = {"kind": "board", "text": self.text(s, posts, max(rest, 0)), "posts": [p["id"] for p in posts]}
+        if along:
+            body["along"] = True         # the turn is about something else: if a hook refuses that, these are no reason to run (_prompt_hooks)
         if any(p["origin"] == "person" for p in posts):
             body["person"] = True        # counts as her message: the wake count starts again (Jobs.wake_blocked)
         self.store.add_item(s["id"], turn, s["agent"], "notice", body, also=lambda: self.board.settle_in(s["id"], posts, state, None))

@@ -404,6 +404,24 @@ class Delivery(unittest.TestCase):
                     self.st.add_item(b["id"], t["id"], self.me["id"], type_, body)
             self.assertIs(self.r._ended_oddly(b, t, "", {"finish": "stop"}), want, (before, turn))
 
+    def test_a_refused_message_doesnt_run_for_what_came_along(self):
+        from ligand.hooks import Outcome
+        for writer, want in ((self.session(), 0), (self.me, 1)):
+            b = self.session(archived={"at": now()})
+            self.post(writer, f"fyi {self.at(b)}")
+            self.st.update_session(b["id"], {"archived": None})
+            hooks = mock.Mock(stop_blocks={})
+            hooks.run.side_effect = lambda s, event, payload, *_: Outcome(blocked=event == "UserPromptSubmit" and payload["prompt"] == "secret", reason="no")
+            self.model.seen.clear()
+            with mock.patch.object(self.r, "hooks", hooks):
+                self.say(b, "secret")
+                self.settle()
+                self.assertEqual((len(self.model.seen), len(self.notices(b))), (want, 1))
+                self.say(b, "hello")
+                self.settle()
+            self.assertIn("fyi", str(self.model.seen[-1]))
+            self.assertNotIn("secret", str(self.model.seen))
+
     def test_ligand_starts_whatever_happens(self):
         b, c = self.session(), self.session()
         for s in (b, c):

@@ -1338,7 +1338,7 @@ class Runner:
             return True
         # live() drops blocked messages: is there anything left in this turn for the model to answer?
         left = [it for it in M.live(st.items(sid)) if it["seq"] >= floor]
-        if any((it["type"] in ("message", "tool_call", "tool_result") and it["turn"] == turn["id"]) or _is_input(it)
+        if any((it["type"] in ("message", "tool_call", "tool_result") and it["turn"] == turn["id"]) or _is_input(it) and (not it.get("along") or it.get("person"))
                or (it["type"] == "message" and it.get("role") == "user") for it in left):
             return True
         for it in left:   # what it points at was blocked, so it goes too
