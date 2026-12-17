@@ -203,6 +203,91 @@ class Peers(Base):
         self.assertTrue(st["pending"])
         self.assertNotIn("merged_via", st)
 
+    def test_newer_work_ends_the_note(self):
+        self.commit(self.b, b="bee\n", c="sea\n")
+        self.take(self.a, self.b)
+        git(self.root(self.a), "rm", "-q", "c.txt")
+        git(self.root(self.a), "commit", "-q", "-m", "without c")
+        self.partly(["c.txt"])
+        self.commit(self.b, d="new\n")
+        st = self.status(self.b)
+        self.assertTrue(st["pending"])
+        self.assertNotIn("via_differs", st)
+        self.assertNotIn("merged_via", st)
+
+    def test_holds_ends_with_the_merge(self):
+        self.commit(self.b, b="bee\n")
+        self.take(self.a, self.b)
+        self.assertNotIn("holds", self.merged(self.a)["workspace_status"])
+        self.assertNotIn("holds", self.status(self.a))
+        git(self.root(self.a), "fetch", "-q", self.src, "main")   # the old commits stay in a's history
+        git(self.root(self.a), "merge", "-q", "--no-edit", "FETCH_HEAD")
+        self.assertNotIn("holds", self.status(self.a))
+        # b's old commit isn't news in a's next merge, whatever b has lying around
+        self.write(self.b, "scratch.txt", "x\n")
+        self.commit(self.a, later="y\n")
+        self.nothing_said(self.merged(self.a), self.b)
+        self.commit(self.b, b="bee\nbuzz\n")
+        self.take(self.a, self.b)
+        self.assertEqual(self.status(self.a)["holds"], [self.b["handle"]])
+
+    def late(self, act, seen_by):
+        """a's merge, with `act(rev)` happening before ligand gets to look at the peer (it waits for its lock)."""
+        real, revs = W._went_in, []
+
+        def slow(peer, via, before, rev, commits):
+            if not revs:
+                revs.append(rev)
+                act()
+            return real(peer, via, before, rev, commits)
+        W._went_in = slow
+        self.addCleanup(setattr, W, "_went_in", real)
+        out = self.merged(self.a)
+        self.assertEqual([x for x in out["went_in"] if x["handle"] == seen_by["handle"]], [])
+
+    def test_peer_merged_itself_meanwhile(self):
+        self.commit(self.b, b="bee\n")
+        self.take(self.a, self.b)
+
+        def act():
+            self.commit(self.b, d="dee\n")
+            self.merged(self.b)
+            git(self.root(self.b), "rm", "-q", "d.txt")
+            git(self.root(self.b), "commit", "-q", "-m", "no d after all")
+        self.late(act, self.b)
+        st = self.status(self.b)
+        self.assertEqual((st["pending"], st["deletions"], st["insertions"]), (True, 1, 0))   # d.txt is to go
+        self.assertNotIn("merged_via", st)
+
+    def test_another_merge_had_more_meanwhile(self):
+        c = self.member()
+        self.join(c)
+        self.commit(self.b, b="bee\n", c="sea\n", d="dee\n")
+        self.take(self.a, self.b)
+        git(self.root(self.a), "rm", "-q", "c.txt", "d.txt")
+        git(self.root(self.a), "commit", "-q", "-m", "without c, d")
+        self.take(c, self.b)
+        git(self.root(c), "rm", "-q", "d.txt")
+        git(self.root(c), "commit", "-q", "-m", "without d")
+        self.late(lambda: self.merged(c), self.b)
+        st = self.status(self.b)
+        self.assertEqual((st["merged_via"], st["via_differs"]), (c["handle"], ["d.txt"]))
+
+    def test_commit_between_looks(self):
+        """What counts is b's HEAD when its files are read: a commit that a doesn't have makes it b's own work again."""
+        self.commit(self.b, b="bee\n")
+        self.take(self.a, self.b)
+        self.late(lambda: self.commit(self.b, d="dee\n"), self.b)
+        self.assertNotIn("merged_via", self.status(self.b))
+
+    def test_no_folder_for_a_peer_that_is_gone(self):
+        self.commit(self.b, b="bee\n")
+        self.take(self.a, self.b)
+        peers = SB.peers(self.runner, self.store.session(self.a["id"]))["peers"]
+        self.api.post_discard(self.human, {}, {}, self.b["id"])
+        self.assertTrue(W.ws_status(T.Ctx(cwd="/"), self.a["placement"], peers=peers).ok)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "cache", "probes", self.b["handle"])))
+
     def test_merge_undone(self):
         for drop in (False, True):
             with self.subTest(drop=drop):

@@ -414,6 +414,8 @@ def _probe(pl: dict, args: list, timeout: float = 120) -> str | None:
     err = SB.RUNNER.unavailable(net=False)
     if err:
         raise WsError(err)
+    if not os.path.isdir(pl["root"]):   # discarded just now: prepare() would leave a folder under its name
+        return None
     handle = pl["branch"].split("/", 1)[1]
     sp = SB.prepare({"workspace": "worktree", "root": pl["root"], "repo": pl["repo"], "git_dir": pl["git_dir"], "branch": pl["branch"],
                      "cache": os.path.join(SB.CACHE_ROOT, "probes", handle), "net": "none"})
@@ -439,7 +441,7 @@ def _in_canon(gd: str, rev: str | None, tgt: str) -> bool:
     return bool(rev) and _git(["merge-base", "--is-ancestor", rev, tgt], gd=gd, check=False).returncode == 0
 
 
-VIA_FILE = "ligand-via.json"   # {rev, via, differs}: the last merge of another session that had only part of the work
+VIA_FILE = "ligand-via.json"   # {rev, via, tree, differs}: the last merge of another session that had only part of the work
 MERGED_KEEP = 5           # merges remembered per sandbox (the newest that is in the target counts)
 
 
@@ -470,14 +472,15 @@ def _last_merged(gd: str, tgt: str, fork: str | None) -> dict | None:
     return None
 
 
-def _via(gd: str, tgt: str, fork: str | None, pending: bool) -> dict:
+def _via(gd: str, tgt: str, fork: str | None, pending: bool, tree: str) -> dict:
     """What the status says about work that went in with another session's merge (_went_in): {"merged_via": handle} if
-    all of it did, and "via_differs": [path, ...] too if some didn't and is still to be merged. {} if neither."""
+    all of it did, and "via_differs": [path, ...] too if some didn't and is still to be merged. {} if neither, or if
+    the sandbox's files (tree) have changed since."""
     last = _last_merged(gd, tgt, fork)
     if not pending:
         return {"merged_via": last["via"]} if last and last.get("via") else {}
     part = _load(gd, VIA_FILE, None)
-    if not part or not _in_canon(gd, part["rev"], tgt) or (fork and _in_canon(gd, part["rev"], fork)) or \
+    if not part or part["tree"] != tree or not _in_canon(gd, part["rev"], tgt) or (fork and _in_canon(gd, part["rev"], fork)) or \
             (last and _in_canon(gd, part["rev"], last["rev"])):   # undone; the clone has it; or a newer merge counts
         return {}
     return {"merged_via": part["via"], "via_differs": part["differs"]}
@@ -1216,7 +1219,7 @@ def _worktree_status(pl: dict) -> dict:
                   f" (ask the agent to `git fetch origin` and rebase onto origin/{tgt_branch})"
     elif mt_err is not None:
         code, blocker = "unknown", f"git merge-tree failed: {mt_err}"
-    return {**st, **_via(gd, tgt, facts["fork"], pending),
+    return {**st, **_via(gd, tgt, facts["fork"], pending, tree),
             "files": len(files), "insertions": sum(f["insertions"] for f in files),
             "deletions": sum(f["deletions"] for f in files), "pending": pending, "conflicts": conflicts,
             "mergeable": pending and blocker is None, "merge_blocker": blocker, "merge_blocker_code": code,
@@ -1232,12 +1235,21 @@ VIA_SECONDS = 60          # for looking at all the peers after a merge
 VIA_DIFFERS_MAX = 200
 
 
+def _own_commits(pl: dict, head: str | None, tgt: str | None) -> set[str]:
+    """The commits in `head`'s history here that aren't the target branch's, and didn't go into it with an earlier merge
+    of this sandbox (a squash: git itself doesn't know)."""
+    if not head or not tgt:
+        return set()
+    gd = _shadow(pl)["gd"]
+    merged = [x["head"] for x in _load(gd, "ligand-merged.json", []) if x["head"] and _in_canon(gd, x["rev"], tgt)]
+    # --ignore-missing: a merged head that the agent's git has cleaned away since
+    return set((_probe(pl, ["rev-list", "--ignore-missing", "-n", "10000", head, "--not", tgt, *merged]) or "").split())
+
+
 def _holds(pl: dict, peers: list, head: str | None, tgt: str | None) -> list[str]:
-    """Handles of the peers whose newest commit is in `head`'s history here, and isn't just the target branch's. It
-    says whose commits are in it, not that their work still is."""
-    if not peers or not head or not tgt:
-        return []
-    mine = set((_probe(pl, ["rev-list", "-n", "10000", head, "--not", tgt]) or "").split())
+    """Handles of the peers whose newest commit is among _own_commits. It says whose commits are in it, not that their
+    work still is."""
+    mine = _own_commits(pl, head, tgt)
     out = []
     for p in peers if mine else []:
         with contextlib.suppress(WsError, OSError):   # a peer that is gone
@@ -1256,18 +1268,26 @@ def _trial(gd: str, base: str, tgt: str, tree: str) -> tuple[str | None, list]:
     return _sha(oid), [n for n in names if n]
 
 
-def _went_in(peer: dict, via: str, before: str, rev: str, ancestor: bool) -> dict | None:
+def _went_in(peer: dict, via: str, before: str, rev: str, commits: set) -> dict | None:
     """After the merge `rev` (on top of `before`) of the session `via`: did this peer's work go in with it? History
     doesn't prove it (`merge -s ours`, a file deleted after merging), so its files, from ligand's own snapshot, are
     merged into the result once more. Nothing changes: all of it is in, and that is recorded like a merge of its own.
-    Else, if its commits are in the merge (ancestor), what differs is noted for the human and the work stays pending:
-    no record, because a discard counts recorded files as kept. {"handle", "differs"} or None (nothing to say)."""
+    Else, if its newest commit is among the merge's (commits), what differs is noted for the human and the work stays pending:
+    no record, because a discard counts recorded files as kept. {"handle", "session", "differs"} or None (nothing to say).
+    The target may have moved on since `rev`, by a merge of the peer's own even: what a newer merge says stands."""
     pl = peer["placement"]
     with _Lock(pl):
         if _unfinished(pl["root"]):
             return None
         S = _shadow(pl)
         gd = S["gd"]
+        now_ = _out(["rev-parse", "HEAD"], **_canon(pl))
+        part = _load(gd, VIA_FILE, None)
+
+        def overtaken(rec):
+            return _in_canon(gd, rec["rev"], now_) and _in_canon(gd, rev, rec["rev"])
+        if any(overtaken(x) for x in [*_load(gd, "ligand-merged.json", []), *([part] if part else [])]):
+            return None
         facts = _clone_facts(pl, S, rev)
         since = facts["from"]
         if since is None:
@@ -1283,15 +1303,15 @@ def _went_in(peer: dict, via: str, before: str, rev: str, ancestor: bool) -> dic
             return None
         if got == files(rev) and not conflicts:
             _add_merged(gd, {"rev": rev, "tree": tree, "head": facts["head"], "fork": facts["fork"], "via": via})
-            return {"handle": peer["handle"], "differs": []}
-        if not ancestor:
+            return {"handle": peer["handle"], "session": peer.get("session"), "differs": []}
+        if facts["head"] not in commits:
             return None
         names = _git(["diff-tree", "-r", "--name-only", "--no-renames", "-z", rev, got], gd=gd).stdout.split("\0")
         differs = sorted({*conflicts, *(n for n in names if n)})[:VIA_DIFFERS_MAX]
         with open(os.path.join(gd, VIA_FILE + ".tmp"), "w") as f:
-            json.dump({"rev": rev, "via": via, "differs": differs}, f)
+            json.dump({"rev": rev, "via": via, "tree": tree, "differs": differs}, f)
         os.replace(os.path.join(gd, VIA_FILE + ".tmp"), os.path.join(gd, VIA_FILE))
-        return {"handle": peer["handle"], "differs": differs}
+        return {"handle": peer["handle"], "session": peer.get("session"), "differs": differs}
 
 
 # ---- overlay: every path from a root fd ---------------------------------------------------------------------
@@ -2479,6 +2499,8 @@ def _with_peers(fn):
             return r
         peers = [p for p in peers if (p.get("placement") or {}).get("workspace") == "worktree" and
                  p["placement"]["repo"] == placement["repo"] and p["placement"]["root"] != placement["root"]]
+        if not peers:
+            return r
         d = json.loads(r.text)
         st = d if fn is ws_status_alone else d.get("status")
         if d.get("merged"):
@@ -2499,12 +2521,12 @@ def _look_at_peers(pl: dict, peers: list, rev: str, handle: str) -> list[dict]:
     S, end, out = _shadow(pl), time.monotonic() + VIA_SECONDS, []
     before = _out(["rev-parse", f"{rev}^"], gd=S["gd"])
     head = next((x["head"] for x in _load(S["gd"], "ligand-merged.json", []) if x["rev"] == rev), None)
-    held = _holds(pl, peers, head, before)
+    commits = _own_commits(pl, head, before)
     for p in peers:
         if time.monotonic() > end:   # the rest stay pending, as if nothing were known
             break
         with contextlib.suppress(WsError, OSError, ValueError, Refused):
-            got = _went_in(p, handle, before, rev, p["handle"] in held)
+            got = _went_in(p, handle, before, rev, commits)
             if got:
                 out.append(got)
     return out

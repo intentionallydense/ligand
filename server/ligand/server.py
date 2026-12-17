@@ -843,10 +843,7 @@ class Api:
         if not d.get("merged"):
             return 409, {**d, "workspace_status": st}
         for x in d.get("went_in") or []:   # sessions whose work this merge had too
-            other = next((o["id"] for o in self.store.sessions() if o.get("handle") == x["handle"]), None)
-            if other:
-                x["session"] = other
-                SB.refresh(self.runner, other)
+            SB.refresh(self.runner, x["session"])
         return 200, {**d, "workspace_status": st}
 
     def post_discard(self, me, body, q, sid):

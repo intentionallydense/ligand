@@ -600,10 +600,10 @@ def _bounded(runner, name: str, args: dict, seconds: float) -> T.ToolResult:
 
 
 def peers(runner, s: dict) -> dict:
-    """{"peers": [{handle, placement}]} for ws_status, ws_diff and ws_merge: the other sandboxes of the session's
+    """{"peers": [{handle, session, placement}]} for ws_status, ws_diff and ws_merge: the other sandboxes of the session's
     swarm. {} if there are none."""
     swarm = (s.get("swarm") or {}).get("id")
-    out = [{"handle": x["handle"], "placement": x["placement"]} for x in runner.store.sessions()
+    out = [{"handle": x["handle"], "session": x["id"], "placement": x["placement"]} for x in runner.store.sessions()
            if x["id"] != s["id"] and (x.get("swarm") or {}).get("id") == swarm and
            (x.get("placement") or {}).get("kind") == "sandbox" and
            (x.get("workspace_status") or {}).get("state") != "discarded"] if swarm else []
