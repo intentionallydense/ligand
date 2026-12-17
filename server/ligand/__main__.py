@@ -102,8 +102,6 @@ def main(argv=None):
     if not cfg.get("owner"):
         runner.project.owner()   # logs the fallback warning once, at startup
     store.internal_agent()
-    if runner.delivery:
-        runner.delivery.resume()
     n = runner.jobs.resume()   # background jobs left running: keep watching (the worker re-adopts them)
     if n:
         print(f"watching {n} background job(s) from a previous process", flush=True)
@@ -117,6 +115,8 @@ def main(argv=None):
         store.spawn(runner.board.load_old, (old, runner.executor), name="board-import")
     from .switch import resume
     resume(runner)   # before the first request: finish switching off sandboxes that a crash cut short
+    if runner.delivery:
+        runner.delivery.resume()      # after it: this starts turns, and those sessions are held
     from .sandbox import check_interrupted
     store.spawn(check_interrupted, (runner,), name="interrupted-merges")
     httpd = serve(store, runner, cfg["models"], cfg["host"], cfg["port"])

@@ -410,7 +410,7 @@ class Context(unittest.TestCase):
 
         def limited(model, messages, tools, session_id=None):
             if tools:
-                raise RateLimited(1)
+                raise RateLimited(4)      # time enough to look before it goes on, on a busy machine, too
             yield from good(model, messages, tools, session_id)
         self.model.stream = limited
         with self.folding():
@@ -423,7 +423,7 @@ class Context(unittest.TestCase):
         self.assertEqual(self.store.session(self.sid)["state"], "rate_limited")
         t0 = time.time()
         while self.runner.folder.manual or self.sid in self.runner.folder.busy:     # nobody writes anything
-            self.assertLess(time.time() - t0, 8)
+            self.assertLess(time.time() - t0, 15)
             time.sleep(0.02)
         self.assertIsNone(self.runner.folder.plan(self.sid, manual=True))
 

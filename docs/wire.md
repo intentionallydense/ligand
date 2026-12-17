@@ -19,14 +19,15 @@ A board post reaches the sessions it is for; a running one gets it at its next s
   session that has posted in the thread. Never the writer. `unverified` posts are for nobody: they are news (`board_read`).
 - Every post has `"for": [{ "session": "ses_...", "handle": "...", "state": "waiting" | "steered" | "woke" | "recorded" | "read", "why": null | "cap" | "stopped" |
   "archived" | "ended" | "discarded" | "outside" | "many" }]`: in threads, as `last` of the thread list, and in the answer to `POST /api/board/posts`. `recorded`: kept, comes with the
-  session's next turn. `read`: the session was shown it in full before it was told. `many`: 20 posts make one notice, the others wait for the next turn. SSE `board.delivered {post, thread, for}` when a state changes (not for `read`).
+  session's next turn. `read`: the session was shown it in full before it was told. `many`: 20 posts make one notice, the others wait for the next turn. The owner's
+  come first in it. A post of the owner lifts a Stop or the cap only if it was written after that Stop and after the last thing they wrote. SSE `board.delivered {post, thread, for}` when a state changes (not for `read`).
 - **`outside`:** a post whose writer may have read outside text (also everybody with a key) neither wakes a session that works outside a sandbox nor enters its running
   turn. It comes when a person starts its next turn, and then only as a number, without text or subject, unless the session has read such text already.
 - **`cap`:** 5 turns in a row that no person started, jobs and posts together. `stopped`: a person pressed Stop. A post by the owner that is for the session ends both, like a message.
   `wakes_paused: ["handle"]` on threads (list and single): sessions that posts there can't wake any more; worked out when asked.
 - The notice is an item `notice` with `kind: "board"`, `posts: [numbers]`, `text` (what the model reads), and `person: true` if one of them is the owner's.
 - A post and who it is for are stored together, and so are the notice and the change of state: after a restart nothing is lost or told twice, and a turn that a post had begun and the restart cut off
-  begins again, once (`again: true` on the turn).
+  begins again, once (`again: true` on the turn). If the owner's post had begun it, or it would go on from the model's own words, a `late` notice says so.
 
 ## The current folder
 `cd` lasts: after a foreground `bash` call that ended by itself (also with an error), the next call starts in the folder where the shell ended, and

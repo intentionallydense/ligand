@@ -330,6 +330,7 @@ class Runner:
         self.executor = executor or local_executor   # RemoteExecutor(socket) in production
         self.hooks: H.Hooks | None = None             # Claude-Code-compatible hooks (__main__ sets them up)
         self.hook_started: set[str] = set()           # sessions whose SessionStart hooks ran in this process
+        self.pressed: dict[str, str] = {}            # session -> when a person pressed Stop, until that turn has ended
         self.saw: dict[str, int] = {}                 # session -> last item seq in the running turn's latest request
         self.empty: dict[str, int] = {}               # session -> empty replies in a row in the running turn
         self.failed: dict[str, str] = {}              # session -> why the running turn's last model call failed
@@ -559,6 +560,8 @@ class Runner:
         with self.lock:
             ev = self.active.get(sid)
         if ev:
+            if not ev.is_set():
+                self.pressed[sid] = now()
             ev.set()
         return bool(ev)
 
@@ -974,7 +977,8 @@ class Runner:
                                                       "message to go on"})
             if cancel.is_set():   # `interrupted` also tells jobs.py not to wake the session until a human writes
                 st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice",
-                            {"kind": "info", "text": "interrupted", "interrupted": True})
+                            {"kind": "info", "text": "interrupted", "interrupted": True,
+                             **({"pressed": self.pressed[sid]} if sid in self.pressed else {})})      # what she writes after that counts
         except Exception as e:  # noqa: BLE001 - surface every loop failure in the session
             self.failed[sid] = "error"
             st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice", {"kind": "info", "text": f"error: {e}"})
@@ -997,6 +1001,7 @@ class Runner:
             with self.lock:
                 self.active.pop(sid, None)
                 self.active_turn.pop(sid, None)
+                self.pressed.pop(sid, None)
                 queued = self.queue.pop(sid, [])
                 failed = self.failed.pop(sid, None)
                 self.empty.pop(sid, None)
@@ -1006,9 +1011,9 @@ class Runner:
                     return [i for i in M.live(st.items(sid)) if i["type"] in ("message", "tool_call", "tool_result")
                             or _is_input(i)]
 
-                def say_late(tid):   # the next request has to end with something new to answer, not with its own answer
+                def say_late(tid, asked=True):   # the next request has to end with something new to answer, not with its own answer
                     st.add_item(sid, tid, st.session(sid)["agent"], "notice", {
-                        "kind": "late", "text": "Something came in while you were working on your last answer, so it is "
+                        "kind": "late", "asked": asked, "text": "Something came in while you were working on your last answer, so it is "
                                                 "above that answer: deal with what you haven't yet."})
                 self._mark_unguarded(sid)   # and what came in meanwhile
                 self.hook_floor.pop(sid, None)
@@ -1036,6 +1041,7 @@ class Runner:
                         _is_input(i) or i.get("steered"))]
                     new = late[-1] if late else live[-1] if live and (_is_input(live[-1]) or live[-1].get("steered")) \
                         else None
+                    asked = any(i["type"] == "message" or i.get("person") for i in late)      # by a person, not only a job or an agent
                     above = bool(late) and live[-1] not in late
                     ran = any(i["turn"] == turn["id"] and (i["type"] == "tool_call" or i.get("role") == "assistant")
                               for i in live)
@@ -1046,15 +1052,16 @@ class Runner:
                             self.jobs.note_not_woken(sid, turn["id"], why)
                         elif failed:
                             if above:
-                                say_late(turn["id"])
+                                say_late(turn["id"], asked)
                             self.jobs.deferred.add(sid)
                             self.jobs.ensure_watcher()
                         else:
                             from .store import new_id, now as _now
                             t = st.create_turn({"id": new_id("trn"), "session": sid, "actor": new["actor"],
-                                                "client_id": None, "started": _now(), "ended": None})
+                                                "client_id": None, "started": _now(), "ended": None,
+                                                **({"wake": "board"} if new.get("kind") == "board" else {})})
                             if above:
-                                say_late(t["id"])
+                                say_late(t["id"], asked)
                             self.start_turn(sid, t)
                     if sid not in self.active and st.session(sid).get("state") != "rate_limited":
                         self.folder.kick(sid)   # idle: fold older history into memories, if it's due
@@ -1236,7 +1243,7 @@ class Runner:
         cause = next((i for i in reversed(M.live(self.store.items(sid))) if i["type"] == "message" and i.get("role") == "user"
                       or i["type"] == "notice" and i.get("kind") in ("job", "board", "late")), None)
         # (a message of this turn stays the cause when posts or a job's end came in after it)
-        asked = not cause or not _is_input(cause) or any(i["turn"] == turn["id"] and (
+        asked = not cause or cause["type"] == "message" or cause.get("person") or cause.get("asked") or any(i["turn"] == turn["id"] and (
             i["type"] == "message" and i.get("role") == "user" or i.get("kind") == "board" and i.get("person")) for i in M.live(self.store.items(sid)))
         if not why and not asked:      # woken by a notice, with nothing to say about it
             return None

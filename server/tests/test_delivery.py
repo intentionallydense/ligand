@@ -307,6 +307,124 @@ class Delivery(unittest.TestCase):
         self.settle()
         self.assertEqual(told(), 2)
 
+    def stop(self, b):
+        """A turn of b that a person stops."""
+        in_, go, say = threading.Event(), threading.Event(), self.model.say
+
+        def wait(msgs):
+            in_.set()
+            go.wait(10)
+            return "ok"
+        self.model.say = wait
+        self.say(b, "work")
+        in_.wait(10)
+        self.r.interrupt(b["id"])
+        go.set()
+        self.settle()
+        self.model.say = say
+
+    def test_hers_comes_first(self):
+        a, b = self.session(), self.session()
+        self.stop(b)
+        for _ in range(45):
+            self.post(a, self.at(b))
+        p = self.post(self.me, f"do Z {self.at(b)}")
+        self.settle()
+        self.assertEqual(self.told(p), {b["id"]: ("woke", None)})
+        n = self.notices(b)[0]
+        self.assertEqual((n["posts"][0], n["posts"][1:] == sorted(n["posts"][1:])), (p["id"], True))
+        self.assertIsNone(self.r.jobs.wake_blocked(b["id"]))
+
+    def test_an_old_word_of_hers_lifts_no_later_stop(self):
+        a, b = self.session(), self.session(archived={"at": now()})
+        p = self.post(self.me, f"old {self.at(b)}")
+        self.st.update_session(b["id"], {"archived": None})
+        with mock.patch.object(self.r.delivery, "turn_starts"):
+            self.stop(b)
+        n = len(self.model.seen)
+        self.post(a, f"go {self.at(b)}")
+        self.settle()
+        self.assertEqual((self.told(p), len(self.model.seen)), ({b["id"]: ("recorded", "stopped")}, n))
+        self.post(self.me, f"new {self.at(b)}")
+        self.settle()
+        self.assertEqual(self.told(p), {b["id"]: ("woke", None)})
+
+    def test_a_full_disk(self):
+        a, b, c = self.session(), self.session(), self.session()
+        full = [True]
+        add, emit = self.st.add_item, self.st.emit
+        boom = lambda f: lambda *x, **k: (_ for _ in ()).throw(OSError("disk full")) if full[0] else f(*x, **k)  # noqa: E731
+        with mock.patch.object(D, "RETRY", 0.1), mock.patch.object(D, "DELAY", 0.1), mock.patch.object(self.st, "add_item", boom(add)), \
+                mock.patch.object(self.r.delivery, "look", boom(self.r.delivery.look)), mock.patch.object(self.st, "emit", boom(emit)):
+            on_post, self.b.on_post = self.b.on_post, lambda p: None
+            full[0] = False
+            p = self.post(a, f"{self.at(b)} {self.at(c)}")
+            full[0] = True
+            on_post(p)
+            time.sleep(0.4)
+            self.assertEqual(self.model.seen, [])
+            full[0] = False
+            self.settle()
+        self.b.on_post = on_post
+        self.assertEqual(set(self.told(p).values()), {("woke", None)})
+
+    def cut(self, b, *items):
+        """A woken turn of b with these items, cut off by a restart."""
+        t = self.st.create_turn({"id": new_id("trn"), "session": b["id"], "actor": b["agent"], "client_id": None, "started": now(), "ended": None, "wake": "board"})
+        for type_, body in items:
+            self.st.add_item(b["id"], t["id"], b["agent"], type_, body)
+        self.st.recover()
+        self.start()
+
+    def test_a_turn_begun_again_ends_with_something_to_answer(self):
+        for person, tries in ((True, 3), (False, 1)):
+            b = self.session()
+            self.cut(b, ("notice", {"kind": "board", "text": "do Z", "posts": [], **({"person": True} if person else {})}),
+                     ("message", {"role": "assistant", "text": "I will start by"}))
+            self.model.say = lambda msgs: []
+            self.r.delivery.resume()
+            self.settle()
+            self.assertEqual((len(self.model.seen), self.model.seen[0][-1]["role"]), (tries, "user"))
+            self.assertIn("ligand restarted", str(self.model.seen[0][-1]))
+
+    def test_the_cut_turn_doesnt_count_to_the_cap(self):
+        b = self.session()
+        for _ in range(4):
+            t = self.st.create_turn({"id": new_id("trn"), "session": b["id"], "actor": b["agent"], "client_id": None, "started": now(), "ended": now(), "wake": "board"})
+            self.st.add_item(b["id"], t["id"], b["agent"], "message", {"role": "assistant", "text": "x"})
+        self.cut(b, ("message", {"role": "assistant", "text": "y"}))
+        self.r.delivery.resume()
+        self.settle()
+        self.assertEqual((len(self.model.seen), self.r.jobs.wake_blocked(b["id"])), (1, "cap"))
+
+    def during_the_last_answer(self, writer, b):
+        in_, go = threading.Event(), threading.Event()
+
+        def say(msgs):
+            if len(self.model.seen) > 1:
+                return []
+            in_.set()
+            go.wait(10)
+            return "all done"
+        self.model.say = say
+        self.say(b, "work")
+        in_.wait(10)
+        self.post(writer, f"fyi {self.at(b)}")
+        go.set()
+        self.settle()
+        return len(self.model.seen) - 1
+
+    def test_a_late_post_may_be_met_with_silence(self):
+        a, b = self.session(), self.session()
+        self.assertEqual(self.during_the_last_answer(a, b), 1)
+        self.assertEqual(self.notices(b, "info"), [])
+        self.assertEqual(json.loads(self.st.db.execute("SELECT data FROM turns WHERE session=? ORDER BY rowid DESC", (b["id"],)).fetchone()[0]).get("wake"), "board")
+
+    def test_but_not_a_late_post_of_hers(self):
+        b = self.session()
+        self.assertEqual(self.during_the_last_answer(self.me, b), 3)
+        self.assertEqual(len(self.notices(b, "info")), 1)
+
     def test_what_the_writer_hears(self):
         a, b = self.session(), self.session()
         r = json.loads(B.BOARD_TOOLS["board_post"][1](self.b, a, turn="t", subject="s", body=f"{self.at(b)} @{b['handle']}x @dataclass @weft").text)

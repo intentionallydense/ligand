@@ -258,10 +258,11 @@ class Jobs:
                 return
             r.start_turn(sid, t)
 
-    def wake_blocked(self, sid: str) -> str | None:
+    def wake_blocked(self, sid: str, but: str | None = None) -> str | None:
         """Why a job notice must not start a turn now (None = it may). Worked out from the session's items, so it
         holds across restarts: since the last human message, the user interrupted the session, or the agent has
-        already been woken WAKE_CAP times (an agent looping on short jobs must not run forever unattended)."""
+        already been woken WAKE_CAP times (an agent looping on short jobs must not run forever unattended).
+        `but`: a turn that doesn't count."""
         st = self.runner.store
         s = st.session(sid)
         if self.runner.sandbox_off(s):
@@ -275,11 +276,19 @@ class Jobs:
         if any(i["type"] == "notice" and i.get("interrupted") for i in since):
             return "interrupted"
         own = items[last]["turn"] if last >= 0 else None
-        woken = {i["turn"] for i in since if i["turn"] != own and (
+        woken = {i["turn"] for i in since if i["turn"] not in (own, but) and (
             i["type"] == "tool_call" or (i["type"] == "message" and i.get("role") == "assistant"))}
         if len(woken) >= WAKE_CAP:
             return "cap"
         return None if s else "gone"
+
+    def person_after(self, sid: str, at: str) -> bool:
+        """Was `at` after the last Stop and the last thing a person wrote? Only then a post of theirs, which may have been kept for days,
+        is a new word that lifts the Stop or the cap."""
+        st = self.runner.store
+        humans = {p["id"] for p in st.participants() if p["kind"] == "human"}
+        return all(at >= (i.get("pressed") or i["at"]) for i in st.items(sid) if not (i.get("queued") or i.get("cancelled"))
+                   and (i["type"] == "notice" and i.get("interrupted") or self._from_person(i, humans)))
 
     @staticmethod
     def _from_person(i: dict, humans: set[str]) -> bool:

@@ -15,6 +15,7 @@ import json
 import threading
 import time
 
+from . import memory as M
 from .store import new_id, now
 
 DELAY = 2.0              # seconds an idle session waits for more posts before it wakes: a burst is one notice
@@ -48,10 +49,13 @@ class Delivery:
         except Exception as e:  # noqa: BLE001
             if self.store.closing.is_set():
                 return
+            self._later(sid, RETRY)
             if sid not in self.failed:
                 self.failed.add(sid)
-                self.store.emit("board.error", {"session": sid, "error": f"{type(e).__name__}: {e}"[:300]})
-            self._later(sid, RETRY)
+                try:
+                    self.store.emit("board.error", {"session": sid, "error": f"{type(e).__name__}: {e}"[:300]})
+                except Exception:  # noqa: BLE001 - what broke look() (a full disk) can break this, too
+                    pass
 
     def resume(self) -> None:
         """At server start: what was waiting still is, and a turn that posts had begun and the restart cut off begins again, once."""
@@ -61,10 +65,18 @@ class Delivery:
             with r.lock:
                 s = st.session(sid)
                 if t.get("wake") != "board" or t.get("again") or not s or s.get("archived") or s["state"] == "ended" or sid in r.active \
-                        or r.jobs.wake_blocked(sid):
+                        or sid in r.held or r.jobs.wake_blocked(sid, but=t["id"]):
                     continue
-                r.start_turn(sid, st.create_turn({"id": new_id("trn"), "session": sid, "actor": s["agent"], "client_id": None, "started": now(),
-                                                  "ended": None, "wake": "board", "again": True}))
+                new = st.create_turn({"id": new_id("trn"), "session": sid, "actor": s["agent"], "client_id": None, "started": now(),
+                                      "ended": None, "wake": "board", "again": True})
+                live = M.live(st.items(sid))
+                person = any(i["turn"] == t["id"] and i.get("kind") == "board" and i.get("person") for i in live)
+                said = [i for i in live if i["type"] in ("message", "tool_call", "tool_result") or i.get("kind") in ("job", "board", "late")]
+                if person or said and said[-1]["type"] == "message" and said[-1].get("role") == "assistant":
+                    # a request can't end with the model's own words, and she is owed an answer
+                    st.add_item(sid, new["id"], s["agent"], "notice", {"kind": "late", "asked": person,
+                                                                       "text": "ligand restarted while you were working: go on with what you haven't finished."})
+                r.start_turn(sid, new)
         for sid in self.board.waiting():
             self._later(sid, DELAY)
 
@@ -111,7 +123,7 @@ class Delivery:
                 self._tell(s, running, may, "steered")
                 return
             why = "ended" if s["state"] == "ended" else "archived" if s.get("archived") else r.jobs.wake_blocked(sid)
-            if why in ("interrupted", "cap") and any(p["origin"] == "person" for p in may):
+            if why in ("interrupted", "cap") and any(p["origin"] == "person" and r.jobs.person_after(sid, p["created"]) for p in may):
                 why = None       # the person has written, if only on the board
             if why:
                 b.settle(sid, may, "recorded", WHY.get(why, why))
@@ -136,6 +148,8 @@ class Delivery:
                 self._tell(s, turn["id"], posts, "steered")
 
     def _tell(self, s: dict, turn: str, posts: list[dict], state: str) -> None:
+        # the person's own come first: they must not wait behind, or be cut off after, forty posts of agents
+        posts = sorted(posts, key=lambda p: p["origin"] != "person")
         rest = len(posts) - NOTICE_POSTS
         if rest > 0:
             self.board.settle(s["id"], posts[NOTICE_POSTS:], "recorded", "many")
