@@ -197,6 +197,50 @@ E""")
         self.assertNotIn("NOT BY RULE", out)
         self.assertEqual(out.count("ok "), 44, out)
 
+    def test_ipv6_multicast_too(self):
+        """In the table "local", which is asked first."""
+        out = self.sh("""python3 - <<'E'
+import socket
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+try: s.connect(("ff0e::1", 5353)); print("OP" + "EN")
+except OSError as e: print("errno", e.errno)
+s = socket.create_server(("::1", 8918), family=socket.AF_INET6)
+print("own localhost", socket.create_connection(("::1", 8918), 2).getpeername()[0])
+E""")
+        self.assertIn("errno 13", out)
+        self.assertIn("own localhost ::1", out)
+
+    def test_a_network_that_ended_before_the_call_entered(self):
+        real, n = N.NETS.enter, []
+        def enter(cache):
+            n.append(1)
+            if len(n) == 1:
+                return [shutil.which("nsenter"), "-t", "999999999", "-U", "-n", "--preserve-credentials", "--"]
+            return real(cache)
+        with mock.patch.object(N.NETS, "enter", enter):
+            self.assertIn("RAN", self.sh("echo RAN"))
+        self.assertEqual(len(n), 2)
+
+    def test_the_gateway_isnt_left_open(self):
+        """When a new pasta for a network that stays doesn't come up in time."""
+        self.sh("true")
+        was = self.state()
+        os.kill(was["pasta"], 9)
+        self.gone(was["pasta"])
+        rules = ["nsenter", "-t", str(was["pid"]), "-U", "-n", "--preserve-credentials", "--", "ip", "rule"]
+        class Short(subprocess.Popen):
+            def communicate(self, input=None, timeout=None):
+                return super().communicate(input, min(timeout, 3) if timeout else None)
+        hang = 'inside -4 rule add pref 90 to 10.9.9.9 lookup main; echo reached > "$pid.reached"; sleep 60; pasta --config-net'
+        with mock.patch.object(N, "MAKE", N.MAKE.replace("pasta --config-net", hang)), mock.patch.object(N.subprocess, "Popen", Short):
+            self.assertEqual(SB.dispatch("bash", {"command": "true"}, self.ctx).summary, "no sandbox")
+        self.assertTrue(os.path.exists(os.path.join(self.caches[0], "pasta.pid.reached")))
+        out = subprocess.run(rules, capture_output=True, text=True).stdout
+        self.assertIn("prohibit", out)
+        self.assertNotRegex(out, r"(?m)^9[01]:")
+        self.sh("true")
+        self.assertEqual(self.state()["pid"], was["pid"])
+
     def test_goes_with_its_folder(self):
         with mock.patch.object(N, "MAKE", N.MAKE.replace("read -t 30", "read -t 0.1")):
             self.sh("true")

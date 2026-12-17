@@ -673,7 +673,7 @@ tests). Exactly:
   (a server that runs as a job answers the next command on localhost) and by no other sandbox. `pasta` (package passt) carries what goes to the
   internet, with all its port forwards off; `ip rule ... prohibit`, set before there is any internet, refuses the tailnet, every private, link-local and reserved range, multicast and the
   machine's own addresses. DNS goes
-  to the host's resolver (`/etc/resolv.conf` inside names an address that pasta answers). The agent has no capabilities in it, so it can't
+  to the host's resolver, which must have an IPv4 address (`/etc/resolv.conf` inside names an address that pasta answers). The agent has no capabilities in it, so it can't
   change the rules. Made at the first call (about 20 ms, 17 MB), found again after a worker restart through `net.json` in the session cache dir,
   ended after 10 minutes in which nothing used it (a running job counts as use) or when the cache dir is gone. If only pasta dies, the next call starts a new one and the servers inside stay. If it can't be made, or pasta, nsenter or ip is
   missing, the call fails and says so; nothing ever runs on the machine's own network instead. ligand's git checks on a sandbox have no network at all.

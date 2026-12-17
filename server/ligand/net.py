@@ -13,6 +13,7 @@ The holder outlives the worker, as background jobs do, and is found again throug
 It ends when nothing has used it for IDLE seconds."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
@@ -21,6 +22,7 @@ import signal
 import subprocess
 import threading
 import time
+import weakref
 
 DNS = "192.0.2.53"          # inside: questions to this address (reserved for documentation) go to the host's resolver
 # The tailnet, private networks and link-local addresses; then what is no place on the internet either: this network, protocol assignments,
@@ -39,13 +41,17 @@ pid=$1 dns=$2 h=$3; shift 3
 rm -f "$pid"
 if [ -z "$h" ]; then
   exec 8< <(exec bwrap --unshare-user --uid 0 --gid 0 --unshare-net --ro-bind / / --dev /dev -- \
-    bash -c 'exec 9<> <(:); echo $$; exec >/dev/null 2>&1; while [ -d "$0" ]; do read -t 30 -u 9; done' "${pid%/*}" 2>"$pid.err")
+    bash -c 'exec 9<> <(:); wait $!; echo $$; exec >/dev/null 2>&1; while [ -d "$0" ]; do read -t 30 -u 9; done' "${pid%/*}" 2>"$pid.err")
   read -r -t 10 h <&8 || { cat "$pid.err" >&2; exit 1; }
   own=$(ip -o addr | awk '$2 != "lo" && $4 !~ /^fe80/ { sub("/.*", "", $4); print $4 }')      # the machine's other addresses; its main one is "local" inside
   for r in "$@" $own; do
     case $r in *:*) v=-6 ;; *) v=-4 ;; esac
     nsenter -t "$h" -U -n --preserve-credentials -- ip $v rule add pref 100 to "$r" prohibit || [ $v = -6 -a ! -e /proc/net/if_inet6 ]
   done
+  # The table "local" comes first of all and has multicast in it (IPv6 only), so that goes before it.
+  if [ -e /proc/net/if_inet6 ]; then
+    for x in "add pref 10 to ff00::/8 prohibit" "add pref 50 lookup local" "del pref 0"; do nsenter -t "$h" -U -n --preserve-credentials -- ip -6 rule $x; done
+  fi
 fi
 host=$(sed -n 's/^[[:space:]]*nameserver[[:space:]]\{1,\}\([0-9.]\{7,\}\)\([[:space:]].*\)\{0,1\}$/\1/p' /etc/resolv.conf | head -n 1)
 # A gateway is often in a private range itself, and then pasta couldn't set its route: it alone is allowed, only until pasta is up.
@@ -56,7 +62,7 @@ close() { for v in -4 -6; do for n in 90 91; do while inside $v rule del pref $n
 trap close EXIT
 for g in $gws; do
   case $g in *:*) v=-6 ;; *) v=-4 ;; esac
-  inside $v rule add pref 90 to "$g" lookup main && inside $v rule add pref 91 to "$g" unreachable || [ $v = -6 ]
+  inside $v rule add pref 90 to "$g" lookup main && inside $v rule add pref 91 to "$g" unreachable || [ $v = -6 -a ! -e /proc/net/if_inet6 ]
 done
 pasta --config-net -q --no-map-gw -t none -u none -T none -U none --dns-forward "$dns" --dns-host "${host:-127.0.0.53}" \
   --pid "$pid" --userns "/proc/$h/ns/user" --netns "/proc/$h/ns/net" </dev/null >/dev/null
@@ -101,7 +107,7 @@ def _netns(pid) -> str | None:
 class Nets:
     def __init__(self):
         self.lock = threading.Lock()
-        self.locks: dict[str, threading.Lock] = {}      # cache dir -> its lock: making one takes a moment, and calls come side by side
+        self.locks = weakref.WeakValueDictionary()      # cache dir -> its lock: making one takes a moment, and calls come side by side
         self.used: dict[str, float] = {}                # cache dir -> last call
         self.reaper: threading.Thread | None = None
 
@@ -161,12 +167,15 @@ class Nets:
         from . import tools as T
         pf = os.path.join(cache, "pasta.pid")
         argv, env = ["bash", "-c", MAKE, "ligand-net", pf, DNS, str(holder or ""), *REFUSED], dict(os.environ)
+        unit = None
         if T.job_systemd():      # its own scope: it stays when the worker restarts, as the jobs in it do
             env.update(T._user_bus_env())
-            argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no", f"--unit=ligand-net-{secrets.token_hex(6)}",
-                    "--", *argv]
+            unit = f"ligand-net-{secrets.token_hex(6)}"
+            argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no", f"--unit={unit}", "--", *argv]
         p = None
         try:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(pf)      # (so that what is there after a failure is of this attempt)
             p = subprocess.Popen(argv, cwd="/", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                  start_new_session=True)
             out, err = p.communicate(timeout=30)
@@ -183,7 +192,7 @@ class Nets:
             os.replace(tmp, os.path.join(cache, "net.json"))
             return pid
         except (OSError, ValueError, subprocess.SubprocessError, NetError) as e:
-            self._abort(p, pf)
+            self._abort(p, pf, unit, holder)
             raise NetError(f"couldn't make the sandbox's network: {e}") from None
 
     @staticmethod
@@ -194,20 +203,34 @@ class Nets:
         except (OSError, ValueError):
             return None
 
-    def _abort(self, p: subprocess.Popen | None, pf: str) -> None:
+    def _abort(self, p: subprocess.Popen | None, pf: str, unit: str | None, holder: int | None) -> None:
         """Nothing stays of one that failed: the script and a new holder are one process group, pasta has left it."""
-        if p:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            try:
-                p.communicate(timeout=5)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                pass
-        pasta = self._pid_in(pf)      # (MAKE removes the file first, so it is of this attempt)
+        if not p:
+            return
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            p.communicate(timeout=5)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        pasta = self._pid_in(pf)
         if pasta and _comm(pasta).startswith(("pasta", "passt")):
             _kill(pasta, _start_ticks(pasta))
+        if unit:      # whatever else it started
+            from . import tools as T
+            T._systemctl("stop", f"{unit}.scope")
+        if holder:      # it stays, so the script's own last step (close) must be done for it
+            for v in ("-4", "-6"):
+                for pref in ("90", "91"):
+                    for _ in range(50):
+                        try:
+                            if subprocess.run([shutil.which("nsenter") or "nsenter", "-t", str(holder), "-U", "-n", "--preserve-credentials", "--", "ip", v, "rule", "del",
+                                               "pref", pref], capture_output=True, timeout=5).returncode:
+                                break
+                        except (OSError, subprocess.SubprocessError):
+                            break
 
     def _end(self, cache: str) -> None:
         d = self._read(cache)
