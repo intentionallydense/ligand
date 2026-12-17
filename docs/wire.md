@@ -674,9 +674,10 @@ tests). Exactly:
   internet, with all its port forwards off; `ip rule ... prohibit` refuses the tailnet, every private range and link-local addresses. DNS goes
   to the host's resolver (`/etc/resolv.conf` inside names an address that pasta answers). The agent has no capabilities in it, so it can't
   change the rules. Made at the first call (about 20 ms, 17 MB), found again after a worker restart through `net.json` in the session cache dir,
-  ended after 10 minutes in which nothing used it (a running job counts as use). If it can't be made, or pasta, nsenter, unshare or ip is
+  ended after 10 minutes in which nothing used it (a running job counts as use) or when the cache dir is gone. If it can't be made, or pasta, nsenter, unshare or ip is
   missing, the call fails and says so; nothing ever runs on the machine's own network instead. ligand's git checks on a sandbox have no network at all.
-  **Still open:** the nix daemon's socket is reachable (it is in `/nix`), and fixed-output builds run on the host's network.
+  **Still open** (tried 2026-12-17): the nix daemon's socket is reachable (it is in `/nix`), and it runs fixed-output builds on the host's
+  network, so a `nix build` can send a request to localhost. Only a firewall rule for the build users closes that.
 - `/run` is empty but for `/run/current-system`, `/run/booted-system` and `/run/opengl-driver`: a unix socket there is a way out that no
   network rule sees.
 - `--tmpfs $HOME`: the home dir is empty, and what is written there is gone after the call, without an error (the system prompt
