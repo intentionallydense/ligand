@@ -700,6 +700,42 @@ class Idle(SwarmBase):
         self.settle()
         self.assertEqual((self.state()[0], sum(self.counts())), ("running", sum(n) + 1))
 
+    def test_a_look_that_fails_is_the_last(self):
+        def broken(*a, **kw):
+            self.model.asked.append(None)
+            raise RuntimeError("the model is gone #foo")
+            yield
+        self.model.stream = broken
+        n = len(self.model.asked)
+        for _ in range(6):
+            self.look()
+            self.settle()
+        self.assertEqual(self.state(), ("paused", "quiet"))
+        self.assertEqual(len(self.model.asked), n + 1)
+        self.assertEqual([p["tags"] for p in self.posts()], [[]])
+
+    def test_not_while_the_provider_says_wait(self):
+        self.store.update_session(self.ids[1], {"state": "rate_limited", "backoff_until": "2100-01-01T00:00:00.000Z"})
+        n = self.counts()
+        self.look()
+        self.settle()
+        self.assertEqual((self.state(), self.counts()), (("running", None), n))
+
+    def test_no_look_between_a_turns_end_and_its_news(self):
+        real = self.sws.went_idle
+
+        def slow(sid, turn):
+            self.assertEqual(self.runner.active, {})
+            self.member(1, "#done")         # what would let them rest
+            self.look()
+            seen.append(self.state())
+            real(sid, turn)
+        seen, self.sws.went_idle = [], slow
+        self.turn(0, lambda: self.works(0, "a.txt"))
+        self.assertEqual(seen, [("running", None)])
+        self.assertEqual(len(self.posts()), 1)
+        self.assertEqual(self.runner.finishing, set())
+
     def test_not_while_somebody_works_or_waits(self):
         n = self.counts()
         self.model.gate.clear()

@@ -331,6 +331,7 @@ class Runner:
         self.executor = executor or local_executor   # RemoteExecutor(socket) in production
         self.hooks: H.Hooks | None = None             # Claude-Code-compatible hooks (__main__ sets them up)
         self.hook_started: set[str] = set()           # sessions whose SessionStart hooks ran in this process
+        self.finishing: set[str] = set()              # sessions whose turn has ended, while what follows from it is worked out
         self.pausing: set[str] = set()                # sessions whose turn is being stopped because their swarm is paused
         self.after_pause: dict[str, str] = {}         # session -> what to tell it when that turn has ended, as the swarm goes on already
         self.pressed: dict[str, str] = {}            # session -> when a person pressed Stop, until that turn has ended
@@ -1026,6 +1027,7 @@ class Runner:
             if self.hooks:
                 self.hooks.stop_blocks.pop(sid, None)
             with self.lock:
+                self.finishing.add(sid)
                 self.active.pop(sid, None)
                 self.active_turn.pop(sid, None)
                 if self.pressed.pop(sid, None) and paused:      # a Stop after that was written: it is their last word
@@ -1105,6 +1107,7 @@ class Runner:
                 idle = sid not in self.active
             if idle and self.swarms:
                 self.swarms.went_idle(sid, turn["id"])
+            self.finishing.discard(sid)
             M.changed(self.store, sid)
 
     def _mark_unguarded(self, sid: str) -> None:

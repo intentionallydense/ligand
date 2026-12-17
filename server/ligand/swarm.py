@@ -316,10 +316,12 @@ class Swarms:
             items = [i for i in st.items(sid) if i["turn"] == turn]
             last = items[-1] if items else {}
             trouble = " ".join((last.get("text") or "").split())[:200] if last.get("type") == "notice" and last.get("kind") in ("info", "rate_limit") else ""
-            work, before = _work(s), sw["told"].get(sid)
+            work = _work(s)
             posted = any(p.get("turn") == turn and p["thread"] == sw["thread"] for p in self.board.posts[-500:])
-            if work != before:
-                self._change(sw, told={**sw["told"], sid: work})
+            with st.lock:       # two may end at once
+                before = sw["told"].get(sid)
+                if work != before:
+                    self._change(sw, told={**sw["told"], sid: work})
             if posted or work == before and not trouble:
                 return
             ws, said = s.get("workspace_status") or {}, next((i for i in reversed(items) if i["type"] == "message" and i.get("role") == "assistant"), None)
@@ -344,12 +346,16 @@ class Swarms:
                 return
             members = [s for s in map(st.session, sw["sessions"]) if s]
             ids = {s["id"] for s in members}
-            if ids & (set(r.active) | set(r.held) | set(r.jobs.deferred) | set(r.delivery.due) | set(self.board.waiting())):
+            with r.delivery.lock:
+                due = set(r.delivery.due)
+            if ids & (set(r.active) | r.finishing | set(r.held) | r.jobs.deferred | due | set(self.board.waiting())) or any(map(r.jobs._backing_off, members)):
                 return
             if any(j["state"] == "running" and time.time() - (_epoch(j["started"]) or 0) < JOB_FRESH for s in members for j in s.get("jobs") or []):
                 return
             posts = self.board.thread(sw["thread"])
-            last, now_ = posts[-1], [posts[-1]["id"], *([s["id"], *_work(s)] for s in members)]
+            last = posts[-1]
+            # ligand's lines don't count as news here: one about a failed look would be the reason for the next, for ever
+            now_ = [next(p["id"] for p in reversed(posts) if p["origin"] != "ligand"), *([s["id"], *_work(s)] for s in members)]
             # ligand's own line after a #done means that somebody has gone on working since
             done = last["author"].get("session") in ids and "done" in last["tags"]
             if not done and now_ != sw["looked"]:

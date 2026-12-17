@@ -142,7 +142,8 @@ class Board:
             pid = self.posts[-1]["id"] + 1 if self.posts else 1
             thread = parent["thread"] if parent else pid
             p = {"id": pid, "thread": thread, "parent": reply_to, "subject": subject, "body": body, "created": now(), "origin": origin,
-                 "author": author, "mentions": _found(MENTION, subject, body) if origin != "ligand" else [], "tags": _found(TAG, subject, body),
+                 "author": author, "mentions": _found(MENTION, subject, body) if origin != "ligand" else [],      # it quotes others
+                 "tags": _found(TAG, subject, body) if origin != "ligand" else [],
                  **({"client_id": client_id} if client_id else {}), **({"turn": turn} if turn else {})}
             seen = self._seen(key, thread) if seen_id is None else seen_id
             missed = [x for x in self.posts if x["thread"] == thread and x["id"] > seen and self.reader(x["author"]) != key]
