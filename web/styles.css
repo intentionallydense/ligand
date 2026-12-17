@@ -8377,6 +8377,12 @@ button.board-delivery-handle:hover {
   min-width: 0;
 }
 
+.board-author-badge.origin-ligand {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+
 /* Session header Swarm link & notices */
 .session-swarm-slot {
   display: inline-flex;
