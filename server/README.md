@@ -14,7 +14,7 @@ python3 -W ignore tests/test_e2e.py && python3 -W ignore tests/test_provider.py
 Implemented (docs/wire.md subset): participants + bearer keys, sessions (placement `tin` only), turns with
 idempotent `client_id`, items (message / thinking / tool_call / tool_result / notice), streaming deltas as
 `item.updated` with `offset`, SSE with `Last-Event-ID` replay straight from the event table (so no resync needed),
-interrupt, rate-limit state with `backoff_until`, taint after `web_fetch`, blobs for outputs > 64 KB.
+interrupt, rate-limit state with `backoff_until`, blobs for outputs > 64 KB.
 Tools: bash, read_file, write_file, edit_file, web_fetch. Provider: OpenAI-compatible streaming (OpenCode Go:
 `ligand/0.1` user agent, `x-opencode-session`), plus a stub model for tests.
 
