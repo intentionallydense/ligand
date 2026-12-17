@@ -58,6 +58,8 @@ UNSET_ENV = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO", "XDG_RUNTIME_DI
              "CREDENTIALS_DIRECTORY")
 # git inside the sandbox can't write the common .git (except objects and refs/heads/ligand): keep gc from trying
 GIT_CONF = (("gc.auto", "0"), ("maintenance.auto", "false"))
+# instead of receive-pack, which would run what the peer's config says (upload-pack doesn't). "#": before the path git adds
+NO_PUSH = "echo 'Teammates fetch from each other, nobody pushes: commit, and tell them in the thread.' >&2; false #"
 PEERS_DIR = "/run/peers"       # the swarm's other sandboxes, read-only, each by its handle
 SET_ENV = (# uv's Pythons go in $HOME, which is gone after each call: the .venv made with one would point at nothing in the
            # next, and uv deletes such a .venv and starts over. /tmp is the session's own and stays.
@@ -79,7 +81,8 @@ def git_env(peers=()) -> list[tuple[str, str]]:
     for p in peers:
         h = p["handle"]
         conf += [(f"remote.{h}.url", f"{PEERS_DIR}/{h}"), (f"remote.{h}.fetch", f"+refs/heads/*:refs/remotes/{h}/*"),
-                 (f"remote.{h}.fetch", f"+HEAD:refs/remotes/{h}/HEAD")]
+                 (f"remote.{h}.fetch", f"+HEAD:refs/remotes/{h}/HEAD"),
+                 (f"remote.{h}.receivepack", NO_PUSH)]
     return [("GIT_CONFIG_COUNT", str(len(conf)))] + [x for i, (k, v) in enumerate(conf) for x in (
         (f"GIT_CONFIG_KEY_{i}", k), (f"GIT_CONFIG_VALUE_{i}", v))]
 
@@ -97,8 +100,7 @@ def spec(session: dict, cache_root: str | None = None, ro_paths=(), peers=()) ->
     return {**{k: pl[k] for k in keys if k in pl}, "cache": cache_dir(session["id"], cache_root),
             "toolbox": TB.folder(session["id"]),
             **({"ro_paths": list(ro_paths)} if ro_paths else {}),
-            **({"peers": [{"handle": p["handle"], "root": p["placement"]["root"]} for p in peers
-                          if p["placement"].get("workspace") == "worktree"]} if peers else {})}
+            **({"peers": [{"handle": p["handle"], "root": p["placement"]["root"]} for p in peers]} if peers else {})}
 
 
 def private_dir(path: str) -> str:
@@ -601,11 +603,16 @@ def _bounded(runner, name: str, args: dict, seconds: float) -> T.ToolResult:
 
 def peers(runner, s: dict) -> dict:
     """{"peers": [{handle, session, placement}]} for ws_status, ws_diff and ws_merge: the other sandboxes of the session's
-    swarm. {} if there are none."""
-    swarm = (s.get("swarm") or {}).get("id")
+    swarm that are clones of the same repo. {} if there are none."""
+    swarm, pl = (s.get("swarm") or {}).get("id"), s.get("placement") or {}
+
+    def same(other):
+        return all(other.get(k) == pl.get(k) for k in ("kind", "workspace", "repo", "git_dir"))
+    if (pl.get("kind"), pl.get("workspace")) != ("sandbox", "worktree"):
+        return {}
     out = [{"handle": x["handle"], "session": x["id"], "placement": x["placement"]} for x in runner.store.sessions()
            if x["id"] != s["id"] and (x.get("swarm") or {}).get("id") == swarm and
-           (x.get("placement") or {}).get("kind") == "sandbox" and
+           same(x.get("placement") or {}) and
            (x.get("workspace_status") or {}).get("state") != "discarded"] if swarm else []
     return {"peers": out} if out else {}
 

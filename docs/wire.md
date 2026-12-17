@@ -723,7 +723,8 @@ tests). Exactly:
 - The other sandboxes of the session's swarm are shown read-only at `/run/peers/<handle>` (git projects only), and each is a git
   remote by its handle, so `git fetch <handle> && git merge <handle>` takes in what that agent has committed. Set through
   `GIT_CONFIG_COUNT`, so a new one is there at the next call. The whole folder is shown, uncommitted files too. A fetch reads the other
-  agent's repo inside the reader's sandbox, and upload-pack runs none of that repo's hooks.
+  agent's repo inside the reader's sandbox, and upload-pack runs none of that repo's hooks or
+  config commands (git run in `/run/peers/<handle>` itself would). Pushing to a teammate is refused with a line that says what to do instead.
 - Config `"sandbox_ro_paths": []` (read at server start): more files or folders of `$HOME` to show read-only in every
   sandbox, the agent's calls included. One that is, is in, or contains a hidden place (so also `~/.claude` as a
   whole), or is in /tmp, makes every sandboxed call fail with an error naming it.

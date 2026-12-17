@@ -386,6 +386,10 @@ class Peers(Base):
         sp = lambda s: self.runner.tool_ctx(self.store.session(s["id"])).sandbox  # noqa: E731
         self.assertEqual(sp(self.a)["peers"], [{"handle": self.b["handle"], "root": self.root(self.b)}])
         self.assertNotIn("peers", sp(c))
+        for k, v in (("workspace", "overlay"), ("repo", "/elsewhere"), ("git_dir", "/elsewhere/.git")):
+            self.store.update_session(c["id"], {"swarm": {"id": "swm_1"}, "placement": {**c["placement"], k: v}})
+            self.assertEqual([p["handle"] for p in sp(self.a)["peers"]], [self.b["handle"]])
+            self.assertNotIn("peers", sp(c))
         self.api.post_discard(self.human, {}, {}, self.b["id"])
         self.assertNotIn("peers", sp(self.a))
 
@@ -414,7 +418,8 @@ class Argv(unittest.TestCase):
         self.assertIn(("gc.auto", "0"), conf)
         self.assertEqual(conf[2:], [("remote.quiet-lark.url", "/run/peers/quiet-lark"),
                                     ("remote.quiet-lark.fetch", "+refs/heads/*:refs/remotes/quiet-lark/*"),
-                                    ("remote.quiet-lark.fetch", "+HEAD:refs/remotes/quiet-lark/HEAD")])
+                                    ("remote.quiet-lark.fetch", "+HEAD:refs/remotes/quiet-lark/HEAD"),
+                                    ("remote.quiet-lark.receivepack", SB.NO_PUSH)])
 
 
 @unittest.skipUnless(works(), "needs bwrap, pasta and user namespaces")
@@ -454,6 +459,12 @@ class Real(Peers):
         self.assertEqual(git(self.root(self.a), "branch", "--list", "planted"), "")
         with open(os.path.join(self.root(self.a), "a.txt")) as f:
             self.assertEqual(f.read(), "ay\n")
+
+    def test_push_runs_nothing(self):
+        self.sh(self.b, "git config core.alternateRefsCommand 'touch /tmp/ran;'")
+        self.sh(self.a, "echo ay > a.txt; git add -A; git commit -qm ay")
+        self.assertIn("Teammates fetch", self.sh(self.a, f"git push {self.b['handle']} HEAD:refs/heads/x", ok=False))
+        self.assertNotIn("ran", self.sh(self.a, "ls /tmp").split())
 
     def test_links_lead_nowhere(self):
         """One agent can't get another shown what neither may see, by what it makes of its own files."""
