@@ -4,6 +4,7 @@ Nothing is ever deleted: items stay in the store. Only what is *sent to the mode
 
     system prompt
     recall exchanges   older history, folded into first-person memories ("what I remember from turns 3-9")
+    where things stand one note: what is open, what it waits on, what it relies on (session.memory.state)
     raw tail           the most recent items, verbatim
     session notes      the agent's own notes, on the latest user message
 
@@ -13,7 +14,13 @@ above it opens a *pass* (session.memory.pass), which folds in the background, ac
 The memories it makes are staged: requests leave them out until the pass is over, so the prompt prefix changes once.
 
 How: the oldest raw stretch (~CHUNK_CHARS) becomes a level-1 recall; FANOUT consecutive recalls of one level merge
-into one of the next level.
+into one of the next level. A level-1 stretch ends at a user turn if one is near (see ends()).
+
+What a memory may say (2026-12-18, after an audit of a real session's 26 memories: open items repeated long after they
+were done, guesses written as findings, a tool call stored as a memory): memories say what happened and how each thing
+is known (read, told, concluded), and list nothing as open, since a memory is written from old history only and can't
+know what came later. What is open goes in one note, rewritten at the end of each pass by the session's model with
+the whole request in view (Folder._state), sent after the memories.
 
 The rail: no request may be larger than Limits.rail, whatever folding has got to (a long turn, folds that fail, a switch
 to a smaller model). Runner.fit() then condenses in steps, the gentlest first: staged memories, old tool outputs set
@@ -56,6 +63,9 @@ LEDGER_PER_RECALL = 6_000  # verbatim user words carried with each recall (the u
 LEDGER_ITEM = 1_500
 RESULT_CAP = 4_000         # a tool output counts (and is shown to the folding model) at most this long
 RECALL_WORDS = {1: 350, 2: 500, 3: 600}
+TURN_CHUNK_MAX = 4         # a level-1 recall ends at a user turn if one comes within this many chunks; else mid-turn
+SHORTENED = (" left out only here, for writing this memory: you saw all of it at the time, and session_recall has it"
+             " — don't take this for what you read then")
 IMAGE_CHARS = 4_000        # an image shown to the model counts as this many chars (~1k tokens), never its base64
 IMAGES_MAX = 24_000_000    # bytes of images (base64) in one request: providers refuse bodies over ~32 MB
 IMAGES_KEEP = 12_000_000   # ... over that, the oldest become a note until this is left, so it happens rarely
@@ -67,16 +77,47 @@ NOW_MIN_CHARS = CHUNK_CHARS // 4   # "Fold now" leaves less raw history than thi
 
 L1_PROMPT = (
     "[ligand memory] The part of our conversation above (user turns {a}-{b}) is about to leave your context. "
-    "Write what you remember of it, in the first person, as your own memory. This text will stand in for "
-    "that passage from now on, so include what you'd need to keep working: what was asked and why, what you "
-    "did and found, decisions and their reasons, exact names, paths, numbers, commands and errors that "
-    "matter, what the user prefers, and anything left unresolved. Concrete beats general. Don't address "
-    "the user and don't use tools. Under {w} words.")
+    "Write what happened in it, in the first person, as your own memory. This text will stand in for that passage "
+    "from now on, so include what you'd need to keep working: what was asked and why, what you did and found, "
+    "what you promised and what you asked the user (each with its turn), "
+    "decisions and their reasons, exact names, paths, numbers, commands and errors that matter, what the user "
+    "prefers. Say how you know each thing that matters: what you read or ran and saw, what the user told you, and "
+    "what you concluded or guessed yourself (say it was yours, and keep a guess a guess). Say you told the user "
+    "something only if your own message above says it. Leave out what your earlier memories already say. Don't "
+    "list open, pending or owed items: a separate note keeps track of what is still open, from what came later. "
+    "Concrete beats general. Don't address the user and don't use tools. Under {w} words.")
 LN_PROMPT = (
     "[ligand memory] Above are {n} of your own memories of this session, oldest first (user turns {a}-{b}). "
     "Merge them into one memory, first person, that will replace them. Keep the concrete details that still "
-    "matter (names, paths, numbers, decisions and why, the user's preferences, open problems); drop what "
-    "was superseded or finished without consequence. Don't use tools. Under {w} words.")
+    "matter (names, paths, numbers, decisions and why, the user's preferences, what you promised and asked the "
+    "user, with their turns); drop what was superseded and "
+    "what they repeat. Keep how each thing is known: a conclusion or guess of yours stays one, and what the user "
+    "said stays theirs. Don't list open, pending or owed items. Don't use tools. Under {w} words.")
+STATE_PROMPT = (
+    "[ligand memory] Your memories above now stand in for the older part of this session. Write a short note on "
+    "where things stand now, at user turn {t}. It goes after your memories and replaces your previous note"
+    "{prev}. Use these headings, and write \"none\" under one that is empty:\n"
+    "Open, mine: what I still have to do, each with the turn it was asked in.\n"
+    "Waiting on the user: what I asked or need from them.\n"
+    "Closed: items that were open in an earlier note or memory and are done now, each with the turn it was done.\n"
+    "Relied on: the conclusions I'm working from, each marked (read), (user said) or (my inference).\n"
+    "Go through every request the user made, every promise you made and every question you asked, in your "
+    "memories, your previous note and the history, one by one, the oldest too: each belongs under one heading, "
+    "or is left out only if it was settled before your previous note. Check each against the whole history, "
+    "the newest part too: if it was done or answered, it goes under Closed, not Open. Don't address the user and don't use tools. Under {w} words.")
+STATE_WORDS = 300
+# a memory that is really a tool call the model tried to make (some models do that when tools are listed in the
+# system prompt but none are offered): never stored, it would stand in for a stretch of history
+# Tags that open a tool call are unmistakable at the start of any line (a model may say a sentence first); bare JSON or
+# a python-style call only at the very start, since a memory may well quote such a thing.
+_TOOL_MARKUP = re.compile(r"(?:^|\n)\s*(?:```\w*\s*)?(?:<\|?(?:tool_call|tool_calls_begin|python_tag)|"
+                          r"<(?:antml:)?(?:invoke|tool_use|tool_call)\b|<function[= >]|\[TOOL_CALLS\]|<[|\uff5c]DSML[|\uff5c])"
+                          r"|\A\s*(?:```\w*\s*)?(?:\{\s*\"(?:name|tool|function|tool_name)\"\s*:|functions\.\w+\s*\()")
+
+
+def tool_markup(text: str) -> bool:
+    """Whether a memory the model wrote is a tool call instead (see _TOOL_MARKUP)."""
+    return bool(_TOOL_MARKUP.search(text))
 
 
 # Errors of providers whose window or body limit a request went over. Their rate limits can mention tokens, too.
@@ -279,6 +320,23 @@ def exchange(r: dict, items: list[dict] | None = None, where: str | None = None)
     return [{"role": "user", "content": q}, {"role": "assistant", "content": r["text"]}]
 
 
+def state_exchange(state: dict, first_raw_turn: int | None = None) -> list[dict]:
+    """The note on where things stand (session.memory.state), as the model sees it: after the memories, before the raw
+    history. It was written at the end of the last pass with all of the session up to then in view, so part of the
+    history below it is older than it: the turn numbers and the time say which (raw messages carry times, see stamp())."""
+    try:
+        at = f" ({datetime.fromisoformat(state['at']).astimezone(timezone.utc):%a %Y-%m-%d %H:%M} UTC)"
+    except (KeyError, TypeError, ValueError):
+        at = ""
+    below = (f" The history below starts at user turn {first_raw_turn}, so turns {first_raw_turn}-{state['turn']} in it "
+             "were already in view when it was written." if first_raw_turn and first_raw_turn <= state["turn"] else "")
+    return [{"role": "user", "content": f"[ligand memory] (From ligand, not the user; nobody is asking you anything here. "
+                                        f"Your note on where things stood at user turn {state['turn']}{at}, written then "
+                                        f"with everything up to it in view.{below} Only what came after user turn "
+                                        f"{state['turn']} is newer than the note: where that differs from it, the newer wins.)"},
+            {"role": "assistant", "content": state["text"]}]
+
+
 def folder_after(r: dict, items: list[dict]) -> str | None:
     """The folder the agent had gone to when the stretch of a recall ended, if it had moved (a sandbox switch moves it back)."""
     at = None
@@ -426,6 +484,16 @@ def boundaries(items: list[dict]) -> list[int]:
         elif it["type"] == "tool_result":
             pending.discard(it["call_id"])
     return out
+
+
+def ends(raw: list[dict], bounds: list[int], pos: list[int], took: list[int], chunk: int) -> list[int]:
+    """Where an automatic level-1 recall may end, best first. Big enough: by what the folding model is shown (`pos`),
+    or by what is sent (`took`) if that is mostly long outputs. Best at a user message, if one comes within
+    TURN_CHUNK_MAX chunks: one long turn cut into several memories makes each repeat the others, and each look
+    unfinished. Else the first step boundary that is big enough."""
+    big = [b for b in bounds if pos[b] >= chunk or took[b] >= 4 * chunk]
+    turn = next((b for b in big if is_user(raw[b]) and pos[b] - pos[big[0]] <= (TURN_CHUNK_MAX - 1) * chunk), None)
+    return ([turn] if turn is not None else []) + big[:1]
 
 
 def last_user_before(items: list[dict], seq: int) -> dict | None:
@@ -581,16 +649,22 @@ class Folder:
         s = r.store.session(sid)
         return r.busy(sid) or r.store.closing.is_set() or s.get("state") == "ended" or r.jobs._backing_off(s)
 
-    def end_pass(self, sid: str) -> None:
+    def end_pass(self, sid: str, state: dict | None = None) -> None:
         """The pass is over: from the next request on, its memories stand in for what they cover, and what the rail left
-        out is sent again (unless folding couldn't get the session below the rail). Never during a turn."""
+        out is sent again (unless folding couldn't get the session below the rail). Never during a turn. `state`: the new
+        note on where things stand, which comes into use with the memories (see _state)."""
         r = self.runner
         with r.lock, self.lock:
             s = r.store.session(sid)
             mem = s.get("memory") or {}
-            if r.busy(sid) or not (mem.get("pass") or mem.get("rail")):
+            if r.busy(sid):
                 return
-            patch = {"pass": None} if mem.get("pass") else {}
+            if state and not mem.get("pass"):   # a note that was due after the pass (see outran)
+                r.store.update_memory(sid, {"state": state})
+                changed(r.store, sid)
+            if not (mem.get("pass") or mem.get("rail")):
+                return
+            patch = {"pass": None, **({"state": state} if state else {})} if mem.get("pass") else {}
             if mem.get("rail") and r.unrailed(s, live(r.store.items(sid))) <= r.limits(s).rail:
                 patch["rail"] = None
             if patch:
@@ -630,18 +704,17 @@ class Folder:
             usable = [b for b in bounds if b <= stop]
             if usable and pos[usable[-1]] >= NOW_MIN_CHARS:
                 last = usable[-1]
-                end = next((b for b in usable if pos[b] >= chunk), last)
+                end = (ends(raw, usable, pos, pos, chunk) or [last])[0]
                 if pos[last] - pos[end] < NOW_MIN_CHARS:   # don't leave a crumb
                     end = last
                 return {**unit, "chunk": raw[:end]}
         if auto:
             sent, _ = load(items, raw, *r.elision(items, raw, mem.get("elide_to")), r.ELIDE_MIN)
             took = list(itertools.accumulate(sent, initial=0))
-            # bounded by what the folding model is shown; or by what is sent, if that is mostly long outputs
-            end = next((b for b in bounds if pos[b] >= chunk or took[b] >= 4 * chunk), None)
             quarter = lim.chars(lim.budget / 4)
-            if end is not None and (took[-1] > quarter or took[-1] - took[end] >= RAW_KEEP_CHARS):
-                return {**unit, "chunk": raw[:end]}
+            for end in ends(raw, bounds, pos, took, chunk):
+                if took[-1] > quarter or took[-1] - took[end] >= RAW_KEEP_CHARS:
+                    return {**unit, "chunk": raw[:end]}
         group = self._mergeable(sel, min(FANOUT, max(2, FANOUT // 2)))
         return {**unit, "group": group} if group else None
 
@@ -674,7 +747,7 @@ class Folder:
                 if new != now_:
                     st.update_memory(sid, {"pass": new})
         if not unit:
-            self.end_pass(sid)
+            self.end_pass(sid, self._state(sid))
             return False
         try:
             if fresh:
@@ -696,7 +769,8 @@ class Folder:
             lead = continuing(items, chunk[0], tn, remembered(sel, items))   # what _call() puts before it
             result_cap, text_cap = RESULT_CAP, TEXT_CAP
             while True:
-                msgs = ([lead] if lead else []) + r.render(chunk, cut=None, result_cap=result_cap, text_cap=text_cap)
+                msgs = ([lead] if lead else []) + r.render(chunk, cut=None, result_cap=result_cap, text_cap=text_cap,
+                                                           more=SHORTENED)
                 if r.chars(msgs) <= most or result_cap < 200:
                     break
                 result_cap, text_cap = result_cap // 2, text_cap // 2
@@ -722,6 +796,47 @@ class Folder:
         text = self._call(session, before, items, msgs, prompt)
         return self._store(sid, level, group[0]["from_seq"], group[-1]["to_seq"], a, b, text, expect_group=group)
 
+    def _state(self, sid: str) -> dict | None:
+        """At the end of a pass that made memories: the note on where things stand, written by the session's model with
+        the request it will now get in view (new memories, previous note, raw history). Memories leave out what is
+        open, because whatever was open then may be done in what came later; this note is the one place for it, and
+        it is rewritten each pass. None if there is nothing new or the model failed (the old note stays; the error is
+        kept like a fold's, and the memories still come into use)."""
+        r, st = self.runner, self.runner.store
+        s = st.session(sid)
+        mem = s.get("memory") or {}
+        items = live(st.items(sid))
+        if r.busy(sid) or not self.outran(mem, items):
+            return None
+        try:
+            # the old note isn't put where it goes in a request: the new memories above it would be newer than it
+            _, msgs, _ = r.fit(s, items, {**mem, "pass": None, "state": None}, False)
+            if msgs[-1]["role"] == "user":
+                msgs = msgs + [{"role": "assistant", "content": "(continuing)"}]
+            old = mem.get("state")
+            t = turn_numbers(items)[items[-1]["seq"]]
+            ask = STATE_PROMPT.format(t=t, w=STATE_WORDS, prev=f" (from turn {old['turn']}, below)" if old else "")
+            if old:
+                ask += f"\n\nYour previous note, from user turn {old['turn']}:\n{old['text']}"
+            for attempt in range(2):
+                text = complete(r, "fold", s, s["model"], msgs + [{"role": "user", "content": ask}], sid + "-memory")
+                if text and not tool_markup(text):
+                    return {"text": text, "turn": t, "upto_seq": items[-1]["seq"], "at": datetime.now(timezone.utc).isoformat()}
+                ask += " Reply with the note as plain text only, not a tool call."
+            raise FoldError("the model wrote no usable note on where things stand")
+        except Exception as e:  # noqa: BLE001 - the memories matter more than the note
+            if st.closing.is_set():
+                raise
+            st.update_memory(sid, {"last_fold_error": safe_error(e)})
+            return None
+
+    @staticmethod
+    def outran(mem: dict, items: list[dict]) -> bool:
+        """Whether memories were made after the note on where things stand: then it is due. Mostly at the end of a pass;
+        also after a pass whose note failed, or a "Fold now" that stopped on an error (they end without one)."""
+        upto = (mem.get("state") or {}).get("upto_seq") or 0
+        return any(it["type"] == "recall" and it["seq"] > upto for it in items)
+
     def _room(self, session: dict) -> int:
         """Chars a fold call has for its messages: under the same rail as any request."""
         lim = self.runner.limits(session)
@@ -736,13 +851,16 @@ class Folder:
         convo = [r.system_message(session)] + remembered(before, items, words=words, since=since) + msgs
         if convo[-1]["role"] == "user":   # keep roles alternating for strict chat templates
             convo.append({"role": "assistant", "content": "(continuing)"})
+        bad = False
         for attempt in range(2):
-            ask = prompt if attempt == 0 else prompt + " Reply with the memory as plain text only."
+            ask = prompt if attempt == 0 else prompt + " Reply with the memory as plain text only, not a tool call."
             out = complete(r, "fold", session, session["model"], convo + [{"role": "user", "content": ask}],
                            session["id"] + "-memory")
-            if out:
+            if out and not tool_markup(out):
                 return out
-        raise FoldError("the model returned an empty memory twice")
+            bad = bad or bool(out)
+        raise FoldError("the model wrote a tool call instead of a memory twice" if bad else
+                        "the model returned an empty memory twice")
 
     def _store(self, sid, level, from_seq, to_seq, a, b, text, expect_first=None, expect_group=None) -> bool:
         """Store a recall if the history it was made from is still the current one (no double folds)."""

@@ -932,6 +932,11 @@ class Runner:
         cut, folded_users = self.elision(items, raw, max(mem.get("elide_to") or 0, rail.get("elide_to") or 0))
         out = [self.system_message(session, trace)] + M.remembered(
             recalls, items, trace, rail.get("words", True), rail.get("recalls_from") or 0)
+        if recalls and mem.get("state"):   # where things stand, as of the last pass
+            note = M.state_exchange(mem["state"], tn[raw[0]["seq"]] if raw else None)
+            for m in note:
+                trace.add("recalls", m["content"])
+            out += note
         if raw:
             h = next((i for i, it in enumerate(raw) if it["seq"] >= (rail.get("from_seq") or 0)), 0)
             if h:   # folding fell behind

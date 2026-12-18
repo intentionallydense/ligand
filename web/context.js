@@ -1083,6 +1083,24 @@ export function renderInspectorContextHtml(active, items, state) {
     `
     : "";
 
+  // 3b. The note on where things stand (rewritten at the end of each fold pass; sent after the memories)
+  const st = ctxData.state;
+  const stateKey = "ctx-state-note";
+  const stateHtml = st && st.text
+    ? `
+      <div class="ctx-subblock">
+        <div class="inspector-subheading">
+          <span>Where things stand</span>
+          <span class="chip" title="Written at the end of the last fold pass, with everything up to then in view">turn ${escapeHtml(String(st.turn ?? "?"))}</span>
+        </div>
+        <details class="inspector-recall-card ctx-recall-card" data-detail-key="${stateKey}" ${state?.openDetails?.has?.(stateKey) ? "open" : ""}>
+          <summary><span class="ctx-recall-sum-left"><span class="ctx-recall-span">Open items, what it waits on, what it relies on</span></span></summary>
+          <div class="inspector-recall-body">${renderMarkdown(st.text, { knownSlugs: state?.knownWikiSlugs })}</div>
+        </details>
+      </div>
+    `
+    : "";
+
   // 4. Set-Aside Tool Outputs (`elided[]`)
   const elided = Array.isArray(ctxData.elided) ? ctxData.elided : [];
   const totalSaved = elided.reduce((acc, e) => acc + (e.restored ? 0 : Math.max(0, Number(e.saved_tokens) || 0)), 0);
@@ -1186,6 +1204,7 @@ export function renderInspectorContextHtml(active, items, state) {
     </div>
     ${timelineHtml}
     ${memoriesHtml}
+    ${stateHtml}
     ${elidedHtml}
     ${pinsHtml}
   `;
