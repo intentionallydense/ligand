@@ -157,6 +157,7 @@ def view(runner, session: dict) -> dict:
                   "tokens": round(M.text_size(it["text"]) * ratio)} for it in M.pinned(items)],
         "cache": {"hit_rate": round(cached / reported, 4), "cached_tokens": cached, "prompt_tokens": reported}
         if reported and cached is not None else None,
+        "state": {k: v for k, v in ((session.get("memory") or {}).get("state") or {}).items() if k in ("text", "turn", "at")} or None,
         "folding": runner.folder.folding(sid), "last_fold_error": (session.get("memory") or {}).get("last_fold_error")}
 
 

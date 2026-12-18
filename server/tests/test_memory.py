@@ -2,6 +2,7 @@
 import atexit
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -26,6 +27,7 @@ class Scribe:
         self.calls = []
         self.fail = False
         self.empty = 0   # number of empty replies to give before answering
+        self.markup = 0  # ... and of tool calls written instead of a memory
 
     def stream(self, model, messages, tools, session_id=None):
         self.calls.append(messages)
@@ -35,6 +37,17 @@ class Scribe:
         if self.empty and "[ligand memory]" in last:
             self.empty -= 1
             yield ("reasoning", "thinking only")
+            yield ("done", {"finish": "stop", "usage": None})
+            return
+        if self.markup and "[ligand memory]" in last:
+            self.markup -= 1
+            yield ("text", '<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>')
+            yield ("done", {"finish": "stop", "usage": None})
+            return
+        if "where things stand now" in last:
+            facts = [int(n) for m in messages if m["role"] == "user" and isinstance(m["content"], str)
+                     for n in re.findall(r"^fact (\d+):", m["content"], re.M)]
+            yield ("text", f"Open, mine: none\nWaiting on the user: none\nClosed: none\nRelied on: newest fact {max(facts, default='-')} (read)")
             yield ("done", {"finish": "stop", "usage": None})
             return
         if "[ligand memory]" in last:
@@ -250,6 +263,149 @@ class Memory(unittest.TestCase):
         p = self.store.internal_agent()
         self.assertTrue(p["internal"])
         self.assertEqual(self.store.internal_agent()["id"], p["id"])
+
+
+class WhereThingsStand(unittest.TestCase):
+    """Memories say what happened and how it is known; what is open lives in one note, rewritten at each pass with the
+    newest history in view (a real session's memories kept listing as owed what it had long done: 2026-12-18 audit)."""
+    setUp, tearDown, turn, long_turn, fold_all, check_valid = (
+        Memory.setUp, Memory.tearDown, Memory.turn, Memory.long_turn, Memory.fold_all, Memory.check_valid)
+
+    def test_the_prompts(self):
+        for p in (M.L1_PROMPT, M.LN_PROMPT):
+            self.assertNotIn("unresolved", p)
+            self.assertNotIn("open problems", p)
+            self.assertIn("Don't list open, pending or owed items", p)
+        self.assertIn("guess", M.L1_PROMPT)
+        self.assertIn("only if your own message above says it", M.L1_PROMPT)
+        self.assertIn("what the user said stays theirs", M.LN_PROMPT)
+        for h in ("Open, mine:", "Waiting on the user:", "Closed:", "Relied on:", "(my inference)"):
+            self.assertIn(h, M.STATE_PROMPT)
+
+    def test_a_note_at_the_end_of_each_pass(self):
+        for i in range(10):
+            self.turn(i)
+        self.fold_all()
+        mem = self.store.session(self.sid)["memory"]
+        self.assertIsNone(mem.get("pass"))
+        state = mem["state"]
+        self.assertEqual(state["turn"], 10)
+        self.assertIn("newest fact 9", state["text"])   # written with the newest raw turn in view, not only the old stretch
+        asked = [c for c in self.scribe.calls if "where things stand now" in c[-1]["content"]]
+        self.assertEqual(len(asked), 1)
+        self.assertNotIn("replaces your previous note (", asked[0][-1]["content"])
+        msgs = self.runner.messages(self.store.session(self.sid))
+        self.check_valid(msgs)
+        at = next(i for i, m in enumerate(msgs) if m["content"] == state["text"])
+        self.assertIn("where things stood at user turn 10", msgs[at - 1]["content"])
+        self.assertIn("the newer wins", msgs[at - 1]["content"])
+        last_memory = max(i for i, m in enumerate(msgs) if str(m["content"]).startswith("I remember"))
+        first_raw = next(i for i, m in enumerate(msgs) if m["role"] == "user" and "\nfact " in str(m["content"])
+                         and not str(m["content"]).startswith("[ligand memory]"))
+        self.assertLess(last_memory, at)
+        self.assertLess(at, first_raw)
+        # the next pass rewrites it, and is told about the one it replaces
+        for i in range(10, 20):
+            self.turn(i)
+        self.fold_all()
+        state2 = self.store.session(self.sid)["memory"]["state"]
+        self.assertEqual(state2["turn"], 20)
+        self.assertIn("newest fact 19", state2["text"])
+        self.assertIn("(from turn 10)", [c for c in self.scribe.calls if "where things stand now" in c[-1]["content"]][-1][-1]["content"])
+        flat = json.dumps(self.runner.messages(self.store.session(self.sid)))
+        self.assertEqual(flat.count("where things stood at user turn"), 1)
+        self.assertNotIn("newest fact 9 ", flat)
+        # the fold calls themselves never see the note: it is newer than what they write about
+        folds = [c for c in self.scribe.calls if "is about to leave your context" in c[-1]["content"]]
+        self.assertTrue(folds)
+        self.assertFalse([c for c in folds if "where things stood" in json.dumps(c)])
+
+    def test_no_new_memories_no_new_note(self):
+        for i in range(10):
+            self.turn(i)
+        self.fold_all()
+        n = len(self.scribe.calls)
+        self.assertFalse(self.runner.folder.fold_once(self.sid))
+        self.assertEqual(len(self.scribe.calls), n)
+
+    def test_a_failed_note_keeps_the_memories_and_the_old_note(self):
+        for i in range(10):
+            self.turn(i)
+        self.fold_all()
+        old = self.store.session(self.sid)["memory"]["state"]
+        for i in range(10, 20):
+            self.turn(i)
+        good = self.scribe.stream
+
+        def stream(model, messages, tools, session_id=None):
+            if "where things stand now" in messages[-1]["content"]:
+                raise RuntimeError("provider down")
+            yield from good(model, messages, tools, session_id)
+        self.scribe.stream = stream
+        self.fold_all()
+        mem = self.store.session(self.sid)["memory"]
+        self.assertIsNone(mem.get("pass"))              # the pass still ended
+        self.assertEqual(mem["state"], old)
+        self.assertTrue(mem.get("last_fold_error"))
+        self.assertIn("I remember", json.dumps(self.runner.messages(self.store.session(self.sid))))
+
+    def test_a_tool_call_is_no_memory(self):
+        for i in range(10):
+            self.turn(i)
+        self.scribe.markup = 1
+        self.assertTrue(self.runner.folder.fold_once(self.sid))   # asked again, as plain text
+        self.assertTrue(self.scribe.calls[-1][-1]["content"].endswith("not a tool call."))
+        recalls = [it for it in self.store.items(self.sid) if it["type"] == "recall"]
+        self.assertFalse([r for r in recalls if "<tool_call>" in r["text"]])
+        self.scribe.markup = 2
+        with self.assertRaisesRegex(M.FoldError, "tool call"):
+            while self.runner.folder.fold_once(self.sid):
+                pass
+        for text in ('{"name": "read", "arguments": {}}', '```json\n{"tool": "bash"}\n```', '<invoke name="x">',
+                     '[TOOL_CALLS] [{"name": "x"}]', 'functions.bash({"cmd": 1})'):
+            self.assertTrue(M.tool_markup(text), text)
+        for text in ("I read the file and the user asked for <function> tags.", "I remember the user's JSON {\"name\": 1}."):
+            self.assertFalse(M.tool_markup(text), text)
+
+    def test_shortened_outputs_are_labelled_as_shortened_only_here(self):
+        due_at(self.runner, self.sid, 3000)
+        for i in range(10):
+            self.turn(i, tool=True, out=9000)
+        self.fold_all()
+        folds = [c for c in self.scribe.calls if "is about to leave your context" in c[-1]["content"]]
+        flat = json.dumps(folds[0])
+        self.assertIn("more chars left out only here, for writing this memory: you saw all of it at the time", flat)
+
+    def test_a_memory_ends_at_a_user_turn_when_one_is_near(self):
+        raw = []
+        for t in range(3):
+            raw.append({"type": "message", "role": "user", "text": "u"})
+            for k in range(6):
+                raw += [{"type": "message", "role": "assistant", "text": "a"},
+                        {"type": "tool_call", "call_id": f"{t}{k}", "tool": "bash", "args": {}},
+                        {"type": "tool_result", "call_id": f"{t}{k}", "text": "o"}]
+        bounds = M.boundaries([{**it, "seq": i} for i, it in enumerate(raw)])
+        pos = [100 * i for i in range(len(raw))]      # every item 100 chars
+        took = pos
+        users = [i for i, it in enumerate(raw) if M.is_user(it)]
+        # a chunk of 500: the first big-enough step is mid-turn (item 5), the next user turn starts at item 19
+        e = M.ends(raw, bounds, pos, took, 500)
+        self.assertEqual(e[0], users[1])
+        self.assertEqual(e[1], next(b for b in bounds if pos[b] >= 500))
+        # a user turn further than TURN_CHUNK_MAX chunks away: cut mid-turn
+        self.assertEqual(M.ends(raw, bounds, pos, took, 300)[0], next(b for b in bounds if pos[b] >= 300))
+        self.assertNotIn(users[1], M.ends(raw, bounds, pos, took, 300))
+
+    def test_one_long_turn_and_short_turns_after_it(self):
+        self.long_turn(6, size=300)
+        for i in range(12):
+            self.turn(i)
+        self.fold_all()
+        items = self.store.items(self.sid)
+        users = {it["seq"] for it in items if M.is_user(it)}
+        firsts = [r["from_seq"] for r in items if r["type"] == "recall" and r["level"] == 1]
+        self.assertTrue(firsts)
+        self.assertTrue(all(f in users for f in firsts), "every level-1 memory starts at a user message")
 
 
 if __name__ == "__main__":
