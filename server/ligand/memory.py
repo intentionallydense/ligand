@@ -89,7 +89,8 @@ L1_PROMPT = (
 LN_PROMPT = (
     "[ligand memory] Above are {n} of your own memories of this session, oldest first (user turns {a}-{b}). "
     "Merge them into one memory, first person, that will replace them. Keep the concrete details that still "
-    "matter (names, paths, numbers, decisions and why, the user's preferences); drop what was superseded and "
+    "matter (names, paths, numbers, decisions and why, the user's preferences, what you promised and asked the "
+    "user, with their turns); drop what was superseded and "
     "what they repeat. Keep how each thing is known: a conclusion or guess of yours stays one, and what the user "
     "said stays theirs. Don't list open, pending or owed items. Don't use tools. Under {w} words.")
 STATE_PROMPT = (
