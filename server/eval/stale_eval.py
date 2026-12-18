@@ -245,11 +245,15 @@ def run_one(model: str, variant: str, seed: int, turns: int, prov, budget: int) 
                 "guess. One line each, starting with its letter.\n"
                 + "\n".join(f"{letter}. {x['problem']}" for letter, x in zip("abcd", order)))
         msgs.append({"role": "user", "content": quiz})
-        answer = ""
-        for _ in range(3):
+        answer, tries = "", 0
+        for tries in range(1, 4):   # an empty reply, or a tool call (no tools are offered), isn't an answer: ask again
             answer = "".join(v for k, v in prov.stream(model, msgs, [], session_id=sid + "-quiz") if k == "text")
-            if answer.strip():
+            if answer.strip() and not M.tool_markup(answer):
                 break
+            if tries == 1:
+                msgs[-1] = {**msgs[-1], "content": msgs[-1]["content"] + "\n(Answer from memory, in plain text: no tools.)"}
+        else:
+            answer = "[no answer: " + answer[:200] + "]"
         g = grade(answer, threads, order)
         items = store.items(sid)
         recalls = [it for it in items if it["type"] == "recall"]
@@ -257,7 +261,7 @@ def run_one(model: str, variant: str, seed: int, turns: int, prov, budget: int) 
         store.close()
         return {"at": now(), "model": model, "variant": variant, "seed": seed, "turns": turns, "budget": budget,
                 "fold_calls": calls, "seconds": round(time.time() - t0, 1), "threads": threads, "grade": g,
-                "raw_answer": answer[:4000], "recall_levels": [r["level"] for r in M.select(recalls)],
+                "raw_answer": answer[:4000], "quiz_tries": tries, "recall_levels": [r["level"] for r in M.select(recalls)],
                 "recall_texts": [r["text"][:2000] for r in M.select(recalls)], "state": state and state["text"][:3000]}
     finally:
         back()

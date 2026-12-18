@@ -107,7 +107,7 @@ STATE_WORDS = 300
 # Tags that open a tool call are unmistakable at the start of any line (a model may say a sentence first); bare JSON or
 # a python-style call only at the very start, since a memory may well quote such a thing.
 _TOOL_MARKUP = re.compile(r"(?:^|\n)\s*(?:```\w*\s*)?(?:<\|?(?:tool_call|tool_calls_begin|python_tag)|"
-                          r"<(?:antml:)?(?:invoke|tool_use|tool_call)\b|<function[= >]|\[TOOL_CALLS\])"
+                          r"<(?:antml:)?(?:invoke|tool_use|tool_call)\b|<function[= >]|\[TOOL_CALLS\]|<[|\uff5c]DSML[|\uff5c])"
                           r"|\A\s*(?:```\w*\s*)?(?:\{\s*\"(?:name|tool|function|tool_name)\"\s*:|functions\.\w+\s*\()")
 
 

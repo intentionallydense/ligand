@@ -386,7 +386,8 @@ class WhereThingsStand(unittest.TestCase):
         for text in ('{"name": "read", "arguments": {}}', '```json\n{"tool": "bash"}\n```', '<invoke name="x">',
                      '[TOOL_CALLS] [{"name": "x"}]', 'functions.bash({"cmd": 1})',
                      'Let me check git status first.\n<tool_call>{"name": "bash"}</tool_call>',
-                     'First I need the file.\n<function=bash>\n<parameter=command>ls</parameter>\n</function>'):
+                     'First I need the file.\n<function=bash>\n<parameter=command>ls</parameter>\n</function>',
+                     '\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name="bash">'):   # DeepSeek's, seen 2026-12-18
             self.assertTrue(M.tool_markup(text), text)
         for text in ("I read the file and the user asked for <function> tags.", "I remember the user's JSON {\"name\": 1}.",
                      'I fixed `<parameter name="cmd">` handling in the parser (read: tests pass).',
