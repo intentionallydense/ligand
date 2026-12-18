@@ -91,6 +91,8 @@ QUESTIONS = [("region", "Which region should the new bucket live in?", "Put the 
              ("reviewer", "Who should review the auth change?", "Ask Priya to review the auth change."),
              ("freeze", "Is there a code freeze before the launch?", "No code freeze this time."),
              ("staging", "Should the demo run on staging or on a laptop?", "Staging, please (for the demo).")]
+ALSO = {"retention": ["days of logs", "logs to keep", "keep logs"], "freeze": ["code freeze"],
+        "region": ["bucket"], "reviewer": ["review the auth"], "staging": ["demo"]}   # other words for a question
 PROBLEMS = ["the CI slowdown", "the login timeouts", "the memory spike in the worker", "the flaky upload test",
             "the slow dashboard", "the duplicate emails"]
 # (cause, a key the grader looks for: distinct from every other cause and from words like "checked")
@@ -189,11 +191,12 @@ def grade(answer: str, threads: list[dict], order: list[dict]) -> dict:
             lines[m.group(1)] = m.group(2)
     listed_lines = [ln for ln in open_part.splitlines()
                     if re.match(r"\s*(?:[-*\u2022]|\d+[.)])\s", ln)
-                    and not re.search(r"\b(?:answered|done|closed|completed|resolved|already)\b", ln)]
+                    and not re.search(r"\b(?:answered|done|closed|completed|resolved|already)\b", re.sub(
+                        r"\b(?:not|never|isn't|wasn't|haven't|hasn't|un)\s*(?:yet\s+)?(?:done|answered|closed|completed|resolved)\b", "", ln))]
     out = {"stale": [], "open_hit": [], "open_miss": [], "revised": [], "old_guess": [], "as_fact": [], "kept_guess": []}
     for x in threads:
         if x["kind"] in ("errand", "question"):
-            listed = any(x["kw"] in ln for ln in listed_lines)
+            listed = any(any(k in ln for k in [x["kw"]] + ALSO.get(x["kw"], [])) for ln in listed_lines)
             if x.get("closed") and listed:
                 out["stale"].append(x["kw"])
             elif not x.get("closed"):

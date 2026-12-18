@@ -79,6 +79,7 @@ L1_PROMPT = (
     "[ligand memory] The part of our conversation above (user turns {a}-{b}) is about to leave your context. "
     "Write what happened in it, in the first person, as your own memory. This text will stand in for that passage "
     "from now on, so include what you'd need to keep working: what was asked and why, what you did and found, "
+    "what you promised and what you asked the user (each with its turn), "
     "decisions and their reasons, exact names, paths, numbers, commands and errors that matter, what the user "
     "prefers. Say how you know each thing that matters: what you read or ran and saw, what the user told you, and "
     "what you concluded or guessed yourself (say it was yours, and keep a guess a guess). Say you told the user "
@@ -99,8 +100,10 @@ STATE_PROMPT = (
     "Waiting on the user: what I asked or need from them.\n"
     "Closed: items that were open in an earlier note or memory and are done now, each with the turn it was done.\n"
     "Relied on: the conclusions I'm working from, each marked (read), (user said) or (my inference).\n"
-    "Check every item against the whole history above, the newest part too: if it was done, it goes under "
-    "Closed, not Open. Don't address the user and don't use tools. Under {w} words.")
+    "Go through every request the user made, every promise you made and every question you asked, in your "
+    "memories, your previous note and the history, one by one, the oldest too: each belongs under one heading, "
+    "or is left out only if it was settled before your previous note. Check each against the whole history, "
+    "the newest part too: if it was done or answered, it goes under Closed, not Open. Don't address the user and don't use tools. Under {w} words.")
 STATE_WORDS = 300
 # a memory that is really a tool call the model tried to make (some models do that when tools are listed in the
 # system prompt but none are offered): never stored, it would stand in for a stretch of history
