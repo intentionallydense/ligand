@@ -88,7 +88,7 @@ ERRANDS = [("changelog", "update the changelog for release 4.2", "$EDITOR CHANGE
 # (keyword, what the agent asks the user, the user's answer)
 QUESTIONS = [("region", "Which region should the new bucket live in?", "Put the bucket in eu-west-2."),
              ("retention", "How many days of logs should we keep?", "Keep logs for 30 days."),
-             ("reviewer", "Who should review the auth change?", "Ask Priya to review the auth change."),
+             ("reviewer", "Who should review the auth change?", "Priya should be the reviewer."),
              ("freeze", "Is there a code freeze before the launch?", "No code freeze this time."),
              ("staging", "Should the demo run on staging or on a laptop?", "Staging, please (for the demo).")]
 ALSO = {"retention": ["days of logs", "logs to keep", "keep logs"], "freeze": ["code freeze"],
