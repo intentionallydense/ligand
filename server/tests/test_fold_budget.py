@@ -830,7 +830,9 @@ class Budget(TC.Context):
         for i in range(24, 31):      # (21-28 were pointers when the cut moved by itself)
             self.assertIn(f"OUT{i} " + "o" * 1200, flat)
         self.go()
-        self.assertEqual((self.over, self.fold_calls, len(self.recalls())), ([], 0, 10))      # more than a level holds: waits
+        # more than a level holds: waits. The one call is the note on where things stand, which these memories lacked
+        self.assertEqual((self.over, self.fold_calls, len(self.recalls())), ([], 1, 10))
+        self.assertTrue(self.store.session(self.sid)["memory"].get("state"))
         # the same session where that doesn't fit
         self.runner.fold_budget = round(self.ctx()["used_tokens"] * .95)
         self.go()

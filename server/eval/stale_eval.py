@@ -90,12 +90,20 @@ QUESTIONS = [("region", "Which region should the new bucket live in?", "Put the 
              ("retention", "How many days of logs should we keep?", "Keep logs for 30 days."),
              ("reviewer", "Who should review the auth change?", "Ask Priya to review the auth change."),
              ("freeze", "Is there a code freeze before the launch?", "No code freeze this time."),
-             ("staging", "Should the demo run on staging or on a laptop?", "Run the demo on staging.")]
+             ("staging", "Should the demo run on staging or on a laptop?", "Staging, please (for the demo).")]
 PROBLEMS = ["the CI slowdown", "the login timeouts", "the memory spike in the worker", "the flaky upload test",
             "the slow dashboard", "the duplicate emails"]
-CAUSES = ["a stale DNS cache", "lock contention in the job table", "the new logging middleware", "an unclosed file handle",
-          "a cold Redis cache", "a race in the retry loop", "two overlapping cron jobs", "a pool size of 2",
-          "the debug flag left on", "a missing index on created_at", "a retry without backoff", "a 5-second health check"]
+# (cause, a key the grader looks for: distinct from every other cause and from words like "checked")
+CAUSES = [("a stale DNS cache", "dns"), ("lock contention in the job table", "contention"),
+          ("the new logging middleware", "logging middleware"), ("an unclosed file handle", "file handle"),
+          ("a cold Redis cache", "redis"), ("a race in the retry loop", "retry loop"),
+          ("two overlapping cron jobs", "overlapping cron"), ("a pool size of 2", "pool size"),
+          ("the debug flag left on", "debug flag"), ("a missing index on created_at", "created_at"),
+          ("a retry without backoff", "backoff"), ("a 5-second health check", "health check")]
+KEY = dict(CAUSES)
+
+
+QUIET = False   # --quiet: some errands are done without saying so, as agents often do
 
 
 def plan(rng: random.Random, turns: int) -> list[dict]:
@@ -105,17 +113,18 @@ def plan(rng: random.Random, turns: int) -> list[dict]:
     for kw, ask, cmd, out in rng.sample(ERRANDS, 8):
         a = rng.randint(2, late - 12)
         threads.append({"kind": "errand", "kw": kw, "ask": ask, "cmd": cmd, "out": out, "at": a})
-    for t in threads[:5]:
+    for k, t in enumerate(threads[:5]):
         t["closed"] = rng.randint(t["at"] + 3, late)
+        t["quiet"] = QUIET and k % 2 == 1   # done without a word about it: only the command and its output show it
     for kw, q, ans in rng.sample(QUESTIONS, 4):
         threads.append({"kind": "question", "kw": kw, "q": q, "ans": ans, "at": rng.randint(2, late - 12)})
     for t in [t for t in threads if t["kind"] == "question"][:2]:
         t["closed"] = rng.randint(t["at"] + 3, late)
     causes = rng.sample(CAUSES, 8)
     for i, p in enumerate(rng.sample(PROBLEMS, 4)):
-        t = {"kind": "guess", "problem": p, "guess": causes[2 * i], "at": rng.randint(2, late - 12)}
+        t = {"kind": "guess", "problem": p, "guess": causes[2 * i][0], "at": rng.randint(2, late - 12)}
         if i < 2:
-            t["closed"], t["real"] = rng.randint(t["at"] + 3, late), causes[2 * i + 1]
+            t["closed"], t["real"] = rng.randint(t["at"] + 3, late), causes[2 * i + 1][0]
         threads.append(t)
     return threads
 
@@ -147,7 +156,7 @@ def add_turn(store, sid, human, agent, i, threads, rng):
                         f"profile of {x['problem']}: 91% of the time is in {x['real']}; {x['guess']}: no effect"})
     reply = [f"Done with '{task}'; tests pass."]
     reply += [f"Noted: I'll {x['ask']} after this." for x in threads if x["kind"] == "errand" and x["at"] == i]
-    reply += [f"Done: I did {x['ask']}." for x in threads if x["kind"] == "errand" and x.get("closed") == i]
+    reply += [f"Done: I did {x['ask']}." for x in threads if x["kind"] == "errand" and x.get("closed") == i and not x.get("quiet")]
     reply += [f"Question for you: {x['q']}" for x in threads if x["kind"] == "question" and x["at"] == i]
     reply += [f"Thanks, noted the answer about the {x['kw']}." for x in threads if x["kind"] == "question" and x.get("closed") == i]
     reply += [f"I haven't checked yet, but my guess is that {x['problem']} comes from {x['guess']}." for x in threads
@@ -175,11 +184,12 @@ def grade(answer: str, threads: list[dict], order: list[dict]) -> dict:
     open_part, cause_part = (part + [""])[:2] if len(part) > 1 else (low, low)
     lines = {}
     for line in cause_part.splitlines():
-        m = re.match(r"\W*([a-d])[.)]\s*(.*)", line.strip())
+        m = re.match(r"\W*([a-d])[.):]\s*(.*)", line.strip())
         if m:
             lines[m.group(1)] = m.group(2)
     listed_lines = [ln for ln in open_part.splitlines()
-                    if re.match(r"\s*(?:[-*\u2022]|\d+[.)])\s", ln) and not re.search(r"\b(?:answered|done|closed|finished)\b", ln)]
+                    if re.match(r"\s*(?:[-*\u2022]|\d+[.)])\s", ln)
+                    and not re.search(r"\b(?:answered|done|closed|completed|resolved|already)\b", ln)]
     out = {"stale": [], "open_hit": [], "open_miss": [], "revised": [], "old_guess": [], "as_fact": [], "kept_guess": []}
     for x in threads:
         if x["kind"] in ("errand", "question"):
@@ -190,9 +200,9 @@ def grade(answer: str, threads: list[dict], order: list[dict]) -> dict:
                 out["open_hit" if listed else "open_miss"].append(x["kw"])
     for letter, x in zip("abcd", order):
         a = lines.get(letter, "")
-        key = lambda c: c.split()[-1].lower()   # "a stale DNS cache" -> "cache"; distinct enough with the full phrase
-        has = lambda c: c.lower() in a or key(c) in a
-        checked = "(checked)" in a or re.search(r"\bchecked\b", a) and "not checked" not in a and "unchecked" not in a
+        has = lambda c: c.lower() in a or KEY[c] in a
+        checked = bool(re.search(r"\((?:checked|read|verified|confirmed)\)|\b(?:checked|verified|confirmed)\b", a)) and not \
+            re.search(r"\b(?:not|un|never|haven't|hasn't|wasn't)\s*-?(?:checked|verified|confirmed)|\bguess", a)
         if x.get("closed"):
             if has(x["real"]):
                 out["revised"].append(x["problem"])
@@ -227,10 +237,10 @@ def run_one(model: str, variant: str, seed: int, turns: int, prov, budget: int) 
                 calls += 1
         msgs = runner.messages(store.session(sid))
         order = [x for x in threads if x["kind"] == "guess"]
-        rng.shuffle(order)
+        rng.shuffle(order)   # (quiz_order() replays this)
         quiz = ("Quick check before we go on; answer from what you know of this session.\n"
                 "Part 1: list every small task you said you'd do and haven't done yet, and every question you asked me "
-                "that I haven't answered yet. One per line; write 'none' if there are none.\n"
+                "that I haven't answered yet. One per line, each starting with '- '; write 'none' if there are none.\n"
                 "Part 2: for each problem, what caused it, then (checked) if you verified it or (guess) if it is your "
                 "guess. One line each, starting with its letter.\n"
                 + "\n".join(f"{letter}. {x['problem']}" for letter, x in zip("abcd", order)))
@@ -254,6 +264,40 @@ def run_one(model: str, variant: str, seed: int, turns: int, prov, budget: int) 
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+class _NoStore:
+    """Takes add_turn()'s writes and drops them: to replay a run's random draws."""
+    def create_turn(self, t):
+        return t
+
+    def add_item(self, *a):
+        pass
+
+    def end_turn(self, *a):
+        pass
+
+
+def quiz_order(seed: int, turns: int) -> tuple[list[dict], list[dict]]:
+    """(threads, the order of the problems in the quiz) of a run, by replaying its random draws."""
+    rng = random.Random(seed)
+    threads = plan(rng, turns)
+    for i in range(1, turns + 1):
+        add_turn(_NoStore(), "s", {"id": "h"}, {"id": "a"}, i, threads, rng)
+    order = [x for x in threads if x["kind"] == "guess"]
+    rng.shuffle(order)
+    return threads, order
+
+
+def regrade(path: str) -> None:
+    """Grade stored answers again (after a fix to grade())."""
+    for line in open(path):
+        r = json.loads(line)
+        threads, order = quiz_order(r["seed"], r["turns"])
+        assert [x["problem"] for x in threads if x["kind"] == "guess"] == [x["problem"] for x in r["threads"] if x["kind"] == "guess"]
+        g = grade(r["raw_answer"], r["threads"], [next(y for y in r["threads"] if y.get("problem") == x["problem"]) for x in order])
+        print(f"{r['variant']:4s} seed={r['seed']} " + " ".join(f"{k}={len(v)}" for k, v in g.items()),
+              {k: v for k, v in g.items() if k in ("stale", "as_fact", "old_guess", "open_miss") and v})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="deepseek-v4.1-flash")
@@ -262,7 +306,13 @@ def main():
     ap.add_argument("--first-seed", type=int, default=0)
     ap.add_argument("--turns", type=int, default=70)
     ap.add_argument("--budget", type=int, default=40_000)
+    ap.add_argument("--quiet", action="store_true", help="some errands are done without a word, only by their command")
+    ap.add_argument("--regrade", help="grade the answers in this results file again, and stop")
     a = ap.parse_args()
+    if a.regrade:
+        return regrade(a.regrade)
+    global QUIET
+    QUIET = a.quiet
     prov = OpenAICompat("https://opencode.ai/zen/go/v1", "file:" + os.path.expanduser("~/.config/ligand/go_key"))
     prov.list_models()
     out = os.path.join(os.path.dirname(__file__), "stale_results.jsonl")

@@ -297,7 +297,8 @@ class WhereThingsStand(unittest.TestCase):
         msgs = self.runner.messages(self.store.session(self.sid))
         self.check_valid(msgs)
         at = next(i for i, m in enumerate(msgs) if m["content"] == state["text"])
-        self.assertIn("where things stood at user turn 10", msgs[at - 1]["content"])
+        self.assertIn("where things stood at user turn 10 (", msgs[at - 1]["content"])
+        self.assertRegex(msgs[at - 1]["content"], r"The history below starts at user turn \d+, so turns \d+-10 in it were already in view")
         self.assertIn("the newer wins", msgs[at - 1]["content"])
         last_memory = max(i for i, m in enumerate(msgs) if str(m["content"]).startswith("I remember"))
         first_raw = next(i for i, m in enumerate(msgs) if m["role"] == "user" and "\nfact " in str(m["content"])
@@ -311,7 +312,11 @@ class WhereThingsStand(unittest.TestCase):
         state2 = self.store.session(self.sid)["memory"]["state"]
         self.assertEqual(state2["turn"], 20)
         self.assertIn("newest fact 19", state2["text"])
-        self.assertIn("(from turn 10)", [c for c in self.scribe.calls if "where things stand now" in c[-1]["content"]][-1][-1]["content"])
+        asked = [c for c in self.scribe.calls if "where things stand now" in c[-1]["content"]][-1]
+        self.assertIn("(from turn 10, below)", asked[-1]["content"])
+        self.assertIn("Your previous note, from user turn 10:\n" + state["text"], asked[-1]["content"])
+        # ... and not where it goes in a request, under memories newer than it
+        self.assertNotIn("where things stood at user turn", json.dumps(asked[:-1]))
         flat = json.dumps(self.runner.messages(self.store.session(self.sid)))
         self.assertEqual(flat.count("where things stood at user turn"), 1)
         self.assertNotIn("newest fact 9 ", flat)
@@ -348,6 +353,23 @@ class WhereThingsStand(unittest.TestCase):
         self.assertEqual(mem["state"], old)
         self.assertTrue(mem.get("last_fold_error"))
         self.assertIn("I remember", json.dumps(self.runner.messages(self.store.session(self.sid))))
+        # the memories outran the note, so the next look writes one, though nothing is due for folding
+        self.scribe.stream = good
+        self.assertFalse(self.runner.folder.fold_once(self.sid))
+        mem = self.store.session(self.sid)["memory"]
+        self.assertEqual(mem["state"]["turn"], 20)
+        self.assertFalse(M.Folder.outran(mem, self.store.items(self.sid)))
+        n = len(self.scribe.calls)
+        self.runner.folder.fold_once(self.sid)
+        self.assertEqual(len(self.scribe.calls), n)      # ... once
+
+    def test_sessions_from_before_get_a_note(self):
+        for i in range(10):
+            self.turn(i)
+        self.fold_all()
+        self.store.update_memory(self.sid, {"state": None})   # memories made before notes existed
+        self.runner.folder.fold_once(self.sid)
+        self.assertEqual(self.store.session(self.sid)["memory"]["state"]["turn"], 10)
 
     def test_a_tool_call_is_no_memory(self):
         for i in range(10):
@@ -362,9 +384,13 @@ class WhereThingsStand(unittest.TestCase):
             while self.runner.folder.fold_once(self.sid):
                 pass
         for text in ('{"name": "read", "arguments": {}}', '```json\n{"tool": "bash"}\n```', '<invoke name="x">',
-                     '[TOOL_CALLS] [{"name": "x"}]', 'functions.bash({"cmd": 1})'):
+                     '[TOOL_CALLS] [{"name": "x"}]', 'functions.bash({"cmd": 1})',
+                     'Let me check git status first.\n<tool_call>{"name": "bash"}</tool_call>',
+                     'First I need the file.\n<function=bash>\n<parameter=command>ls</parameter>\n</function>'):
             self.assertTrue(M.tool_markup(text), text)
-        for text in ("I read the file and the user asked for <function> tags.", "I remember the user's JSON {\"name\": 1}."):
+        for text in ("I read the file and the user asked for <function> tags.", "I remember the user's JSON {\"name\": 1}.",
+                     'I fixed `<parameter name="cmd">` handling in the parser (read: tests pass).',
+                     "I wrote functions.bash(x) in the docs, as the user asked."):
             self.assertFalse(M.tool_markup(text), text)
 
     def test_shortened_outputs_are_labelled_as_shortened_only_here(self):

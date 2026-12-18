@@ -104,14 +104,16 @@ STATE_PROMPT = (
 STATE_WORDS = 300
 # a memory that is really a tool call the model tried to make (some models do that when tools are listed in the
 # system prompt but none are offered): never stored, it would stand in for a stretch of history
-_TOOL_MARKUP = re.compile(r"\A\s*(?:```\w*\s*)?(?:<\|?(?:tool_call|python_tag|tool_calls_begin)|<(?:function|invoke|tool_use|"
-                          r"antml:invoke|tool_call)\b|\[TOOL_CALLS\]|\{\s*\"(?:name|tool|function|tool_name)\"\s*:|"
-                          r"functions\.\w+\s*\()")
+# Tags that open a tool call are unmistakable at the start of any line (a model may say a sentence first); bare JSON or
+# a python-style call only at the very start, since a memory may well quote such a thing.
+_TOOL_MARKUP = re.compile(r"(?:^|\n)\s*(?:```\w*\s*)?(?:<\|?(?:tool_call|tool_calls_begin|python_tag)|"
+                          r"<(?:antml:)?(?:invoke|tool_use|tool_call)\b|<function[= >]|\[TOOL_CALLS\])"
+                          r"|\A\s*(?:```\w*\s*)?(?:\{\s*\"(?:name|tool|function|tool_name)\"\s*:|functions\.\w+\s*\()")
 
 
 def tool_markup(text: str) -> bool:
     """Whether a memory the model wrote is a tool call instead (see _TOOL_MARKUP)."""
-    return bool(_TOOL_MARKUP.search(text)) or ("<parameter name=" in text and len(text) < 2_000)
+    return bool(_TOOL_MARKUP.search(text))
 
 
 # Errors of providers whose window or body limit a request went over. Their rate limits can mention tokens, too.
@@ -314,13 +316,20 @@ def exchange(r: dict, items: list[dict] | None = None, where: str | None = None)
     return [{"role": "user", "content": q}, {"role": "assistant", "content": r["text"]}]
 
 
-def state_exchange(state: dict) -> list[dict]:
+def state_exchange(state: dict, first_raw_turn: int | None = None) -> list[dict]:
     """The note on where things stand (session.memory.state), as the model sees it: after the memories, before the raw
-    history. It was written at the end of the last pass with all of the session up to then in view."""
+    history. It was written at the end of the last pass with all of the session up to then in view, so part of the
+    history below it is older than it: the turn numbers and the time say which (raw messages carry times, see stamp())."""
+    try:
+        at = f" ({datetime.fromisoformat(state['at']).astimezone(timezone.utc):%a %Y-%m-%d %H:%M} UTC)"
+    except (KeyError, TypeError, ValueError):
+        at = ""
+    below = (f" The history below starts at user turn {first_raw_turn}, so turns {first_raw_turn}-{state['turn']} in it "
+             "were already in view when it was written." if first_raw_turn and first_raw_turn <= state["turn"] else "")
     return [{"role": "user", "content": f"[ligand memory] (From ligand, not the user; nobody is asking you anything here. "
-                                        f"Your note on where things stood at user turn {state['turn']}, written then with "
-                                        "everything up to it in view. What comes after it below may be newer than the "
-                                        "note: where they differ, the newer wins.)"},
+                                        f"Your note on where things stood at user turn {state['turn']}{at}, written then "
+                                        f"with everything up to it in view.{below} Only what came after user turn "
+                                        f"{state['turn']} is newer than the note: where that differs from it, the newer wins.)"},
             {"role": "assistant", "content": state["text"]}]
 
 
@@ -644,7 +653,12 @@ class Folder:
         with r.lock, self.lock:
             s = r.store.session(sid)
             mem = s.get("memory") or {}
-            if r.busy(sid) or not (mem.get("pass") or mem.get("rail")):
+            if r.busy(sid):
+                return
+            if state and not mem.get("pass"):   # a note that was due after the pass (see outran)
+                r.store.update_memory(sid, {"state": state})
+                changed(r.store, sid)
+            if not (mem.get("pass") or mem.get("rail")):
                 return
             patch = {"pass": None, **({"state": state} if state else {})} if mem.get("pass") else {}
             if mem.get("rail") and r.unrailed(s, live(r.store.items(sid))) <= r.limits(s).rail:
@@ -686,7 +700,7 @@ class Folder:
             usable = [b for b in bounds if b <= stop]
             if usable and pos[usable[-1]] >= NOW_MIN_CHARS:
                 last = usable[-1]
-                end = next((b for b in usable if pos[b] >= chunk), last)
+                end = (ends(raw, usable, pos, pos, chunk) or [last])[0]
                 if pos[last] - pos[end] < NOW_MIN_CHARS:   # don't leave a crumb
                     end = last
                 return {**unit, "chunk": raw[:end]}
@@ -787,17 +801,19 @@ class Folder:
         r, st = self.runner, self.runner.store
         s = st.session(sid)
         mem = s.get("memory") or {}
-        p = mem.get("pass")
         items = live(st.items(sid))
-        if not p or r.busy(sid) or not any(it["type"] == "recall" and it["seq"] > p["after"] for it in items):
+        if r.busy(sid) or not self.outran(mem, items):
             return None
         try:
-            _, msgs, _ = r.fit(s, items, {**mem, "pass": None}, False)
+            # the old note isn't put where it goes in a request: the new memories above it would be newer than it
+            _, msgs, _ = r.fit(s, items, {**mem, "pass": None, "state": None}, False)
             if msgs[-1]["role"] == "user":
                 msgs = msgs + [{"role": "assistant", "content": "(continuing)"}]
             old = mem.get("state")
             t = turn_numbers(items)[items[-1]["seq"]]
-            ask = STATE_PROMPT.format(t=t, w=STATE_WORDS, prev=f" (from turn {old['turn']})" if old else "")
+            ask = STATE_PROMPT.format(t=t, w=STATE_WORDS, prev=f" (from turn {old['turn']}, below)" if old else "")
+            if old:
+                ask += f"\n\nYour previous note, from user turn {old['turn']}:\n{old['text']}"
             for attempt in range(2):
                 text = complete(r, "fold", s, s["model"], msgs + [{"role": "user", "content": ask}], sid + "-memory")
                 if text and not tool_markup(text):
@@ -809,6 +825,13 @@ class Folder:
                 raise
             st.update_memory(sid, {"last_fold_error": safe_error(e)})
             return None
+
+    @staticmethod
+    def outran(mem: dict, items: list[dict]) -> bool:
+        """Whether memories were made after the note on where things stand: then it is due. Mostly at the end of a pass;
+        also after a pass whose note failed, or a "Fold now" that stopped on an error (they end without one)."""
+        upto = (mem.get("state") or {}).get("upto_seq") or 0
+        return any(it["type"] == "recall" and it["seq"] > upto for it in items)
 
     def _room(self, session: dict) -> int:
         """Chars a fold call has for its messages: under the same rail as any request."""
