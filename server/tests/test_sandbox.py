@@ -2007,9 +2007,10 @@ class FifthReview(Base):
                         ("/home/u/.config/sops-nix/secrets", "is inside"), ("/home/u/.local/share", "contains"),
                         ("/run/user/1000/x", "is inside"), ("/var/lib", "contains"), ("/var/lib/ligand", "is /"),
                         ("/proc/self", "is inside"), ("/home/u/.cache/ligand/sandboxes/h", "is inside"),
-                        ("/home/u/.cache", "contains"), ("/home/u/.claude", "contains")):
+                        ("/home/u/.cache", "contains"), ("/home/u/.claude", "contains"), ("/srv", "contains"),
+                        ("/srv/app-tray/x", "is inside")):
             self.assertTrue((f(p) or "").startswith(want), (p, f(p)))
-        for p in ("/home/u/src/x", "/home/u/.sshx", "/home/u/.config/nvim", "/home/v/notes", "/srv", "/home/u/docs/.ssh"):
+        for p in ("/home/u/src/x", "/home/u/.sshx", "/home/u/.config/nvim", "/home/v/notes", "/srv/www", "/home/u/docs/.ssh"):
             self.assertIsNone(f(p), p)
 
     def test_2_hidden_roots_refused_at_creation(self):
