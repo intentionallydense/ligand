@@ -64,7 +64,8 @@ PEERS_DIR = "/run/peers"       # the swarm's other sandboxes, read-only, each by
 SET_ENV = (# uv's Pythons go in $HOME, which is gone after each call: the .venv made with one would point at nothing in the
            # next, and uv deletes such a .venv and starts over. /tmp is the session's own and stays.
            ("UV_PYTHON_INSTALL_DIR", "/tmp/uv-python"),)
-# what runs inside the sandbox (internal tools not listed here are ligand's own bookkeeping and never are)
+# what runs inside the sandbox (internal tools not listed here are ligand's own bookkeeping and never are). The pewter_* tools aren't
+# in T.TOOLS and never come here: they run in the server process, as the sandbox's network refuses the tailnet that Pewter is on (pewter.py)
 SANDBOXED = set(T.TOOLS) | {"read_image", "run_hook"}
 
 

@@ -910,8 +910,10 @@ SPEND = re.compile(r"\b(vastai|vast\s+create|fal\b|with-secret\s+\S*(vast|fal|op
 
 def risk_flags(name: str, args: dict) -> list[str]:
     flags = []
-    if name == "web_fetch":
+    if name in ("web_fetch", "pewter_read", "pewter_inbox", "pewter_search"):   # others' words
         flags.append("untrusted_input")
+    if name == "pewter_post":   # seen by people and agents outside ligand, and may wake them (pewter.py)
+        flags.append("outward")
     if name == "bash":
         c = args.get("command", "")
         if OUTWARD.search(c):
