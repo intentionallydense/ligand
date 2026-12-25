@@ -1,4 +1,6 @@
 """web_fetch HTML -> Markdown conversion (no network beyond a loopback server)."""
+import json
+import tempfile
 import os
 import sys
 import threading
@@ -194,6 +196,12 @@ class WebFetchTool(unittest.TestCase):
 
         class H(BaseHTTPRequestHandler):
             def do_GET(self):
+                if self.path.startswith("/go"):   # redirect to localhost, a different host name for the same server
+                    self.send_response(302)
+                    cred = "u:pw@" if self.path == "/go-cred" else ""
+                    self.send_header("location", f"http://{cred}localhost:{self.server.server_address[1]}/p.html")
+                    self.end_headers()
+                    return
                 ctype, body = pages.get(self.path, ("text/plain", b""))
                 self.send_response(200 if self.path in pages else 404)
                 self.send_header("content-type", ctype)
@@ -223,12 +231,38 @@ class WebFetchTool(unittest.TestCase):
         self.assertTrue(r.text.startswith("fetch failed:"))
         self.assertFalse(T.web_fetch(ctx, "ftp://x").ok)
 
+    def test_egress_trail(self):
+        ctx = T.Ctx(cwd="/tmp")
+        r = T.web_fetch(ctx, self.base + "/p.html")
+        self.assertEqual((r.egress["redirects"], r.egress["status"], r.egress["final"]), ([], 200, self.base + "/p.html"))
+        self.assertNotIn("->", r.summary)
+        r = T.web_fetch(ctx, self.base + "/go")
+        port = self.srv.server_address[1]
+        self.assertEqual((r.ok, r.egress["redirects"]), (True, [f"http://localhost:{port}/p.html"]))
+        self.assertEqual(r.egress["final"], f"http://localhost:{port}/p.html")
+        self.assertTrue(r.summary.endswith("-> localhost"), r.summary)
+        r = T.web_fetch(ctx, self.base + "/go-cred")   # credentials in a redirect: stripped from the log, fetched or not
+        self.assertEqual(r.egress["redirects"], [f"http://localhost:{port}/p.html"])
+        self.assertEqual(r.egress["final"], f"http://localhost:{port}/p.html")
+        r = T.web_fetch(ctx, self.base + "/missing")
+        self.assertEqual((r.ok, r.egress["status"]), (False, 404))
+
+    def test_egress_logged_host_side(self):
+        from ligand import sandbox as S
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(S, "cache_dir", lambda sid: d + "/" + sid):
+            S.dispatch("web_fetch", {"url": self.base + "/go"}, T.Ctx(cwd="/tmp", session="s1"))
+            S.dispatch("web_fetch", {"url": self.base + "/p.html"}, T.Ctx(cwd="/tmp"))   # no session: nowhere to log
+            lines = [json.loads(x) for x in open(d + "/s1/egress.jsonl")]
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(lines[0]["url"], self.base + "/go")
+            self.assertEqual(oct(os.stat(d + "/s1").st_mode & 0o777), "0o700")
+
     def test_arxiv_pdf_is_its_web_version(self):
         ctx, asked = T.Ctx(cwd="/tmp"), []
         html = b"<article class='ltx_document'><p>of size <math alttext='d_{k}'><mi>d</mi></math></p></article>"
 
         def get(answers):
-            def f(url):
+            def f(url, trail=None):
                 asked.append(url)
                 if isinstance(answers[len(asked) - 1], Exception):
                     raise answers[len(asked) - 1]

@@ -16,6 +16,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
@@ -34,6 +36,7 @@ class ToolResult:
     attachments: list = field(default_factory=list)   # images for the model (view_image); not sent by the worker
     cwd: str | None = None   # bash: the folder it ended in, if another one; "": ctx.cwd is gone, so the call wasn't run
     unsure: bool = False     # bash: a `cd` in it probably didn't happen, so what was written along with this call may be meant for elsewhere
+    egress: dict | None = None   # web_fetch: where the fetch really went (redirects, status, bytes); the worker logs it host-side
 
 
 @dataclass
@@ -281,13 +284,34 @@ PDF_MAX = 50_000_000      # of a PDF, which is no use in part
 ARXIV_PDF = re.compile(r"^https?://(?:www\.|export\.)?arxiv\.org/pdf/(\d{4}\.\d{4,5}(?:v\d+)?|[a-z.-]+/\d{7}(?:v\d+)?)(?:\.pdf)?/?(?:[?#].*)?$", re.I)
 
 
-def _get(url: str) -> tuple[bytes, str]:
+def _bare(url: str) -> str:
+    """A URL without user:pass@, for the egress log."""
+    u = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit(u._replace(netloc=u.hostname + (f":{u.port}" if u.port else ""))) if u.username or u.password else url
+
+
+class _Hops(urllib.request.HTTPRedirectHandler):
+    def __init__(self):
+        self.hops: list[str] = []
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.hops.append(_bare(newurl))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _get(url: str, trail: dict | None = None) -> tuple[bytes, str]:
+    """trail, if given, gets where the fetch went: {url, redirects, final, status, bytes} (Mica #510)."""
+    hops = _Hops()
     req = urllib.request.Request(url, headers={"User-Agent": "ligand/0.1"})
-    with urllib.request.urlopen(req, timeout=30) as r:
+    if trail is not None:
+        trail.update(url=_bare(url), redirects=hops.hops, final=_bare(url), status=None, bytes=0)
+    with urllib.request.build_opener(hops).open(req, timeout=30) as r:
         data = r.read(FETCH_MAX + 1)
         ctype = r.headers.get("content-type", "")
         if pdf.is_pdf(data, ctype):
             data += r.read(PDF_MAX + 1 - len(data))
+        if trail is not None:
+            trail.update(final=_bare(r.geturl()), status=r.status, bytes=len(data))
         return data, ctype
 
 
@@ -314,10 +338,25 @@ def web_fetch(ctx: Ctx, url: str) -> ToolResult:
     paper = _arxiv_html(url)
     if paper:
         return paper
+    trail: dict = {}
     try:
-        data, ctype = _get(url)
+        res = _fetched(url, trail)
     except Exception as e:  # noqa: BLE001 - report any fetch failure to the model
-        return ToolResult(False, f"fetch failed: {e}", "error")
+        if trail and trail["redirects"]:
+            trail["final"] = trail["redirects"][-1]   # sent there, whether or not it got an answer
+        if trail and isinstance(e, urllib.error.HTTPError):
+            trail.update(final=_bare(e.url or trail["final"]), status=e.code)
+        res = ToolResult(False, f"fetch failed: {e}", "error")
+    if trail:
+        res.egress = trail
+        to, frm = urllib.parse.urlsplit(trail["final"]).hostname, urllib.parse.urlsplit(trail["url"]).hostname
+        if to and to != frm:
+            res.summary = f"{res.summary} -> {to}"
+    return res
+
+
+def _fetched(url: str, trail: dict) -> ToolResult:
+    data, ctype = _get(url, trail)
     if pdf.is_pdf(data, ctype):
         if len(data) > PDF_MAX:
             return ToolResult(False, f"this PDF is over {PDF_MAX // 1_000_000} MB; get it with curl and read it with pdftotext", "too large")

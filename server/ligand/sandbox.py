@@ -43,7 +43,7 @@ HIDE_HOME = (".ssh", ".gnupg", ".config/sops*", ".password-store", ".local/share
              ".config/git/credentials", ".pypirc", ".npmrc", ".docker/config.json", ".claude/.credentials.json",
              ".codex/auth.json", ".local/share/opencode/auth.json", ".config/with-secret")
 HIDE_SYSTEM = ("/run/secrets", "/run/secrets.d", "/run/secrets-for-users", "/run/credentials", "/run/agenix",
-               "/run/agenix.d", "/run/keys", "/var/lib/sops-nix", "/var/lib/ligand",
+               "/run/agenix.d", "/run/keys", "/var/lib/sops-nix", "/var/lib/ligand", "/srv/app-tray",
                # sockets that would let the sandbox act outside it: the user's session bus, gpg/ssh agents
                # (/run/user/<uid>), system dbus, container daemons, screen/tmux, ligand's own worker
                "/run/user/{uid}", "/run/dbus", "/run/docker.sock", "/run/docker", "/run/podman", "/run/containerd",
@@ -425,9 +425,23 @@ def job_prefix(ctx: T.Ctx) -> list[str]:
 def dispatch(name: str, args: dict, ctx: T.Ctx) -> T.ToolResult:
     """Worker side: run one tool, inside the sandbox when ctx.sandbox says so."""
     fn = T.TOOLS[name][1] if name in T.TOOLS else T.INTERNAL[name]
-    if ctx.sandbox and name in SANDBOXED:
-        return run_sandboxed(name, args, ctx)
-    return fn(ctx, **args)
+    res = run_sandboxed(name, args, ctx) if ctx.sandbox and name in SANDBOXED else fn(ctx, **args)
+    if res.egress and ctx.session:
+        log_egress(ctx.session, res.egress)
+    return res
+
+
+def log_egress(sid: str, trail: dict) -> None:
+    """Host-side forensic record of where web_fetch really went (Mica #510): one line per fetch in the session's cache dir, which
+    no sandbox mounts. Never shown in the UI. Best effort: a failed write must not fail the call."""
+    try:
+        d = os.path.expanduser(cache_dir(sid))
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        keep = {k: trail.get(k) for k in ("url", "redirects", "final", "status", "bytes")}
+        with open(os.path.join(d, "egress.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **keep}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def run_sandboxed(name: str, args: dict, ctx: T.Ctx, tries: int = 5) -> T.ToolResult:
@@ -495,7 +509,8 @@ def run_sandboxed(name: str, args: dict, ctx: T.Ctx, tries: int = 5) -> T.ToolRe
         d = json.loads(out[-1])
         if unseen and d["text"].startswith("{"):   # for the message, should the hook fail
             d["text"] = json.dumps({**json.loads(d["text"]), "unseen": unseen})
-        return T.ToolResult(d["ok"], d["text"], d["summary"], cwd=d.get("cwd"), unsure=bool(d.get("unsure")))
+        return T.ToolResult(d["ok"], d["text"], d["summary"], cwd=d.get("cwd"), unsure=bool(d.get("unsure")),
+                            egress=d.get("egress") if isinstance(d.get("egress"), dict) else None)
     except (IndexError, ValueError, KeyError, TypeError):
         if ctx.cancelled():
             return T.ToolResult(False, "[ligand: interrupted]", "interrupted")
@@ -543,7 +558,8 @@ def main() -> None:
         res = T.ToolResult(False, f"bad arguments: {e}", "bad arguments")
     except Exception as e:  # noqa: BLE001
         res = T.ToolResult(False, f"{type(e).__name__}: {e}", "error")
-    out.write(json.dumps({"ok": res.ok, "text": res.text, "summary": res.summary, "cwd": res.cwd, "unsure": res.unsure}) + "\n")
+    out.write(json.dumps({"ok": res.ok, "text": res.text, "summary": res.summary, "cwd": res.cwd, "unsure": res.unsure,
+                          "egress": res.egress}) + "\n")
     out.flush()
 
 
