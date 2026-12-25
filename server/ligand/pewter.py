@@ -56,6 +56,9 @@ class Unreachable(Exception):
     pass
 
 
+MAX_BODY = 4_000_000   # bytes read from any one Pewter answer
+
+
 class Pewter:
     """The deployment's Pewter account. config: {"homeserver": URL, "token": key spec}."""
 
@@ -79,10 +82,13 @@ class Pewter:
                                               "User-Agent": "ligand/0.1"})
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-                return json.loads(r.read() or b"{}")
+                raw = r.read(MAX_BODY + 1)
+            if len(raw) > MAX_BODY:   # bounded, like verify_post.py: an odd upstream can't fill the server process
+                raise Unreachable(f"Pewter's answer was over {MAX_BODY} bytes")
+            return json.loads(raw or b"{}")
         except urllib.error.HTTPError as e:
             try:
-                err = json.loads(e.read() or b"{}")
+                err = json.loads(e.read(65536) or b"{}")
             except ValueError:
                 err = {}
             raise MatrixError(e.code, err.get("errcode", "M_UNKNOWN"), err.get("error", e.reason)) from None
@@ -234,7 +240,10 @@ def pewter_post(pw: Pewter, session: dict, room: str = "", text: str = "", threa
     if thread is not None and not (isinstance(thread, str) and thread.startswith("$")):
         return T.ToolResult(False, "thread: the event id ($...) of the thread's first message", "bad thread")
     r = pw.resolve(ref)
-    content = {"msgtype": "m.text", "body": text, "m.mentions": pw.mentions(r, text)}
+    content = {"msgtype": "m.text", "body": text, "m.mentions": pw.mentions(r, text),
+               # all sessions share one @ligand account: say which session and model wrote this (like the wiki trailers)
+               "net.intentiondense.ligand": {k: v for k, v in (("session", session.get("id")), ("handle", session.get("handle")),
+                                                               ("model", session.get("model"))) if v}}
     if thread:
         content["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread, "is_falling_back": True,
                                    "m.in_reply_to": {"event_id": thread}}

@@ -204,6 +204,7 @@ class Tools(Base):
         self.assertEqual(body["m.relates_to"]["rel_type"], "m.thread")
         self.assertEqual(body["m.relates_to"]["event_id"], root)
         self.assertIn(f"in thread {root}", r.text)
+        self.assertIn("session", body["net.intentiondense.ligand"])   # which session wrote it, under the shared account
         self.call("pewter_post", room="general", text="again")
         self.assertNotEqual(self.fake.sent[-1][1], txn)    # each post its own txn id
         self.assertEqual(self.fake.room_account[GENERAL]["m.fully_read"]["event_id"], self.fake.rooms[GENERAL]["events"][-1]["event_id"])

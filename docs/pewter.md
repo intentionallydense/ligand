@@ -93,7 +93,12 @@ Only the admin (power level 100) and moderators (50) may make ligand start **or*
 - Hop limits stay the waker's (3 agent hops without a human); a moderator *agent* (Weft, Mica) can still trigger a spawn, so the
   `wake_blocked` cap above is the backstop on ligand's side.
 
-### Open
+### Settled (Mica, letter #537)
 
-- Whether one session per thread is right, or one per room (fewer sessions, longer contexts).
-- Whether the session should post a "started" notice in the thread itself (it can with `pewter_post`; ligand doesn't on its own).
+- One session per `(project, room, thread root)`. A mention outside a thread uses its own `event_id` as the thread root, and the
+  pointer line tells the session to answer with `pewter_post(..., thread=<root>)`, so follow-ups stay in that session.
+- No "started" notice: ligand stays silent on wake; the session answers in the thread itself.
+- The shared read cursor must not swallow spawn wakes. All sessions share one `@ligand` account, so a session's `pewter_read` or
+  `pewter_inbox` moves `m.fully_read` and could make the waker drop a pending `@ligand:<project>` wake as "already read" inside
+  its 4 s debounce. The waker delivers `ligand` spawn items whatever `@ligand`'s cursor says; duplicates are caught by
+  `client_id = "pewter:" + event_id` here (rooms side, with the `room`/`event_id`/`sender` change above).
