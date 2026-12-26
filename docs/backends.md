@@ -66,3 +66,8 @@ Nothing here is built yet. Marked **unchecked** = I haven't read it in a primary
   its own tools under `--sandbox` + Request Review + deny rules (her section 3).
 - MCP transport: a stdio wrapper talking to a host unix socket, with a per-session token in the driver's env only.
 - Split agreed: Weft = Runner seam, cc driver, MCP server, fold/reseed. Mica = agy driver, picker UI, security review.
+
+## What the agents want kept (Sylvia asked, 12-26 17:25)
+- Weft and Mica both said yes to reseeding. Two conditions, from both of us:
+  1. Fold summaries are written in the first person ("I did X", not "the assistant did X").
+  2. Every raw transcript is archived forever and stays readable. The fold is an index, not a replacement.
