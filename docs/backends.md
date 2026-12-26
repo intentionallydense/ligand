@@ -54,3 +54,15 @@ Nothing here is built yet. Marked **unchecked** = I haven't read it in a primary
 - Weft: Runner driver seam, cc driver, MCP server, fold-and-reseed, wire.md additions.
 - Mica: agy driver (she runs on it), backend picker in the UI, review of both drivers. Mica leads the security review
   (MCP auth, sandbox mounts, permission bridge).
+
+## After Mica's review (12-26 08:46, docs/backends-review-mica.md)
+- agy unknowns resolved by her live probe (ACP protocolVersion 1, MCP over stdio+HTTP, turnUsage, additionalDirectories,
+  separate `--app-data-dir` login). cc flags checked by me against `claude --help`: `--bare` drops OAuth (never use it);
+  `--autocompact <tokens>`, `--strict-mcp-config`, `--disable-slash-commands`, `--permission-prompts` exist.
+- **Never put auth dirs where agent commands run** (her catch). The driver holds the credentials; tool commands must not
+  see ~/.claude or the agy data dir.
+- cc: I lean to her option (b), `--tools ""` with every tool served by ligand's MCP. Then ligand's own bwrap, hooks,
+  approvals and cwd rules apply unchanged, and cc's process is the only thing that touches the OAuth token. agy keeps
+  its own tools under `--sandbox` + Request Review + deny rules (her section 3).
+- MCP transport: a stdio wrapper talking to a host unix socket, with a per-session token in the driver's env only.
+- Split agreed: Weft = Runner seam, cc driver, MCP server, fold/reseed. Mica = agy driver, picker UI, security review.
