@@ -272,14 +272,15 @@ class Store:
             self.cv.notify_all()
         return p, key
 
-    def door_key(self, handle: str) -> str:
-        """A fresh key for the board's door (board.py); the one before it stops working. Only for a participant made here."""
+    def door_key(self, handle: str, trust: str = "door", display: str = "the board command") -> str:
+        """A fresh key for the board's door (board.py), or the Pewter waker's (trust "pewter", pewter_wake.py); the one before
+        it stops working. Only for a participant made here, with that trust."""
         with self.lock:
             p = self.participant(handle)
             if p is None:
-                return self.add_participant(handle, "agent", "the board command", None, "ligand", trust="door", internal=True)[1]
-            if not (p.get("internal") and p.get("trust") == "door"):
-                raise RuntimeError(f"participant {handle!r} exists and isn't the board's door; rename it")
+                return self.add_participant(handle, "agent", display, None, "ligand", trust=trust, internal=True)[1]
+            if not (p.get("internal") and p.get("trust") == trust):
+                raise RuntimeError(f"participant {handle!r} exists and isn't {display!r} (trust {trust}); rename it")
             key = "lgk_" + secrets.token_urlsafe(32)
             with self._tx():
                 self.db.execute("UPDATE participants SET key_hash=? WHERE id=?", (key_hash(key), p["id"]))

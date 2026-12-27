@@ -94,7 +94,7 @@ def main(argv=None):
                     sandbox_ro_paths=cfg.get("sandbox_ro_paths"),
                     fold_budget_tokens=cfg.get("fold_budget_tokens"), tool_packs=cfg.get("tool_packs", True) is not False,
                     max_steps=cfg.get("max_steps"), digest=cfg.get("digest"),
-                    board=bool(cfg.get("board")), pewter=cfg.get("pewter"))   # {homeserver, token: "file:..."}: docs/pewter.md
+                    board=bool(cfg.get("board")), pewter=cfg.get("pewter"))   # {homeserver, token: "file:...", projects?, owner?, wake_key?}: docs/pewter.md
     runner.connection_meta = cfg["providers"]
     from .hooks import Hooks   # Claude-Code-compatible hooks: ligand's "hooks" + the session user's ~/.claude/settings.json
     runner.hooks = Hooks(runner.executor, cfg.get("hooks"), cfg.get("claude_settings_hooks", True),
@@ -108,6 +108,9 @@ def main(argv=None):
     board = cfg["board"] if isinstance(cfg.get("board"), dict) else {}      # {import: the old board's database, door: a key file}
     if board.get("door"):
         runner.board.open_door(board["door"])
+    if runner.pewter and runner.pewter.wake_key:      # the Pewter waker's key: 0600, its user's (pewter_wake.py)
+        from .pewter_wake import open_key
+        open_key(store, runner.pewter.wake_key)
     old = board.get("import")
     if old:      # the board from before ligand; here, before the first request, so that nobody posts first
         if not store.setting("board_import"):

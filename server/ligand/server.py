@@ -44,6 +44,8 @@ class Api:
         self.store, self.runner, self.models = store, runner, models
         self.search = S.Index(store)
         self.previews: Previews | None = None      # config `previews`
+        from .pewter_wake import Wake
+        self.wake = Wake(self)
         self.routes = [
             ("GET", r"/api/models", self.get_models),
             ("GET", r"/api/connections", self.get_connections),
@@ -93,6 +95,7 @@ class Api:
             ("POST", r"/api/board/posts", self.board_post),
             ("GET", r"/api/swarms", self.list_swarms),
             ("POST", r"/api/swarms", self.start_swarm),
+            ("POST", r"/api/pewter/wake", self.pewter_wake),
             ("GET", r"/api/swarms/(swm_\w+)", self.get_swarm),
             ("POST", r"/api/swarms/(swm_\w+)/(pause|resume|end)", self.change_swarm),
             # system prompt: base text (DB), house rules + project instructions (real files, via the worker)
@@ -114,6 +117,10 @@ class Api:
             ("GET", r"/api/project-proposals/(prp_\w+)", self.get_proposal),
             ("POST", r"/api/project-proposals/(prp_\w+)/(accept|dismiss|revert)", self.decide_proposal),
         ]
+
+    def pewter_wake(self, me, body, q):
+        """The Pewter waker: start or resume a session for `@ligand:<project>` (pewter_wake.py, docs/pewter.md)."""
+        return self.wake.handle(me, body)
 
     def get_me(self, me, body, q):
         return 200, {"participant": me, "features": {"sandboxes": self.runner.sandboxes}}
@@ -746,6 +753,10 @@ class Api:
         s = self.store.session(sid)
         if not s or not self._visible(me, s):
             return 404, {"error": "no such session"}
+        return self._input(me, s, sid, body)
+
+    def _input(self, me, s, sid, body):
+        """A message into session `s`, which `me` may write to (checked by the caller: post_input, or a Pewter wake)."""
         if (s.get("workspace_status") or {}).get("state") == "discarded":
             return 409, self._discarded(sid)
         if self.runner.sandbox_off(s):
@@ -1055,6 +1066,8 @@ def make_handler(api: Api):
                 return self._send(401, {"error": "need Bearer key and X-Ligand: 1"})
             if me.get("trust") == "door":
                 return self._send(403, {"error": "this key is only for the board"})
+            if me.get("trust") == "pewter":
+                return self._send(403, {"error": "this key is only for Pewter wakes"})
             data = json.dumps({"participant": me}).encode()
             if not c or (store.participant_by_login(c) or {}).get("id") != me["id"]:      # every page load comes by here
                 if c:
@@ -1079,6 +1092,8 @@ def make_handler(api: Api):
                 return self._send(401, {"error": "unauthorized"})
             if me.get("trust") == "door" and (method, u.path) not in (("GET", "/api/board/posts"), ("POST", "/api/board/posts")):
                 return self._send(403, {"error": "this key is only for the board"})     # every user of the machine has it
+            if me.get("trust") == "pewter" and (method, u.path) != ("POST", "/api/pewter/wake"):
+                return self._send(403, {"error": "this key is only for Pewter wakes"})  # the waker's (pewter_wake.py)
             if method != "GET" and self.headers.get("X-Ligand") != "1":
                 return self._send(403, {"error": "missing X-Ligand: 1"})
             q = parse_qs(u.query)

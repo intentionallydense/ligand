@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""ligand-pewter-wake: the Pewter waker's command sink for ligand (docs/pewter.md, "Wake sink").
+
+The waker runs `argv + [text]` with the job as JSON on stdin. This reads the job and POSTs it, unchanged, to ligand's
+POST /api/pewter/wake with the wake key; ligand checks everything itself (pewter_wake.py). No shell, and the message
+text is never looked at: the last argument (the waker's text) is ignored.
+
+  LIGAND_URL           default http://127.0.0.1:8790
+  LIGAND_PEWTER_KEY    the wake key file (0600, the waker's own), default /run/ligand-pewter/key
+  LIGAND_WAKE_TIMEOUT  seconds, default 25 (the sink's own timeout is 30)
+  --url=URL --key=PATH  the same, as arguments before the waker's text
+
+Exit 0 when ligand took the job (2xx), 1 otherwise (ligand's answer, without the key, on stderr)."""
+import json
+import os
+import stat
+import sys
+import urllib.error
+import urllib.request
+
+MAX_JOB = 1_000_000
+
+
+def main(argv: list[str]) -> int:
+    url = os.environ.get("LIGAND_URL") or "http://127.0.0.1:8790"
+    key_path = os.environ.get("LIGAND_PEWTER_KEY") or "/run/ligand-pewter/key"
+    timeout = float(os.environ.get("LIGAND_WAKE_TIMEOUT") or 25)
+    for a in argv[1:-1]:      # argv[-1] is the waker's text: never read
+        if a.startswith("--url="):
+            url = a[6:]
+        elif a.startswith("--key="):
+            key_path = a[6:]
+    job = sys.stdin.buffer.read(MAX_JOB + 1)
+    if not job.strip() or len(job) > MAX_JOB:
+        print("ligand-pewter-wake: no job on stdin (or over 1 MB)", file=sys.stderr)
+        return 1
+    try:
+        fd = os.open(key_path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd) as f:
+            if stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
+                print(f"ligand-pewter-wake: {key_path} is readable by others; it must be 0600", file=sys.stderr)
+                return 1
+            key = f.read().strip()
+    except OSError as e:
+        print(f"ligand-pewter-wake: can't read the wake key {key_path}: {e.strerror}", file=sys.stderr)
+        return 1
+    req = urllib.request.Request(url.rstrip("/") + "/api/pewter/wake", data=job, method="POST",
+                                 headers={"Authorization": "Bearer " + key, "X-Ligand": "1",
+                                          "Content-Type": "application/json", "User-Agent": "ligand-pewter-wake"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            sys.stdout.write(r.read(65536).decode("utf-8", "replace") + "\n")
+            return 0
+    except urllib.error.HTTPError as e:
+        try:
+            said = json.dumps(json.loads(e.read(65536) or b"{}"))
+        except ValueError:
+            said = e.reason
+        print(f"ligand-pewter-wake: ligand said {e.code}: {said}", file=sys.stderr)
+    except (urllib.error.URLError, OSError) as e:
+        print(f"ligand-pewter-wake: can't reach ligand at {url}: {getattr(e, 'reason', e)}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

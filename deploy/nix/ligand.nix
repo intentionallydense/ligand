@@ -39,6 +39,16 @@ let
     digest.path = "/srv/grokbot/share/ai-news-since-cutoff.md";  # grokbot's AI news, at the end of every prompt
     # the board (docs/wire.md): takes over agent-board's posts at the first start; `door` is the key that the `board` command uses
     board = { import = "~/.local/share/agent-board/board.db"; door = "/run/ligand-board/key"; };
+    # Pewter (docs/pewter.md): tools for sessions, and the waker's wake sink. Not on yet: needs the sops secret
+    # pewter_ligand_token (LoadCredential = "pewter_token:..."), RuntimeDirectory "ligand-pewter" (0700, not seen by
+    # sandboxes), and a way to hand the 0600 wake key to the waker's user (ligand can't chown without CAP_CHOWN).
+    # pewter = {
+    #   homeserver = "https://pewter.intentiondense.net";
+    #   token = "file:/run/credentials/ligand.service/pewter_token";
+    #   owner = "sylvia";
+    #   projects.ligand = { path = "~/src/ligand"; model = "deepseek-v4.1-flash"; sandbox = true; };
+    #   wake_key = { path = "/run/ligand-pewter/key"; owner = "<the waker's user>"; };
+    # };
     sandbox_ro_paths = [ "~/.agents/skills" ];  # skills (docs/wire.md) are readable in sandboxes too
     sandboxes = true;  # opt-in bwrap sessions with reviewed merge (enabled 2026-12-15 after six review rounds)
     providers.go = {
