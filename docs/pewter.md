@@ -181,7 +181,8 @@ When a wake starts a session, ligand puts a state event into the room with its o
   admin's folder; never the real path), `model`, `sandbox` (bool), `state`, `waiting_for_human` (bool), `started_at` and
   `updated_at` (Unix seconds, int: the header's elapsed time), `tokens_used` (as swarms count them: prompt minus cached plus
   completion), `room`, `thread`; `swarm_id` (`swm_...`) if the session is in a swarm.
-- `state`: `running` at the start and before every turn a wake resumes; after a turn, once idle: `waiting` (with
+- `state`: `running` at the start and before every turn a wake resumes (back to what it said before if no turn could be
+  started after all); after a turn, once idle: `waiting` (with
   `waiting_for_human: true`), `stopped` (the turn was interrupted: the owner's Stop or the bridge's), `paused` (with its
   swarm), `failed` (the turn ended in an error; a rate limit stays `running`, it retries). A Stop from the bridge with nothing
   running writes `stopped` at once. These are the values `normalizedJobUiState` knows.
@@ -200,8 +201,11 @@ When a wake starts a session, ligand puts a state event into the room with its o
   each start, 0640, `O_NOFOLLOW`, atomic, takes the setgid directory's group). Config `pewter.control_key: {"path": ...}`; on
   tin `/run/ligand-pewter/control.key` (same directory, so the same group `pewter-wake`: the bridge's user must be in it).
 - In `_dispatch` this trust may call only `POST /api/sessions/{ses_id}/interrupt` and `POST /api/swarms/{swm_id}/(pause|resume|end)`,
-  and only for an id with a `pewter_job:<id>` setting, i.e. one a Pewter wake started; everything else is 403 (no GET, no
-  SSE, no input, no cookie login, not the wake endpoint). The handlers check the same again; the owner's key keeps its rights.
+  and only for an id with a `pewter_job:<id>` setting, i.e. one a Pewter wake started, plus the picker's two GETs below;
+  everything else is 403 (no other GET, no SSE, no input, no cookie login, not the wake endpoint). The handlers check the
+  same again; the owner's key keeps its rights.
+- `resume` through the control key never passes `limits` on (the swarm goes on with the limits it has): raising them is the
+  owner's, from ligand.
 - Interrupt is the runner's Stop: as when the owner presses it, the session is not woken again (by jobs or by Pewter) until a
   person writes to it in ligand (`wake_blocked` "interrupted"), so a later `@ligand:<project>` in that thread answers
   `blocked`.
@@ -226,7 +230,23 @@ When a wake starts a session, ligand puts a state event into the room with its o
   Follow-ups ignore it.
 - Pewter's web client doesn't send the key yet (0c0f800): the launch UI can add it as a top-level content key of the
   `m.room.message`.
-- No `GET /api/pewter/projects` yet: neither the bridge nor the web client asks for one.
+
+### The picker: `GET /api/pewter/projects`, `GET /api/pewter/dirs`
+
+For the launch UI (through Pewter's bridge). Callable with the control key or the owner's key; anyone else 403; 503 without
+`pewter.projects`.
+
+- `GET /api/pewter/projects` -> `{"projects": [{"name": "ligand", "folder": "~/src/ligand"}, ...]}`, the allowlist sorted by
+  name; a folder under the owner's home is shown as `~/...`, one elsewhere as configured.
+- `GET /api/pewter/dirs?path=<rel>` -> `{"path": "<rel>", "dirs": [{"name": "src", "path": "src"}, ...]}`: the immediate
+  subfolders of `~/<rel>`, sorted (case-insensitive), at most 500. `rel` is checked exactly as the folder key (empty or absent
+  = the home itself); its real path must be the home (empty) or strictly inside it and not overlap a hidden place. Listed by
+  the worker as the session user (`tools.list_dirs`, as `/api/fs/dirs`): symlinks and dot-folders are never listed; then any
+  entry that overlaps a hidden place is dropped (so `nix-config`, which contains `nix-config/secrets*`, isn't offered, though
+  `nix-config/hosts` can be listed when named). A symlink that is named in `rel` is followed only if it stays inside the home.
+  Refusals are 400 with a reason and no real paths.
+- **Power is the bridge's to check**: ligand doesn't know who clicked. Pewter's bridge must require power >= 100 in the room
+  before it calls `dirs`, and the launch itself is checked again here (the folder key needs power 100).
 
 ### Hidden in sandboxes (sandbox.py `HIDE_HOME`, added with this)
 

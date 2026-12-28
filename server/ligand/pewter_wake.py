@@ -91,13 +91,16 @@ def power(state: list[dict], user: str) -> float:
         return 0
 
 
-def folder_arg(v) -> str:
-    """A folder named in a message's content (FOLDER_KEY): relative to the owner's home, no `..`, no control characters.
-    Only the form; where it really is (symlinks, hidden places) is checked as the session user in Wake.folder."""
+def folder_arg(v, empty: bool = False) -> str:
+    """A folder named in a message's content (FOLDER_KEY), or asked for by the picker (`empty`: "" is the home itself):
+    relative to the owner's home, no `..`, no control characters. Only the form; where it really is (symlinks, hidden
+    places) is checked as the session user in Wake.resolve."""
     if not isinstance(v, str):
         raise Refused("the folder must be a string")
     v = v.strip()
     v = v if v.startswith("/") else v.rstrip("/")
+    if empty and not v:
+        return ""
     if not v or len(v) > FOLDER_MAX or v.startswith(("/", "~")) or re.search(r"[\x00-\x1f\x7f\\]", v):
         raise Refused("the folder must be a path relative to the owner's home")
     if any(part == ".." for part in v.split("/")):
@@ -234,9 +237,12 @@ class Wake:
             why = self.runner.jobs.wake_blocked(sid)
             if why:   # not a second session beside one that is meant to stay still (a Stop, the cap, a paused swarm)
                 return {"result": "blocked", "reason": why, "session": sid}
+            before = ((self.store.setting(JOB.format(id=sid)) or {}).get("content") or {})
             self.job_update(sid, state="running", waiting_for_human=False)   # before the turn: its end comes after
             code, r = self.api._input(me, s, sid, {"text": text, "client_id": cid, "delivery": "queue"})
-            if code >= 400:
+            if code >= 400:   # no turn after all: the header goes back to what it said
+                self.job_update(sid, state=before.get("state") or "stopped",
+                                waiting_for_human=bool(before.get("waiting_for_human")))
                 return {"result": "blocked", "reason": r.get("reason") or r.get("error", "")[:200], "session": sid}
             return {"result": "duplicate" if r.get("duplicate") else "resumed", "session": sid}
         owner = self.store.instance_owner(pw.owner) if pw.owner else self.runner.project.owner()
@@ -264,24 +270,77 @@ class Wake:
             return {"result": "error", "reason": r.get("error", "")[:200], "session": new["id"]}
         return {"result": "started", "session": new["id"]}
 
-    def folder(self, rel: str) -> str:
-        """The real path of `~/<rel>`, as the session user sees it (the server can't see /home): inside the owner's home,
-        not the home itself, and nowhere sandboxes hide (sandbox.hidden_overlap; ws_create checks that again)."""
-        from . import sandbox as SB
+    def home(self) -> str:
+        """The owner's home, real path, as the session user sees it (the server can't see /home)."""
         from .tools import Ctx
         home = self.runner.executor("check_dir", {"path": "~"}, Ctx(cwd="/"))
-        got = self.runner.executor("check_dir", {"path": "~/" + rel}, Ctx(cwd="/"))
         if not home.ok:
             raise Refused("the owner's home can't be checked")
+        return home.text.rstrip("/") or "/"
+
+    def resolve(self, rel: str) -> tuple[str, str]:
+        """(home, real path of `~/<rel>`): inside the owner's home (the home itself only for rel ""), and, below it,
+        nowhere sandboxes hide (sandbox.hidden_overlap; ws_create checks that again)."""
+        from .tools import Ctx
+        h = self.home()
+        if not rel:
+            return h, h
+        got = self.runner.executor("check_dir", {"path": "~/" + rel}, Ctx(cwd="/"))
         if not got.ok:
             raise Refused("no such folder in the owner's home")
-        h, rp = home.text.rstrip("/"), got.text
+        rp = got.text
         if not rp.startswith(h + "/"):
             raise Refused("the folder isn't inside the owner's home")
-        why = SB.hidden_overlap(rp, os.path.join(h, ".cache/ligand"), h)
+        why = self.hidden(rp, h)
         if why:
             raise Refused(f"the folder {re.sub(r' /.*', '', why)} a place sandboxes hide")   # which one stays here
-        return rp
+        return h, rp
+
+    @staticmethod
+    def hidden(rp: str, home: str) -> str | None:
+        from . import sandbox as SB
+        return SB.hidden_overlap(rp, os.path.join(home, ".cache/ligand"), home)
+
+    def folder(self, rel: str) -> str:
+        """The real path of an admin's folder: strictly inside the owner's home, not hidden (resolve)."""
+        return self.resolve(rel)[1]
+
+    # ---- the folder picker (GET /api/pewter/projects, /api/pewter/dirs; server.py) -----------------------------------------
+    def projects(self) -> list[dict]:
+        """The allowlist, folders shown as ~/... when they are under the owner's home."""
+        pw = self.runner.pewter
+        try:
+            h = self.home()
+        except Refused:
+            h = None
+        out = []
+        for name, p in sorted(pw.projects.items()):
+            f = p["path"]
+            if h and h != "/" and (f == h or f.startswith(h + "/")):
+                f = "~" + f[len(h):]
+            out.append({"name": name, "folder": f})
+        return out
+
+    def dirs(self, rel) -> dict:
+        """The subfolders of ~/<rel> one may pick: listed by the worker as the session user (tools.list_dirs: no symlinks,
+        no dot-folders, at most 500), then nothing that overlaps a place sandboxes hide."""
+        import json
+        from .tools import Ctx
+        rel = folder_arg(rel, empty=True)
+        h, rp = self.resolve(rel)
+        r = self.runner.executor("list_dirs", {"path": rp}, Ctx(cwd="/"))
+        if not r.ok:
+            raise Refused("that folder can't be listed")
+        got = json.loads(r.text)
+        if got.get("path") != rp:   # changed under us (a symlink swapped in): list nothing rather than elsewhere
+            raise Refused("the folder moved while it was listed")
+        dirs = []
+        for e in got.get("entries") or []:
+            n = e.get("name")
+            if not isinstance(n, str) or n.startswith(".") or e.get("path") != os.path.join(rp, n) or self.hidden(e["path"], h):
+                continue
+            dirs.append({"name": n, "path": f"{rel}/{n}" if rel else n})
+        return {"path": rel, "dirs": sorted(dirs, key=lambda d: d["name"].lower())[:500]}
 
     # ---- #jobs: the job's state in the room, and what the control key may touch ------------------------------------------
     def may_control(self, me: dict, target: str) -> bool:
