@@ -6,11 +6,12 @@ POST /api/pewter/wake with the wake key; ligand checks everything itself (pewter
 text is never looked at: the last argument (the waker's text) is ignored.
 
   LIGAND_URL           default http://127.0.0.1:8790
-  LIGAND_PEWTER_KEY    the wake key file (0600, the waker's own), default /run/ligand-pewter/key
+  LIGAND_PEWTER_KEY    the wake key file (0640 at most, group-readable through its setgid directory), default /run/ligand-pewter/key
   LIGAND_WAKE_TIMEOUT  seconds, default 25 (the sink's own timeout is 30)
   --url=URL --key=PATH  the same, as arguments before the waker's text
 
-Exit 0 when ligand took the job (2xx), 1 otherwise (ligand's answer, without the key, on stderr)."""
+Exit 0 when ligand answered 200 (every entry has a verdict: started, resumed, refused...; the results are on stdout), 1 otherwise
+(502: Pewter couldn't be asked, worth the waker's retry; 401/403: the key; ligand's answer, without the key, on stderr)."""
 import json
 import os
 import stat
@@ -37,8 +38,8 @@ def main(argv: list[str]) -> int:
     try:
         fd = os.open(key_path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd) as f:
-            if stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
-                print(f"ligand-pewter-wake: {key_path} is readable by others; it must be 0600", file=sys.stderr)
+            if stat.S_IMODE(os.fstat(fd).st_mode) & 0o027:     # group may read (the setgid directory's group), no more
+                print(f"ligand-pewter-wake: {key_path} is open to others; it must be 0640 or tighter", file=sys.stderr)
                 return 1
             key = f.read().strip()
     except OSError as e:
@@ -50,7 +51,7 @@ def main(argv: list[str]) -> int:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             sys.stdout.write(r.read(65536).decode("utf-8", "replace") + "\n")
-            return 0
+            return 0 if r.status == 200 else 1
     except urllib.error.HTTPError as e:
         try:
             said = json.dumps(json.loads(e.read(65536) or b"{}"))

@@ -71,7 +71,10 @@ class Base(unittest.TestCase):
             f.write(TOKEN)
         self.work = os.path.join(self.tmp, "work")
         os.makedirs(self.work)
-        self.key_path = os.path.join(self.tmp, "wake-key")
+        keydir = os.path.join(self.tmp, "ligand-pewter")     # as /run/ligand-pewter on tin: setgid, the waker's group
+        os.makedirs(keydir)
+        os.chmod(keydir, 0o2750)
+        self.key_path = os.path.join(keydir, "key")
         conf = {"homeserver": f"http://127.0.0.1:{self.httpd_pw.server_address[1]}", "token": "file:" + token_file,
                 "owner": "sylvia", "projects": {"ligand": {"path": self.work, "model": "stub"}},
                 "wake_key": {"path": self.key_path}}
@@ -168,11 +171,11 @@ class Wakes(Base):
     def test_member_refused_whatever_the_waker_says(self):
         eid = self.say(GUEST, "@ligand:ligand do things")
         code, r = self.wake(eid, sender=GUEST, allowed=True)          # `allowed` is not taken on trust
-        self.assertEqual(code, 403)
+        self.assertEqual(code, 200)
         self.assertEqual(r["results"][0]["result"], "refused")
         eid2 = self.say(GUEST, "@ligand:ligand do things")
         code, r = self.wake(eid2, sender=MICA)                         # nor is `sender`
-        self.assertEqual(code, 403)
+        self.assertEqual(code, 200)
         self.assertEqual(self.store.sessions(), [])
         self.assertEqual(self.fake.sent, [])
         refused = self.refusals()
@@ -182,11 +185,11 @@ class Wakes(Base):
     def test_unknown_project_and_missing_fields(self):
         eid = self.say(MICA, "@ligand:other please")
         code, r = self.wake(eid, projects=("other",))
-        self.assertEqual((code, r["results"][0]["reason"]), (403, "unknown project"))
+        self.assertEqual((code, r["results"][0]["reason"]), (200, "unknown project"))
         code, r = self.req("POST", "/api/pewter/wake", {"ligand": [{"projects": ["ligand"], "allowed": True}]})
-        self.assertEqual((code, r["results"][0]["reason"]), (403, "needs room and event_id"))
+        self.assertEqual((code, r["results"][0]["reason"]), (200, "needs room and event_id"))
         code, r = self.req("POST", "/api/pewter/wake", {"ligand": [{"projects": ["ligand"], "room": GENERAL, "event_id": "$nope"}]})
-        self.assertEqual(code, 403)
+        self.assertEqual(code, 200)
         self.assertEqual(self.store.sessions(), [])
         self.assertEqual(len(self.refusals()), 3)
         self.assertEqual(self.req("POST", "/api/pewter/wake", {"agent": "x"}), (200, {"results": []}))   # no ligand: nothing
@@ -194,7 +197,7 @@ class Wakes(Base):
     def test_message_must_name_the_project(self):
         eid = self.say(MICA, "just chatting, @ligand:pewter.test may read this")   # the account, not a project
         code, r = self.wake(eid)
-        self.assertEqual(code, 403)
+        self.assertEqual(code, 200)
         self.assertIn("doesn't name @ligand:ligand", r["results"][0]["reason"])
         edit = self.fake.add(GENERAL, MICA, "* @ligand:ligand", **{"m.relates_to": {"rel_type": "m.replace", "event_id": eid}})
         self.assertEqual(self.wake(edit)[1]["results"][0]["reason"], "an edit")
@@ -208,9 +211,9 @@ class Wakes(Base):
         self.assertEqual(r["results"][0]["room"], NEW)
         # in a room before v12 additional_creators mean nothing: there it's the power levels
         eid = self.say(WEFT, "@ligand:ligand in an old room")
-        self.assertEqual(self.wake(eid, sender=WEFT)[0], 403)
+        self.assertEqual(self.wake(eid, sender=WEFT)[0], 200)
         eid = self.say(GUEST, "@ligand:ligand", room=NEW)
-        self.assertEqual(self.wake(eid, sender=GUEST, room=NEW)[0], 403)
+        self.assertEqual(self.wake(eid, sender=GUEST, room=NEW)[0], 200)
 
     def test_blocked_session_is_not_doubled(self):
         root = self.say(MICA, "@ligand:ligand one")
@@ -219,7 +222,7 @@ class Wakes(Base):
         again = self.say(MICA, "@ligand:ligand two", thread=root)
         with mock.patch.object(self.runner.jobs, "wake_blocked", return_value="cap"):
             code, r = self.wake(again)
-        self.assertEqual(code, 403)
+        self.assertEqual(code, 200)
         self.assertEqual((r["results"][0]["result"], r["results"][0]["reason"], r["results"][0]["session"]), ("blocked", "cap", sid))
         self.assertEqual(len(self.store.sessions()), 1)
         self.assertEqual(len(self.user_messages(sid)), 1)
@@ -245,10 +248,52 @@ class Wakes(Base):
         self.assertEqual(self.store.setting(f"pewter_session:ligand:{GENERAL}:{root}"), r["session"])
 
 
+class FollowUps(Base):
+    def follow(self, eid, thread, sender=SYL, projects=("ligand",), room=GENERAL):
+        job = {"events": [{"room": room, "event_id": eid, "sender": sender, "thread": thread, "projects": list(projects)}]}
+        return self.req("POST", "/api/pewter/wake", job)
+
+    def test_resumes_the_thread_session(self):
+        root = self.say(MICA, "@ligand:ligand start here")
+        sid = self.wake(root)[1]["results"][0]["session"]
+        self.settle(sid)
+        reply = self.say(SYL, "and what about this?", thread=root)        # doesn't name @ligand:ligand again
+        code, r = self.follow(reply, root)
+        self.assertEqual((code, r["results"][0]["result"], r["results"][0]["session"]), (200, "resumed", sid))
+        self.assertEqual(len(self.user_messages(sid)), 2)
+        self.assertEqual(self.follow(reply, root)[1]["results"][0]["result"], "duplicate")
+        self.assertEqual(len(self.user_messages(sid)), 2)
+
+    def test_never_starts_a_session(self):
+        root = self.say(MICA, "a thread ligand isn't in")
+        reply = self.say(SYL, "reply", thread=root)
+        code, r = self.follow(reply, root)
+        self.assertEqual((code, r["results"][0]["result"]), (200, "no_session"))
+        self.assertEqual(self.store.sessions(), [])
+
+    def test_member_and_wrong_thread_refused(self):
+        root = self.say(MICA, "@ligand:ligand start here")
+        sid = self.wake(root)[1]["results"][0]["session"]
+        self.settle(sid)
+        reply = self.say(GUEST, "a member's reply", thread=root)
+        code, r = self.follow(reply, root, sender=MICA)
+        self.assertEqual((code, r["results"][0]["result"]), (200, "refused"))
+        elsewhere = self.say(SYL, "not in the thread")
+        r = self.follow(elsewhere, root)[1]["results"][0]
+        self.assertEqual((r["result"], r["reason"]), ("refused", "not in that thread"))
+        other_root = self.say(SYL, "another thread")
+        r = self.follow(self.say(SYL, "in the other one", thread=other_root), root)[1]["results"][0]
+        self.assertEqual((r["result"], r["reason"]), ("refused", "not in that thread"))
+        self.assertEqual(len(self.user_messages(sid)), 1)
+        self.assertEqual(len(self.store.sessions()), 1)
+        self.assertEqual(self.fake.sent, [])
+
+
 class TheKey(Base):
     def test_key_file_and_what_it_may_do(self):
         st = os.stat(self.key_path)
-        self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o640)
+        self.assertEqual(st.st_gid, os.stat(os.path.dirname(self.key_path)).st_gid)    # the directory's group (setgid)
         p = self.store.participant(PWW.WAKER)
         self.assertEqual((p["trust"], p["internal"]), ("pewter", True))
         sid = self.req("POST", "/api/sessions", {"title": "t", "model": "stub", "placement": {"kind": "tin", "path": self.work}},
@@ -295,18 +340,35 @@ class Script(Base):
         self.assertEqual(json.loads(p.stdout)["results"][0]["result"], "started")
         self.assertNotIn(self.key.encode(), p.stdout + p.stderr)
         p = self.run_script({"ligand": [{"projects": ["nope"], "room": GENERAL, "event_id": eid}]})
+        self.assertEqual(p.returncode, 0, p.stderr)       # a refusal is a verdict: the waker mustn't retry it
+        self.assertEqual(json.loads(p.stdout)["results"][0]["result"], "refused")
+        self.runner.pewter.hs = "http://127.0.0.1:9"      # Pewter can't be asked: 502, worth a retry
+        p = self.run_script({"ligand": [{"projects": ["ligand"], "room": GENERAL, "event_id": "$other"}]})
+        self.assertEqual(p.returncode, 1)
+        self.assertIn(b"502", p.stderr)
+        self.assertNotIn(self.key.encode(), p.stdout + p.stderr)
+        p = self.run_script({"ligand": []}, key_path=self.syl_key_file())
         self.assertEqual(p.returncode, 1)
         self.assertIn(b"403", p.stderr)
-        self.assertNotIn(self.key.encode(), p.stderr)
+
+    def syl_key_file(self):
+        path = os.path.join(self.tmp, "syl-key")
+        with open(path, "w") as f:
+            f.write(self.syl_key)
+        os.chmod(path, 0o600)
+        return path
 
     def test_refuses_a_loose_key_file(self):
         loose = os.path.join(self.tmp, "loose")
         with open(loose, "w") as f:
             f.write(self.key)
-        os.chmod(loose, 0o644)
-        p = self.run_script({"ligand": []}, key_path=loose)
-        self.assertEqual(p.returncode, 1)
-        self.assertIn(b"0600", p.stderr)
+        for mode in (0o644, 0o660, 0o604):
+            os.chmod(loose, mode)
+            p = self.run_script({"ligand": []}, key_path=loose)
+            self.assertEqual(p.returncode, 1)
+            self.assertIn(b"0640", p.stderr)
+        os.chmod(loose, 0o640)
+        self.assertEqual(self.run_script({"ligand": []}, key_path=loose).returncode, 0)
         p = self.run_script({"ligand": []}, key_path=os.path.join(self.tmp, "missing"))
         self.assertEqual(p.returncode, 1)
 

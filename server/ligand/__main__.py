@@ -108,7 +108,7 @@ def main(argv=None):
     board = cfg["board"] if isinstance(cfg.get("board"), dict) else {}      # {import: the old board's database, door: a key file}
     if board.get("door"):
         runner.board.open_door(board["door"])
-    if runner.pewter and runner.pewter.wake_key:      # the Pewter waker's key: 0600, its user's (pewter_wake.py)
+    if runner.pewter and runner.pewter.wake_key:      # the Pewter waker's key: 0640 in a setgid dir (pewter_wake.py)
         from .pewter_wake import open_key
         open_key(store, runner.pewter.wake_key)
     old = board.get("import")

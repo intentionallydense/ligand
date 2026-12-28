@@ -12,7 +12,6 @@ The session gets a pointer, never the message text: it reads the room itself (pe
 from __future__ import annotations
 
 import os
-import pwd
 import re
 import threading
 
@@ -33,24 +32,16 @@ LEGACY_ROOM_VERSIONS = {str(v) for v in range(1, 12)}        # as the waker: any
 
 
 def open_key(store, conf: dict) -> None:
-    """A fresh key for the waker at each start, as the board's door, but 0600 and owned by the waker's user (conf `owner`)
-    rather than readable by everyone. Giving a file away needs CAP_CHOWN; without it the file stays 0600 and ligand's own,
-    and a warning says so (the waker can't read it then, so wakes fail loudly rather than the key leaking)."""
-    path, owner = conf["path"], conf.get("owner")
+    """A fresh key for the waker at each start, as the board's door, but not readable by everyone: 0640 in a setgid
+    directory (on tin /run/ligand-pewter: 2750, owner ligand, group pewter-wake, made by systemd tmpfiles), so the file takes
+    the directory's group and the waker's user, in that group, can read it. No chown (that would need CAP_CHOWN)."""
+    path = conf["path"]
     key = store.door_key(WAKER, trust=TRUST, display="the Pewter waker")
     tmp = f"{path}.{os.getpid()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
     try:
         with os.fdopen(fd, "w") as f:
-            os.fchmod(fd, 0o600)
-            if owner:
-                pw = pwd.getpwnam(owner)
-                try:
-                    os.fchown(fd, pw.pw_uid, pw.pw_gid)
-                except PermissionError:
-                    import sys
-                    print(f"ligand: warning: can't give the Pewter wake key {path} to {owner} (needs CAP_CHOWN); it stays 0600 "
-                          "and ligand's own, so the waker can't use it", file=sys.stderr, flush=True)
+            os.fchmod(fd, 0o640)      # whatever the umask (ligand's is 0077)
             f.write(key + "\n")
         os.replace(tmp, path)
     except BaseException:
@@ -110,24 +101,28 @@ class Wake:
             return 503, {"error": "Pewter wakes aren't set up here (config pewter.projects)"}
         if not isinstance(job, dict):
             return 400, {"error": "the body must be the waker's job (a JSON object)"}
-        entries = job.get("ligand") or []
-        if not isinstance(entries, list):
-            return 400, {"error": "job.ligand must be a list"}
-        if len(entries) > MAX_ENTRIES:
-            return 400, {"error": f"at most {MAX_ENTRIES} ligand entries in one job"}
+        # `ligand`: messages naming @ligand:<project> (start or resume); `events`: follow-ups in a thread ligand is answering,
+        # from people, that don't name it again (resume only: these never start a session)
         out = []
-        for e in entries:
-            projects = e.get("projects") if isinstance(e, dict) else None
-            for project in (projects if isinstance(projects, list) and projects else [None]):
-                out.append(self.one(pw, me, e if isinstance(e, dict) else {}, project))
-        kinds = {r["result"] for r in out}
-        code = 200 if not out or kinds & {"started", "resumed", "duplicate"} else 502 if "error" in kinds else 403
-        return code, {"results": out}
+        for field, follow in (("ligand", False), ("events", True)):
+            entries = job.get(field) or []
+            if not isinstance(entries, list):
+                return 400, {"error": f"job.{field} must be a list"}
+            if len(entries) > MAX_ENTRIES:
+                return 400, {"error": f"at most {MAX_ENTRIES} {field} entries in one job"}
+            for e in entries:
+                projects = e.get("projects") if isinstance(e, dict) else None
+                for project in (projects if isinstance(projects, list) and projects else [None]):
+                    out.append(self.one(pw, me, e if isinstance(e, dict) else {}, project, follow))
+        # every entry with a verdict (refused and blocked too) is 200: the waker retries a failed sink, and a retry would
+        # only log the same refusal again. 502 only when Pewter couldn't be asked (or a session couldn't be made): worth a retry.
+        return (502 if any(r["result"] == "error" for r in out) else 200), {"results": out}
 
-    def one(self, pw: PW.Pewter, me: dict, e: dict, project) -> dict:
+    def one(self, pw: PW.Pewter, me: dict, e: dict, project, follow: bool = False) -> dict:
         room, eid = e.get("room"), e.get("event_id")
         res = {"project": project if isinstance(project, str) else None, "room": room if isinstance(room, str) else None,
-               "event_id": eid if isinstance(eid, str) else None}
+               "event_id": eid if isinstance(eid, str) else None, **({"follow_up": True} if follow else {})}
+        thread = e.get("thread") if follow else None
         sender = e.get("sender") if isinstance(e.get("sender"), str) else None
         try:
             if isinstance(project, str):
@@ -136,6 +131,8 @@ class Wake:
                 raise Refused("unknown project")
             if not isinstance(room, str) or not isinstance(eid, str) or not EVENT_ID.match(eid) or not PW._room_arg(room):
                 raise Refused("needs room and event_id")
+            if follow and not (isinstance(thread, str) and EVENT_ID.match(thread)):
+                raise Refused("needs thread")
             room = pw.resolve(room)
             if not ROOM_ID.match(room):
                 raise Refused("bad room id")
@@ -151,7 +148,10 @@ class Wake:
                 raise Refused("an edit")
             if sender == pw.user_id:
                 raise Refused("ligand's own message")
-            if project not in names(c.get("body") if isinstance(c.get("body"), str) else ""):
+            if follow:   # really in that thread (as Pewter says, not the waker)
+                if rel.get("rel_type") != "m.thread" or rel.get("event_id") != thread:
+                    raise Refused("not in that thread")
+            elif project not in names(c.get("body") if isinstance(c.get("body"), str) else ""):
                 raise Refused(f"the message doesn't name @ligand:{project}")
             state = pw.call("GET", f"/rooms/{PW.q(room)}/state")
             if not isinstance(state, list) or power(state, sender) < MIN_POWER:
@@ -169,7 +169,7 @@ class Wake:
         res.update(sender=sender, thread=root)
         try:
             with self._lock(f"{project}:{room}:{root}"):
-                return {**res, **self.deliver(pw, me, project, room, root, eid, sender)}
+                return {**res, **self.deliver(pw, me, project, room, root, eid, sender, resume_only=follow)}
         except (PW.MatrixError, PW.Unreachable) as x:
             return {**res, "result": "error", "reason": str(x)[:200]}
 
@@ -180,7 +180,7 @@ class Wake:
         return {**res, "result": "refused", "reason": why}
 
     # ---- start or resume -----------------------------------------------------------------------------------------------
-    def deliver(self, pw, me, project, room, root, eid, sender) -> dict:
+    def deliver(self, pw, me, project, room, root, eid, sender, resume_only: bool = False) -> dict:
         key = SETTING.format(project=project, room=room, root=root)
         cid = "pewter:" + eid
         sid = self.store.setting(key)
@@ -189,6 +189,8 @@ class Wake:
             return {"result": "duplicate", "session": sid}
         live = s and s["state"] != "ended" and not s.get("archived") \
             and ((s.get("workspace_status") or {}).get("state") != "discarded")
+        if resume_only and not live:
+            return {"result": "no_session", **({"session": sid} if s else {})}
         label = re.sub(r"\s+", " ", pw.label(room))[:80]
         text = self.pointer(pw, room, label, sender, eid, root)
         if live:

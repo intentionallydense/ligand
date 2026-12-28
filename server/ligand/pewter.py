@@ -83,9 +83,8 @@ class Pewter:
         if self.owner is not None and not isinstance(self.owner, str):
             raise ValueError("config pewter.owner must be a participant handle")
         wk = config.get("wake_key")
-        if wk is not None and not (isinstance(wk, dict) and isinstance(wk.get("path"), str) and wk["path"].startswith("/")
-                                   and isinstance(wk.get("owner", ""), str)):
-            raise ValueError('config pewter.wake_key must be {"path": "/abs/path", "owner"?: "the waker\'s user"}')
+        if wk is not None and not (isinstance(wk, dict) and isinstance(wk.get("path"), str) and wk["path"].startswith("/")):
+            raise ValueError('config pewter.wake_key must be {"path": "/abs/path"} (in a setgid directory: pewter_wake.open_key)')
         self.wake_key: dict | None = wk
 
     def _token(self) -> str:

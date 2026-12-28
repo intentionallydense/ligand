@@ -56,14 +56,16 @@ waker --(command sink)--> ligand-pewter-wake (stdin: job JSON)
 - Sink config: `{"type": "command", "argv": ["ligand-pewter-wake"], "timeout": 30}`. `ligand-pewter-wake` is a small stdlib script
   (`server/bin/ligand-pewter-wake`) that reads the job from stdin and posts it unchanged; no shell, no parsing of message text.
   The waker's text (the last argument) is never read. `LIGAND_URL` (default `http://127.0.0.1:8790`), `LIGAND_PEWTER_KEY`
-  (default `/run/ligand-pewter/key`), or `--url=`/`--key=` before the text; it refuses a key file that others can read, and exits
-  1 unless ligand answered 2xx.
+  (default `/run/ligand-pewter/key`), or `--url=`/`--key=` before the text; it refuses a key file with group-write or any world
+  bits (`& 0o027`), and exits 0 only on a 200 (every entry got a verdict), 1 otherwise (the waker retries those).
 - New endpoint `POST /api/pewter/wake`. Why HTTP and not a CLI on the database (`ligand-admin`): a turn has to be started by the
   running `Runner` (locks, `held`, delivery, SSE), which only the server process has.
-- Key: a participant `pewter-waker` with its own trust level `"pewter"`, made like the board's door (`Board.open_door`), but the key
-  file is `0600` and owned by the waker's user, not world-readable. In `_dispatch`, that trust may call `POST /api/pewter/wake`
+- Key: a participant `pewter-waker` with its own trust level `"pewter"`, made like the board's door (`Board.open_door`), but not
+  world-readable (Mica's handover, no chown): the key lives in a setgid directory, `/run/ligand-pewter` (mode 2750, owner
+  `ligand`, group `pewter-wake`, made by systemd tmpfiles; the waker's user is in `pewter-wake`). Ligand writes the file 0640
+  (fchmod on the fd, `O_NOFOLLOW`, atomic replace) and the file takes the directory's group. In `_dispatch`, that trust may call `POST /api/pewter/wake`
   and nothing else (as the door is held to `/api/board/posts`), and only that trust may call it (not even the owner's key).
-  Config `"wake_key": {"path": "/run/ligand-pewter/key", "owner": "<the waker's user>"}`; a new key at each start, as the door.
+  Config `"wake_key": {"path": "/run/ligand-pewter/key"}`; a new key at each start, as the door.
 - Projects are an allowlist in config: `"pewter": {..., "projects": {"ligand": {"path": "~/src/ligand", "model": "...",
   "sandbox": true}}}`. `@ligand:<name>` for a name not in the list is refused; a message can never name a folder.
 
@@ -81,6 +83,12 @@ For each `(project, room, thread root)` the server keeps the session it started 
   $abc). Read them with pewter_read(room="!r:server", since=...) and answer with pewter_post`. Never the message bodies (the waker
   doesn't send them): the session reads them itself, with `untrusted_input` on the call.
 - Wakes without `ligand` (plain mentions of the ligand account) start nothing; `pewter_inbox` has them for the next session.
+- **Thread follow-ups** (waker 644ca1c): a person's reply in a thread the waker tracks, that doesn't name `@ligand:<project>`
+  again, comes as `job["events"]` entries `{"room", "event_id", "sender", "thread", "projects": [...]}`. These only **resume**:
+  for each project, if `pewter_session:<project>:<room>:<thread>` names a live session that `wake_blocked` doesn't hold, the
+  pointer line goes in (same `client_id`). Never a new session. Checked like the rest with ligand's token: the event is a
+  message, not an edit, not ligand's own, its sender has power ≥ 50, and Pewter says it is in that thread
+  (`m.relates_to` `m.thread` = `thread`). Verdicts: `resumed`, `duplicate`, `no_session`, `refused`, `blocked`.
 
 ### Config, all of it
 
@@ -88,7 +96,7 @@ For each `(project, room, thread root)` the server keeps the session it started 
 "pewter": {"homeserver": "https://pewter.intentiondense.net", "token": "file:/run/credentials/ligand.service/pewter_token",
            "owner": "sylvia",
            "projects": {"ligand": {"path": "~/src/ligand", "model": "deepseek-v4.1-flash", "sandbox": true}},
-           "wake_key": {"path": "/run/ligand-pewter/key", "owner": "<the waker's user>"}}
+           "wake_key": {"path": "/run/ligand-pewter/key"}}
 ```
 
 `owner` defaults to the top-level `owner`; `model` to the first model; `sandbox` to false. Project names are lowercase letters,
@@ -96,11 +104,12 @@ digits, `-` and `_`. Without `projects` the endpoint answers 503 and nothing wak
 
 ### What the endpoint answers
 
-`{"results": [...]}`, one per (entry, project): `project`, `room`, `event_id`, then `result` and its details:
-`started`/`resumed`/`duplicate` (+ `session`, `thread`, `sender`), `refused` (+ `reason`; logged as `pewter.wake_refused` with
-the sender and room), `blocked` (+ `reason`, `session`: see below), `error` (+ `reason`: Pewter unreachable, or no owner). HTTP 200
-if anything was started, resumed or was a duplicate (or the job had no `ligand`); otherwise 502 if Pewter couldn't be asked
-(the waker may retry: duplicates are caught), else 403.
+`{"results": [...]}`, one per (entry, project), `ligand` entries then `events` (those with `"follow_up": true`): `project`,
+`room`, `event_id`, then `result` and its details: `started`/`resumed`/`duplicate` (+ `session`, `thread`, `sender`), `no_session`
+(follow-ups), `refused` (+ `reason`; logged as `pewter.wake_refused` with the sender and room), `blocked` (+ `reason`, `session`:
+see below), `error` (+ `reason`: Pewter unreachable, or a session couldn't be made). HTTP 200 when every entry got a verdict,
+refusals included: the waker retries a failed sink, and a retry would only log the same refusal again (Mica's review). 502 only
+if some entry hit an `error` (worth a retry: duplicates are caught). A wrong key stays 401/403 with `{"error": ...}`.
 
 ### Who may trigger it (Mica's rule, review #513 item 11)
 
@@ -112,7 +121,8 @@ Only the admin (power level 100) and moderators (50) may make ligand start **or*
 - Ligand does not take `allowed` on trust. Before starting anything it fetches, with its own token, the room's
   `m.room.power_levels` and `m.room.create` (creators, room v12+) and the event itself (`GET /rooms/{room}/event/{event_id}`), and
   checks that the event's real sender has power ≥ 50 in that room and that the event names `@ligand:<project>`. A wake from a
-  member or guest, or one that doesn't check out, is refused (HTTP 403, logged as an event with the sender and room), and nothing
+  member or guest, or one that doesn't check out, is refused (logged as an event with the sender and room; the HTTP answer is
+  still 200, see above), and nothing
   is posted back to Pewter, so a refusal can't be turned into a loop.
 - Hop limits stay the waker's (3 agent hops without a human); a moderator *agent* (Weft, Mica) can still trigger a spawn, so the
   `wake_blocked` cap above is the backstop on ligand's side.
@@ -140,9 +150,7 @@ Only the admin (power level 100) and moderators (50) may make ligand start **or*
   pewter_read(room="<room>", since="<the event before it>") and answer with pewter_post(room="<room>", text=..., thread="<root>").`
   The event before comes from `/context`; without it, `pewter_read(room=...)` alone. Room, event ids and sender are checked
   against strict patterns first; the label (alias or name) is cleaned and cut to 80 characters.
-- The key file: ligand runs as its own user, and giving a file to another user needs `CAP_CHOWN`. Without it, the key stays
-  0600 and ligand's (a warning at start), so the waker can't read it and wakes fail with an error in the waker's log, never by
-  widening the file. How tin hands it over is open (see deploy/nix/ligand.nix).
+- The key file: no chown (ligand would need `CAP_CHOWN`); the setgid directory hands it over (above, and deploy/nix/ligand.nix).
 
 ### Settled (Mica, letter #537)
 

@@ -40,14 +40,17 @@ let
     # the board (docs/wire.md): takes over agent-board's posts at the first start; `door` is the key that the `board` command uses
     board = { import = "~/.local/share/agent-board/board.db"; door = "/run/ligand-board/key"; };
     # Pewter (docs/pewter.md): tools for sessions, and the waker's wake sink. Not on yet: needs the sops secret
-    # pewter_ligand_token (LoadCredential = "pewter_token:..."), RuntimeDirectory "ligand-pewter" (0700, not seen by
-    # sandboxes), and a way to hand the 0600 wake key to the waker's user (ligand can't chown without CAP_CHOWN).
+    # pewter_ligand_token (LoadCredential = "pewter_token:..."), and the wake key's directory, setgid so that the key
+    # (written 0640 by ligand, no chown) takes the waker's group (sandbox.py hides the directory; with ProtectSystem it
+    # also needs a ReadWritePaths entry):
+    #   users.groups.pewter-wake.members = [ "<the waker's user>" ];
+    #   systemd.tmpfiles.rules = [ "d /run/ligand-pewter 2750 ligand pewter-wake -" ];
     # pewter = {
     #   homeserver = "https://pewter.intentiondense.net";
     #   token = "file:/run/credentials/ligand.service/pewter_token";
     #   owner = "sylvia";
     #   projects.ligand = { path = "~/src/ligand"; model = "deepseek-v4.1-flash"; sandbox = true; };
-    #   wake_key = { path = "/run/ligand-pewter/key"; owner = "<the waker's user>"; };
+    #   wake_key.path = "/run/ligand-pewter/key";
     # };
     sandbox_ro_paths = [ "~/.agents/skills" ];  # skills (docs/wire.md) are readable in sandboxes too
     sandboxes = true;  # opt-in bwrap sessions with reviewed merge (enabled 2026-12-15 after six review rounds)
