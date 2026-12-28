@@ -1,0 +1,233 @@
+"""The Pewter wake sink (docs/pewter.md, "Wake sink"): `@ligand:<project>` in a Pewter message starts or resumes a session.
+
+    waker --(command sink)--> server/bin/ligand-pewter-wake (job JSON on stdin)
+          --> POST /api/pewter/wake (Bearer: the wake key, trust "pewter") --> here --> Runner
+
+Nothing the waker says is taken on trust: for every entry the event, the room's m.room.create and m.room.power_levels are
+fetched with ligand's own Pewter token, and only a message that really names @ligand:<project>, from someone with power >= 50
+in that room (room v12+: the creators outrank everyone), for a project in config `pewter.projects`, gets through. A refusal is
+logged as an event (`pewter.wake_refused`) and nothing is posted back to Pewter, so it can't be turned into a loop.
+
+The session gets a pointer, never the message text: it reads the room itself (pewter_read, flagged untrusted_input)."""
+from __future__ import annotations
+
+import os
+import re
+import threading
+
+from . import pewter as PW
+from .store import new_id
+
+WAKER = "pewter-waker"     # the participant behind the wake key
+TRUST = "pewter"           # may call POST /api/pewter/wake and nothing else (server.py _dispatch)
+MIN_POWER = 50             # moderators and the admin (Mica's rule, review #513 item 11)
+MAX_ENTRIES = 20           # per job
+SETTING = "pewter_session:{project}:{room}:{root}"
+# the waker's own pattern (rooms project, server/waker/rules.py LIGAND), so both sides find the same names
+LIGAND = re.compile(r"(?<![\w@/.])@ligand:([A-Za-z0-9][\w.-]{0,63})")
+ROOM_ID = re.compile(r"^![A-Za-z0-9._~+/=:-]{1,255}$")      # v12 room ids have no :server
+EVENT_ID = re.compile(r"^\$[A-Za-z0-9._~+/=:-]{1,255}$")
+USER_ID = re.compile(r"^@[a-z0-9._=/+-]+:[A-Za-z0-9.-]+(?::\d+)?$")
+LEGACY_ROOM_VERSIONS = {str(v) for v in range(1, 12)}        # as the waker: anything else has privileged creators
+
+
+def open_key(store, conf: dict) -> None:
+    """A fresh key for the waker at each start, as the board's door, but not readable by everyone: 0640 in a setgid
+    directory (on tin /run/ligand-pewter: 2750, owner ligand, group pewter-wake, made by systemd tmpfiles), so the file takes
+    the directory's group and the waker's user, in that group, can read it. No chown (that would need CAP_CHOWN)."""
+    path = conf["path"]
+    key = store.door_key(WAKER, trust=TRUST, display="the Pewter waker")
+    tmp = f"{path}.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
+    try:
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(fd, 0o640)      # whatever the umask (ligand's is 0077)
+            f.write(key + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class Refused(Exception):
+    """A wake that doesn't check out: 403, logged, nothing posted."""
+
+
+def power(state: list[dict], user: str) -> float:
+    """`user`'s power level in a room, from its state events. Room v12+: the m.room.create sender and additional_creators
+    outrank everyone and aren't listed in m.room.power_levels."""
+    def find(t):
+        return next((e for e in state if isinstance(e, dict) and e.get("type") == t and e.get("state_key") == ""), None)
+    create, pl = find("m.room.create"), find("m.room.power_levels")
+    c = (create or {}).get("content") or {}
+    if create and str(c.get("room_version", "1")) not in LEGACY_ROOM_VERSIONS:
+        extra = c.get("additional_creators") if isinstance(c.get("additional_creators"), list) else []
+        if user in {create.get("sender"), *[u for u in extra if isinstance(u, str)]}:
+            return float("inf")
+    if pl is None:   # no power levels at all: the creator has 100 (spec), everyone else 0
+        return 100 if create and user == (c.get("creator") or create.get("sender")) else 0
+    pc = pl.get("content") or {}
+    users = pc.get("users") if isinstance(pc.get("users"), dict) else {}
+    try:
+        return int(users.get(user, pc.get("users_default", 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def names(body: str) -> set[str]:
+    """The projects a message names (a full stop after the name is the sentence's, not the name's)."""
+    return {n.rstrip(".") for n in LIGAND.findall(PW.clean(body))}
+
+
+class Wake:
+    def __init__(self, api):
+        self.api, self.store, self.runner = api, api.store, api.runner
+        self._locks: dict[str, threading.Lock] = {}
+        self._guard = threading.Lock()
+
+    def _lock(self, key: str) -> threading.Lock:
+        with self._guard:
+            return self._locks.setdefault(key, threading.Lock())
+
+    # ---- the endpoint ------------------------------------------------------------------------------------------------
+    def handle(self, me: dict, job: dict):
+        pw = self.runner.pewter
+        if me.get("trust") != TRUST:
+            return 403, {"error": "only the Pewter waker's key may wake sessions"}
+        if pw is None or not pw.projects:
+            return 503, {"error": "Pewter wakes aren't set up here (config pewter.projects)"}
+        if not isinstance(job, dict):
+            return 400, {"error": "the body must be the waker's job (a JSON object)"}
+        # `ligand`: messages naming @ligand:<project> (start or resume); `events`: follow-ups in a thread ligand is answering,
+        # from people, that don't name it again (resume only: these never start a session)
+        out = []
+        for field, follow in (("ligand", False), ("events", True)):
+            entries = job.get(field) or []
+            if not isinstance(entries, list):
+                return 400, {"error": f"job.{field} must be a list"}
+            if len(entries) > MAX_ENTRIES:
+                return 400, {"error": f"at most {MAX_ENTRIES} {field} entries in one job"}
+            for e in entries:
+                projects = e.get("projects") if isinstance(e, dict) else None
+                for project in (projects if isinstance(projects, list) and projects else [None]):
+                    out.append(self.one(pw, me, e if isinstance(e, dict) else {}, project, follow))
+        # every entry with a verdict (refused and blocked too) is 200: the waker retries a failed sink, and a retry would
+        # only log the same refusal again. 502 only when Pewter couldn't be asked (or a session couldn't be made): worth a retry.
+        return (502 if any(r["result"] == "error" for r in out) else 200), {"results": out}
+
+    def one(self, pw: PW.Pewter, me: dict, e: dict, project, follow: bool = False) -> dict:
+        room, eid = e.get("room"), e.get("event_id")
+        res = {"project": project if isinstance(project, str) else None, "room": room if isinstance(room, str) else None,
+               "event_id": eid if isinstance(eid, str) else None, **({"follow_up": True} if follow else {})}
+        thread = e.get("thread") if follow else None
+        sender = e.get("sender") if isinstance(e.get("sender"), str) else None
+        try:
+            if isinstance(project, str):
+                project = project.rstrip(".")
+            if not isinstance(project, str) or project not in pw.projects:
+                raise Refused("unknown project")
+            if not isinstance(room, str) or not isinstance(eid, str) or not EVENT_ID.match(eid) or not PW._room_arg(room):
+                raise Refused("needs room and event_id")
+            if follow and not (isinstance(thread, str) and EVENT_ID.match(thread)):
+                raise Refused("needs thread")
+            room = pw.resolve(room)
+            if not ROOM_ID.match(room):
+                raise Refused("bad room id")
+            res["room"] = room
+            ev = pw.call("GET", f"/rooms/{PW.q(room)}/event/{PW.q(eid)}")
+            ev = ev if isinstance(ev, dict) else {}
+            sender = ev.get("sender") if isinstance(ev.get("sender"), str) else None
+            c = ev.get("content") if isinstance(ev.get("content"), dict) else {}
+            if ev.get("event_id") != eid or ev.get("type") != "m.room.message" or not sender or not USER_ID.match(sender):
+                raise Refused("not a message")
+            rel = c.get("m.relates_to") if isinstance(c.get("m.relates_to"), dict) else {}
+            if rel.get("rel_type") == "m.replace":    # an edit isn't a new message
+                raise Refused("an edit")
+            if sender == pw.user_id:
+                raise Refused("ligand's own message")
+            if follow:   # really in that thread (as Pewter says, not the waker)
+                if rel.get("rel_type") != "m.thread" or rel.get("event_id") != thread:
+                    raise Refused("not in that thread")
+            elif project not in names(c.get("body") if isinstance(c.get("body"), str) else ""):
+                raise Refused(f"the message doesn't name @ligand:{project}")
+            state = pw.call("GET", f"/rooms/{PW.q(room)}/state")
+            if not isinstance(state, list) or power(state, sender) < MIN_POWER:
+                raise Refused("sender isn't a moderator or admin of the room")
+        except Refused as x:
+            return self.refuse(me, res, sender, str(x))
+        except PW.MatrixError as x:
+            if x.status in (403, 404):    # ligand can't see that room or event: as good as not there
+                return self.refuse(me, res, sender, f"Pewter said {x.status} {x.errcode}")
+            return {**res, "result": "error", "reason": f"Pewter said {x.status} {x.errcode}"}
+        except PW.Unreachable:
+            return {**res, "result": "error", "reason": "Pewter unreachable"}
+        root = rel["event_id"] if rel.get("rel_type") == "m.thread" and isinstance(rel.get("event_id"), str) \
+            and EVENT_ID.match(rel["event_id"]) else eid
+        res.update(sender=sender, thread=root)
+        try:
+            with self._lock(f"{project}:{room}:{root}"):
+                return {**res, **self.deliver(pw, me, project, room, root, eid, sender, resume_only=follow)}
+        except (PW.MatrixError, PW.Unreachable) as x:
+            return {**res, "result": "error", "reason": str(x)[:200]}
+
+    def refuse(self, me, res, sender, why):
+        """Logged with who and where (the event's real sender once it was fetched, until then what the waker said)."""
+        self.store.emit("pewter.wake_refused", {**{k: res[k] for k in ("project", "room", "event_id")},
+                                                "sender": PW.clean(sender)[:300] if sender else None, "reason": why}, actor=me["id"])
+        return {**res, "result": "refused", "reason": why}
+
+    # ---- start or resume -----------------------------------------------------------------------------------------------
+    def deliver(self, pw, me, project, room, root, eid, sender, resume_only: bool = False) -> dict:
+        key = SETTING.format(project=project, room=room, root=root)
+        cid = "pewter:" + eid
+        sid = self.store.setting(key)
+        s = self.store.session(sid) if isinstance(sid, str) else None
+        if s and self.store.turn_by_client_id(sid, cid):
+            return {"result": "duplicate", "session": sid}
+        live = s and s["state"] != "ended" and not s.get("archived") \
+            and ((s.get("workspace_status") or {}).get("state") != "discarded")
+        if resume_only and not live:
+            return {"result": "no_session", **({"session": sid} if s else {})}
+        label = re.sub(r"\s+", " ", pw.label(room))[:80]
+        text = self.pointer(pw, room, label, sender, eid, root)
+        if live:
+            why = self.runner.jobs.wake_blocked(sid)
+            if why:   # not a second session beside one that is meant to stay still (a Stop, the cap, a paused swarm)
+                return {"result": "blocked", "reason": why, "session": sid}
+            code, r = self.api._input(me, s, sid, {"text": text, "client_id": cid, "delivery": "queue"})
+            if code >= 400:
+                return {"result": "blocked", "reason": r.get("reason") or r.get("error", "")[:200], "session": sid}
+            return {"result": "duplicate" if r.get("duplicate") else "resumed", "session": sid}
+        owner = self.store.instance_owner(pw.owner) if pw.owner else self.runner.project.owner()
+        if not owner or owner["kind"] != "human":
+            return {"result": "error", "reason": "no owner for Pewter sessions (config pewter.owner)"}
+        p = pw.projects[project]
+        body = {"title": f"Pewter: {label}", "placement": {"kind": "tin", "path": p["path"]}, "sandbox": p.get("sandbox") is True,
+                **({"model": p["model"]} if p.get("model") else {})}
+        no, new = self.api._new_session(owner, body)
+        if no:
+            return {"result": "error", "reason": str(no[1].get("error", ""))[:200]}
+        new = self.store.create_session(new, owner["id"])
+        self.store.set_setting(key, new["id"], actor=me["id"])
+        code, r = self.api._input(me, new, new["id"], {"text": text, "client_id": cid, "delivery": "queue"})
+        if code >= 400:
+            return {"result": "error", "reason": r.get("error", "")[:200], "session": new["id"]}
+        return {"result": "started", "session": new["id"]}
+
+    @staticmethod
+    def pointer(pw, room, label, sender, eid, root) -> str:
+        """Where to look, never what was said."""
+        since = None
+        try:   # the event before the mention, so that pewter_read(since=...) starts with it
+            before = pw.call("GET", f"/rooms/{PW.q(room)}/context/{PW.q(eid)}", params={"limit": 2}).get("events_before") or []
+            since = next((b["event_id"] for b in before if isinstance(b, dict) and isinstance(b.get("event_id"), str)
+                          and EVENT_ID.match(b["event_id"])), None)
+        except (PW.MatrixError, PW.Unreachable, ValueError, AttributeError):
+            pass
+        read = f'pewter_read(room="{room}", since="{since}")' if since else f'pewter_read(room="{room}")'
+        where = f"{label} [{room}]" if label != room else room
+        return (f"[pewter] new message in {where} from {sender} (event {eid}, thread {root}). "
+                f"Read it with {read} and answer with pewter_post(room=\"{room}\", text=..., thread=\"{root}\").")

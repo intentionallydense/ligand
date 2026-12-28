@@ -36,6 +36,7 @@ INVISIBLE = dict.fromkeys([*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x200
 MXID = re.compile(r"(?<![\w@])@[a-z0-9._=/+-]+:[A-Za-z0-9.-]+(?::\d+)?")
 SHORT = re.compile(r"(?<![\w@])@([a-z0-9._=/+-]+)(?![\w:-])")
 ROOM = re.compile(r"^[!#]?[^\s/]{1,255}$")
+PROJECT = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")   # the <name> in @ligand:<name>
 
 
 def clean(s) -> str:
@@ -69,6 +70,22 @@ class Pewter:
             raise ValueError('config pewter must be {"homeserver": "https://host", "token": "file:/path" | "env:NAME" | "secret:NAME"}')
         self.hs, self.token_spec = config["homeserver"].rstrip("/"), config["token"]
         self._uid: str | None = None
+        # the wake sink (pewter_wake.py, docs/pewter.md): which projects `@ligand:<name>` may start, whose sessions they are,
+        # and where the waker's key goes
+        projects = config.get("projects") or {}
+        if not isinstance(projects, dict) or not all(
+                isinstance(n, str) and PROJECT.match(n) and isinstance(p, dict) and isinstance(p.get("path"), str) and p["path"]
+                and isinstance(p.get("model", ""), str) and isinstance(p.get("sandbox", False), bool) for n, p in projects.items()):
+            raise ValueError('config pewter.projects must be {"name": {"path": "~/src/x", "model"?: "id", "sandbox"?: true}}, '
+                             'names of lowercase letters, digits, - and _')
+        self.projects: dict[str, dict] = projects
+        self.owner = config.get("owner")
+        if self.owner is not None and not isinstance(self.owner, str):
+            raise ValueError("config pewter.owner must be a participant handle")
+        wk = config.get("wake_key")
+        if wk is not None and not (isinstance(wk, dict) and isinstance(wk.get("path"), str) and wk["path"].startswith("/")):
+            raise ValueError('config pewter.wake_key must be {"path": "/abs/path"} (in a setgid directory: pewter_wake.open_key)')
+        self.wake_key: dict | None = wk
 
     def _token(self) -> str:
         from .provider import _read_key   # read at each call: a rotated token works without a restart
