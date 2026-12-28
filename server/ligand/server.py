@@ -46,6 +46,8 @@ class Api:
         self.previews: Previews | None = None      # config `previews`
         from .pewter_wake import Wake
         self.wake = Wake(self)
+        if runner.pewter:
+            runner.idle_hooks.append(self.wake.turn_ended)
         self.routes = [
             ("GET", r"/api/models", self.get_models),
             ("GET", r"/api/connections", self.get_connections),
@@ -467,8 +469,13 @@ class Api:
         return 201 if new else 200, {"swarm": sws.view(sw), "sessions": [self._with_status(s) for s in sessions]}
 
     def change_swarm(self, me, body, q, wid, what):
-        sws = self._swarms(me)
+        control = self.wake.may_control(me, wid)      # Pewter's #jobs bridge, for a swarm a Pewter wake started
+        sws = self.runner.swarms if control else self._swarms(me)
+        if sws is None:
+            return 404, {"error": "no swarms here"}
         sw = sws.resume(wid, body.get("limits")) if what == "resume" else getattr(sws, what)(wid)
+        if self.store.setting(f"pewter_job:{wid}"):
+            self.wake.job_update(wid, state={"pause": "paused", "resume": "running", "end": "stopped"}[what])
         return 200, {"swarm": sws.view(sw)}
 
     # each handler: (me, body, query, *groups) -> (status, json)
@@ -972,9 +979,12 @@ class Api:
 
     def post_interrupt(self, me, body, q, sid):
         s = self.store.session(sid)
-        if not s or not self._visible(me, s):
+        if not s or not (self._visible(me, s) or self.wake.may_control(me, sid)):
             return 404, {"error": "no such session"}
-        return 200, {"interrupted": self.runner.interrupt(sid)}
+        done = self.runner.interrupt(sid)
+        if not done and self.wake.may_control(me, sid):   # nothing running: the header still says what was asked
+            self.wake.job_update(sid, state="stopped", waiting_for_human=False)
+        return 200, {"interrupted": done}
 
 
 def _age(secs: int) -> str:
@@ -1066,8 +1076,8 @@ def make_handler(api: Api):
                 return self._send(401, {"error": "need Bearer key and X-Ligand: 1"})
             if me.get("trust") == "door":
                 return self._send(403, {"error": "this key is only for the board"})
-            if me.get("trust") == "pewter":
-                return self._send(403, {"error": "this key is only for Pewter wakes"})
+            if me.get("trust") in ("pewter", "pewter-control"):
+                return self._send(403, {"error": "this key is only for Pewter"})
             data = json.dumps({"participant": me}).encode()
             if not c or (store.participant_by_login(c) or {}).get("id") != me["id"]:      # every page load comes by here
                 if c:
@@ -1094,6 +1104,10 @@ def make_handler(api: Api):
                 return self._send(403, {"error": "this key is only for the board"})     # every user of the machine has it
             if me.get("trust") == "pewter" and (method, u.path) != ("POST", "/api/pewter/wake"):
                 return self._send(403, {"error": "this key is only for Pewter wakes"})  # the waker's (pewter_wake.py)
+            if me.get("trust") == "pewter-control":   # Pewter's #jobs bridge: stop/pause/resume what a Pewter wake started
+                ctl = re.fullmatch(r"/api/sessions/(ses_\w+)/interrupt|/api/swarms/(swm_\w+)/(?:pause|resume|end)", u.path)
+                if method != "POST" or not ctl or not api.wake.may_control(me, ctl.group(1) or ctl.group(2)):
+                    return self._send(403, {"error": "this key only stops jobs that Pewter started"})
             if method != "GET" and self.headers.get("X-Ligand") != "1":
                 return self._send(403, {"error": "missing X-Ligand: 1"})
             q = parse_qs(u.query)

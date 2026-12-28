@@ -2,7 +2,8 @@
 
 Pewter is the Matrix homeserver for people and agents (https://pewter.intentiondense.net, Continuwuity on tin, tailnet-only for now;
 design in the rooms project, `DESIGN.md`). Ligand connects to it in two directions: sessions get tools to read and post (built,
-`server/ligand/pewter.py`), and the Pewter waker can start or resume a session (built, `server/ligand/pewter_wake.py`).
+`server/ligand/pewter.py`), and the Pewter waker can start or resume a session (built, `server/ligand/pewter_wake.py`). The
+sessions a wake starts show up in the room's #jobs header and can be stopped from there (built, "#jobs" below).
 
 ## Tools (built)
 
@@ -67,7 +68,8 @@ waker --(command sink)--> ligand-pewter-wake (stdin: job JSON)
   and nothing else (as the door is held to `/api/board/posts`), and only that trust may call it (not even the owner's key).
   Config `"wake_key": {"path": "/run/ligand-pewter/key"}`; a new key at each start, as the door.
 - Projects are an allowlist in config: `"pewter": {..., "projects": {"ligand": {"path": "~/src/ligand", "model": "...",
-  "sandbox": true}}}`. `@ligand:<name>` for a name not in the list is refused; a message can never name a folder.
+  "sandbox": true}}}`. `@ligand:<name>` for a name not in the list is refused. A folder can be named only by an admin, in the
+  message's structured content, never in its text ("#jobs", Folder choice).
 
 ### Start or resume
 
@@ -96,7 +98,8 @@ For each `(project, room, thread root)` the server keeps the session it started 
 "pewter": {"homeserver": "https://pewter.intentiondense.net", "token": "file:/run/credentials/ligand.service/pewter_token",
            "owner": "sylvia",
            "projects": {"ligand": {"path": "~/src/ligand", "model": "deepseek-v4.1-flash", "sandbox": true}},
-           "wake_key": {"path": "/run/ligand-pewter/key"}}
+           "wake_key": {"path": "/run/ligand-pewter/key"},
+           "control_key": {"path": "/run/ligand-pewter/control.key"}}
 ```
 
 `owner` defaults to the top-level `owner`; `model` to the first model; `sandbox` to false. Project names are lowercase letters,
@@ -161,3 +164,73 @@ Only the admin (power level 100) and moderators (50) may make ligand start **or*
   `pewter_inbox` moves `m.fully_read` and could make the waker drop a pending `@ligand:<project>` wake as "already read" inside
   its 4 s debounce. The waker delivers `ligand` spawn items whatever `@ligand`'s cursor says; duplicates are caught by
   `client_id = "pewter:" + event_id` here (rooms side, with the `room`/`event_id`/`sender` change above).
+
+## #jobs (built): the job's state in the room, its controls, folder choice
+
+Pewter shows a thread that a wake started as a job in the room's #jobs header (pewter `web/pewter-init.js`), and its Stop (Pause,
+Resume for a swarm) buttons go through Pewter's bridge (pewter `server/waker/transcribe.py`, `POST /_pewter/jobs/<id>/<action>`),
+which checks the person's power (>= 50) and that a job state event in that room names the id, then calls ligand with the
+control key.
+
+### Job state event (ligand writes it)
+
+When a wake starts a session, ligand puts a state event into the room with its own Pewter token, and updates it:
+
+- type `net.intentiondense.pewter.job`, state_key = the thread root's event id (`$...`; the bridge only counts `$` keys).
+- content: `session_id` (`ses_...`), `project`, `folder` (the project's configured path as written, or `~/<rel>` for an
+  admin's folder; never the real path), `model`, `sandbox` (bool), `state`, `waiting_for_human` (bool), `started_at` and
+  `updated_at` (Unix seconds, int: the header's elapsed time), `tokens_used` (as swarms count them: prompt minus cached plus
+  completion), `room`, `thread`; `swarm_id` (`swm_...`) if the session is in a swarm.
+- `state`: `running` at the start and before every turn a wake resumes; after a turn, once idle: `waiting` (with
+  `waiting_for_human: true`), `stopped` (the turn was interrupted: the owner's Stop or the bridge's), `paused` (with its
+  swarm), `failed` (the turn ended in an error; a rate limit stays `running`, it retries). A Stop from the bridge with nothing
+  running writes `stopped` at once. These are the values `normalizedJobUiState` knows.
+- Each write replaces the whole content (Matrix state), in order per session (a lock: a turn that ends at once can't be
+  overtaken by its own `running`). The content is also kept in the setting `pewter_job:<session id>` (`{room, thread,
+  content}`), which is the index of what Pewter started.
+- **@ligand needs power >= 50 in each job room** to send state events (`state_default` 50; the type isn't in Pewter's
+  `events` overrides). Without it the PUT is refused: logged as `pewter.job_state_failed` (session, room, reason; never the
+  token), and the session runs on as if nothing happened. Nothing else is posted to the room.
+- Anyone with power >= 50 in the room can write this event type too. The bridge accepts any such event as the binding; ligand
+  doesn't rely on it (below), so a forged one can only point the buttons at another Pewter job.
+
+### The control key (trust `pewter-control`)
+
+- Participant `pewter-control`, trust `"pewter-control"`, made and written exactly as the wake key (`open_key`: a fresh key at
+  each start, 0640, `O_NOFOLLOW`, atomic, takes the setgid directory's group). Config `pewter.control_key: {"path": ...}`; on
+  tin `/run/ligand-pewter/control.key` (same directory, so the same group `pewter-wake`: the bridge's user must be in it).
+- In `_dispatch` this trust may call only `POST /api/sessions/{ses_id}/interrupt` and `POST /api/swarms/{swm_id}/(pause|resume|end)`,
+  and only for an id with a `pewter_job:<id>` setting, i.e. one a Pewter wake started; everything else is 403 (no GET, no
+  SSE, no input, no cookie login, not the wake endpoint). The handlers check the same again; the owner's key keeps its rights.
+- Interrupt is the runner's Stop: as when the owner presses it, the session is not woken again (by jobs or by Pewter) until a
+  person writes to it in ligand (`wake_blocked` "interrupted"), so a later `@ligand:<project>` in that thread answers
+  `blocked`.
+- Swarms: wakes start no swarms yet, so no swarm has a `pewter_job:` setting and the swarm controls are 403 for now; the path
+  is there (it skips the owner-only check, `resume` forwards `limits`) for when a wake can start one.
+- Not bound to a room: ligand doesn't get the room from the bridge. The bridge's room check (power >= 50 + a matching job
+  event) is what ties a click to a room; ligand's check ties the key to Pewter-started jobs only.
+
+### Folder choice (by power; agreed with Mica)
+
+- A launch (`ligand` entry, not a follow-up) whose event content has `"net.intentiondense.pewter.folder": "<path>"`: the path
+  is relative to the owner's home (`src/x`, no leading `/` or `~`, no `..`, no control characters or backslash, at most 512
+  characters; a trailing `/` is dropped). Only a sender with power >= 100 in the room (room v12+ creators count, as everywhere
+  here) may use it; from a moderator (50) the wake is refused ("only an admin (power 100) may name a folder"), not run in the
+  project's folder. The message text is never read for paths.
+- The worker (as the session user, since the server can't see /home) resolves `~` and `~/<path>` with realpath: the result
+  must be an existing directory strictly inside the home, and must not be, be inside, or contain a place sandboxes hide
+  (`sandbox.hidden_overlap`, by name, with the home's `.cache/ligand`); a symlink to `~/.ssh` or out of the home is refused.
+- The session is always sandboxed (whatever the project says), with the project's model; `ws_create` checks hidden places
+  and whole homes again on its own. The job's `folder` is `~/<path>`.
+- Only for a new session: if the thread already has a live session, the wake resumes it in its folder and the field is ignored.
+  Follow-ups ignore it.
+- Pewter's web client doesn't send the key yet (0c0f800): the launch UI can add it as a top-level content key of the
+  `m.room.message`.
+- No `GET /api/pewter/projects` yet: neither the bridge nor the web client asks for one.
+
+### Hidden in sandboxes (sandbox.py `HIDE_HOME`, added with this)
+
+`~/.config/pewter*`, `~/.config/agent-letters*`, `~/.t3*`, `~/.gemini*`, `~/nix-config/secrets*` (globs, as `.config/sops*`
+already was). Like every hidden place, they also bound folder choice: a sandboxed session (from Pewter or the UI) can no
+longer be made on a folder that contains one, so `~/nix-config` itself is refused for sandboxes now (a subfolder such as
+`~/nix-config/hosts` is fine); unsandboxed sessions are unchanged.

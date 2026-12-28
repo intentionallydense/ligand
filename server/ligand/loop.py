@@ -343,6 +343,7 @@ class Runner:
         self.saw: dict[str, int] = {}                 # session -> last item seq in the running turn's latest request
         self.empty: dict[str, int] = {}               # session -> empty replies in a row in the running turn
         self.failed: dict[str, str] = {}              # session -> why the running turn's last model call failed
+        self.idle_hooks: list = []                     # f(sid, turn id, failed) after a turn, once idle, in a thread of its own
         self.fails: dict[str, int] = {}               # session -> failed turns in a row since a person started one
         self.hook_floor: dict[str, int] = {}          # session -> first item seq of the running turn
         self.store = store
@@ -1118,6 +1119,9 @@ class Runner:
                 idle = sid not in self.active
             if idle and self.swarms:
                 self.swarms.went_idle(sid, turn["id"])
+            if idle:
+                for f in self.idle_hooks:   # e.g. Pewter's #jobs header (pewter_wake.Wake.turn_ended): network, so not here
+                    self.store.spawn(f, (sid, turn["id"], failed), name=f"idle-{sid}")
             self.finishing.discard(sid)
             M.changed(self.store, sid)
 

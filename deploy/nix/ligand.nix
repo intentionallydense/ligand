@@ -51,6 +51,7 @@ let
     #   owner = "sylvia";
     #   projects.ligand = { path = "~/src/ligand"; model = "deepseek-v4.1-flash"; sandbox = true; };
     #   wake_key.path = "/run/ligand-pewter/key";
+    #   control_key.path = "/run/ligand-pewter/control.key";   # Pewter's #jobs bridge (its user in pewter-wake too)
     # };
     sandbox_ro_paths = [ "~/.agents/skills" ];  # skills (docs/wire.md) are readable in sandboxes too
     sandboxes = true;  # opt-in bwrap sessions with reviewed merge (enabled 2026-12-15 after six review rounds)

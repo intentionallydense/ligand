@@ -86,6 +86,10 @@ class Pewter:
         if wk is not None and not (isinstance(wk, dict) and isinstance(wk.get("path"), str) and wk["path"].startswith("/")):
             raise ValueError('config pewter.wake_key must be {"path": "/abs/path"} (in a setgid directory: pewter_wake.open_key)')
         self.wake_key: dict | None = wk
+        ck = config.get("control_key")   # #jobs controls (Pewter's /_pewter/jobs bridge): pewter_wake.CONTROL
+        if ck is not None and not (isinstance(ck, dict) and isinstance(ck.get("path"), str) and ck["path"].startswith("/")):
+            raise ValueError('config pewter.control_key must be {"path": "/abs/path"} (in a setgid directory: pewter_wake.open_key)')
+        self.control_key: dict | None = ck
 
     def _token(self) -> str:
         from .provider import _read_key   # read at each call: a rotated token works without a restart
