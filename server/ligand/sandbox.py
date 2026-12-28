@@ -41,7 +41,9 @@ CACHE_ROOT = "~/.cache/ligand"
 HIDE_HOME = (".ssh", ".gnupg", ".config/sops*", ".password-store", ".local/share/keyrings", ".config/gh",
              ".aws", ".kube", ".config/rclone", ".config/age", ".config/hub", ".netrc", ".git-credentials",
              ".config/git/credentials", ".pypirc", ".npmrc", ".docker/config.json", ".claude/.credentials.json",
-             ".codex/auth.json", ".local/share/opencode/auth.json", ".config/with-secret")
+             ".codex/auth.json", ".local/share/opencode/auth.json", ".config/with-secret",
+             # Pewter's and the letters' credentials, T3's and Gemini's state, the nix config's secrets (sops files)
+             ".config/pewter*", ".config/agent-letters*", ".t3*", ".gemini*", "nix-config/secrets*")
 HIDE_SYSTEM = ("/run/secrets", "/run/secrets.d", "/run/secrets-for-users", "/run/credentials", "/run/agenix",
                "/run/agenix.d", "/run/keys", "/var/lib/sops-nix", "/var/lib/ligand", "/srv/app-tray",
                # sockets that would let the sandbox act outside it: the user's session bus, gpg/ssh agents

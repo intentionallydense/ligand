@@ -209,6 +209,30 @@ class BwrapArgv(unittest.TestCase):
         self.assertNotIn(os.path.join(home, "src"), got)
         self.assertNotIn(os.path.join(home, ".aws"), got)                # only what exists (mount points)
 
+    def test_secret_paths_pewter_letters_t3_gemini_nix(self):
+        """Pewter's and the letters' credentials, T3's and Gemini's state, nix-config's secrets: hidden, globs included."""
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, True)
+        hidden = (".config/pewter", ".config/pewter-cli", ".config/agent-letters", ".config/agent-letters.d", ".t3",
+                  ".t3code", ".gemini", ".gemini-cli", "nix-config/secrets", "nix-config/secrets.yaml")
+        for d in hidden + ("nix-config/hosts", ".config/nvim", "src/gemini"):
+            os.makedirs(os.path.join(home, d))
+        got = dict(SB.secret_paths(home, uid=12345))
+        for d in hidden:
+            self.assertIn(os.path.join(home, d), got, d)
+        for d in ("nix-config/hosts", "nix-config", ".config/nvim", "src/gemini"):
+            self.assertNotIn(os.path.join(home, d), got, d)
+
+        def f(p):
+            return SB.hidden_overlap(p, "/home/u/.cache/ligand", "/home/u", 1000)
+        for p, want in (("/home/u/.config/pewter", "is /"), ("/home/u/.config/pewter-cli/token", "is inside"),
+                        ("/home/u/.config/agent-letters", "is /"), ("/home/u/.t3", "is /"), ("/home/u/.t3code/x", "is inside"),
+                        ("/home/u/.gemini/oauth", "is inside"), ("/home/u/nix-config", "contains"),
+                        ("/home/u/nix-config/secrets", "is /"), ("/home/u/nix-config/secrets.yaml", "is /")):
+            self.assertTrue((f(p) or "").startswith(want), (p, f(p)))
+        for p in ("/home/u/nix-config/hosts", "/home/u/src/gemini", "/home/u/.config/nvim", "/home/u/t3"):
+            self.assertIsNone(f(p), p)
+
     def test_hook_scripts_and_ro_paths(self):
         home = os.path.realpath(tempfile.mkdtemp(dir="/var/tmp"))
         self.addCleanup(shutil.rmtree, home, True)

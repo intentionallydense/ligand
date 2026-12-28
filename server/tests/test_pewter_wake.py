@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from ligand import pewter_wake as PWW  # noqa: E402
 from ligand.loop import Runner  # noqa: E402
 from ligand.provider import Stub  # noqa: E402
-from ligand.server import serve  # noqa: E402
+from ligand.server import Api, serve  # noqa: E402
 from ligand.store import Store  # noqa: E402
 from test_pewter import GENERAL, ME, TOKEN, Fake, serve as serve_fake  # noqa: E402
 
@@ -42,10 +42,17 @@ class WakeFake(Fake):
         }
         self.rooms[NEW] = {"alias": None, "members": [ME, SYL, WEFT, GUEST], "events": []}
         self.calls = []
+        self.puts = []                  # job state events ligand wrote: (room, type, state_key, content)
+        self.state_forbidden = False    # as if @ligand had power 0 in the room
 
     def handle(self, method, path, query, body):
         self.calls.append((method, path))
         parts = path.split("/")
+        if method == "PUT" and len(parts) == 6 and parts[1] == "rooms" and parts[3] == "state":
+            if self.state_forbidden:
+                return 403, {"errcode": "M_FORBIDDEN", "error": "you don't have permission to post that to the room"}
+            self.puts.append((parts[2], parts[4], parts[5], body))
+            return 200, {"event_id": f"$state{len(self.puts)}"}
         if len(parts) == 4 and parts[1] == "rooms" and parts[3] == "state" and parts[2] in self.state:
             return 200, self.state[parts[2]]
         if len(parts) == 5 and parts[1] == "rooms" and parts[3] == "event":
@@ -127,6 +134,17 @@ class Base(unittest.TestCase):
 
     def refusals(self):
         return [d for _, t, _, d in self.store.events_after(0, limit=10000) if t == "pewter.wake_refused"]
+
+    def job_states(self, root, room=GENERAL):
+        return [c for r, t, k, c in self.fake.puts if (r, t, k) == (room, PWW.JOB_TYPE, root)]
+
+    def wait_state(self, root, want, room=GENERAL):
+        deadline = time.time() + 10
+        while time.time() < deadline and not (self.job_states(root, room) and self.job_states(root, room)[-1]["state"] == want):
+            time.sleep(0.02)
+        states = self.job_states(root, room)
+        self.assertTrue(states and states[-1]["state"] == want, [c["state"] for c in states])
+        return states[-1]
 
 
 class Wakes(Base):
@@ -324,6 +342,279 @@ class TheKey(Base):
                     {"wake_key": {"path": "relative"}}, {"owner": 3}):
             with self.assertRaises(ValueError):
                 PW.Pewter({**base, **bad})
+
+
+class JobState(Base):
+    """The #jobs header: a net.intentiondense.pewter.job state event, keyed by the thread root, written with ligand's token."""
+
+    def test_written_on_start_and_after_each_turn(self):
+        root = self.say(MICA, "@ligand:ligand go")
+        sid = self.wake(root)[1]["results"][0]["session"]
+        first = self.job_states(root)[0]
+        self.assertEqual({k: first[k] for k in ("session_id", "project", "folder", "model", "state", "thread", "room", "sandbox")},
+                         {"session_id": sid, "project": "ligand", "folder": self.work, "model": "stub", "state": "running",
+                          "thread": root, "room": GENERAL, "sandbox": False})
+        self.assertIsInstance(first["started_at"], int)
+        self.assertLessEqual(abs(first["started_at"] - time.time()), 5)
+        self.settle(sid)
+        done = self.wait_state(root, "waiting")
+        self.assertTrue(done["waiting_for_human"])
+        self.assertEqual(done["started_at"], first["started_at"])
+        self.assertIn("tokens_used", done)
+        self.assertEqual(self.store.setting(f"pewter_job:{sid}")["thread"], root)
+        reply = self.say(SYL, "@ligand:ligand more", thread=root)            # a resume says running again, then waiting
+        self.assertEqual(self.wake(reply, sender=SYL)[1]["results"][0]["result"], "resumed")
+        self.settle(sid)
+        self.wait_state(root, "waiting")
+        self.assertIn("running", [c["state"] for c in self.job_states(root)[1:]])
+        self.assertEqual(self.fake.sent, [])                                  # still no message posted
+
+    def test_a_refused_put_doesnt_touch_the_session(self):
+        self.fake.state_forbidden = True                                      # @ligand without power 50 in the room
+        root = self.say(MICA, "@ligand:ligand go")
+        code, r = self.wake(root)
+        self.assertEqual((code, r["results"][0]["result"]), (200, "started"))
+        sid = r["results"][0]["session"]
+        self.settle(sid)
+        self.assertTrue([i for i in self.store.items(sid) if i["type"] == "message" and i.get("role") == "assistant"])
+        deadline = time.time() + 10
+        failed = []
+        while time.time() < deadline and len(failed) < 2:
+            failed = [d for _, t, _, d in self.store.events_after(0, limit=10000) if t == "pewter.job_state_failed"]
+            time.sleep(0.02)
+        self.assertGreaterEqual(len(failed), 2)                               # at the start and after the turn: logged
+        self.assertEqual((failed[0]["session"], failed[0]["room"]), (sid, GENERAL))
+        self.assertNotIn(TOKEN, json.dumps(failed))
+
+    def test_sessions_not_from_pewter_write_nothing(self):
+        sid = self.req("POST", "/api/sessions", {"title": "t", "model": "stub", "placement": {"kind": "tin", "path": self.work}},
+                       key=self.syl_key)[1]["id"]
+        self.req("POST", f"/api/sessions/{sid}/input", {"text": "hi", "client_id": "c1"}, key=self.syl_key)
+        self.settle(sid)
+        time.sleep(0.2)
+        self.assertEqual(self.fake.puts, [])
+
+
+class InAHome(Base):
+    """An owner's home with places sandboxes hide, symlinks in and out, and what sessions were asked to be made in."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = os.path.realpath(os.path.join(self.tmp, "home"))
+        for d in ("src/a", "src/b", ".ssh/keys", "nix-config/secrets", "nix-config/hosts", ".config/pewter", ".gemini"):
+            os.makedirs(os.path.join(self.home, d))
+        os.symlink(os.path.join(self.home, ".ssh"), os.path.join(self.home, "sneaky"))
+        os.symlink(self.tmp, os.path.join(self.home, "out"))
+        open(os.path.join(self.home, "file"), "w").close()
+        old = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+        self.addCleanup(lambda: os.environ.__setitem__("HOME", old) if old else os.environ.pop("HOME"))
+        self.bodies = []
+        orig = Api._new_session
+
+        def record(api, owner, body):   # sandboxes are off in these tests: what was asked for is what counts
+            self.bodies.append(body)
+            return orig(api, owner, {**body, "sandbox": False})
+        mock.patch.object(Api, "_new_session", autospec=True, side_effect=record).start()
+        self.addCleanup(mock.patch.stopall)
+
+
+class Folders(InAHome):
+    """An admin (power 100, or a room v12 creator) may name a folder under the owner's home in the message's content;
+    a moderator may not; never a path from the text. Such a session is always sandboxed."""
+
+    def ask(self, sender, folder, room=GENERAL, body="@ligand:ligand work there"):
+        eid = self.fake.add(room, sender, body, **{PWW.FOLDER_KEY: folder})
+        return self.wake(eid, sender=sender, room=room)[1]["results"][0]
+
+    def test_admin_names_a_folder(self):
+        r = self.ask(SYL, "src/a")
+        self.assertEqual(r["result"], "started", r)
+        self.assertEqual(self.bodies[-1]["placement"]["path"], os.path.join(self.home, "src/a"))
+        self.assertIs(self.bodies[-1]["sandbox"], True)                             # forced on
+        self.assertEqual(self.job_states(r["thread"])[0]["folder"], "~/src/a")
+        self.assertIs(self.job_states(r["thread"])[0]["sandbox"], True)
+        r = self.ask(WEFT, "src/b/", room=NEW)                                       # a room v12 creator
+        self.assertEqual(r["result"], "started", r)
+        self.assertEqual(self.bodies[-1]["placement"]["path"], os.path.join(self.home, "src/b"))
+
+    def test_moderator_may_not(self):
+        r = self.ask(MICA, "src/a")
+        self.assertEqual((r["result"], r["reason"]), ("refused", "only an admin (power 100) may name a folder"))
+        self.assertEqual(self.store.sessions(), [])
+        self.assertEqual(self.refusals()[-1]["sender"], MICA)
+
+    def test_bad_folders_refused(self):
+        for folder in ("../x", "src/../../etc", "/etc", "~/src/a", "", "  ", ".ssh", ".ssh/keys", "sneaky", "sneaky/keys", "out",
+                       "nix-config", "nix-config/secrets", ".config/pewter", ".gemini", "missing", "file", "src/a\nx", 5,
+                       None, ["src/a"], ".", "x" * 600):
+            r = self.ask(SYL, folder)
+            self.assertEqual(r["result"], "refused", (folder, r))
+        self.assertEqual(self.store.sessions(), [])
+        self.assertEqual(self.bodies, [])
+
+    def test_paths_in_the_text_are_not_folders(self):
+        eid = self.say(SYL, "@ligand:ligand work in ~/src/a please")
+        r = self.wake(eid, sender=SYL)[1]["results"][0]
+        self.assertEqual(r["result"], "started")
+        self.assertEqual(self.bodies[-1]["placement"]["path"], self.work)        # the project's own folder
+        self.assertIs(self.bodies[-1]["sandbox"], False)
+
+    def test_a_failed_resume_doesnt_leave_it_running(self):
+        root = self.say(MICA, "@ligand:ligand start")
+        sid = self.wake(root)[1]["results"][0]["session"]
+        self.settle(sid)
+        self.wait_state(root, "waiting")
+        with mock.patch.object(Api, "_input", return_value=(409, {"error": "no"})):
+            r = self.wake(self.say(MICA, "@ligand:ligand again", thread=root))[1]["results"][0]
+        self.assertEqual(r["result"], "blocked")
+        last = self.job_states(root)[-1]
+        self.assertEqual((last["state"], last["waiting_for_human"]), ("waiting", True))
+
+    def test_a_follow_up_only_resumes(self):
+        root = self.say(MICA, "@ligand:ligand start")
+        sid = self.wake(root)[1]["results"][0]["session"]
+        self.settle(sid)
+        reply = self.fake.add(GENERAL, MICA, "and there", **{"m.relates_to": {"rel_type": "m.thread", "event_id": root},
+                                                              PWW.FOLDER_KEY: "src/a"})
+        job = {"events": [{"room": GENERAL, "event_id": reply, "sender": MICA, "thread": root, "projects": ["ligand"]}]}
+        r = self.req("POST", "/api/pewter/wake", job)[1]["results"][0]
+        self.assertEqual((r["result"], r["session"]), ("resumed", sid))
+        self.assertEqual(len(self.bodies), 1)
+
+
+class Picker(InAHome):
+    """GET /api/pewter/projects and /api/pewter/dirs: the control key or the owner; folders under the owner's home that
+    sandboxes don't hide, no dot-folders, no symlinks."""
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.join(self.home, "src/a/deep"))
+        os.makedirs(os.path.join(self.home, "Docs"))
+        os.symlink(os.path.join(self.home, "src"), os.path.join(self.home, "src-link"))   # inside, but a symlink: not listed
+        self.ctl_path = os.path.join(os.path.dirname(self.key_path), "control.key")
+        PWW.open_key(self.store, {"path": self.ctl_path}, PWW.CONTROL, PWW.CONTROL_TRUST, "Pewter's #jobs controls")
+        with open(self.ctl_path) as f:
+            self.ctl = f.read().strip()
+        self.runner.pewter.projects = {"ligand": {"path": os.path.join(self.home, "src/a")}, "other": {"path": "/opt/x"},
+                                       "tilde": {"path": "~/src/b"}}
+
+    def dirs(self, path=None, key=None):
+        from urllib.parse import quote
+        return self.req("GET", "/api/pewter/dirs" + (f"?path={quote(path)}" if path is not None else ""), key=key or self.ctl)
+
+    def test_projects(self):
+        code, r = self.req("GET", "/api/pewter/projects", key=self.ctl)
+        self.assertEqual((code, r), (200, {"projects": [{"name": "ligand", "folder": "~/src/a"}, {"name": "other", "folder": "/opt/x"},
+                                                        {"name": "tilde", "folder": "~/src/b"}]}))
+        self.assertEqual(self.req("GET", "/api/pewter/projects", key=self.syl_key)[0], 200)
+        self.assertEqual(self.req("GET", "/api/pewter/projects")[0], 403)                   # the wake key
+        mica_key = self.store.add_participant("mica", "human", "Mica")[1]                    # a person, not the owner
+        self.assertEqual(self.req("GET", "/api/pewter/projects", key=mica_key)[0], 403)
+        self.assertEqual(self.req("GET", "/api/pewter/dirs", key=mica_key)[0], 403)
+
+    def test_dirs(self):
+        code, r = self.dirs()
+        self.assertEqual((code, r), (200, {"path": "", "dirs": [{"name": "Docs", "path": "Docs"}, {"name": "src", "path": "src"}]}))
+        # not: .ssh/.gemini/.config (dot), nix-config (contains a hidden place), sneaky/out/src-link (symlinks), file
+        self.assertEqual(self.dirs("")[1], r)
+        self.assertEqual(self.dirs("src/")[1], {"path": "src", "dirs": [{"name": "a", "path": "src/a"}, {"name": "b", "path": "src/b"}]})
+        self.assertEqual(self.dirs("src/a")[1]["dirs"], [{"name": "deep", "path": "src/a/deep"}])
+        self.assertEqual(self.dirs("nix-config/hosts", key=self.syl_key), (200, {"path": "nix-config/hosts", "dirs": []}))
+
+    def test_dirs_refused(self):
+        for path in ("/", "/etc", "~", "~/src", "..", "src/../..", "../home", ".ssh", ".ssh/keys", "sneaky", "out", "nix-config",
+                     "nix-config/secrets", ".gemini", "missing", "file", "src\\a", "src/a\x01", "x" * 600):
+            code, r = self.dirs(path)
+            self.assertEqual(code, 400, (path, r))
+            self.assertNotIn(self.home, json.dumps(r))                                       # no real paths back
+        self.assertEqual(self.dirs("src-link")[1]["dirs"], [{"name": "a", "path": "src-link/a"}, {"name": "b", "path": "src-link/b"}])
+        # ^ a symlink that stays inside the home may be followed when named; out of it, never (`out` above)
+        self.assertEqual(self.req("POST", "/api/pewter/dirs", {}, key=self.ctl)[0], 403)
+
+
+class Control(Base):
+    """The #jobs bridge's key (trust "pewter-control"): stop (pause, resume) what a Pewter wake started, nothing else."""
+
+    def setUp(self):
+        super().setUp()
+        self.ctl_path = os.path.join(os.path.dirname(self.key_path), "control.key")
+        PWW.open_key(self.store, {"path": self.ctl_path}, PWW.CONTROL, PWW.CONTROL_TRUST, "Pewter's #jobs controls")
+        with open(self.ctl_path) as f:
+            self.ctl = f.read().strip()
+
+    def pewter_session(self):
+        root = self.say(MICA, "@ligand:ligand go")
+        sid = self.wake(root)[1]["results"][0]["session"]
+        self.settle(sid)
+        return root, sid
+
+    def test_key_file(self):
+        st = os.stat(self.ctl_path)
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o640)
+        self.assertEqual(st.st_gid, os.stat(os.path.dirname(self.ctl_path)).st_gid)
+        p = self.store.participant(PWW.CONTROL)
+        self.assertEqual((p["trust"], p["internal"]), ("pewter-control", True))
+        self.assertNotEqual(self.ctl, self.key)
+
+    def test_stops_a_pewter_session(self):
+        root, sid = self.pewter_session()
+        self.wait_state(root, "waiting")
+        code, r = self.req("POST", f"/api/sessions/{sid}/interrupt", {}, key=self.ctl)
+        self.assertEqual((code, r), (200, {"interrupted": False}))       # nothing was running
+        self.assertEqual(self.job_states(root)[-1]["state"], "stopped")
+        with mock.patch.object(self.runner, "interrupt", return_value=True) as it:   # a running turn: the runner's Stop
+            self.assertEqual(self.req("POST", f"/api/sessions/{sid}/interrupt", {}, key=self.ctl), (200, {"interrupted": True}))
+        it.assert_called_once_with(sid)
+
+    def test_nothing_else(self):
+        root, sid = self.pewter_session()
+        own = self.req("POST", "/api/sessions", {"title": "t", "model": "stub", "placement": {"kind": "tin", "path": self.work}},
+                       key=self.syl_key)[1]["id"]
+        for m, path in (("POST", f"/api/sessions/{own}/interrupt"),             # not started by Pewter
+                        ("POST", "/api/sessions/ses_NOPE/interrupt"), ("POST", "/api/swarms/swm_NOPE/end"),
+                        ("POST", "/api/swarms/swm_NOPE/pause"), ("GET", f"/api/sessions/{sid}"),
+                        ("POST", f"/api/sessions/{sid}/input"), ("PATCH", f"/api/sessions/{sid}"), ("GET", "/api/sessions"),
+                        ("POST", "/api/sessions"), ("GET", "/api/events"), ("POST", "/api/pewter/wake"), ("GET", "/api/me"),
+                        ("POST", "/api/auth/session"), ("POST", "/api/blobs"), ("GET", "/api/board/posts"),
+                        ("GET", "/api/participants"), ("GET", f"/api/sessions/{sid}/interrupt")):
+            self.assertEqual(self.req(m, path, {} if m != "GET" else None, key=self.ctl)[0], 403, (m, path))
+        self.assertEqual(self.req("POST", f"/api/sessions/{sid}/interrupt", {})[0], 403)          # not the wake key
+        self.assertEqual(self.req("POST", f"/api/sessions/{sid}/interrupt", {}, key=self.syl_key)[0], 200)   # the owner as ever
+        self.assertEqual(self.req("POST", f"/api/sessions/{own}/interrupt", {}, key=self.syl_key)[0], 200)
+        self.assertEqual(self.req("POST", "/api/pewter/wake", {"ligand": []}, key=self.ctl)[0], 403)
+        self.assertNotIn(PWW.CONTROL, json.dumps(self.req("GET", "/api/participants", key=self.syl_key)[1]))
+
+    def test_swarms_only_if_pewter_started_them(self):
+        wid = "swm_FROMPEWTER"
+        self.assertEqual(self.req("POST", f"/api/swarms/{wid}/pause", {}, key=self.ctl)[0], 403)
+        self.store.set_setting(f"pewter_job:{wid}", {"room": GENERAL, "thread": "$root", "content": {"swarm_id": wid}})
+        code, r = self.req("POST", f"/api/swarms/{wid}/pause", {}, key=self.ctl)   # past the gate; no board here, so no swarms
+        self.assertEqual(code, 404, r)
+        self.assertEqual(self.req("POST", f"/api/swarms/{wid}/pause", {}, key=self.syl_key)[0], 404)
+
+    def test_swarm_resume_never_raises_limits(self):
+        wid = "swm_FROMPEWTER"
+        self.store.set_setting(f"pewter_job:{wid}", {"room": GENERAL, "thread": "$root", "content": {"swarm_id": wid}})
+        sws = mock.Mock()
+        sws.view.return_value = {"id": wid}
+        with mock.patch.object(self.runner, "swarms", sws):
+            code, r = self.req("POST", f"/api/swarms/{wid}/resume", {"limits": {"tokens": 10**9, "hours": 99}}, key=self.ctl)
+            self.assertEqual(code, 200, r)
+            sws.resume.assert_called_once_with(wid, None)
+            sws.resume.reset_mock()
+            with mock.patch.object(Api, "_swarms", return_value=sws):          # the owner still may
+                self.assertEqual(self.req("POST", f"/api/swarms/{wid}/resume", {"limits": {"tokens": 5}}, key=self.syl_key)[0], 200)
+            sws.resume.assert_called_once_with(wid, {"tokens": 5})
+        self.assertEqual([c["state"] for r_, t, k, c in self.fake.puts if k == "$root"], ["running", "running"])
+
+    def test_config_checked(self):
+        from ligand import pewter as PW
+        with self.assertRaises(ValueError):
+            PW.Pewter({"homeserver": "https://pewter.test", "token": "file:/x", "control_key": {"path": "relative"}})
+        self.assertEqual(PW.Pewter({"homeserver": "https://pewter.test", "token": "file:/x",
+                                    "control_key": {"path": "/run/ligand-pewter/control.key"}}).control_key["path"],
+                         "/run/ligand-pewter/control.key")
 
 
 class Script(Base):

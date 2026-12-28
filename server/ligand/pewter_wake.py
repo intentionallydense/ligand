@@ -8,12 +8,18 @@ fetched with ligand's own Pewter token, and only a message that really names @li
 in that room (room v12+: the creators outrank everyone), for a project in config `pewter.projects`, gets through. A refusal is
 logged as an event (`pewter.wake_refused`) and nothing is posted back to Pewter, so it can't be turned into a loop.
 
-The session gets a pointer, never the message text: it reads the room itself (pewter_read, flagged untrusted_input)."""
+The session gets a pointer, never the message text: it reads the room itself (pewter_read, flagged untrusted_input).
+
+#jobs (docs/pewter.md, "#jobs"): a session started here is recorded (setting `pewter_job:<id>`) and shown in the room as a
+`net.intentiondense.pewter.job` state event keyed by the thread root; Pewter's /_pewter/jobs bridge may stop (and, for a
+swarm, pause or resume) exactly those, with the control key (trust "pewter-control"). An admin (power 100) may name a
+folder under the owner's home (content key `net.intentiondense.pewter.folder`); such a session is always sandboxed."""
 from __future__ import annotations
 
 import os
 import re
 import threading
+import time
 
 from . import pewter as PW
 from .store import new_id
@@ -23,6 +29,13 @@ TRUST = "pewter"           # may call POST /api/pewter/wake and nothing else (se
 MIN_POWER = 50             # moderators and the admin (Mica's rule, review #513 item 11)
 MAX_ENTRIES = 20           # per job
 SETTING = "pewter_session:{project}:{room}:{root}"
+CONTROL = "pewter-control"       # the participant behind the control key (Pewter's /_pewter/jobs bridge)
+CONTROL_TRUST = "pewter-control" # may stop (pause, resume) the jobs started here and nothing else (server.py _dispatch)
+ADMIN_POWER = 100                # who may name a folder (room v12 creators too)
+FOLDER_KEY = "net.intentiondense.pewter.folder"   # in the message's content: a path relative to the owner's home
+JOB_TYPE = "net.intentiondense.pewter.job"        # room state, state_key = the thread root (what #jobs shows)
+JOB = "pewter_job:{id}"          # a session (or swarm) started here: {"room", "thread", "content"}
+FOLDER_MAX = 512
 # the waker's own pattern (rooms project, server/waker/rules.py LIGAND), so both sides find the same names
 LIGAND = re.compile(r"(?<![\w@/.])@ligand:([A-Za-z0-9][\w.-]{0,63})")
 ROOM_ID = re.compile(r"^![A-Za-z0-9._~+/=:-]{1,255}$")      # v12 room ids have no :server
@@ -31,12 +44,13 @@ USER_ID = re.compile(r"^@[a-z0-9._=/+-]+:[A-Za-z0-9.-]+(?::\d+)?$")
 LEGACY_ROOM_VERSIONS = {str(v) for v in range(1, 12)}        # as the waker: anything else has privileged creators
 
 
-def open_key(store, conf: dict) -> None:
+def open_key(store, conf: dict, handle: str = WAKER, trust: str = TRUST, display: str = "the Pewter waker") -> None:
     """A fresh key for the waker at each start, as the board's door, but not readable by everyone: 0640 in a setgid
     directory (on tin /run/ligand-pewter: 2750, owner ligand, group pewter-wake, made by systemd tmpfiles), so the file takes
-    the directory's group and the waker's user, in that group, can read it. No chown (that would need CAP_CHOWN)."""
+    the directory's group and the waker's user, in that group, can read it. No chown (that would need CAP_CHOWN).
+    The control key (CONTROL, CONTROL_TRUST) is made the same way."""
     path = conf["path"]
-    key = store.door_key(WAKER, trust=TRUST, display="the Pewter waker")
+    key = store.door_key(handle, trust=trust, display=display)
     tmp = f"{path}.{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
     try:
@@ -75,6 +89,23 @@ def power(state: list[dict], user: str) -> float:
         return int(users.get(user, pc.get("users_default", 0)))
     except (TypeError, ValueError):
         return 0
+
+
+def folder_arg(v, empty: bool = False) -> str:
+    """A folder named in a message's content (FOLDER_KEY), or asked for by the picker (`empty`: "" is the home itself):
+    relative to the owner's home, no `..`, no control characters. Only the form; where it really is (symlinks, hidden
+    places) is checked as the session user in Wake.resolve."""
+    if not isinstance(v, str):
+        raise Refused("the folder must be a string")
+    v = v.strip()
+    v = v if v.startswith("/") else v.rstrip("/")
+    if empty and not v:
+        return ""
+    if not v or len(v) > FOLDER_MAX or v.startswith(("/", "~")) or re.search(r"[\x00-\x1f\x7f\\]", v):
+        raise Refused("the folder must be a path relative to the owner's home")
+    if any(part == ".." for part in v.split("/")):
+        raise Refused("the folder must not have ..")
+    return v
 
 
 def names(body: str) -> set[str]:
@@ -154,8 +185,14 @@ class Wake:
             elif project not in names(c.get("body") if isinstance(c.get("body"), str) else ""):
                 raise Refused(f"the message doesn't name @ligand:{project}")
             state = pw.call("GET", f"/rooms/{PW.q(room)}/state")
-            if not isinstance(state, list) or power(state, sender) < MIN_POWER:
+            level = power(state, sender) if isinstance(state, list) else 0
+            if level < MIN_POWER:
                 raise Refused("sender isn't a moderator or admin of the room")
+            folder = None
+            if not follow and FOLDER_KEY in c:   # a follow-up only resumes: a folder there changes nothing
+                if level < ADMIN_POWER:
+                    raise Refused("only an admin (power 100) may name a folder")
+                folder = folder_arg(c[FOLDER_KEY])
         except Refused as x:
             return self.refuse(me, res, sender, str(x))
         except PW.MatrixError as x:
@@ -169,9 +206,12 @@ class Wake:
         res.update(sender=sender, thread=root)
         try:
             with self._lock(f"{project}:{room}:{root}"):
-                return {**res, **self.deliver(pw, me, project, room, root, eid, sender, resume_only=follow)}
+                out = {**res, **self.deliver(pw, me, project, room, root, eid, sender, resume_only=follow, folder=folder)}
         except (PW.MatrixError, PW.Unreachable) as x:
             return {**res, "result": "error", "reason": str(x)[:200]}
+        except Refused as x:   # the named folder didn't check out
+            return self.refuse(me, res, sender, str(x))
+        return out
 
     def refuse(self, me, res, sender, why):
         """Logged with who and where (the event's real sender once it was fetched, until then what the waker said)."""
@@ -180,7 +220,7 @@ class Wake:
         return {**res, "result": "refused", "reason": why}
 
     # ---- start or resume -----------------------------------------------------------------------------------------------
-    def deliver(self, pw, me, project, room, root, eid, sender, resume_only: bool = False) -> dict:
+    def deliver(self, pw, me, project, room, root, eid, sender, resume_only: bool = False, folder: str | None = None) -> dict:
         key = SETTING.format(project=project, room=room, root=root)
         cid = "pewter:" + eid
         sid = self.store.setting(key)
@@ -197,25 +237,148 @@ class Wake:
             why = self.runner.jobs.wake_blocked(sid)
             if why:   # not a second session beside one that is meant to stay still (a Stop, the cap, a paused swarm)
                 return {"result": "blocked", "reason": why, "session": sid}
+            before = ((self.store.setting(JOB.format(id=sid)) or {}).get("content") or {})
+            self.job_update(sid, state="running", waiting_for_human=False)   # before the turn: its end comes after
             code, r = self.api._input(me, s, sid, {"text": text, "client_id": cid, "delivery": "queue"})
-            if code >= 400:
+            if code >= 400:   # no turn after all: the header goes back to what it said
+                self.job_update(sid, state=before.get("state") or "stopped",
+                                waiting_for_human=bool(before.get("waiting_for_human")))
                 return {"result": "blocked", "reason": r.get("reason") or r.get("error", "")[:200], "session": sid}
             return {"result": "duplicate" if r.get("duplicate") else "resumed", "session": sid}
         owner = self.store.instance_owner(pw.owner) if pw.owner else self.runner.project.owner()
         if not owner or owner["kind"] != "human":
             return {"result": "error", "reason": "no owner for Pewter sessions (config pewter.owner)"}
         p = pw.projects[project]
-        body = {"title": f"Pewter: {label}", "placement": {"kind": "tin", "path": p["path"]}, "sandbox": p.get("sandbox") is True,
+        path, shown, sandbox = p["path"], p["path"], p.get("sandbox") is True
+        if folder is not None:   # an admin's choice: anywhere in the owner's home that sandboxes don't hide, always sandboxed
+            path, shown, sandbox = self.folder(folder), "~/" + folder, True
+        body = {"title": f"Pewter: {label}", "placement": {"kind": "tin", "path": path}, "sandbox": sandbox,
                 **({"model": p["model"]} if p.get("model") else {})}
         no, new = self.api._new_session(owner, body)
         if no:
             return {"result": "error", "reason": str(no[1].get("error", ""))[:200]}
         new = self.store.create_session(new, owner["id"])
         self.store.set_setting(key, new["id"], actor=me["id"])
+        t = int(time.time())
+        self.store.set_setting(JOB.format(id=new["id"]), {"room": room, "thread": root, "content": {
+            "session_id": new["id"], "project": project, "folder": shown, "model": new["model"], "sandbox": sandbox,
+            "state": "running", "started_at": t, "updated_at": t, "room": room, "thread": root}}, actor=me["id"])
+        self.job_update(new["id"])
         code, r = self.api._input(me, new, new["id"], {"text": text, "client_id": cid, "delivery": "queue"})
         if code >= 400:
+            self.job_update(new["id"], state="failed")
             return {"result": "error", "reason": r.get("error", "")[:200], "session": new["id"]}
         return {"result": "started", "session": new["id"]}
+
+    def home(self) -> str:
+        """The owner's home, real path, as the session user sees it (the server can't see /home)."""
+        from .tools import Ctx
+        home = self.runner.executor("check_dir", {"path": "~"}, Ctx(cwd="/"))
+        if not home.ok:
+            raise Refused("the owner's home can't be checked")
+        return home.text.rstrip("/") or "/"
+
+    def resolve(self, rel: str) -> tuple[str, str]:
+        """(home, real path of `~/<rel>`): inside the owner's home (the home itself only for rel ""), and, below it,
+        nowhere sandboxes hide (sandbox.hidden_overlap; ws_create checks that again)."""
+        from .tools import Ctx
+        h = self.home()
+        if not rel:
+            return h, h
+        got = self.runner.executor("check_dir", {"path": "~/" + rel}, Ctx(cwd="/"))
+        if not got.ok:
+            raise Refused("no such folder in the owner's home")
+        rp = got.text
+        if not rp.startswith(h + "/"):
+            raise Refused("the folder isn't inside the owner's home")
+        why = self.hidden(rp, h)
+        if why:
+            raise Refused(f"the folder {re.sub(r' /.*', '', why)} a place sandboxes hide")   # which one stays here
+        return h, rp
+
+    @staticmethod
+    def hidden(rp: str, home: str) -> str | None:
+        from . import sandbox as SB
+        return SB.hidden_overlap(rp, os.path.join(home, ".cache/ligand"), home)
+
+    def folder(self, rel: str) -> str:
+        """The real path of an admin's folder: strictly inside the owner's home, not hidden (resolve)."""
+        return self.resolve(rel)[1]
+
+    # ---- the folder picker (GET /api/pewter/projects, /api/pewter/dirs; server.py) -----------------------------------------
+    def projects(self) -> list[dict]:
+        """The allowlist, folders shown as ~/... when they are under the owner's home."""
+        pw = self.runner.pewter
+        try:
+            h = self.home()
+        except Refused:
+            h = None
+        out = []
+        for name, p in sorted(pw.projects.items()):
+            f = p["path"]
+            if h and h != "/" and (f == h or f.startswith(h + "/")):
+                f = "~" + f[len(h):]
+            out.append({"name": name, "folder": f})
+        return out
+
+    def dirs(self, rel) -> dict:
+        """The subfolders of ~/<rel> one may pick: listed by the worker as the session user (tools.list_dirs: no symlinks,
+        no dot-folders, at most 500), then nothing that overlaps a place sandboxes hide."""
+        import json
+        from .tools import Ctx
+        rel = folder_arg(rel, empty=True)
+        h, rp = self.resolve(rel)
+        r = self.runner.executor("list_dirs", {"path": rp}, Ctx(cwd="/"))
+        if not r.ok:
+            raise Refused("that folder can't be listed")
+        got = json.loads(r.text)
+        if got.get("path") != rp:   # changed under us (a symlink swapped in): list nothing rather than elsewhere
+            raise Refused("the folder moved while it was listed")
+        dirs = []
+        for e in got.get("entries") or []:
+            n = e.get("name")
+            if not isinstance(n, str) or n.startswith(".") or e.get("path") != os.path.join(rp, n) or self.hidden(e["path"], h):
+                continue
+            dirs.append({"name": n, "path": f"{rel}/{n}" if rel else n})
+        return {"path": rel, "dirs": sorted(dirs, key=lambda d: d["name"].lower())[:500]}
+
+    # ---- #jobs: the job's state in the room, and what the control key may touch ------------------------------------------
+    def may_control(self, me: dict, target: str) -> bool:
+        """The control key may touch a session or swarm only if a Pewter wake started it."""
+        return me.get("trust") == CONTROL_TRUST and isinstance(target, str) and bool(self.store.setting(JOB.format(id=target)))
+
+    def job_update(self, target: str, **patch) -> None:
+        """Merge `patch` into the job's state event and PUT it into the room, with ligand's own token. Best effort: Pewter
+        refusing (ligand needs power 50 in the room for state events) or being away never touches the session."""
+        key = JOB.format(id=target)
+        with self._lock("job:" + target):   # in order: a turn that ends at once mustn't be overtaken by its "running"
+            job = self.store.setting(key)
+            pw = self.runner.pewter
+            if not isinstance(job, dict) or pw is None:
+                return
+            content = {**job["content"], **patch, "updated_at": int(time.time())}
+            s = self.store.session(target) if target.startswith("ses_") else None
+            if s:
+                from .swarm import tokens
+                content["tokens_used"] = tokens(s)
+                sw = (s.get("swarm") or {}).get("id")
+                if sw:
+                    content["swarm_id"] = sw
+            self.store.set_setting(key, {**job, "content": content})
+            try:
+                pw.call("PUT", f"/rooms/{PW.q(job['room'])}/state/{PW.q(JOB_TYPE)}/{PW.q(job['thread'])}", content)
+            except Exception as x:  # noqa: BLE001 - the room's header is a nicety; the session goes on
+                self.store.emit("pewter.job_state_failed", {"session": target, "room": job["room"],
+                                                            "reason": str(x)[:200]})
+
+    def turn_ended(self, sid: str, turn: str, failed: str | None) -> None:
+        """After a turn of a Pewter job (loop.py, when the session went idle): waiting for a person, stopped, or failed."""
+        if not self.store.setting(JOB.format(id=sid)):
+            return
+        mine = [i for i in self.store.items(sid) if i["turn"] == turn and i["type"] == "notice"]
+        state = "stopped" if any(i.get("interrupted") for i in mine) else "paused" if any(i.get("paused") for i in mine) \
+            else "failed" if failed == "error" else "running" if failed == "rate_limited" else "waiting"
+        self.job_update(sid, state=state, waiting_for_human=state == "waiting")
 
     @staticmethod
     def pointer(pw, room, label, sender, eid, root) -> str:

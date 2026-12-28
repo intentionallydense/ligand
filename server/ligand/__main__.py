@@ -111,6 +111,9 @@ def main(argv=None):
     if runner.pewter and runner.pewter.wake_key:      # the Pewter waker's key: 0640 in a setgid dir (pewter_wake.py)
         from .pewter_wake import open_key
         open_key(store, runner.pewter.wake_key)
+    if runner.pewter and runner.pewter.control_key:   # the #jobs bridge's key (Stop/Pause/Resume), the same way
+        from .pewter_wake import CONTROL, CONTROL_TRUST, open_key
+        open_key(store, runner.pewter.control_key, CONTROL, CONTROL_TRUST, "Pewter's #jobs controls")
     old = board.get("import")
     if old:      # the board from before ligand; here, before the first request, so that nobody posts first
         if not store.setting("board_import"):
