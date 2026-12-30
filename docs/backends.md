@@ -114,6 +114,14 @@ For agy (Mica): ACP over stdio is the same shape, so it can use job_start stdin_
 - **Antigravity (`agy`) ACP backend (`server/ligand/agy.py`):**
   - `session.backend`: `"native"` | `"claude-code"` | `"agy"`. Config `agy: {bin?, args?, models?, idle_minutes? (30),
     gemini_dir?, app_data_dir?, sandbox? (false)}`. Also forwarded from `pewter.projects.<name>.backend` on Pewter wakes.
+  - Zero-config T3 Code auto-discovery (`agy.Driver.command`): when `bin` is left at `"antigravity"`, the worker resolves
+    `${T3CODE_HOME:-~/.t3}/tools/antigravity-acp/<plat>/active.json` (`versions/<releaseId>/antigravity`) **at each
+    process start** (so T3 upgrades take effect on the next spawn, and resolution runs as the worker user rather than the
+    `ProtectHome=true` `ligand` service), prepends `/etc/profiles/per-user/$USER/bin` to `PATH` (for `node`), exports
+    `AGY_ACP_FORCE_FILE_STORAGE=1 AGY_CLI_DISABLE_AUTO_UPDATE=true`, and when `gemini_dir` / `app_data_dir` are unset,
+    passes `--gemini-dir <provider_dir> --app-data-dir antigravity-acp` pointing at the signed-in T3 provider directory.
+    Google installed-app `refresh_token`s do not rotate on refresh (and SQLite `conversation_summaries.db` runs in WAL
+    mode), verified with two concurrent `ligand` `agy` processes running alongside a live T3 `antigravity acp` session.
   - One long-lived `antigravity acp --stdio --dangerously-skip-permissions --disable-telemetry` process per session via
     `job_start(..., stdin_fifo=True)` + `job_write` + `job_read`, speaking JSON-RPC 2.0 (`protocolVersion: 1`).
   - Lifecycle: `initialize` → `session/new` (or `session/resume` with `session/load` fallback after an idle reap or

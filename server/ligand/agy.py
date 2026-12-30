@@ -153,15 +153,65 @@ class Driver:
             or (i["type"] == "notice" and i.get("kind") in ("job", "board")))]
 
     def command(self, session: dict) -> str:
-        argv = [self.bin, "acp", "--stdio", "--dangerously-skip-permissions", "--disable-telemetry"]
+        tail: list[str] = ["acp", "--stdio", "--dangerously-skip-permissions", "--disable-telemetry"]
         if self.sandbox:
-            argv.append("--sandbox")
+            tail.append("--sandbox")
         if self.gemini_dir:
-            argv += ["--gemini-dir", self.gemini_dir]
+            tail += ["--gemini-dir", self.gemini_dir]
         if self.app_data_dir:
-            argv += ["--app-data-dir", self.app_data_dir]
-        argv += self.extra
-        return " ".join(shlex.quote(a) for a in argv)
+            tail += ["--app-data-dir", self.app_data_dir]
+        tail += self.extra
+        tail_q = " ".join(shlex.quote(a) for a in tail)
+        env_prefix = "AGY_ACP_FORCE_FILE_STORAGE=1 AGY_CLI_DISABLE_AUTO_UPDATE=true"
+        if self.bin != "antigravity":
+            return f"{env_prefix} {shlex.quote(self.bin)} {tail_q}"
+
+        # Default `bin="antigravity"`: resolve on the worker at EVERY process start (never at import time in the server,
+        # which runs under ProtectHome=true as user `ligand` and cannot see the worker user's ~/.t3, and because T3 Code
+        # updates ~/.t3/tools/antigravity-acp/<plat>/active.json in place). Also include per-user Nix profile on PATH so
+        # `node` (modules/antigravity-acp) is visible under systemd's minimal worker PATH.
+        auto_auth = "" if (self.gemini_dir or self.app_data_dir) else (
+            '_gdir=""; _best=0\n'
+            'for _d in "$_t3/userdata/providers/antigravity/"*; do\n'
+            '  [ -d "$_d/antigravity-acp" ] || continue\n'
+            '  _tok="$_d/antigravity-acp/antigravity-oauth-token"\n'
+            '  if [ -f "$_tok" ]; then\n'
+            '    _mt=$(stat -c %Y "$_tok" 2>/dev/null || stat -f %m "$_tok" 2>/dev/null || echo 1)\n'
+            '    if [ "${_mt:-0}" -ge "$_best" ]; then _best="$_mt"; _gdir="$_d"; fi\n'
+            '  elif [ -z "$_gdir" ]; then\n'
+            '    _gdir="$_d"\n'
+            '  fi\n'
+            'done\n'
+            'if [ -n "$_gdir" ]; then\n'
+            '  export GEMINI_HOME="$_gdir"\n'
+            '  set -- "$@" --gemini-dir "$_gdir" --app-data-dir antigravity-acp\n'
+            'fi\n'
+        )
+        return (
+            f'export {env_prefix} PATH="$HOME/.local/bin:/etc/profiles/per-user/${{USER:-$(id -un 2>/dev/null)}}/bin:$PATH"\n'
+            '_t3="${T3CODE_HOME:-$HOME/.t3}"\n'
+            '_bin="$(command -v antigravity 2>/dev/null || true)"\n'
+            'if [ -z "$_bin" ]; then\n'
+            '  for _af in "$_t3/tools/antigravity-acp/"*/active.json; do\n'
+            '    [ -f "$_af" ] || continue\n'
+            '    _rel=$(sed -n \'s/.*"releaseId"[[:space:]]*:[[:space:]]*"\\([A-Za-z0-9._-]*\\)".*/\\1/p\' "$_af" | head -n 1)\n'
+            '    _cand="$(dirname "$_af")/versions/$_rel/antigravity"\n'
+            '    if [ -n "$_rel" ] && [ -x "$_cand" ]; then _bin="$_cand"; break; fi\n'
+            '  done\n'
+            'fi\n'
+            'if [ -z "$_bin" ]; then\n'
+            '  for _cand in "$_t3/tools/antigravity-acp/"*/versions/*/antigravity; do\n'
+            '    [ -x "$_cand" ] && _bin="$_cand"\n'
+            '  done\n'
+            'fi\n'
+            'if [ -z "$_bin" ]; then\n'
+            '  echo "antigravity binary not found on PATH or under $_t3/tools/antigravity-acp" >&2\n'
+            '  exit 127\n'
+            'fi\n'
+            f'set -- {tail_q}\n'
+            f'{auto_auth}'
+            'exec "$_bin" "$@"'
+        )
 
     def _agy(self, sid: str, **patch) -> dict:
         st = self.runner.store

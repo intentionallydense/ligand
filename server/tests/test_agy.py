@@ -392,10 +392,57 @@ class AgyBackend(unittest.TestCase):
     def test_command_and_validation(self):
         drv = AGY.Driver(self.runner, bin="/opt/agy", gemini_dir="/tmp/g dir", app_data_dir="acp-data", sandbox=True)
         cmd = drv.command({})
+        self.assertIn("AGY_ACP_FORCE_FILE_STORAGE=1", cmd)
         self.assertIn("/opt/agy acp --stdio --dangerously-skip-permissions --disable-telemetry --sandbox", cmd)
         self.assertIn("--gemini-dir '/tmp/g dir'", cmd)
         self.assertIn("--app-data-dir acp-data", cmd)
         self.assertTrue(AGY.valid_model("gemini-4-carbon") and not AGY.valid_model("neon; id"))
+
+    def test_t3_auto_discovery_resolves_active_json_at_each_spawn_and_auth_dir(self):
+        t3_home = os.path.join(self.tmp, "fake_t3")
+        plat_dir = os.path.join(t3_home, "tools", "antigravity-acp", "linux-x64")
+        pdir = os.path.join(t3_home, "userdata", "providers", "antigravity", "sha256inst")
+        os.makedirs(os.path.join(pdir, "antigravity-acp"), exist_ok=True)
+        with open(os.path.join(pdir, "antigravity-acp", "antigravity-oauth-token"), "w") as f:
+            f.write('{"token":{}}')
+
+        def install_rel(rel_id: str, banner: str):
+            vdir = os.path.join(plat_dir, "versions", rel_id)
+            os.makedirs(vdir, exist_ok=True)
+            bpath = os.path.join(vdir, "antigravity")
+            script = FAKE_AGY.replace(
+                'full = f"agy({active_model}): {text}',
+                f'full = f"agy[{banner}]({{active_model}}): {{text}} [storage={{os.environ.get(\'AGY_ACP_FORCE_FILE_STORAGE\')}} ghome={{os.path.basename(os.environ.get(\'GEMINI_HOME\',\'\'))}}]',
+            )
+            with open(bpath, "w") as f:
+                f.write(script)
+            os.chmod(bpath, 0o755)
+            with open(os.path.join(plat_dir, "active.json"), "w") as f:
+                json.dump({"releaseId": rel_id}, f)
+
+        install_rel("rel_v1", "v1")
+        # Default Driver(bin="antigravity") with PATH stripped of any real antigravity binary and T3CODE_HOME pointed at fake_t3
+        old_t3 = os.environ.get("T3CODE_HOME")
+        os.environ["T3CODE_HOME"] = t3_home
+        try:
+            self.runner.agy = AGY.Driver(self.runner)  # default bin="antigravity", gemini_dir=None, app_data_dir=None
+            s = self.session()
+            self.say(s["id"], "auto1")
+            self.idle(s["id"])
+            self.assertIn("agy[v1](gemini-4-neon): auto1 [storage=1 ghome=sha256inst]", self.replies(s["id"])[-1])
+
+            # Simulate T3 updating active.json to rel_v2 while ligand is running; after stop/reap, next spawn picks rel_v2!
+            install_rel("rel_v2", "v2")
+            self.runner.agy.stop(s["id"])
+            self.say(s["id"], "auto2")
+            self.idle(s["id"])
+            self.assertIn("agy[v2](gemini-4-neon): auto2 [storage=1 ghome=sha256inst]", self.replies(s["id"])[-1])
+        finally:
+            if old_t3 is None:
+                os.environ.pop("T3CODE_HOME", None)
+            else:
+                os.environ["T3CODE_HOME"] = old_t3
+            self.runner.agy = AGY.Driver(self.runner, bin=self.fake)
 
 
 if __name__ == "__main__":
