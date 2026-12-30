@@ -199,10 +199,12 @@ class Driver:
         interrupted_at, got, done_at = None, {}, None
         while True:
             if cancel.is_set() and interrupted_at is None:      # Stop: ask it to stop, as the SDK does
-                r.executor("job_write", {"dir": jdir, "job": jid, "data": json.dumps({
-                    "type": "control_request", "request_id": new_id("req"),
-                    "request": {"subtype": "interrupt"}}) + "\n"}, ctx)
                 interrupted_at = time.monotonic()
+                if not r.executor("job_write", {"dir": jdir, "job": jid, "data": json.dumps({
+                        "type": "control_request", "request_id": new_id("req"),
+                        "request": {"subtype": "interrupt"}}) + "\n"}, ctx).ok:
+                    self.stop(sid)
+                    break
             if interrupted_at is not None and time.monotonic() - interrupted_at > INTERRUPT_GRACE:
                 self.stop(sid)      # it didn't stop: kill it; the next turn resumes the session in a new process
                 break
@@ -238,9 +240,13 @@ class Driver:
                     break
             if not got.get("more"):
                 time.sleep(POLL_SECS)
-        if (st.session(sid).get("cc") or {}).get("job"):
-            self._cc(sid, last=time.time())
-            self._reap_soon()
+        cur = st.session(sid) or {}
+        if (cur.get("cc") or {}).get("job"):
+            if cur.get("archived"):
+                self.stop(sid)
+            else:
+                self._cc(sid, last=time.time())
+                self._reap_soon()
         for c in state["calls"].values():      # cut off mid-call (Stop, or it died)
             st.update_item(sid, c, patch={"status": "error"})
         res = state["result"]

@@ -191,7 +191,15 @@ class Driver:
                                  self.runner.tool_ctx(s))
             self._agy(sid, job=None, ready=False)
 
-    def _reply_server_request(self, jdir: str, jid: str, ctx, msg: dict) -> None:
+    def _write_line(self, sid: str, jdir: str, jid: str, ctx, payload: dict):
+        """Write one JSON-RPC line to the job's stdin pipe; kill the process on ANY failure so a timed-out or partial
+        write can never leave half a JSON line in the FIFO for the next turn to glue onto."""
+        w = self.runner.executor("job_write", {"dir": jdir, "job": jid, "data": json.dumps(payload) + "\n"}, ctx)
+        if not w.ok:
+            self.stop(sid)
+        return w
+
+    def _reply_server_request(self, sid: str, jdir: str, jid: str, ctx, msg: dict) -> bool:
         """Answer an ACP server->client request so the stdio session never blocks waiting on stdin."""
         req_id, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
         if method == "session/request_permission":
@@ -206,16 +214,14 @@ class Driver:
         else:
             payload = {"jsonrpc": "2.0", "id": req_id,
                        "error": {"code": -32601, "message": f"Method not supported by ligand: {method}"}}
-        self.runner.executor("job_write", {"dir": jdir, "job": jid, "data": json.dumps(payload) + "\n"}, ctx)
+        return self._write_line(sid, jdir, jid, ctx, payload).ok
 
     def _rpc_setup(self, sid: str, jdir: str, jid: str, ctx, method: str, params: dict,
                    stray: list[str], cancel: threading.Event | None = None) -> tuple[dict | None, str | None]:
         """Send one setup JSON-RPC call (initialize, session/new, session/resume, session/set_config_option) and
         wait for its response."""
         req_id = self._next_id(sid)
-        w = self.runner.executor("job_write", {
-            "dir": jdir, "job": jid,
-            "data": json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n"}, ctx)
+        w = self._write_line(sid, jdir, jid, ctx, {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
         if not w.ok:
             return None, f"could not write {method}: {w.text}"
         deadline = time.monotonic() + SETUP_TIMEOUT
@@ -247,7 +253,8 @@ class Driver:
                     res = ev.get("result")
                     return (res if isinstance(res, dict) else {}), None
                 if "id" in ev and "method" in ev:
-                    self._reply_server_request(jdir, jid, ctx, ev)
+                    if not self._reply_server_request(sid, jdir, jid, ctx, ev):
+                        return None, f"could not answer {ev.get('method')}"
             if got["state"] != "running" and not got.get("more"):
                 tail = "\n".join(stray[-10:])[-2000:]
                 return None, f"antigravity acp exited ({got.get('exit_code')})" + (f":\n{tail}" if tail else "")
@@ -255,7 +262,8 @@ class Driver:
                 time.sleep(0.05)
         return None, f"timed out waiting for {method}"
 
-    def _ensure(self, session: dict, cancel: threading.Event | None = None) -> tuple[str | None, str | None, str | None]:
+    def _ensure(self, session: dict, turn: dict | None = None,
+                cancel: threading.Event | None = None) -> tuple[str | None, str | None, str | None]:
         """Ensure a live `antigravity acp` process has an initialized ACP session with `session['model']` selected.
         Returns (job_id, acp_session_id, error_text)."""
         r, st, sid = self.runner, self.runner.store, session["id"]
@@ -280,20 +288,31 @@ class Driver:
             if err:
                 self.stop(sid)
                 return None, None, err
+            prev_sid = acp_sid
             res = None
-            if acp_sid:
+            if prev_sid:
                 res, err = self._rpc_setup(sid, jdir, jid, ctx, "session/resume", {
-                    "sessionId": acp_sid, "cwd": cwd, "mcpServers": []}, stray, cancel)
+                    "sessionId": prev_sid, "cwd": cwd, "mcpServers": []}, stray, cancel)
                 if err and "(-32601)" in err:
                     res, err = self._rpc_setup(sid, jdir, jid, ctx, "session/load", {
-                        "sessionId": acp_sid, "cwd": cwd, "mcpServers": []}, stray, cancel)
+                        "sessionId": prev_sid, "cwd": cwd, "mcpServers": []}, stray, cancel)
+                if err and (err == "cancelled" or not self._alive(sid)):
+                    self.stop(sid)
+                    return None, None, err
             if res is None:
                 res, err = self._rpc_setup(sid, jdir, jid, ctx, "session/new", {
                     "cwd": cwd, "mcpServers": []}, stray, cancel)
                 if err:
                     self.stop(sid)
                     return None, None, err
-            acp_sid = res.get("sessionId") or acp_sid
+                if prev_sid and turn is not None:
+                    st.add_item(sid, turn["id"], session["agent"], "notice", {
+                        "kind": "info",
+                        "text": "Antigravity couldn't resume the earlier session; started a fresh session without prior context.",
+                    })
+                acp_sid = res.get("sessionId")
+            else:
+                acp_sid = res.get("sessionId") or prev_sid
             if not isinstance(acp_sid, str) or not acp_sid:
                 self.stop(sid)
                 return None, None, "session setup returned no sessionId"
@@ -321,7 +340,7 @@ class Driver:
         batch = self.pending(session, st.items(sid))
         if not batch:
             return
-        jid, acp_sid, err = self._ensure(session, cancel)
+        jid, acp_sid, err = self._ensure(session, turn, cancel)
         if not jid or not acp_sid:
             if not cancel.is_set():
                 st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text":
@@ -333,39 +352,40 @@ class Driver:
             if not self._prompt_once(st.session(sid), turn, jdir, jid, acp_sid, ctx, batch, cancel):
                 break
             batch = self.pending(st.session(sid), st.items(sid)) if not cancel.is_set() else []
-        if (st.session(sid).get("agy") or {}).get("job"):
-            self._agy(sid, last=time.time())
-            self._reap_soon()
+        cur = st.session(sid) or {}
+        if (cur.get("agy") or {}).get("job"):
+            if cur.get("archived"):
+                self.stop(sid)
+            else:
+                self._agy(sid, last=time.time())
+                self._reap_soon()
 
     def _prompt_once(self, session: dict, turn: dict, jdir: str, jid: str, acp_sid: str, ctx,
                      items: list[dict], cancel: threading.Event) -> bool:
         r, st, sid, agent = self.runner, self.runner.store, session["id"], session["agent"]
         text = "\n\n".join(t for t in (_input_text(i) for i in items) if t.strip())
-        self._agy(sid, seen=items[-1]["seq"])
         if not text:
+            self._agy(sid, seen=items[-1]["seq"])
             return True
         started = now()
         req_id = self._next_id(sid)
-        w = r.executor("job_write", {
-            "dir": jdir, "job": jid,
-            "data": json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "session/prompt",
-                                "params": {"sessionId": acp_sid,
-                                           "prompt": [{"type": "text", "text": text}]}}) + "\n"}, ctx)
+        w = self._write_line(sid, jdir, jid, ctx, {
+            "jsonrpc": "2.0", "id": req_id, "method": "session/prompt",
+            "params": {"sessionId": acp_sid, "prompt": [{"type": "text", "text": text}]}})
         if not w.ok:
             st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text": "could not reach Antigravity"})
             r.failed[sid] = "error"
-            self.stop(sid)
             return False
-        state = {"calls": {}, "messages": {}, "msg_lead": {}, "thoughts": {}, "stray": [],
-                 "model": session["model"], "turn_usage": None, "done": None, "error": None}
+        self._agy(sid, seen=items[-1]["seq"])
+        state = {"calls": {}, "done_calls": set(), "messages": {}, "msg_lead": {}, "thoughts": {}, "stray": [],
+                 "model": session["model"], "turn_usage": None, "done": None, "error": None, "write_failed": False}
         interrupted_at, got = None, {}
         while True:
             if cancel.is_set() and interrupted_at is None:
-                r.executor("job_write", {
-                    "dir": jdir, "job": jid,
-                    "data": json.dumps({"jsonrpc": "2.0", "method": "session/cancel",
-                                        "params": {"sessionId": acp_sid}}) + "\n"}, ctx)
                 interrupted_at = time.monotonic()
+                if not self._write_line(sid, jdir, jid, ctx, {
+                        "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": acp_sid}}).ok:
+                    break
             if interrupted_at is not None and time.monotonic() - interrupted_at > INTERRUPT_GRACE:
                 self.stop(sid)
                 break
@@ -377,7 +397,7 @@ class Driver:
             for line in got["data"].splitlines():
                 self._line(session, turn, jdir, jid, ctx, req_id, line, state)
             self._agy(sid, offset=got["next"])
-            if state["done"] is not None or state["error"] is not None:
+            if state["done"] is not None or state["error"] is not None or state["write_failed"]:
                 break
             if got["state"] != "running" and not got.get("more"):
                 break
@@ -385,6 +405,12 @@ class Driver:
                 time.sleep(POLL_SECS)
         for c in state["calls"].values():
             st.update_item(sid, c, patch={"status": "error"})
+        if state["write_failed"]:
+            if interrupted_at is None:
+                st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text": "could not reach Antigravity"})
+                r.failed[sid] = "error"
+            self._usage(sid, turn, state, started, "error")
+            return False
         if state["error"] is not None:
             if interrupted_at is None:
                 err = state["error"]
@@ -433,7 +459,8 @@ class Driver:
                 state["done"] = ev.get("result") if isinstance(ev.get("result"), dict) else {}
             return
         if "id" in ev and "method" in ev:
-            self._reply_server_request(jdir, jid, ctx, ev)
+            if not self._reply_server_request(session["id"], jdir, jid, ctx, ev):
+                state["write_failed"] = True
             return
         if ev.get("method") != "session/update":
             return
@@ -497,6 +524,8 @@ class Driver:
                 state["thoughts"][mid] = it["id"]
         elif kind in ("tool_call", "tool_call_update"):
             cid = str(upd.get("toolCallId") or f"agy_{time.time_ns()}")
+            if cid in state["done_calls"]:
+                return
             raw_args = upd.get("args") if upd.get("args") is not None else upd.get("rawInput")
             args = raw_args if isinstance(raw_args, dict) else (None if raw_args is None else {"_raw": raw_args})
             status = upd.get("status")
@@ -513,6 +542,7 @@ class Driver:
                     patch["tool"] = upd["name"]
                 st.update_item(sid, state["calls"][cid], patch=patch)
             if status in ("completed", "failed"):
+                state["done_calls"].add(cid)
                 ok = status == "completed"
                 text = _tool_output_text(upd)
                 st.add_item(sid, turn["id"], agent, "tool_result", {

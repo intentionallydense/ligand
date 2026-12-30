@@ -192,6 +192,8 @@ class Wake:
             if not follow and FOLDER_KEY in c:   # a follow-up only resumes: a folder there changes nothing
                 if level < ADMIN_POWER:
                     raise Refused("only an admin (power 100) may name a folder")
+                if (pw.projects[project].get("backend") or "native") != "native":
+                    raise Refused(f"@ligand:{project} uses {pw.projects[project]['backend']}, which can't run in a sandboxed folder wake")
                 folder = folder_arg(c[FOLDER_KEY])
         except Refused as x:
             return self.refuse(me, res, sender, str(x))

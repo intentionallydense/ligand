@@ -706,7 +706,7 @@ class Api:
             return 400, {"error": "only bypass mode exists until approvals are built"}
         if "model" in patch and not self._valid_model_for(backend, patch["model"]):
             return 400, {"error": "unknown model"}
-        if backend != old_backend or patch.get("archived"):
+        if backend != old_backend or (patch.get("archived") and not self.runner.busy(sid)):
             self._stop_driver(sid, old_backend)
         if patch or set(body) != {"archived"}:
             s = self.store.update_session(sid, patch, actor=me["id"])

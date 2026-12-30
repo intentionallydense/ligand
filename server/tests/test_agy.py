@@ -60,9 +60,12 @@ while True:
                                            {"value": "gemini-4-carbon", "name": "Gemini Carbon"}]}]
         }})
     elif method == "session/resume":
-        sid = params["sessionId"]
-        resumed_from = sid
-        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid, "configOptions": []}})
+        if params["sessionId"] == "expired-sess":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Session expired"}})
+        else:
+            sid = params["sessionId"]
+            resumed_from = sid
+            send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid, "configOptions": []}})
     elif method == "session/set_config_option":
         if params.get("configId") == "model":
             active_model = params.get("value")
@@ -126,6 +129,10 @@ while True:
                 "sessionUpdate": "tool_call_update", "toolCallId": tcid, "name": "run_command",
                 "status": "completed",
                 "content": [{"type": "content", "content": {"type": "text", "text": "x.py\ny.py"}}]}}})
+        # Late trailing tool_call_update after completion (Weft review #611): must not create a duplicate tool_call
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid, "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": tcid, "name": "run_command"}}})
         # Stream assistant reply in chunks (with leading newline chunk first)
         tag = f", resumed {resumed_from}" if resumed_from else ""
         full = f"agy({active_model}): {text} (pid {os.getpid()}, prompt {prompts}{tag})"
@@ -210,6 +217,8 @@ class AgyBackend(unittest.TestCase):
         self.assertEqual(len(thoughts), 1)
         self.assertEqual(thoughts[0]["text"], "planning")
         self.assertEqual(thoughts[0]["backend"], "agy")
+        self.assertEqual(len(self.of(s["id"], "tool_call")), 1)
+        self.assertEqual(len(self.of(s["id"], "tool_result")), 1)
         call, res = self.of(s["id"], "tool_call")[0], self.of(s["id"], "tool_result")[0]
         self.assertEqual((call["tool"], call["args"], call["status"], call["backend"]),
                          ("run_command", {"CommandLine": "ls"}, "done", "agy"))
@@ -325,6 +334,60 @@ class AgyBackend(unittest.TestCase):
                                       "client_id": None, "started": now(), "ended": None})
         self.runner.agy.run_turn(sb, trn, threading.Event())
         self.assertTrue(any("sandboxed" in i["text"] for i in self.of(sb["id"], "notice")))
+
+    def test_failed_resume_posts_notice_and_failed_write_kills_process(self):
+        # 1. Expired session/resume posts an info notice when falling back to session/new
+        s = self.session(agy={"session_id": "expired-sess"})
+        self.say(s["id"], "after expiry")
+        self.idle(s["id"])
+        notices = [i["text"] for i in self.of(s["id"], "notice")]
+        self.assertTrue(any("couldn't resume the earlier session" in t for t in notices), notices)
+        self.assertRegex(self.replies(s["id"])[-1], r"prompt 1\)")
+        self.assertIsNotNone(self.store.session(s["id"])["agy"].get("job"))
+
+        # 2. Failed job_write kills the warm process so half a JSON line never remains in the FIFO
+        from ligand.tools import ToolResult
+        orig_exec = self.runner.executor
+
+        def fail_next_write(name, args, ctx):
+            if name == "job_write":
+                return ToolResult(False, "timed out writing to the job's input pipe", "error")
+            return orig_exec(name, args, ctx)
+
+        self.runner.executor = fail_next_write
+        try:
+            self.say(s["id"], "blocked write")
+            self.idle(s["id"])
+        finally:
+            self.runner.executor = orig_exec
+        self.assertIsNone(self.store.session(s["id"])["agy"].get("job"))
+        self.assertTrue(any("could not reach Antigravity" in i["text"] for i in self.of(s["id"], "notice")))
+
+        # Next turn cleanly spawns a fresh process, resumes, and preserves the unsent message
+        self.say(s["id"], "recovered")
+        self.idle(s["id"])
+        self.assertRegex(self.replies(s["id"])[-1],
+                         r"agy\(gemini-4-neon\): blocked write\n\nrecovered \(pid \d+, prompt 1, resumed agy-sess-1\)")
+
+    def test_archive_idle_stops_driver_and_archive_busy_reaps_at_turn_end(self):
+        s = self.session()
+        self.say(s["id"], "warm")
+        self.idle(s["id"])
+        self.assertIsNotNone(self.store.session(s["id"])["agy"].get("job"))
+        # Archiving while idle immediately stops the warm driver
+        self.assertEqual(self.api.patch_session(self.human, {"archived": True}, {}, s["id"])[0], 200)
+        self.assertIsNone(self.store.session(s["id"])["agy"].get("job"))
+        self.api.patch_session(self.human, {"archived": False}, {}, s["id"])
+
+        # Archiving while running does NOT kill mid-turn, then reaps when the turn finishes
+        self.say(s["id"], "slow archive")
+        time.sleep(0.6)
+        self.assertEqual(self.api.patch_session(self.human, {"archived": True}, {}, s["id"])[0], 200)
+        self.assertIsNotNone(self.store.session(s["id"])["agy"].get("job"))
+        self.assertTrue(self.runner.interrupt(s["id"]))
+        self.idle(s["id"])
+        self.assertFalse(any("ended without finishing" in i["text"] for i in self.of(s["id"], "notice")))
+        self.assertIsNone(self.store.session(s["id"])["agy"].get("job"))
 
     def test_command_and_validation(self):
         drv = AGY.Driver(self.runner, bin="/opt/agy", gemini_dir="/tmp/g dir", app_data_dir="acp-data", sandbox=True)
