@@ -737,7 +737,9 @@ def _job_state(dir: str, job: str, lines: int = 0) -> dict:
     return out
 
 
-def job_start(ctx: Ctx, dir: str, job: str, command: str) -> ToolResult:
+def job_start(ctx: Ctx, dir: str, job: str, command: str, stdin_fifo: bool = False) -> ToolResult:
+    """`stdin_fifo`: the job reads its stdin from a FIFO next to its log (<job>.in), which job_write writes to; the
+    job holds it open read-write itself, so it never sees end-of-input between writes (a long-lived Claude Code)."""
     import json as _json
     d, meta_p, log, exit_p = _job_files(dir, job)
     if not ctx.sandbox:
@@ -753,6 +755,16 @@ def job_start(ctx: Ctx, dir: str, job: str, command: str) -> ToolResult:
         _write_new(log, b"")   # ours, a regular file: the wrapper only appends to it
     except OSError as e:
         return ToolResult(False, f"can't use the job dir: {e}", "error")
+    if stdin_fifo:
+        if prefix:
+            return ToolResult(False, "a job with a stdin pipe can't run in a sandbox yet", "error")
+        import shlex as _shlex
+        fifo = os.path.join(d, job + ".in")
+        try:
+            os.mkfifo(fifo, 0o600)
+        except OSError as e:
+            return ToolResult(False, f"can't make the job's input pipe: {e}", "error")
+        command = f"exec 0<>{_shlex.quote(fifo)}\n{command}"
     env = _shell_env(ctx)
     _toolbox_ready(ctx, command, env)
     argv = ["bash", "-c", JOB_WRAP, "ligand-job", command, log, exit_p, *prefix]
@@ -821,6 +833,37 @@ def job_read(ctx: Ctx, dir: str, job: str, offset: int = 0, most: int = 262144) 
     st["data"], st["next"] = data.decode("utf-8", errors="replace"), off + len(data)
     st["more"] = len(data) > 0 and st["next"] < st.get("bytes", 0)
     return ToolResult(True, _json.dumps(st), "ok")
+
+
+def job_write(ctx: Ctx, dir: str, job: str, data: str) -> ToolResult:
+    """Write `data` to a running job's stdin pipe (job_start stdin_fifo): Claude Code's stream-json input."""
+    import stat as _st
+    d, _, _, _ = _job_files(dir, job)
+    if _job_state(dir, job)["state"] != "running":
+        return ToolResult(False, "the job isn't running", "not running")
+    path = os.path.join(d, job + ".in")
+    import errno as _errno
+    deadline = time.monotonic() + 10
+    while True:   # a job that has only just started may not have opened its end yet (ENXIO until it does)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+            break
+        except OSError as e:
+            if e.errno != _errno.ENXIO or time.monotonic() > deadline or _job_state(dir, job)["state"] != "running":
+                return ToolResult(False, f"can't open the job's input pipe: {e}", "error")
+            time.sleep(0.05)
+    try:
+        if not _st.S_ISFIFO(os.fstat(fd).st_mode):
+            return ToolResult(False, "the job's input isn't a pipe", "error")
+        os.set_blocking(fd, True)
+        buf = data.encode()
+        while buf:
+            buf = buf[os.write(fd, buf):]
+    except OSError as e:
+        return ToolResult(False, f"can't write to the job: {e}", "error")
+    finally:
+        os.close(fd)
+    return ToolResult(True, "written", "ok")
 
 
 def job_kill(ctx: Ctx, dir: str, job: str, grace: float = 3.0) -> ToolResult:
@@ -892,7 +935,7 @@ def spill_exists(ctx: Ctx, path: str) -> ToolResult:
 
 INTERNAL = {"spill_write": spill_write, "spill_exists": spill_exists, "check_dir": check_dir, "list_dirs": list_dirs, "find_projects": find_projects, "read_image": read_image,
             "session_processes": session_processes, "run_hook": run_hook, "hook_settings": hook_settings,
-            "job_start": job_start, "job_poll": job_poll, "job_tail": job_tail, "job_kill": job_kill, "job_read": job_read}
+            "job_start": job_start, "job_poll": job_poll, "job_tail": job_tail, "job_kill": job_kill, "job_read": job_read, "job_write": job_write}
 
 
 def _schema(name, desc, props, required):

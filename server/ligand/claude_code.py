@@ -28,6 +28,8 @@ BACKENDS = ("native", "claude-code")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,80}")
 DEFAULT_MODELS = ["opus", "sonnet", "fable", "haiku"]   # Claude Code's own aliases; any full model id works too
 POLL_SECS = 0.25
+SETTLE_SECS = 1.0         # after a result, how long to wait for output from a message that went in just before it
+INTERRUPT_GRACE = 10.0    # s after an interrupt request before the process is killed instead
 TEXT_MAX = 20000          # a tool result's text kept in the item (the full one stays in Claude Code's own transcript)
 
 
@@ -57,8 +59,30 @@ def _result_text(content) -> str:
 
 
 class Driver:
-    def __init__(self, runner, bin: str = "claude", extra_args: list | None = None):
+    def __init__(self, runner, bin: str = "claude", extra_args: list | None = None, idle_minutes: float = 30):
         self.runner, self.bin, self.extra = runner, bin, list(extra_args or [])
+        self.idle_secs = idle_minutes * 60
+        self._reaper = None
+
+    def _reap_soon(self) -> None:
+        """Idle processes end after idle_minutes (the next turn resumes the session in a new one)."""
+        if self._reaper and self._reaper.is_alive():
+            return
+
+        def loop():
+            st = self.runner.store
+            while not st.closing.wait(min(60.0, max(1.0, self.idle_secs / 4))):
+                live = [s for s in st.sessions() if (s.get("cc") or {}).get("job")]
+                for s in live:
+                    if not self.runner.busy(s["id"]) and time.time() - (s["cc"].get("last") or 0) > self.idle_secs:
+                        try:
+                            self.stop(s["id"])
+                        except Exception:  # noqa: BLE001 - try again next round
+                            pass
+                if not live:
+                    return
+        self._reaper = threading.Thread(target=loop, name="cc-reaper", daemon=True)
+        self._reaper.start()
 
     # -- what to send ------------------------------------------------------------------------------------------
     def pending(self, session: dict, items: list[dict]) -> list[dict]:
@@ -68,13 +92,57 @@ class Driver:
             (i["type"] == "message" and i.get("role") == "user")
             or (i["type"] == "notice" and i.get("kind") in ("job", "board")))]
 
-    def command(self, session: dict, prompt: str) -> str:
+    def command(self, session: dict) -> str:
+        """The long-lived process: stream-json in and out, like the Agent SDK / T3 (Sylvia 12-30 01:06: one
+        process per thread, not `claude -p` per turn). Messages go in through the job's stdin pipe."""
         cc = session.get("cc") or {}
-        argv = [self.bin, "-p", prompt, "--output-format", "stream-json", "--verbose",
+        argv = [self.bin, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                 "--model", session["model"], "--permission-mode", "bypassPermissions", *self.extra]
         if cc.get("session_id"):
             argv += ["--resume", cc["session_id"]]
         return " ".join(shlex.quote(a) for a in argv)
+
+    @staticmethod
+    def user_line(text: str) -> str:
+        return json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
+
+    def _cc(self, sid: str, **patch) -> dict:
+        st = self.runner.store
+        cc = {**(st.session(sid).get("cc") or {}), **patch}
+        st.update_session(sid, {"cc": cc})
+        return cc
+
+    def _alive(self, sid: str) -> bool:
+        cc = self.runner.store.session(sid).get("cc") or {}
+        if not cc.get("job"):
+            return False
+        rd = self.runner.executor("job_tail", {"dir": self.runner.jobs.job_dir(sid), "job": cc["job"], "lines": 0},
+                                  self.runner.tool_ctx(self.runner.store.session(sid)))
+        return rd.ok and json.loads(rd.text).get("state") == "running"
+
+    def stop(self, sid: str) -> None:
+        """End the session's process (a model change, the session ending); the next turn resumes in a new one."""
+        cc = self.runner.store.session(sid).get("cc") or {}
+        if cc.get("job"):
+            self.runner.executor("job_kill", {"dir": self.runner.jobs.job_dir(sid), "job": cc["job"]},
+                                 self.runner.tool_ctx(self.runner.store.session(sid)))
+            self._cc(sid, job=None)
+
+    def _ensure(self, session: dict) -> tuple[str | None, str | None]:
+        """The session's running process (started if there is none, or if the model changed): its job id, or the
+        error text."""
+        r, sid = self.runner, session["id"]
+        cc = session.get("cc") or {}
+        if self._alive(sid) and cc.get("model") == session["model"]:
+            return cc["job"], None
+        self.stop(sid)
+        jid = new_id("job")
+        res = r.executor("job_start", {"dir": r.jobs.job_dir(sid), "job": jid, "command": self.command(session),
+                                       "stdin_fifo": True}, r.tool_ctx(session))
+        if not res.ok:
+            return None, res.text
+        self._cc(sid, job=jid, offset=0, model=session["model"])
+        return jid, None
 
     # -- one turn ----------------------------------------------------------------------------------------------
     def run_turn(self, session: dict, turn: dict, cancel: threading.Event) -> None:
@@ -87,54 +155,95 @@ class Driver:
         new = self.pending(session, st.items(sid))
         if not new:
             return
-        prompt = "\n\n".join(t for t in (_input_text(i) for i in new) if t.strip())
-        st.update_session(sid, {"cc": {**(session.get("cc") or {}), "seen": new[-1]["seq"]}})
-        jid, jdir = new_id("job"), r.jobs.job_dir(sid)
-        started = now()
-        res = r.executor("job_start", {"dir": jdir, "job": jid, "command": self.command(session, prompt)},
-                         r.tool_ctx(session))
-        if not res.ok:
-            st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text": f"could not start Claude Code: {res.text}"})
+        jid, err = self._ensure(session)
+        if not jid:
+            st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text": f"could not start Claude Code: {err}"})
             r.failed[sid] = "error"
             return
-        ctx = r.tool_ctx(session)
-        state = {"offset": 0, "calls": {}, "result": None, "stray": [], "model": session["model"]}
-        killed = False
+        jdir, ctx, started = r.jobs.job_dir(sid), r.tool_ctx(session), now()
+        state = {"calls": {}, "result": None, "stray": [], "model": session["model"], "sent": 0}
+
+        def send(items) -> bool:
+            text = "\n\n".join(t for t in (_input_text(i) for i in items) if t.strip())
+            if text:
+                w = r.executor("job_write", {"dir": jdir, "job": jid, "data": self.user_line(text)}, ctx)
+                if not w.ok:
+                    return False
+                state["sent"] += 1
+            self._cc(sid, seen=items[-1]["seq"])
+            return True
+
+        if not send(new):
+            st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text": "could not reach Claude Code"})
+            r.failed[sid] = "error"
+            return
+        interrupted_at, got, done_at = None, {}, None
         while True:
-            if cancel.is_set() and not killed:
-                r.executor("job_kill", {"dir": jdir, "job": jid}, ctx)
-                killed = True
-            rd = r.executor("job_read", {"dir": jdir, "job": jid, "offset": state["offset"]}, ctx)
+            if cancel.is_set() and interrupted_at is None:      # Stop: ask it to stop, as the SDK does
+                r.executor("job_write", {"dir": jdir, "job": jid, "data": json.dumps({
+                    "type": "control_request", "request_id": new_id("req"),
+                    "request": {"subtype": "interrupt"}}) + "\n"}, ctx)
+                interrupted_at = time.monotonic()
+            if interrupted_at is not None and time.monotonic() - interrupted_at > INTERRUPT_GRACE:
+                self.stop(sid)      # it didn't stop: kill it; the next turn resumes the session in a new process
+                break
+            off = (st.session(sid).get("cc") or {}).get("offset", 0)
+            rd = r.executor("job_read", {"dir": jdir, "job": jid, "offset": off}, ctx)
             if not rd.ok:
                 raise RuntimeError(f"can't read Claude Code's output: {rd.text}")
             got = json.loads(rd.text)
-            state["offset"] = got["next"]
             for line in got["data"].splitlines():
+                if state["result"] is not None and line.strip():
+                    # more after a result: a message written just before it ended started another round; count the
+                    # one that ended and follow this one too
+                    self._usage(sid, turn, state, started)
+                    state["result"], started, done_at = None, now(), None
                 self._line(session, turn, line, state)
+            self._cc(sid, offset=got["next"])
+            if state["result"] is not None:
+                if interrupted_at is not None:
+                    break
+                # messages written while it worked are answered in the same round (one result), so a result ends the
+                # turn, after a short wait in case one went in just as it finished
+                done_at = done_at or time.monotonic()
+                if time.monotonic() - done_at >= SETTLE_SECS:
+                    break
             if got["state"] != "running" and not got.get("more"):
                 break
+            if not cancel.is_set() and state["result"] is None:   # people wrote while it worked: give it to Claude Code now, it reads them in order
+                late = self.pending(st.session(sid), st.items(sid))
+                if late and not send(late):
+                    break
             if not got.get("more"):
                 time.sleep(POLL_SECS)
+        if (st.session(sid).get("cc") or {}).get("job"):
+            self._cc(sid, last=time.time())
+            self._reap_soon()
         for c in state["calls"].values():      # cut off mid-call (Stop, or it died)
             st.update_item(sid, c, patch={"status": "error"})
         res = state["result"]
-        if res is None and not killed:
+        if res is None and interrupted_at is None:
             tail = "\n".join(state["stray"][-15:])[-3000:]
             st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text":
                         f"Claude Code ended without a result (exit {got.get('exit_code')})" + (f":\n{tail}" if tail else "")})
             r.failed[sid] = "error"
+            self._cc(sid, job=None)
         elif res is not None:
-            if res.get("is_error"):
+            if res.get("is_error") and interrupted_at is None:
                 st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text":
                             f"Claude Code: {res.get('subtype')}: {str(res.get('result') or '')[:2000]}"})
                 r.failed[sid] = "error"
-            try:   # accounting must never break a turn
-                st.record_usage({"session": sid, "turn": turn["id"], "kind": "turn", "model": state["model"],
-                                 "connection": "claude-code", "started": started, "ended": now(),
-                                 "finish": res.get("subtype"), **U.normalize(res.get("usage")),
-                                 "cost_usd": res.get("total_cost_usd"), "num_turns": res.get("num_turns")})
-            except Exception:  # noqa: BLE001
-                pass
+            self._usage(sid, turn, state, started)
+
+    def _usage(self, sid, turn, state, started):
+        res = state["result"] or {}
+        try:   # accounting must never break a turn
+            self.runner.store.record_usage({
+                "session": sid, "turn": turn["id"], "kind": "turn", "model": state["model"], "connection": "claude-code",
+                "started": started, "ended": now(), "finish": res.get("subtype"), **U.normalize(res.get("usage")),
+                "cost_usd": res.get("total_cost_usd"), "num_turns": res.get("num_turns")})
+        except Exception:  # noqa: BLE001
+            pass
 
     def _line(self, session: dict, turn: dict, line: str, state: dict) -> None:
         st, sid, agent = self.runner.store, session["id"], session["agent"]

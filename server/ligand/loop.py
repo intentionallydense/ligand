@@ -306,7 +306,7 @@ class Runner:
         if not isinstance(cc, dict) or not isinstance(cc.get("bin", "claude"), str) \
                 or not isinstance(cc.get("args", []), list) or not isinstance(cc.get("models", []), list):
             raise ValueError("config claude_code must be {bin?, args?, models?}")
-        self.cc = CC.Driver(self, cc.get("bin", "claude"), cc.get("args"))
+        self.cc = CC.Driver(self, cc.get("bin", "claude"), cc.get("args"), cc.get("idle_minutes", 30))
         self.cc_models = cc.get("models") or CC.DEFAULT_MODELS   # what the backend picker offers; any valid id is taken
         self.wiki = wiki
         self.board = B.Board(store, lambda: self.project.owner()) if board else None

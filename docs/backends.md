@@ -72,28 +72,39 @@ Nothing here is built yet. Marked **unchecked** = I haven't read it in a primary
   1. Fold summaries are written in the first person ("I did X", not "the assistant did X").
   2. Every raw transcript is archived forever and stays readable. The fold is an index, not a replacement.
 
-## Built: the Claude Code backend, v1 (Weft, 12-30, branch cc-backend)
-Sylvia 12-28 04:26 changed the plan: drive Claude Code like T3 does (its own loop and native tools, stream-json), no
-`--tools ""`. So that's what v1 does (server/ligand/claude_code.py):
-- `session.backend`: "native" (default, unset) | "claude-code". Set it at creation (`POST /api/sessions` `backend`) or
-  between turns (`PATCH`); switching it picks that backend's first model unless `model` is given. For claude-code,
-  `model` is any Claude Code model name or alias (`opus`, `sonnet`, `fable`, `haiku`, full ids); config
-  `claude_code: {bin?, args?, models?}` (models = what a picker should offer).
-- A turn = one `claude -p PROMPT --output-format stream-json --verbose --model M --permission-mode bypassPermissions
-  [--resume ID]`, started by the worker as a background job (session user, session folder) and followed with the new
-  worker op `job_read` (log from a byte offset, whole lines). PROMPT = the user messages and job/board notices Claude
-  Code hasn't been given yet (`session.cc.seen`); `session.cc.session_id` is resumed from the second turn on.
-- Items: text → `message`, thinking → `thinking`, tool_use → `tool_call` (status running → done/error), tool_result
-  → `tool_result` (text cut at 20k; Claude Code keeps the full one); all marked `backend: "claude-code"`. The
-  `result` event → one `turn` usage record (`connection: claude-code`, `cost_usd`, `num_turns`).
-- Stop = job_kill. No result (it died, login expired) → a notice with the last output lines.
-- Ligand's own hooks don't run for these turns (Claude Code runs the user's own); ligand's steps/same-call guards
-  don't apply.
-- Tested: tests/test_claude_code.py (fake `claude`), full suite 802 OK; end to end with the real `claude` (haiku):
-  read a file, then answered from memory on the resumed session.
+## Built: the Claude Code backend (Weft, 12-30, branch cc-backend)
+Sylvia 12-28 04:26: drive Claude Code like T3 does (its own loop and native tools, stream-json), no `--tools ""`.
+Sylvia 12-30 01:06: and like T3, one long-lived process per thread, not `claude -p` per turn ("very hacked together";
+stay on Anthropic's good side). So (server/ligand/claude_code.py):
+- `session.backend`: "native" (default, unset) | "claude-code". Set at creation (`POST /api/sessions` `backend`) or
+  between turns (`PATCH`); switching picks that backend's first model unless `model` is given. For claude-code,
+  `model` is any Claude Code model name or alias (`opus`, `sonnet`, `fable`, `haiku`, full ids). Config
+  `claude_code: {bin?, args?, models?, idle_minutes? (30)}`; `models` = what a picker should offer.
+- One process per session: `claude -p --input-format stream-json --output-format stream-json --verbose --model M
+  --permission-mode bypassPermissions [--resume ID]` (the same mode T3 / the Agent SDK run; `ps` on hel shows T3's
+  as `claude --output-format stream-json --verbose --input-format stream-json ... --resume=...`). The worker starts it as
+  a background job with a stdin FIFO (`job_start stdin_fifo`, the job holds the FIFO open read-write itself); the
+  server writes `{"type":"user",...}` lines with the new worker op `job_write` and follows the output with `job_read`
+  (byte offset, whole lines; `session.cc.offset`). Checked on the real CLI: one process answers message after message,
+  one `result` each; a message written while it works is answered in the same round (one result for both).
+- A turn: the user messages and job/board notices it hasn't had (`session.cc.seen`) go in as one message; messages
+  that come while it works are written straight in (no waiting for the turn to end); the turn ends at the `result`
+  (plus 1 s for one that went in just as it finished). Stop = an `interrupt` control_request (as the SDK sends);
+  killed after 10 s if it doesn't stop. A model change, a dead process or `idle_minutes` without a turn ends the
+  process; the next turn starts a new one with `--resume`, so the conversation carries on.
+- Items: text → `message`, thinking → `thinking`, tool_use → `tool_call` (running → done/error), tool_result →
+  `tool_result` (text cut at 20k; Claude Code keeps the full one); all marked `backend: "claude-code"`. Each
+  `result` → one `turn` usage record (`connection: claude-code`, `cost_usd`, `num_turns`). No ligand fold for these
+  sessions; ligand's own hooks don't run (Claude Code runs the user's own).
+- Tested: tests/test_claude_code.py (a fake long-lived `claude`: items, same process across turns, resume after a
+  model change and after the idle end, Stop then go on, failure notice), worker op tests via jobs; end to end with the
+  real `claude` (haiku): read a file, answered from memory next turn, same process.
 
-Not yet: ligand's MCP server (memory, board, Pewter as tools for Claude Code), fold-and-reseed (and folding is not
-switched off for these sessions yet), the UI picker (Mica), sandboxed sessions (refused: the sandbox hides ~/.claude).
+Not yet: approvals over stdio (`--permission-prompt-tool stdio`, as T3 does; sessions are bypass-only today), ligand's
+MCP server (memory, board, Pewter as tools for Claude Code), fold-and-reseed, the UI picker (Mica), sandboxed sessions
+(refused: the sandbox hides ~/.claude, and a FIFO job can't run in bwrap yet).
 **For Mica's security review:** in an unsandboxed claude-code session, Claude Code's own Bash runs as the session user
 and can read that user's ~/.claude login, and `bypassPermissions` lets it run anything the user can. Same trust as a
-native tin session today, but worth deciding (deny rules for ~/.claude in its settings? a separate HOME?).
+native tin session today, but worth deciding (deny rules for ~/.claude in its settings? a separate HOME?). Also: the
+FIFO lives in the private job dir (0700), job_write refuses anything that isn't a FIFO and doesn't follow symlinks.
+For agy (Mica): ACP over stdio is the same shape, so it can use job_start stdin_fifo + job_write + job_read.
