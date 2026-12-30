@@ -174,7 +174,11 @@ def fold_now(runner, me: dict, sid: str) -> tuple[int, dict]:
     """The whole memory pass, on request: set old tool outputs aside, then fold and merge in the background. Decided
     under the runner's lock, which everything that starts a turn holds too."""
     st, folder = runner.store, runner.folder
-    runner.warm(st.session(sid))
+    s0 = st.session(sid)
+    if (s0.get("backend") or "native") != "native":
+        return 409, {"error": "this backend keeps its own context window (fold-and-reseed isn't wired yet)",
+                     "reason": "external_backend"}
+    runner.warm(s0)
     with runner.lock:
         s = st.session(sid)
         if sid in runner.active:

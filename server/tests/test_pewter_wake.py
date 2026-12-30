@@ -339,6 +339,9 @@ class TheKey(Base):
         from ligand import pewter as PW
         base = {"homeserver": "https://pewter.test", "token": "file:/x"}
         for bad in ({"projects": {"../x": {"path": "/x"}}}, {"projects": {"x": {}}}, {"projects": {"x": {"path": "/x", "sandbox": "yes"}}},
+                    {"projects": {"x": {"path": "/x", "backend": "unknown"}}},
+                    {"projects": {"x": {"path": "/x", "backend": "agy", "sandbox": True}}},
+                    {"projects": {"x": {"path": "/x", "backend": "claude-code", "sandbox": True}}},
                     {"wake_key": {"path": "relative"}}, {"owner": 3}):
             with self.assertRaises(ValueError):
                 PW.Pewter({**base, **bad})
@@ -470,6 +473,15 @@ class Folders(InAHome):
         self.assertEqual(r["result"], "blocked")
         last = self.job_states(root)[-1]
         self.assertEqual((last["state"], last["waiting_for_human"]), ("waiting", True))
+
+    def test_external_backend_project_refuses_folder_wake(self):
+        self.runner.pewter.projects["agyproj"] = {"path": self.work, "backend": "agy"}
+        eid = self.fake.add(GENERAL, SYL, "@ligand:agyproj work there", **{PWW.FOLDER_KEY: "src/a"})
+        code, full = self.wake(eid, sender=SYL, projects=("agyproj",))
+        r = full["results"][0]
+        self.assertEqual(code, 200)
+        self.assertEqual(r["result"], "refused")
+        self.assertIn("sandboxed folder wake", r["reason"])
 
     def test_a_follow_up_only_resumes(self):
         root = self.say(MICA, "@ligand:ligand start")

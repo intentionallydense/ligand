@@ -8006,3 +8006,59 @@ test("autoResizeTextarea expands composer height vertically up to cap and resets
     globalThis.window = prevWin;
   }
 });
+
+test("Backend picker helpers, demo API switching, and sandbox refusal for claude-code & agy", async () => {
+  const {
+    getBackendsList,
+    getModelsForBackend,
+    renderBackendOptionsHtml,
+    renderSessionDynamicChipsHtml,
+  } = await import("./harness.js");
+
+  const api = new LigandApi();
+  api.demoMode = true;
+  const boot = await api.bootstrap();
+  assert.equal(Array.isArray(boot.backends), true);
+  assert.deepEqual(
+    boot.backends.map((b) => b.id),
+    ["native", "claude-code", "agy"]
+  );
+
+  const state = { models: boot.models, backends: boot.backends };
+  assert.equal(getBackendsList(state).length, 3);
+  assert.equal(getModelsForBackend(state, "claude-code")[0].id, "opus");
+  assert.equal(getModelsForBackend(state, "agy")[0].id, "gemini-4-neon");
+  assert.equal(getModelsForBackend(state, "native")[0].id, "deepseek-v4.1-flash");
+
+  // In a sandboxed session, non-native backends render disabled with clear reason
+  const sbOpts = renderBackendOptionsHtml(state, "native", { sandboxed: true });
+  assert.match(sbOpts, /value="claude-code"[^>*]*disabled/);
+  assert.match(sbOpts, /value="agy"[^>*]*disabled/);
+  assert.match(sbOpts, /direct folder only/);
+
+  // Header badge shows external backend name only for non-native sessions
+  assert.doesNotMatch(renderSessionDynamicChipsHtml({ state: "idle", backend: "native" }), /backend-chip/);
+  assert.match(renderSessionDynamicChipsHtml({ state: "idle", backend: "agy" }), /Antigravity/);
+  assert.match(renderSessionDynamicChipsHtml({ state: "idle", backend: "claude-code" }), /Claude Code/);
+
+  // Demo createSession & updateSession honor backend + default model + sandbox refusal
+  await assert.rejects(
+    () => api.createSession({ backend: "agy", placement: { kind: "tin", path: "/home/iodide/ligand" }, sandbox: true }),
+    /sandboxed/
+  );
+  const created = await api.createSession({
+    backend: "agy",
+    placement: { kind: "tin", path: "/home/iodide/ligand" },
+    sandbox: false,
+  });
+  assert.equal(created.backend, "agy");
+  assert.equal(created.model, "gemini-4-neon");
+
+  const switched = await api.updateSession(created.id, { backend: "claude-code" });
+  assert.equal(switched.backend, "claude-code");
+  assert.equal(switched.model, "opus");
+
+  const backToNative = await api.updateSession(created.id, { backend: "native" });
+  assert.equal(backToNative.backend, "native");
+  assert.equal(backToNative.model, "deepseek-v4.1-flash");
+});

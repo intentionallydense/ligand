@@ -94,7 +94,8 @@ def main(argv=None):
                     sandbox_ro_paths=cfg.get("sandbox_ro_paths"),
                     fold_budget_tokens=cfg.get("fold_budget_tokens"), tool_packs=cfg.get("tool_packs", True) is not False,
                     max_steps=cfg.get("max_steps"), digest=cfg.get("digest"),
-                    board=bool(cfg.get("board")), pewter=cfg.get("pewter"))   # {homeserver, token: "file:...", projects?, owner?, wake_key?}: docs/pewter.md
+                    board=bool(cfg.get("board")), pewter=cfg.get("pewter"),
+                    claude_code=cfg.get("claude_code"), agy=cfg.get("agy"))   # pewter: {homeserver, token: "file:...", projects?, owner?, wake_key?}: docs/pewter.md
     runner.connection_meta = cfg["providers"]
     from .hooks import Hooks   # Claude-Code-compatible hooks: ligand's "hooks" + the session user's ~/.claude/settings.json
     runner.hooks = Hooks(runner.executor, cfg.get("hooks"), cfg.get("claude_settings_hooks", True),

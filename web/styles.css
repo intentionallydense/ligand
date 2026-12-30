@@ -2778,10 +2778,20 @@ details[open] > summary .disclosure-chevron {
   gap: 8px;
 }
 
+.composer-backend-select {
+  height: 28px;
+  font-size: 12px;
+  max-width: 150px;
+}
+
 .composer-model-select {
   height: 28px;
   font-size: 12px;
   max-width: 260px;
+}
+
+.backend-chip {
+  font-weight: 500;
 }
 
 .composer-path-hint {
@@ -7287,8 +7297,12 @@ details[open] > summary .disclosure-chevron {
     gap: 6px;
   }
 
+  .composer-backend-select {
+    width: clamp(78px, 22vw, 108px);
+  }
+
   .composer-model-select {
-    width: clamp(104px, 30vw, 138px);
+    width: clamp(96px, 28vw, 134px);
   }
 
   .composer-mode-select {

@@ -1,5 +1,12 @@
 import { escapeHtml, renderMarkdown } from "./markdown.js";
-import { makeClientId, insertItemBySeq, sortItemsBySeq, MAX_ATTACHMENTS, BLOB_UPLOAD_MAX } from "./api.js";
+import {
+  makeClientId,
+  insertItemBySeq,
+  sortItemsBySeq,
+  buildDefaultBackends,
+  MAX_ATTACHMENTS,
+  BLOB_UPLOAD_MAX,
+} from "./api.js";
 import {
   formatTokenCount,
   formatExactTokens,
@@ -1352,6 +1359,45 @@ function renderAttachmentsHtml(attachments, extraImgClass = "") {
   return `${imgHtml}${fileHtml}`;
 }
 
+export function getBackendsList(state) {
+  if (Array.isArray(state?.backends) && state.backends.length) {
+    return state.backends;
+  }
+  return buildDefaultBackends(state?.models || []);
+}
+
+export function getModelsForBackend(state, backendId = "native") {
+  const bid = backendId || "native";
+  const backends = getBackendsList(state);
+  const found = backends.find((b) => b.id === bid);
+  if (found && Array.isArray(found.models) && found.models.length) {
+    return [...found.models];
+  }
+  return bid === "native" && Array.isArray(state?.models) ? [...state.models] : [];
+}
+
+export function formatBackendLabel(backendId = "native", state = null) {
+  const bid = backendId || "native";
+  const found = getBackendsList(state).find((b) => b.id === bid);
+  if (found?.label) return found.label;
+  if (bid === "claude-code") return "Claude Code";
+  if (bid === "agy") return "Antigravity";
+  return "Native";
+}
+
+export function renderBackendOptionsHtml(state, selectedBackend = "native", { sandboxed = false } = {}) {
+  const cur = selectedBackend || "native";
+  return getBackendsList(state)
+    .map((b) => {
+      const blocked = Boolean(sandboxed && b.sandboxes === false && b.id !== cur);
+      const suffix = blocked ? " (direct folder only)" : "";
+      return `<option value="${escapeHtml(b.id)}" ${b.id === cur ? "selected" : ""} ${blocked ? "disabled" : ""}>${escapeHtml(
+        `${b.label || b.id}${suffix}`
+      )}</option>`;
+    })
+    .join("");
+}
+
 export function renderModelOptionsHtml(models, connections, selectedId) {
   const list = Array.isArray(models) && models.length ? models : selectedId ? [{ id: selectedId, label: selectedId }] : [];
   const connById = new Map((connections || []).map((c) => [c.id, c]));
@@ -2112,12 +2158,19 @@ export function renderSessionDynamicChipsHtml(active) {
       : active.state === "awaiting_approval"
       ? `<span class="chip warn">awaiting approval</span>`
       : "";
+  const activeBackend = active.backend || "native";
+  const backendChip =
+    activeBackend !== "native"
+      ? `<span class="chip backend-chip" title="Driven by ${escapeHtml(formatBackendLabel(activeBackend))} CLI">${escapeHtml(
+          formatBackendLabel(activeBackend)
+        )}</span>`
+      : "";
   const ctxTokens = active.usage?.context_tokens;
   const ctxChip =
     ctxTokens !== null && ctxTokens !== undefined
       ? `<span class="chip usage-ctx-chip" title="Latest turn prompt context size (${escapeHtml(formatExactTokens(ctxTokens))} tokens)">ctx ${escapeHtml(formatTokenCount(ctxTokens))}</span>`
       : "";
-  return `${jobsChip}${stateChip}${ctxChip}${grantsHtml}`;
+  return `${jobsChip}${stateChip}${backendChip}${ctxChip}${grantsHtml}`;
 }
 
 // Discard is non-destructive (wire.md "POST /api/sessions/:id/discard"): a worktree's files are squashed to `kept_ref`
@@ -5174,14 +5227,21 @@ export function patchHarnessStream(container, ctx, evt) {
         modeSel.disabled = active.state === "running" || composerLocked;
         modeSel.classList.toggle("mode-select-bypass", active.mode === "bypass");
       }
+      const activeBackend = active.backend || "native";
+      const isSandboxed = active.placement?.kind === "sandbox";
+      const backendSel = container.querySelector("#composer-backend-select");
+      if (backendSel) {
+        backendSel.innerHTML = renderBackendOptionsHtml(state, activeBackend, { sandboxed: isSandboxed });
+        backendSel.value = activeBackend;
+        backendSel.disabled = active.state === "running" || composerLocked;
+      }
       const modelSel = container.querySelector("#composer-model-select");
       if (modelSel) {
-        if (active.model && !Array.from(modelSel.options).some((o) => o.value === active.model)) {
-          const opt = document.createElement("option");
-          opt.value = active.model;
-          opt.textContent = active.model;
-          modelSel.insertBefore(opt, modelSel.firstChild);
+        const backendModels = getModelsForBackend(state, activeBackend);
+        if (active.model && !backendModels.some((m) => m.id === active.model)) {
+          backendModels.unshift({ id: active.model, label: active.model });
         }
+        modelSel.innerHTML = renderModelOptionsHtml(backendModels, state.connections, active.model || "");
         if (active.model) modelSel.value = active.model;
         modelSel.disabled = active.state === "running" || composerLocked;
       }
@@ -5498,12 +5558,15 @@ export function renderHarnessView(container, ctx) {
       activeTurnId,
     });
 
-    // Model list for inline composer picker
-    const availableModels = state.models?.length ? [...state.models] : [];
+    // Backend & model lists for inline composer pickers
+    const activeBackend = active.backend || "native";
+    const isSandboxed = active.placement?.kind === "sandbox";
+    const backendOpts = renderBackendOptionsHtml(state, activeBackend, { sandboxed: isSandboxed });
+    const availableModels = getModelsForBackend(state, activeBackend);
     if (active.model && !availableModels.some((m) => m.id === active.model)) {
       availableModels.unshift({ id: active.model, label: active.model });
     }
-    const selectedModel = active.model || state.preferredModel || availableModels[0]?.id || "";
+    const selectedModel = active.model || (activeBackend === "native" ? state.preferredModel : "") || availableModels[0]?.id || "";
     const modelOpts = renderModelOptionsHtml(availableModels, state.connections, selectedModel);
 
     // Composer tray (vision warning, attach error, context pill, pending image thumbnails)
@@ -5522,6 +5585,9 @@ export function renderHarnessView(container, ctx) {
             </div>
             <div class="composer-toolbar">
               <div class="composer-toolbar-left">
+                <select id="composer-backend-select" class="inline-select composer-backend-select" aria-label="Backend" title="Agent harness backend" ${active.state === "running" || composerLocked ? "disabled" : ""}>
+                  ${backendOpts}
+                </select>
                 <select id="composer-model-select" class="inline-select composer-model-select" aria-label="Model" ${active.state === "running" || composerLocked ? "disabled" : ""}>
                   ${modelOpts}
                 </select>
@@ -5811,6 +5877,24 @@ export function renderHarnessView(container, ctx) {
         window.alert(`Rename failed: ${err.message}`);
       }
     });
+  });
+
+  container.querySelector("#composer-backend-select")?.addEventListener("change", async (e) => {
+    const newBackend = e.target.value || "native";
+    ctx.setPreferredBackend?.(newBackend);
+    if (!active) return;
+    try {
+      const updated = await api.updateSession(active.id, { backend: newBackend });
+      Object.assign(active, updated || { backend: newBackend });
+      patchHarnessStream(container, ctx, {
+        kind: "session.updated",
+        session: active,
+        patch: { backend: active.backend || "native", model: active.model },
+      });
+    } catch (err) {
+      window.alert(`Backend update failed: ${err.message}`);
+      renderHarnessView(container, ctx);
+    }
   });
 
   container.querySelector("#composer-model-select")?.addEventListener("change", async (e) => {
@@ -7043,14 +7127,32 @@ export function openNewSessionModal(ctx, container, draft = {}) {
   }
   const { state, api, openModal, closeModal, refreshSession } = ctx;
   const active = (state.sessions || []).find((s) => s.id === state.activeSessionId) || state.sessions?.[0] || null;
-  const defaultModel = draft.model || state.preferredModel || active?.model || state.models?.[0]?.id || "deepseek-v4.1-flash";
-  const modelList = state.models?.length ? state.models : [{ id: defaultModel, label: defaultModel }];
-  const modelOpts = renderModelOptionsHtml(modelList, state.connections, defaultModel);
   const defaultPath = pickDefaultProjectPath(state, active, draft.path);
   const sbEnabled = areSandboxesEnabled(state);
   const canSwarm = state?.me?.kind === "human" && state?.boardAvailable !== false;
   let selectedSandbox =
     sbEnabled && (draft.sandbox !== undefined ? Boolean(draft.sandbox) : Boolean(state.preferSandbox));
+  const backends = getBackendsList(state);
+  let selectedBackend =
+    draft.backend ||
+    (!selectedSandbox && state.preferredBackend && backends.some((b) => b.id === state.preferredBackend)
+      ? state.preferredBackend
+      : "native");
+  const curBackendMeta = () => backends.find((b) => b.id === selectedBackend) || backends[0];
+  if (curBackendMeta()?.sandboxes === false) {
+    selectedSandbox = false;
+  }
+  const initModels = getModelsForBackend(state, selectedBackend);
+  const candidateModel =
+    draft.model ||
+    (selectedBackend === "native" ? state.preferredModel : "") ||
+    (active && (active.backend || "native") === selectedBackend ? active.model : "") ||
+    initModels[0]?.id ||
+    "deepseek-v4.1-flash";
+  const defaultModel = initModels.some((m) => m.id === candidateModel) ? candidateModel : initModels[0]?.id || candidateModel;
+  const modelList = initModels.length ? initModels : [{ id: defaultModel, label: defaultModel }];
+  const backendOpts = renderBackendOptionsHtml(state, selectedBackend, { sandboxed: false });
+  const modelOpts = renderModelOptionsHtml(modelList, state.connections, defaultModel);
   const initTitle = draft.title || "";
   const initMode = draft.mode || "bypass";
   const initGrantSpend = Boolean(draft.grantSpend);
@@ -7083,9 +7185,18 @@ export function openNewSessionModal(ctx, container, draft = {}) {
           <label for="ns-title">Title (optional)</label>
           <input id="ns-title" class="form-input" type="text" value="${escapeHtml(initTitle)}" placeholder="Leave blank to auto-title from first message">
         </div>
-        <div class="form-field">
-          <label for="ns-model">Model</label>
-          <select id="ns-model" class="form-select">${modelOpts}</select>
+        <div style="display:grid;grid-template-columns:minmax(130px,0.8fr) minmax(0,1.2fr);gap:10px;">
+          <div class="form-field">
+            <label for="ns-backend">Backend</label>
+            <select id="ns-backend" class="form-select">${backendOpts}</select>
+          </div>
+          <div class="form-field">
+            <label for="ns-model">Model</label>
+            <select id="ns-model" class="form-select">${modelOpts}</select>
+          </div>
+        </div>
+        <div id="ns-backend-note" class="notice-row ${curBackendMeta()?.sandboxes === false ? "" : "hidden"}" style="font-size:12.5px;">
+          External CLI drivers (Claude Code and Antigravity) run directly in the project folder.
         </div>
         <div class="form-field">
           <label for="ns-mode">Permissions mode</label>
@@ -7115,6 +7226,9 @@ export function openNewSessionModal(ctx, container, draft = {}) {
     if (!slot) return;
     const cards = Array.from(slot.querySelectorAll("[data-dest-choice]"));
     const applyChoice = (useCopy, { focusCard = false } = {}) => {
+      if (useCopy && curBackendMeta()?.sandboxes === false) {
+        useCopy = false;
+      }
       selectedSandbox = sbEnabled && Boolean(useCopy);
       ctx.setPreferSandbox?.(selectedSandbox);
       syncSidebarDestToggleDom(container, selectedSandbox);
@@ -7139,6 +7253,33 @@ export function openNewSessionModal(ctx, container, draft = {}) {
     });
   };
   wireDestCards();
+
+  document.querySelector("#ns-backend")?.addEventListener("change", (e) => {
+    selectedBackend = e.target.value || "native";
+    ctx.setPreferredBackend?.(selectedBackend);
+    const nextModels = getModelsForBackend(state, selectedBackend);
+    const nextDefault =
+      (selectedBackend === "native" && state.preferredModel && nextModels.some((m) => m.id === state.preferredModel)
+        ? state.preferredModel
+        : nextModels[0]?.id) || "";
+    const modelSel = document.querySelector("#ns-model");
+    if (modelSel) {
+      modelSel.innerHTML = renderModelOptionsHtml(nextModels, state.connections, nextDefault);
+      if (nextDefault) modelSel.value = nextDefault;
+    }
+    const noteEl = document.querySelector("#ns-backend-note");
+    const noSandbox = curBackendMeta()?.sandboxes === false;
+    noteEl?.classList.toggle("hidden", !noSandbox);
+    if (noSandbox && selectedSandbox) {
+      selectedSandbox = false;
+      const slot = document.querySelector("#ns-dest-slot");
+      slot?.querySelectorAll("[data-dest-choice]").forEach((c) => {
+        const isDirect = c.getAttribute("data-dest-choice") === "direct";
+        c.classList.toggle("is-selected", isDirect);
+        c.setAttribute("aria-checked", isDirect ? "true" : "false");
+      });
+    }
+  });
 
   document.querySelector('[data-ns-tab="swarm"]')?.addEventListener("click", () => {
     const curPath = (document.querySelector("#ns-path")?.value || defaultPath).trim() || defaultPath;
@@ -7167,6 +7308,7 @@ export function openNewSessionModal(ctx, container, draft = {}) {
       path: (document.querySelector("#ns-path")?.value || defaultPath).trim() || defaultPath,
       sandbox: selectedSandbox,
       title: document.querySelector("#ns-title")?.value || "",
+      backend: document.querySelector("#ns-backend")?.value || selectedBackend,
       model: document.querySelector("#ns-model")?.value || defaultModel,
       mode: document.querySelector("#ns-mode")?.value || "bypass",
       grantSpend: Boolean(document.querySelector("#ns-grant-spend")?.checked),
@@ -7199,8 +7341,10 @@ export function openNewSessionModal(ctx, container, draft = {}) {
       grants.push({ kind: "spend", budget_usd: Number(document.querySelector("#ns-spend-usd").value || 10), spent_usd: 0 });
     }
     const rawTitle = document.querySelector("#ns-title").value.trim();
+    const chosenBackend = document.querySelector("#ns-backend")?.value || selectedBackend || "native";
     const payload = {
       model: document.querySelector("#ns-model").value,
+      ...(chosenBackend !== "native" ? { backend: chosenBackend } : {}),
       placement,
       sandbox,
       mode: document.querySelector("#ns-mode").value,

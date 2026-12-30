@@ -299,8 +299,26 @@ class Runner:
                  state_model: str | None = None, owner: str | None = None, sandboxes: bool = False,
                  sandbox_ro_paths: list | None = None, fold_budget_tokens: int | None = None, tool_packs: bool = True,
                  max_steps: int | None = None, digest: dict | None = None, board: bool = True,
-                 pewter: dict | None = None):
+                 pewter: dict | None = None, claude_code: dict | None = None, agy: dict | None = None):
         from .worker import local_executor
+        from . import agy as AGY
+        from . import claude_code as CC
+        cc = claude_code or {}
+        if not isinstance(cc, dict) or not isinstance(cc.get("bin", "claude"), str) \
+                or not isinstance(cc.get("args", []), list) or not isinstance(cc.get("models", []), list):
+            raise ValueError("config claude_code must be {bin?, args?, models?}")
+        self.cc = CC.Driver(self, cc.get("bin", "claude"), cc.get("args"), cc.get("idle_minutes", 30))
+        self.cc_model_meta = CC.model_entries(cc.get("models"))
+        self.cc_models = [m["id"] for m in self.cc_model_meta]   # what the backend picker offers; any valid id is taken
+        ag = agy or {}
+        if not isinstance(ag, dict) or not isinstance(ag.get("bin", "antigravity"), str) \
+                or not isinstance(ag.get("args", []), list) or not isinstance(ag.get("models", []), list):
+            raise ValueError("config agy must be {bin?, args?, models?, gemini_dir?, app_data_dir?, sandbox?}")
+        self.agy = AGY.Driver(self, ag.get("bin", "antigravity"), ag.get("args"), ag.get("idle_minutes", 30),
+                              gemini_dir=ag.get("gemini_dir"), app_data_dir=ag.get("app_data_dir"),
+                              sandbox=bool(ag.get("sandbox", False)))
+        self.agy_model_meta = AGY.model_entries(ag.get("models"))
+        self.agy_models = [m["id"] for m in self.agy_model_meta]
         self.wiki = wiki
         self.board = B.Board(store, lambda: self.project.owner()) if board else None
         self.delivery = Delivery(self, self.board) if board else None
@@ -606,13 +624,16 @@ class Runner:
             title = " ".join(words[:6]) + ("…" if len(words) > 6 else "")
             s = self.store.session(sid)
             try:
+                t_model = s["model"] if s["model"] in self.models else (
+                    self.project.state_model if self.project.state_model in self.models else None)
                 out = ""
-                for kind, val in self.stream("title", sid, None, s["model"], [
-                        {"role": "system", "content": "You name chat sessions. Reply with only a 2-6 word title, "
-                                                      "no quotes, no trailing punctuation."},
-                        {"role": "user", "content": first_text[:2000]}], [], session_id=sid + "-title"):
-                    if kind == "text":
-                        out += val
+                if t_model:
+                    for kind, val in self.stream("title", sid, None, t_model, [
+                            {"role": "system", "content": "You name chat sessions. Reply with only a 2-6 word title, "
+                                                          "no quotes, no trailing punctuation."},
+                            {"role": "user", "content": first_text[:2000]}], [], session_id=sid + "-title"):
+                        if kind == "text":
+                            out += val
                 out = out.strip().strip('"\'').splitlines()[0].strip() if out.strip() else ""
                 if 0 < len(out) <= 80:
                     title = out
@@ -989,7 +1010,18 @@ class Runner:
             self.toolbox_seen.pop(sid, None)
             self.project.turn_start(st.session(sid))   # re-read prompt files now; fixed for the rest of the turn
             last, same, seq = None, 0, max((it["seq"] for it in items), default=0)
-            for _ in range(self.max_steps):
+            backend = st.session(sid).get("backend") or "native"
+            if backend == "claude-code":
+                # its own loop and tools (claude_code.py): one `claude -p` run is the whole turn
+                self.cc.run_turn(st.session(sid), turn, cancel)
+                steps = range(0)
+            elif backend == "agy":
+                # its own loop and tools (agy.py): ACP JSON-RPC 2.0 over stdio
+                self.agy.run_turn(st.session(sid), turn, cancel)
+                steps = range(0)
+            else:
+                steps = range(self.max_steps)
+            for _ in steps:
                 if cancel.is_set():
                     break
                 session = st.session(sid)
@@ -1008,9 +1040,10 @@ class Runner:
                         "kind": "info", "text": f"stopped: the same call with the same result {same} times in a row"})
                     break
             else:
-                st.add_item(sid, turn["id"], session["agent"], "notice",
-                            {"kind": "info", "text": f"stopped after {self.max_steps} steps (the limit for one turn); send a "
-                                                      "message to go on"})
+                if steps:      # not after a Claude Code turn, which has no steps here
+                    st.add_item(sid, turn["id"], session["agent"], "notice",
+                                {"kind": "info", "text": f"stopped after {self.max_steps} steps (the limit for one turn); send a "
+                                                          "message to go on"})
             paused = sid in self.pausing and sid not in self.pressed
             if cancel.is_set():   # `interrupted` also tells jobs.py not to wake the session until a human writes
                 st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice",
@@ -1110,7 +1143,8 @@ class Runner:
                                 say_late(t["id"], asked)
                             self.start_turn(sid, t)
                     if sid not in self.active and st.session(sid).get("state") != "rate_limited":
-                        self.folder.kick(sid)   # idle: fold older history into memories, if it's due
+                        if (st.session(sid).get("backend") or "native") == "native":   # Claude Code keeps its own context
+                            self.folder.kick(sid)   # idle: fold older history into memories, if it's due
                         self.project.state.kick(sid)   # and, if files changed, revise the project's AGENTS.md
                     elif sid in self.folder.manual:
                         self.jobs.ensure_watcher()   # resumes the interrupted "Fold now" after the backoff

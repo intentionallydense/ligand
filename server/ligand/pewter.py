@@ -75,8 +75,12 @@ class Pewter:
         projects = config.get("projects") or {}
         if not isinstance(projects, dict) or not all(
                 isinstance(n, str) and PROJECT.match(n) and isinstance(p, dict) and isinstance(p.get("path"), str) and p["path"]
-                and isinstance(p.get("model", ""), str) and isinstance(p.get("sandbox", False), bool) for n, p in projects.items()):
-            raise ValueError('config pewter.projects must be {"name": {"path": "~/src/x", "model"?: "id", "sandbox"?: true}}, '
+                and isinstance(p.get("model", ""), str) and isinstance(p.get("sandbox", False), bool)
+                and p.get("backend", "native") in ("native", "claude-code", "agy")
+                and not (p.get("sandbox") is True and p.get("backend", "native") != "native")
+                for n, p in projects.items()):
+            raise ValueError('config pewter.projects must be {"name": {"path": "~/src/x", "backend"?: "native"|"claude-code"|"agy", '
+                             '"model"?: "id", "sandbox"?: true}} (claude-code and agy projects cannot set sandbox: true), '
                              'names of lowercase letters, digits, - and _')
         self.projects: dict[str, dict] = projects
         self.owner = config.get("owner")
