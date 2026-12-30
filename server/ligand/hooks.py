@@ -275,6 +275,10 @@ class Hooks:
         hs = self.handlers(event, target)
         if not hs:
             return out
+        if (session.get("placement") or {}).get("workspace") == "vm":
+            # a VM job: tin's hook scripts aren't on the VM, and running them on tin unsandboxed would be worse. None run
+            # (documented in docs/wire.md, VM jobs). Mica 12-30
+            return out
         payload = {**self._common(session, event), **payload}
         cwd = session["placement"]["path"]
         from . import sandbox as SB

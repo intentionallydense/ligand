@@ -1158,6 +1158,9 @@ reverse forward, with a token that can only fetch the one repo and push `ligand/
 - Known gaps: a server restart forgets the proxy's grants (and its port), and a worker restart ends the ssh masters:
   a running VM job's tool calls go on (a new master is made), its git through the proxy doesn't; finish it and start
   another. Instruction files (AGENTS.md…) on the VM aren't read into the prompt. cc/agy can't run on a VM yet.
+  Hooks don't run for VM sessions (tin's hook scripts aren't on the VM; running them on tin outside any sandbox would be
+  worse). Spill files for oversized tool output and $TRANSCRIPT are written on the worker, so read_file on the VM can't
+  open those paths.
 
 ## Context (12-15) — confirmed by Mica
 What is in a session's context window, what the memory system is doing with it, and a few human controls. Anyone who can

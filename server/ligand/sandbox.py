@@ -401,9 +401,9 @@ RUNNER = Bwrap()
 
 def runner_for(sp: dict | None):
     """The runner for a spec: a VM session's own VM (vm.VmRunner), else RUNNER."""
-    if sp and sp.get("vm"):
+    if sp and ("vm" in sp or sp.get("workspace") == "vm"):   # {} too: a VM not there yet must never fall back to bwrap
         from .vm import VmRunner
-        return VmRunner(sp["vm"])
+        return VmRunner(sp["vm"] if isinstance(sp.get("vm"), dict) else {})
     return RUNNER
 
 

@@ -84,6 +84,7 @@ class VmJobs:
         self.runner, self.conf = runner, check_config(conf)
         self._api, self._proxy = api, proxy
         self.lock = threading.Lock()
+        self._key_lock = threading.Lock()
         self.grants: dict[str, str] = {}      # session -> grant id (in memory: a restarted server has no grants)
         self.finishing: set[str] = set()
         self.key_name: str | None = None
@@ -111,6 +112,10 @@ class VmJobs:
             raise VmError(r.text)
         pub = json.loads(r.text)["public"]
         words = pub.split()[:2]
+        with self._key_lock:   # two VM sessions starting at once must not both upload (Hetzner says 409)
+            return self._key_locked(pub, words)
+
+    def _key_locked(self, pub: str, words: list) -> str:
         if self.key_name and self.key_name.endswith(hashlib.sha256(" ".join(words).encode()).hexdigest()[:12]):
             return self.key_name
         for k in self.api.call("GET", "/ssh_keys?per_page=50").get("ssh_keys", []):
