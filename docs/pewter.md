@@ -69,7 +69,8 @@ waker --(command sink)--> ligand-pewter-wake (stdin: job JSON)
   Config `"wake_key": {"path": "/run/ligand-pewter/key"}`; a new key at each start, as the door.
 - Projects are an allowlist in config: `"pewter": {..., "projects": {"ligand": {"path": "~/src/ligand", "model": "...",
   "sandbox": true}}}`. `@ligand:<name>` for a name not in the list is refused. A folder can be named only by an admin, in the
-  message's structured content, never in its text ("#jobs", Folder choice).
+  message's structured content, never in its text ("#jobs", Folder choice). A start message may pick the backend with a word
+  right after the mention, `@ligand:<project> cc` ("#jobs", Backend choice).
 
 ### Start or resume
 
@@ -178,7 +179,7 @@ When a wake starts a session, ligand puts a state event into the room with its o
 
 - type `net.intentiondense.pewter.job`, state_key = the thread root's event id (`$...`; the bridge only counts `$` keys).
 - content: `session_id` (`ses_...`), `project`, `folder` (the project's configured path as written, or `~/<rel>` for an
-  admin's folder; never the real path), `model`, `sandbox` (bool), `state`, `waiting_for_human` (bool), `started_at` and
+  admin's folder; never the real path), `model`, `backend` (`native`, `claude-code` or `agy`), `sandbox` (bool), `state`, `waiting_for_human` (bool), `started_at` and
   `updated_at` (Unix seconds, int: the header's elapsed time), `tokens_used` (as swarms count them: prompt minus cached plus
   completion), `room`, `thread`; `swarm_id` (`swm_...`) if the session is in a swarm.
 - `state`: `running` at the start and before every turn a wake resumes (back to what it said before if no turn could be
@@ -230,6 +231,24 @@ When a wake starts a session, ligand puts a state event into the room with its o
   Follow-ups ignore it.
 - Pewter's web client doesn't send the key yet (0c0f800): the launch UI can add it as a top-level content key of the
   `m.room.message`.
+
+### Backend choice (`@ligand:<project> cc`)
+
+- A launch may pick the session's backend with the word right after the mention (one or more spaces between, nothing else):
+  `cc`, `claude`, `claude-code` -> `claude-code`; `agy`, `antigravity` -> `agy`; `native`. Case doesn't matter; trailing
+  `.,:;!?` is dropped (`@ligand:x agy, look at...`). Any other word, or a backend word further on (`@ligand:x use cc`), is just
+  text. A mention that ends a sentence (`@ligand:x. cc`) picks nothing. Two different picks for the same project in one
+  message are refused.
+- The project's own backend (config `backend`, default `native`) is anyone's who may wake it (power >= 50). Another backend only
+  an admin's (power >= 100, room v12+ creators count); from a moderator the wake is refused ("only an admin (power 100) may
+  pick a backend other than @ligand:<project>'s (<default>)"), not run with the project's backend.
+- Claude Code and agy run their own tools and can't be sandboxed (`_sandbox_refusal`). A pick of either for a project with
+  `sandbox: true`, or together with a folder (always sandboxed), is refused; the session is never quietly unsandboxed. An admin
+  may pick `native` for a claude-code/agy project, folder included.
+- With another backend than the project's, the session gets that backend's default model (the project's `model` is for its
+  own backend). The job's `backend` says which one it got.
+- Only for a new session: a wake in a thread with a live session resumes it with the backend it has, and the word is neither
+  read nor refused (so a moderator's "`@ligand:x claude` thinks..." in a running thread is fine). Follow-ups ignore it.
 
 ### The picker: `GET /api/pewter/projects`, `GET /api/pewter/dirs`
 

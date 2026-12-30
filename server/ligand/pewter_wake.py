@@ -13,7 +13,9 @@ The session gets a pointer, never the message text: it reads the room itself (pe
 #jobs (docs/pewter.md, "#jobs"): a session started here is recorded (setting `pewter_job:<id>`) and shown in the room as a
 `net.intentiondense.pewter.job` state event keyed by the thread root; Pewter's /_pewter/jobs bridge may stop (and, for a
 swarm, pause or resume) exactly those, with the control key (trust "pewter-control"). An admin (power 100) may name a
-folder under the owner's home (content key `net.intentiondense.pewter.folder`); such a session is always sandboxed."""
+folder under the owner's home (content key `net.intentiondense.pewter.folder`); such a session is always sandboxed.
+A start message may pick the session's backend with a word right after the mention (`@ligand:<project> cc`, BACKEND_WORDS):
+anything but the project's own backend only from an admin, and never sandboxed (Claude Code and agy run their own tools)."""
 from __future__ import annotations
 
 import os
@@ -42,6 +44,10 @@ ROOM_ID = re.compile(r"^![A-Za-z0-9._~+/=:-]{1,255}$")      # v12 room ids have 
 EVENT_ID = re.compile(r"^\$[A-Za-z0-9._~+/=:-]{1,255}$")
 USER_ID = re.compile(r"^@[a-z0-9._=/+-]+:[A-Za-z0-9.-]+(?::\d+)?$")
 LEGACY_ROOM_VERSIONS = {str(v) for v in range(1, 12)}        # as the waker: anything else has privileged creators
+# `@ligand:<project> <word>`: the word right after the mention may pick the backend (claude_code.BACKENDS); any other word is text
+BACKEND_WORDS = {"cc": "claude-code", "claude": "claude-code", "claude-code": "claude-code",
+                 "agy": "agy", "antigravity": "agy", "native": "native"}
+NEXT_WORD = re.compile(r"[ \t]+([^\s]+)")
 
 
 def open_key(store, conf: dict, handle: str = WAKER, trust: str = TRUST, display: str = "the Pewter waker") -> None:
@@ -111,6 +117,24 @@ def folder_arg(v, empty: bool = False) -> str:
 def names(body: str) -> set[str]:
     """The projects a message names (a full stop after the name is the sentence's, not the name's)."""
     return {n.rstrip(".") for n in LIGAND.findall(PW.clean(body))}
+
+
+def backend_choice(body: str, project: str) -> str | None:
+    """The backend a message picks for `project`: the word right after `@ligand:<project>` (case aside, trailing punctuation
+    dropped), if it is one of BACKEND_WORDS; else None. A mention that ends a sentence (`@ligand:x. cc`) picks nothing.
+    Two different picks for the same project are refused."""
+    body = PW.clean(body)
+    picks = set()
+    for m in LIGAND.finditer(body):
+        if m.group(1) != project:       # the full stop case: names() strips it, but then the next word is a new sentence
+            continue
+        w = NEXT_WORD.match(body, m.end())
+        word = w.group(1).rstrip(".,:;!?").lower() if w else ""
+        if word in BACKEND_WORDS:
+            picks.add(BACKEND_WORDS[word])
+    if len(picks) > 1:
+        raise Refused(f"the message picks more than one backend for @ligand:{project}")
+    return picks.pop() if picks else None
 
 
 class Wake:
@@ -188,13 +212,18 @@ class Wake:
             level = power(state, sender) if isinstance(state, list) else 0
             if level < MIN_POWER:
                 raise Refused("sender isn't a moderator or admin of the room")
-            folder = None
+            folder, backend, no_start = None, None, None
             if not follow and FOLDER_KEY in c:   # a follow-up only resumes: a folder there changes nothing
                 if level < ADMIN_POWER:
                     raise Refused("only an admin (power 100) may name a folder")
-                if (pw.projects[project].get("backend") or "native") != "native":
-                    raise Refused(f"@ligand:{project} uses {pw.projects[project]['backend']}, which can't run in a sandboxed folder wake")
                 folder = folder_arg(c[FOLDER_KEY])
+            if not follow:   # which backend a new session would get; checked only if one is started (a resume keeps its own)
+                try:
+                    pick = backend_choice(c.get("body") if isinstance(c.get("body"), str) else "", project)
+                except Refused as x:
+                    backend, no_start = None, str(x)
+                else:
+                    backend, no_start = self.backend_for(pw.projects[project], project, level, folder, pick)
         except Refused as x:
             return self.refuse(me, res, sender, str(x))
         except PW.MatrixError as x:
@@ -208,12 +237,28 @@ class Wake:
         res.update(sender=sender, thread=root)
         try:
             with self._lock(f"{project}:{room}:{root}"):
-                out = {**res, **self.deliver(pw, me, project, room, root, eid, sender, resume_only=follow, folder=folder)}
+                out = {**res, **self.deliver(pw, me, project, room, root, eid, sender, resume_only=follow, folder=folder,
+                                             backend=backend, no_start=no_start)}
         except (PW.MatrixError, PW.Unreachable) as x:
             return {**res, "result": "error", "reason": str(x)[:200]}
-        except Refused as x:   # the named folder didn't check out
+        except Refused as x:   # the named folder (or the backend) didn't check out
             return self.refuse(me, res, sender, str(x))
         return out
+
+    @staticmethod
+    def backend_for(p: dict, project: str, level: float, folder, pick: str | None) -> tuple[str, str | None]:
+        """(the backend a new session gets, why it can't be started or None). The project's own backend is anyone's; another
+        only an admin's. Claude Code and agy run their own tools and can't be sandboxed: a sandboxed project or a folder
+        (always sandboxed) refuses them rather than run them unsandboxed."""
+        default = p.get("backend") or "native"
+        backend = pick or default
+        if backend != default and level < ADMIN_POWER:
+            return backend, f"only an admin (power 100) may pick a backend other than @ligand:{project}'s ({default})"
+        if backend != "native" and folder is not None:
+            return backend, f"@ligand:{project} would use {backend}, which can't run in a sandboxed folder wake"
+        if backend != "native" and p.get("sandbox") is True:
+            return backend, f"@ligand:{project} is sandboxed and {backend} can't run sandboxed"
+        return backend, None
 
     def refuse(self, me, res, sender, why):
         """Logged with who and where (the event's real sender once it was fetched, until then what the waker said)."""
@@ -222,7 +267,8 @@ class Wake:
         return {**res, "result": "refused", "reason": why}
 
     # ---- start or resume -----------------------------------------------------------------------------------------------
-    def deliver(self, pw, me, project, room, root, eid, sender, resume_only: bool = False, folder: str | None = None) -> dict:
+    def deliver(self, pw, me, project, room, root, eid, sender, resume_only: bool = False, folder: str | None = None,
+                backend: str | None = None, no_start: str | None = None) -> dict:
         key = SETTING.format(project=project, room=room, root=root)
         cid = "pewter:" + eid
         sid = self.store.setting(key)
@@ -247,16 +293,21 @@ class Wake:
                                 waiting_for_human=bool(before.get("waiting_for_human")))
                 return {"result": "blocked", "reason": r.get("reason") or r.get("error", "")[:200], "session": sid}
             return {"result": "duplicate" if r.get("duplicate") else "resumed", "session": sid}
+        if no_start:   # the backend picked (or the project's, with a folder) can't be had: refused, nothing started
+            raise Refused(no_start)
         owner = self.store.instance_owner(pw.owner) if pw.owner else self.runner.project.owner()
         if not owner or owner["kind"] != "human":
             return {"result": "error", "reason": "no owner for Pewter sessions (config pewter.owner)"}
         p = pw.projects[project]
+        default = p.get("backend") or "native"
+        backend = backend or default
         path, shown, sandbox = p["path"], p["path"], p.get("sandbox") is True
         if folder is not None:   # an admin's choice: anywhere in the owner's home that sandboxes don't hide, always sandboxed
             path, shown, sandbox = self.folder(folder), "~/" + folder, True
         body = {"title": f"Pewter: {label}", "placement": {"kind": "tin", "path": path}, "sandbox": sandbox,
-                **({"backend": p["backend"]} if p.get("backend") else {}),
-                **({"model": p["model"]} if p.get("model") else {})}
+                **({"backend": backend} if backend != "native" else {}),
+                # the project's model is for its own backend; another backend gets its default model
+                **({"model": p["model"]} if p.get("model") and backend == default else {})}
         no, new = self.api._new_session(owner, body)
         if no:
             return {"result": "error", "reason": str(no[1].get("error", ""))[:200]}
@@ -265,6 +316,7 @@ class Wake:
         t = int(time.time())
         self.store.set_setting(JOB.format(id=new["id"]), {"room": room, "thread": root, "content": {
             "session_id": new["id"], "project": project, "folder": shown, "model": new["model"], "sandbox": sandbox,
+            "backend": backend,
             "state": "running", "started_at": t, "updated_at": t, "room": room, "thread": root}}, actor=me["id"])
         self.job_update(new["id"])
         code, r = self.api._input(me, new, new["id"], {"text": text, "client_id": cid, "delivery": "queue"})
