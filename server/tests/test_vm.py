@@ -135,6 +135,16 @@ class Lifecycle(unittest.TestCase):
             V.create(api, "j4", "k", "img", 1, now=self.T0, caps=CAPS)         # 3 running
         self.assertEqual(len(f.servers), 3)
 
+    def test_server_name_is_a_hostname(self):
+        import re
+        for job in ("ses_AbC123", "job_Ab/1", "x" * 90, "a__b..c"):
+            n = V.server_name(job)
+            self.assertRegex(n, r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", job)
+        f = FakeApi()
+        V.create(V.Hetzner(call=f), "ses_X1", "k", "img", 1, now=self.T0)
+        self.assertEqual(f.servers[0]["name"], "ligand-ses-x1")
+        self.assertEqual(f.servers[0]["labels"]["job"], "ses_X1")     # labels may keep the real id
+
     def test_reap_only_ours_and_only_late(self):
         mine_late = {"id": 1, "labels": {"ligand": "job", "deadline": str(int(self.T0 - 1))}, "created": "2026-12-30T20:30:00Z"}
         mine_ok = {"id": 2, "labels": {"ligand": "job", "deadline": str(int(self.T0 + 600))}, "created": "2026-12-30T20:55:00Z"}

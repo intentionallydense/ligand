@@ -132,6 +132,11 @@ def _job_label(job: str) -> str:
 
 
 # ligand needs Python >= 3.12 (debian-12 has 3.11: its f-strings fail to parse). cx22 is gone; cx23 is 2 vCPU / 4 GB.
+def server_name(job: str) -> str:
+    """A valid hostname (Hetzner refuses anything else: ses_... has an underscore): [a-z0-9-], at most 63."""
+    return _re.sub(r"-+", "-", _re.sub(r"[^a-z0-9-]", "-", f"ligand-{job}".lower()))[:63].strip("-")
+
+
 def create(api: Hetzner, job: str, ssh_key: str, image: str, hours: float, server_type: str = "cx23",
            location: str = "nbg1", caps: dict = CAPS, now=None) -> dict:
     """Make the job's VM, within the caps. Returns {id, host}; raises RuntimeError (nothing made) past a cap."""
@@ -141,7 +146,7 @@ def create(api: Hetzner, job: str, ssh_key: str, image: str, hours: float, serve
     if caps.get("max_running") and len(api.jobs()) >= caps["max_running"]:
         raise RuntimeError(f"already {caps['max_running']} VM jobs running; this one waits")
     s = api.call("POST", "/servers", {
-        "name": f"ligand-{_job_label(job)}"[:63].rstrip("-.").lower(), "server_type": server_type, "image": image,
+        "name": server_name(job), "server_type": server_type, "image": image,
         "location": location, "ssh_keys": [ssh_key], "start_after_create": True,
         "labels": {"ligand": "job", "job": _job_label(job), "deadline": str(int(now + hours * 3600))}})["server"]
     return {"id": s["id"], "host": (s.get("public_net") or {}).get("ipv4", {}).get("ip")}
