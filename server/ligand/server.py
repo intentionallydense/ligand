@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 
 from urllib.parse import unquote
 
+from . import claude_code as CC
 from . import context as CX
 from . import media
 from . import memory as M
@@ -588,14 +589,24 @@ class Api:
         agent = self.store.participant(body["agent"]) if body.get("agent") else None
         if not agent or agent["kind"] != "agent" or agent.get("home") != "ligand" or agent.get("internal"):
             agent = self.store.internal_agent()
-        models = self.runner.model_list()
-        model = body.get("model") or models[0]["id"]
-        if model not in {m["id"] for m in models}:
-            return (400, {"error": f"unknown model {model}"}), None
+        backend = body.get("backend") or "native"
+        if backend not in CC.BACKENDS:
+            return (400, {"error": f"backend must be one of {', '.join(CC.BACKENDS)}"}), None
+        if backend == "claude-code":
+            model = body.get("model") or self.runner.cc_models[0]
+            if not CC.valid_model(model):
+                return (400, {"error": f"unknown model {model}"}), None
+        else:
+            models = self.runner.model_list()
+            model = body.get("model") or models[0]["id"]
+            if model not in {m["id"] for m in models}:
+                return (400, {"error": f"unknown model {model}"}), None
         pl = body.get("placement") or {}
         if pl.get("kind") not in ("tin", "sandbox"):
             return (400, {"error": "placement.kind must be \"tin\" (with sandbox: true for a sandboxed session)"}), None
         sandboxed = body.get("sandbox") is True or pl.get("kind") == "sandbox"
+        if sandboxed and backend == "claude-code":
+            return (400, {"error": "the Claude Code backend doesn't run in sandboxed sessions yet"}), None
         if sandboxed and not self.runner.sandboxes:
             return (503, dict(SANDBOXES_OFF)), None
         # the folder is checked by the worker, as the session user (the server can't see /home)
@@ -618,6 +629,7 @@ class Api:
              "participants": sorted({me["id"], agent["id"]}), "agent": agent["id"], "model": model,
              "placement": placement, "workspace_status": None,
              "mode": "bypass", "grants": [], "state": "idle", "backoff_until": None,
+             **({"backend": backend} if backend != "native" else {}),
              "project_state_seq": 0, "created": t, "updated": t, **({"handle": handle} if handle else {})}
         if ws is not None:
             from .sandbox import merge_status
@@ -646,12 +658,20 @@ class Api:
                 return 400, {"error": "archived must be true or false"}
         if self.runner.busy(sid) and set(body) - {"notes", "archived"}:
             return 409, {"error": "session is running; change it between turns"}
-        patch = {k: body[k] for k in ("title", "model", "mode", "notes") if k in body}
+        patch = {k: body[k] for k in ("title", "model", "mode", "notes", "backend") if k in body}
+        backend = patch.get("backend", s.get("backend") or "native")
+        if backend not in CC.BACKENDS:
+            return 400, {"error": f"backend must be one of {', '.join(CC.BACKENDS)}"}
+        if backend == "claude-code" and (s.get("placement") or {}).get("kind") == "sandbox":
+            return 400, {"error": "the Claude Code backend doesn't run in sandboxed sessions yet"}
+        if "backend" in patch and backend != (s.get("backend") or "native") and "model" not in patch:
+            patch["model"] = self.runner.cc_models[0] if backend == "claude-code" else self.runner.model_list()[0]["id"]
         if "archived" in body and body["archived"] != bool(s.get("archived")):
             patch["archived"] = {"by": me["id"], "at": now()} if body["archived"] else None
         if patch.get("mode") not in (None, "bypass"):
             return 400, {"error": "only bypass mode exists until approvals are built"}
-        if "model" in patch and patch["model"] not in {m["id"] for m in self.runner.model_list()}:
+        if "model" in patch and not (CC.valid_model(patch["model"]) if backend == "claude-code"
+                                     else patch["model"] in {m["id"] for m in self.runner.model_list()}):
             return 400, {"error": "unknown model"}
         if patch or set(body) != {"archived"}:
             s = self.store.update_session(sid, patch, actor=me["id"])

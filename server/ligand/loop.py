@@ -299,8 +299,15 @@ class Runner:
                  state_model: str | None = None, owner: str | None = None, sandboxes: bool = False,
                  sandbox_ro_paths: list | None = None, fold_budget_tokens: int | None = None, tool_packs: bool = True,
                  max_steps: int | None = None, digest: dict | None = None, board: bool = True,
-                 pewter: dict | None = None):
+                 pewter: dict | None = None, claude_code: dict | None = None):
         from .worker import local_executor
+        from . import claude_code as CC
+        cc = claude_code or {}
+        if not isinstance(cc, dict) or not isinstance(cc.get("bin", "claude"), str) \
+                or not isinstance(cc.get("args", []), list) or not isinstance(cc.get("models", []), list):
+            raise ValueError("config claude_code must be {bin?, args?, models?}")
+        self.cc = CC.Driver(self, cc.get("bin", "claude"), cc.get("args"))
+        self.cc_models = cc.get("models") or CC.DEFAULT_MODELS   # what the backend picker offers; any valid id is taken
         self.wiki = wiki
         self.board = B.Board(store, lambda: self.project.owner()) if board else None
         self.delivery = Delivery(self, self.board) if board else None
@@ -989,7 +996,13 @@ class Runner:
             self.toolbox_seen.pop(sid, None)
             self.project.turn_start(st.session(sid))   # re-read prompt files now; fixed for the rest of the turn
             last, same, seq = None, 0, max((it["seq"] for it in items), default=0)
-            for _ in range(self.max_steps):
+            if (st.session(sid).get("backend") or "native") == "claude-code":
+                # its own loop and tools (claude_code.py): one `claude -p` run is the whole turn
+                self.cc.run_turn(st.session(sid), turn, cancel)
+                steps = range(0)
+            else:
+                steps = range(self.max_steps)
+            for _ in steps:
                 if cancel.is_set():
                     break
                 session = st.session(sid)
@@ -1008,9 +1021,10 @@ class Runner:
                         "kind": "info", "text": f"stopped: the same call with the same result {same} times in a row"})
                     break
             else:
-                st.add_item(sid, turn["id"], session["agent"], "notice",
-                            {"kind": "info", "text": f"stopped after {self.max_steps} steps (the limit for one turn); send a "
-                                                      "message to go on"})
+                if steps:      # not after a Claude Code turn, which has no steps here
+                    st.add_item(sid, turn["id"], session["agent"], "notice",
+                                {"kind": "info", "text": f"stopped after {self.max_steps} steps (the limit for one turn); send a "
+                                                          "message to go on"})
             paused = sid in self.pausing and sid not in self.pressed
             if cancel.is_set():   # `interrupted` also tells jobs.py not to wake the session until a human writes
                 st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice",

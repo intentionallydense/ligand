@@ -803,6 +803,26 @@ def job_tail(ctx: Ctx, dir: str, job: str, lines: int = 40) -> ToolResult:
     return ToolResult(True, _json.dumps(_job_state(dir, job, max(1, min(int(lines or 40), 500)))), "ok")
 
 
+def job_read(ctx: Ctx, dir: str, job: str, offset: int = 0, most: int = 262144) -> ToolResult:
+    """The job's state plus its log from byte `offset` on (at most `most` bytes, cut at the last whole line while it
+    runs), for a reader that follows the output as it comes: the Claude Code backend (claude_code.py)."""
+    import json as _json
+    st = _job_state(dir, job)
+    off, most = max(0, int(offset or 0)), max(1, min(int(most or 262144), 4 << 20))
+    try:
+        with _open_ro(st["log"]) as f:
+            f.seek(off)
+            data = f.read(most)
+    except OSError:
+        data = b""
+    if st["state"] == "running" or len(data) == most:
+        cut = data.rfind(b"\n") + 1      # only whole lines; the rest comes with the next read
+        data = data[:cut]
+    st["data"], st["next"] = data.decode("utf-8", errors="replace"), off + len(data)
+    st["more"] = len(data) > 0 and st["next"] < st.get("bytes", 0)
+    return ToolResult(True, _json.dumps(st), "ok")
+
+
 def job_kill(ctx: Ctx, dir: str, job: str, grace: float = 3.0) -> ToolResult:
     """SIGTERM the job, SIGKILL it after `grace` s: its whole systemd scope when it has one (that also catches
     children that left the process group), and its process group by the recorded pid (checked against its start
@@ -872,7 +892,7 @@ def spill_exists(ctx: Ctx, path: str) -> ToolResult:
 
 INTERNAL = {"spill_write": spill_write, "spill_exists": spill_exists, "check_dir": check_dir, "list_dirs": list_dirs, "find_projects": find_projects, "read_image": read_image,
             "session_processes": session_processes, "run_hook": run_hook, "hook_settings": hook_settings,
-            "job_start": job_start, "job_poll": job_poll, "job_tail": job_tail, "job_kill": job_kill}
+            "job_start": job_start, "job_poll": job_poll, "job_tail": job_tail, "job_kill": job_kill, "job_read": job_read}
 
 
 def _schema(name, desc, props, required):
