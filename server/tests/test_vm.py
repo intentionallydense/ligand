@@ -210,7 +210,8 @@ class Job(unittest.TestCase):
         self.assertIn("git clone -q http://127.0.0.1:18080/git/o/r.git /root/ws/r", clone)
         self.assertNotIn("vmtok_x@", clone)                    # the token is never in a URL on the VM
         self.assertFalse(any("vmtok_x" in a for c in self.calls for a in c[:-1]))   # nor in any argv: stdin only
-        self.assertIn("LIGAND_PROXY_TOKEN=vmtok_x", self.calls[-1][-1])   # written to the env file, via stdin
+        envw = next(c[-1] for c in self.calls if "/run/ligand.env" in c[-1] and "cat >" in c[-1])
+        self.assertIn("LIGAND_PROXY_TOKEN=vmtok_x", envw)   # written to the env file, via stdin
         j.finish()
         self.assertIn("git push -q origin HEAD:refs/heads/ligand/job_A1", self.calls[-2][-1])
         self.assertEqual(self.proxy.revoked, ["vmtok_x"])
