@@ -49,6 +49,8 @@ class Quoting(unittest.TestCase):
     def test_runner_for(self):
         self.assertIs(SB.runner_for({"workspace": "worktree"}), SB.RUNNER)
         self.assertIsInstance(SB.runner_for({"vm": {"host": "h"}}), V.VmRunner)
+        self.assertIsInstance(SB.runner_for({"vm": {}}), V.VmRunner)              # a VM not there yet: never bwrap
+        self.assertIsInstance(SB.runner_for({"workspace": "vm"}), V.VmRunner)
         self.assertIsNotNone(V.VmRunner({}).unavailable())
         self.assertIsNotNone(V.VmRunner({"host": "h"}).overlay_unavailable())
 
