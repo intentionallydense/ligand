@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 
 from urllib.parse import unquote
 
+from . import agy as AGY
 from . import claude_code as CC
 from . import context as CX
 from . import media
@@ -504,10 +505,48 @@ class Api:
             self.wake.job_update(wid, state={"pause": "paused", "resume": "running", "end": "stopped"}[what])
         return 200, {"swarm": sws.view(sw)}
 
+    def _default_model_for(self, backend: str) -> str:
+        if backend == "claude-code":
+            return self.runner.cc_models[0]
+        if backend == "agy":
+            return self.runner.agy_models[0]
+        return self.runner.model_list()[0]["id"]
+
+    def _valid_model_for(self, backend: str, model) -> bool:
+        if backend == "claude-code":
+            return CC.valid_model(model)
+        if backend == "agy":
+            return AGY.valid_model(model)
+        return model in {m["id"] for m in self.runner.model_list()}
+
+    @staticmethod
+    def _sandbox_refusal(backend: str) -> str | None:
+        if backend == "claude-code":
+            return "the Claude Code backend doesn't run in sandboxed sessions yet"
+        if backend == "agy":
+            return "the Antigravity backend doesn't run in sandboxed sessions yet"
+        return None
+
+    def _stop_driver(self, sid: str, backend: str) -> None:
+        if backend == "claude-code":
+            self.runner.cc.stop(sid)
+        elif backend == "agy":
+            self.runner.agy.stop(sid)
+
     # each handler: (me, body, query, *groups) -> (status, json)
     def get_models(self, me, body, q):
-        return 200, {"models": [{**m, "connection": m["provider"], "status": "ok",
-                                 "vision": self.runner.supports_images(m["id"])} for m in self.runner.model_list()]}
+        native = [{**m, "connection": m["provider"], "status": "ok",
+                   "vision": self.runner.supports_images(m["id"])} for m in self.runner.model_list()]
+        backends = [
+            {"id": "native", "label": "Native", "sandboxes": True, "models": native},
+            {"id": "claude-code", "label": "Claude Code", "sandboxes": False,
+             "models": [{**m, "connection": "claude-code", "status": "ok", "vision": False}
+                        for m in self.runner.cc_model_meta]},
+            {"id": "agy", "label": "Antigravity", "sandboxes": False,
+             "models": [{**m, "connection": "agy", "status": "ok", "vision": False}
+                        for m in self.runner.agy_model_meta]},
+        ]
+        return 200, {"models": native, "backends": backends}
 
     # ---- blobs ---------------------------------------------------------------------------------
     MAX_ATTACHMENTS = 8
@@ -592,21 +631,15 @@ class Api:
         backend = body.get("backend") or "native"
         if backend not in CC.BACKENDS:
             return (400, {"error": f"backend must be one of {', '.join(CC.BACKENDS)}"}), None
-        if backend == "claude-code":
-            model = body.get("model") or self.runner.cc_models[0]
-            if not CC.valid_model(model):
-                return (400, {"error": f"unknown model {model}"}), None
-        else:
-            models = self.runner.model_list()
-            model = body.get("model") or models[0]["id"]
-            if model not in {m["id"] for m in models}:
-                return (400, {"error": f"unknown model {model}"}), None
+        model = body.get("model") or self._default_model_for(backend)
+        if not self._valid_model_for(backend, model):
+            return (400, {"error": f"unknown model {model}"}), None
         pl = body.get("placement") or {}
         if pl.get("kind") not in ("tin", "sandbox"):
             return (400, {"error": "placement.kind must be \"tin\" (with sandbox: true for a sandboxed session)"}), None
         sandboxed = body.get("sandbox") is True or pl.get("kind") == "sandbox"
-        if sandboxed and backend == "claude-code":
-            return (400, {"error": "the Claude Code backend doesn't run in sandboxed sessions yet"}), None
+        if sandboxed and (refusal := self._sandbox_refusal(backend)):
+            return (400, {"error": refusal}), None
         if sandboxed and not self.runner.sandboxes:
             return (503, dict(SANDBOXES_OFF)), None
         # the folder is checked by the worker, as the session user (the server can't see /home)
@@ -659,23 +692,25 @@ class Api:
         if self.runner.busy(sid) and set(body) - {"notes", "archived"}:
             return 409, {"error": "session is running; change it between turns"}
         patch = {k: body[k] for k in ("title", "model", "mode", "notes", "backend") if k in body}
-        backend = patch.get("backend", s.get("backend") or "native")
+        old_backend = s.get("backend") or "native"
+        backend = patch.get("backend", old_backend)
         if backend not in CC.BACKENDS:
             return 400, {"error": f"backend must be one of {', '.join(CC.BACKENDS)}"}
-        if backend == "claude-code" and (s.get("placement") or {}).get("kind") == "sandbox":
-            return 400, {"error": "the Claude Code backend doesn't run in sandboxed sessions yet"}
-        if "backend" in patch and backend != (s.get("backend") or "native") and "model" not in patch:
-            patch["model"] = self.runner.cc_models[0] if backend == "claude-code" else self.runner.model_list()[0]["id"]
+        if (s.get("placement") or {}).get("kind") == "sandbox" and (refusal := self._sandbox_refusal(backend)):
+            return 400, {"error": refusal}
+        if "backend" in patch and backend != old_backend and "model" not in patch:
+            patch["model"] = self._default_model_for(backend)
         if "archived" in body and body["archived"] != bool(s.get("archived")):
             patch["archived"] = {"by": me["id"], "at": now()} if body["archived"] else None
         if patch.get("mode") not in (None, "bypass"):
             return 400, {"error": "only bypass mode exists until approvals are built"}
-        if "model" in patch and not (CC.valid_model(patch["model"]) if backend == "claude-code"
-                                     else patch["model"] in {m["id"] for m in self.runner.model_list()}):
+        if "model" in patch and not self._valid_model_for(backend, patch["model"]):
             return 400, {"error": "unknown model"}
+        if backend != old_backend or patch.get("archived"):
+            self._stop_driver(sid, old_backend)
         if patch or set(body) != {"archived"}:
             s = self.store.update_session(sid, patch, actor=me["id"])
-        if {"notes", "model"} & set(patch):
+        if {"notes", "model", "backend"} & set(patch):
             M.changed(self.store, sid, me["id"])
         return 200, s
 
@@ -981,6 +1016,8 @@ class Api:
         on = body.get("on")
         if not isinstance(on, bool):
             return 400, {"error": "`on` must be true or false"}
+        if on and (refusal := self._sandbox_refusal(s.get("backend") or "native")):
+            return 400, {"error": refusal}
         code, out = SW.on(self.runner, me, sid, body.get("allow_dirty") is True,
                           body.get("allow_processes") is True) if on else \
             SW.off(self.runner, me, sid, body.get("discard") is True)

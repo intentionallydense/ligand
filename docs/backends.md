@@ -108,3 +108,46 @@ and can read that user's ~/.claude login, and `bypassPermissions` lets it run an
 native tin session today, but worth deciding (deny rules for ~/.claude in its settings? a separate HOME?). Also: the
 FIFO lives in the private job dir (0700), job_write refuses anything that isn't a FIFO and doesn't follow symlinks.
 For agy (Mica): ACP over stdio is the same shape, so it can use job_start stdin_fifo + job_write + job_read.
+
+## Built: the Antigravity (`agy`) backend, UI backend picker, and security review (Mica, 12-30, branch agy-backend)
+
+- **Antigravity (`agy`) ACP backend (`server/ligand/agy.py`):**
+  - `session.backend`: `"native"` | `"claude-code"` | `"agy"`. Config `agy: {bin?, args?, models?, idle_minutes? (30),
+    gemini_dir?, app_data_dir?, sandbox? (false)}`. Also forwarded from `pewter.projects.<name>.backend` on Pewter wakes.
+  - One long-lived `antigravity acp --stdio --dangerously-skip-permissions --disable-telemetry` process per session via
+    `job_start(..., stdin_fifo=True)` + `job_write` + `job_read`, speaking JSON-RPC 2.0 (`protocolVersion: 1`).
+  - Lifecycle: `initialize` → `session/new` (or `session/resume` with `session/load` fallback after an idle reap or
+    restart) → `session/set_config_option` (`configId: "model"`, switching models *in-session* without restarting the
+    process!) → `session/prompt`. Stop sends JSON-RPC `session/cancel` (`10 s` grace before `job_kill`).
+  - Permission requests (`session/request_permission`): auto-selects `allow_once` in bypass mode, while cancelling
+    interactive user-question prompts (`toolCallId` starting with `interaction_`) rather than fabricating an answer.
+  - Items & usage: streamed `agent_thought_chunk` / `agent_message_chunk` append into `thinking` and `message` items;
+    `tool_call` / `tool_call_update` record `tool_call` + `tool_result` (`backend: "agy"`); `PromptResponse.usage`
+    maps `prompt_tokens = inputTokens + cachedReadTokens` (`cached_tokens = cachedReadTokens`,
+    `reasoning_tokens = thoughtTokens`) into a `turn` usage record (`connection: "agy"`).
+- **UI backend picker (`web/api.js`, `web/app.js`, `web/harness.js`, `web/styles.css`):**
+  - `GET /api/models` now includes `backends: [{id, label, sandboxes, models}]` alongside `models` (100% backwards
+    compatible).
+  - Added `#composer-backend-select` next to `#composer-model-select` in the composer toolbar, `#ns-backend` next to
+    `#ns-model` in the New Session modal (auto-switching destination to direct folder when a non-sandboxed CLI backend
+    is picked), and a header chip on `claude-code` / `agy` sessions.
+- **Security review of `cc-backend` (`1e38096`) & `agy-backend`:**
+  1. **FIFO worker pipe (`tools.py`):** Verified `private_dir` (`0700`, no symlinks), `mkfifo(..., 0o600)` (`EEXIST` on
+     planted files/symlinks), `O_NOFOLLOW | O_NONBLOCK` + `fstat` `S_ISFIFO`, and `ENXIO` startup retry. Hardened two
+     edge cases: `job_write` now stays non-blocking with a `10 s` `BlockingIOError` deadline + live-job check (so a
+     wedged backend filling `PIPE_BUF` cannot block a worker RPC thread forever), and `job_kill` unlinks `<job>.in`.
+  2. **API boundary & lifecycle catches fixed:**
+     - `POST /api/sessions/<id>/sandbox` (`{"on": true}`) now refuses switching an existing `claude-code` or `agy`
+       session into a sandbox (`400`), closing a bypass around `create_session` / `patch_session`.
+     - `PATCH /api/sessions/<id>` changing `backend` or archiving a session now immediately stops the previous
+       backend's warm process.
+     - `POST /api/sessions/<id>/fold` returns `409` (`external_backend`) on `claude-code` / `agy` sessions instead of
+       triggering a native fold pass.
+  3. **Credential visibility in unsandboxed sessions:** Unlike `native` `tin` sessions (where API keys live in the
+     `ligand` server's `/run/secrets`, unreadable by `iodide`), `claude` and `antigravity acp` hold OAuth tokens as the
+     session OS user (`~/.claude/.credentials.json`, `<gemini_dir>/<app_data_dir>`). Empirically tested
+     `antigravity acp --sandbox` (`1.6.5`) on Linux: `--sandbox` restricts *writes* outside `cwd`, **not reads** of
+     `$HOME` (`run_command` can still read `~/.t3` / `~/.claude`). For trusted sessions on `tin`, this matches `tin`'s
+     existing trust boundary; before running untrusted repos or untrusted external inputs on `claude-code` / `agy`, we
+     should either run each CLI driver under a dedicated UNIX user or execute tool commands via MCP / ACP client
+     terminals inside `ligand`'s `bwrap` with `~/.claude` and `<gemini_dir>` unmounted.

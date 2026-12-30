@@ -24,9 +24,15 @@ import time
 from . import usage as U
 from .store import new_id, now
 
-BACKENDS = ("native", "claude-code")
+BACKENDS = ("native", "claude-code", "agy")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,80}")
 DEFAULT_MODELS = ["opus", "sonnet", "fable", "haiku"]   # Claude Code's own aliases; any full model id works too
+MODEL_LABELS = {
+    "opus": "Claude Opus",
+    "sonnet": "Claude Sonnet",
+    "fable": "Claude Fable",
+    "haiku": "Claude Haiku",
+}
 POLL_SECS = 0.25
 SETTLE_SECS = 1.0         # after a result, how long to wait for output from a message that went in just before it
 INTERRUPT_GRACE = 10.0    # s after an interrupt request before the process is killed instead
@@ -35,6 +41,18 @@ TEXT_MAX = 20000          # a tool result's text kept in the item (the full one 
 
 def valid_model(m) -> bool:
     return isinstance(m, str) and MODEL_RE.fullmatch(m) is not None
+
+
+def model_entries(configured: list | None) -> list[dict]:
+    """Normalize config `claude_code.models` (strings or {id, label} dicts) into [{id, label}]."""
+    src = configured or DEFAULT_MODELS
+    out = []
+    for m in src:
+        if isinstance(m, str) and valid_model(m):
+            out.append({"id": m, "label": MODEL_LABELS.get(m, m)})
+        elif isinstance(m, dict) and valid_model(m.get("id")):
+            out.append({"id": m["id"], "label": str(m.get("label") or MODEL_LABELS.get(m["id"], m["id"]))})
+    return out or [{"id": m, "label": MODEL_LABELS.get(m, m)} for m in DEFAULT_MODELS]
 
 
 def _input_text(it: dict) -> str:

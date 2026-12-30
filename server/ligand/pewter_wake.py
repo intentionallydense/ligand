@@ -253,6 +253,7 @@ class Wake:
         if folder is not None:   # an admin's choice: anywhere in the owner's home that sandboxes don't hide, always sandboxed
             path, shown, sandbox = self.folder(folder), "~/" + folder, True
         body = {"title": f"Pewter: {label}", "placement": {"kind": "tin", "path": path}, "sandbox": sandbox,
+                **({"backend": p["backend"]} if p.get("backend") else {}),
                 **({"model": p["model"]} if p.get("model") else {})}
         no, new = self.api._new_session(owner, body)
         if no:

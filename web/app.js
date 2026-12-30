@@ -26,6 +26,14 @@ function loadPreferredModel() {
   }
 }
 
+function loadPreferredBackend() {
+  try {
+    return (typeof localStorage !== "undefined" && localStorage.getItem("ligand_preferred_backend")) || "native";
+  } catch (_) {
+    return "native";
+  }
+}
+
 function loadPinnedProjects() {
   try {
     if (typeof localStorage === "undefined") return [];
@@ -84,10 +92,12 @@ const state = {
   participants: [],
   connections: [],
   models: [],
+  backends: [],
   projects: [],
   pendingMerges: [],
   preferSandbox: loadPreferSandbox(),
   preferredModel: loadPreferredModel(),
+  preferredBackend: loadPreferredBackend(),
   pinnedProjects: loadPinnedProjects(),
   collapsedProjects: new Set(),
   archivedExpanded: false,
@@ -163,6 +173,16 @@ function setPreferredModel(modelId) {
     if (typeof localStorage !== "undefined") {
       if (val) localStorage.setItem("ligand_preferred_model", val);
       else localStorage.removeItem("ligand_preferred_model");
+    }
+  } catch (_) {}
+}
+
+function setPreferredBackend(backendId) {
+  const val = String(backendId || "native").trim() || "native";
+  state.preferredBackend = val;
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem("ligand_preferred_backend", val);
     }
   } catch (_) {}
 }
@@ -842,6 +862,7 @@ function buildCtx() {
     patchSwarm: (id, patch) => patchSwarmInState(state, id, patch),
     setContextPill,
     setPreferredModel,
+    setPreferredBackend,
     setPreferSandbox,
     setInspectorOpen,
     syncPendingMerges,
@@ -956,7 +977,7 @@ function handleSseEvent(type, data) {
       } else if (
         curTab === "board" &&
         ses.swarm?.id &&
-        ("state" in data.patch || "workspace_status" in data.patch || "model" in data.patch)
+        ("state" in data.patch || "workspace_status" in data.patch || "model" in data.patch || "backend" in data.patch)
       ) {
         handleBoardSseEvent(mainView, buildCtx(), "swarm.member_session_updated", { session: ses });
       }
@@ -1172,6 +1193,7 @@ if (hasDom) document.getElementById("reconnect-btn")?.addEventListener("click", 
   state.participants = boot.participants;
   state.connections = boot.connections || [];
   state.models = boot.models;
+  state.backends = boot.backends || [];
   ensurePreferredModel();
   updateActorBadge();
   updateConnPill(boot.demo ? "demo" : "live");
@@ -1213,6 +1235,7 @@ function openAuthPrompt() {
     state.participants = bootInfo.participants;
     state.connections = bootInfo.connections || [];
     state.models = bootInfo.models;
+    state.backends = bootInfo.backends || [];
     ensurePreferredModel();
     updateActorBadge();
     updateConnPill("demo");

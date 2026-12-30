@@ -855,10 +855,14 @@ def job_write(ctx: Ctx, dir: str, job: str, data: str) -> ToolResult:
     try:
         if not _st.S_ISFIFO(os.fstat(fd).st_mode):
             return ToolResult(False, "the job's input isn't a pipe", "error")
-        os.set_blocking(fd, True)
         buf = data.encode()
         while buf:
-            buf = buf[os.write(fd, buf):]
+            try:
+                buf = buf[os.write(fd, buf):]
+            except BlockingIOError:
+                if time.monotonic() > deadline or _job_state(dir, job)["state"] != "running":
+                    return ToolResult(False, "timed out writing to the job's input pipe", "error")
+                time.sleep(0.02)
     except OSError as e:
         return ToolResult(False, f"can't write to the job: {e}", "error")
     finally:
@@ -871,9 +875,11 @@ def job_kill(ctx: Ctx, dir: str, job: str, grace: float = 3.0) -> ToolResult:
     children that left the process group), and its process group by the recorded pid (checked against its start
     time so a reused pid is never hit). Never by pattern."""
     import json as _json
-    _, meta_p, log, exit_p = _job_files(dir, job)
+    d, meta_p, log, exit_p = _job_files(dir, job)
     s = _job_state(dir, job)
     if s["state"] != "running":
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(d, job + ".in"))
         return ToolResult(True, _json.dumps(s), s["state"])
     with _open_ro(meta_p) as f:
         meta = _json.load(f)
@@ -901,6 +907,8 @@ def job_kill(ctx: Ctx, dir: str, job: str, grace: float = 3.0) -> ToolResult:
         os.killpg(pgid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    with contextlib.suppress(OSError):
+        os.unlink(os.path.join(d, job + ".in"))
     return ToolResult(True, _json.dumps(_job_state(dir, job, 20)), "killed")
 
 

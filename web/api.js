@@ -11,6 +11,38 @@ export const BLOB_UPLOAD_MAX = 15 * 1024 * 1024;
 export const MAX_ATTACHMENTS = 8;
 export const IMAGE_MIMES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
+export function buildDefaultBackends(nativeModels = []) {
+  return [
+    { id: "native", label: "Native", sandboxes: true, models: Array.isArray(nativeModels) ? nativeModels : [] },
+    {
+      id: "claude-code",
+      label: "Claude Code",
+      sandboxes: false,
+      models: [
+        { id: "opus", label: "Claude Opus", connection: "claude-code", status: "ok", vision: false },
+        { id: "sonnet", label: "Claude Sonnet", connection: "claude-code", status: "ok", vision: false },
+        { id: "fable", label: "Claude Fable", connection: "claude-code", status: "ok", vision: false },
+        { id: "haiku", label: "Claude Haiku", connection: "claude-code", status: "ok", vision: false },
+      ],
+    },
+    {
+      id: "agy",
+      label: "Antigravity",
+      sandboxes: false,
+      models: [
+        { id: "gemini-4-neon", label: "Gemini Neon", connection: "agy", status: "ok", vision: false },
+        { id: "gemini-4-carbon", label: "Gemini Carbon", connection: "agy", status: "ok", vision: false },
+        { id: "gemini-helium", label: "Gemini Helium", connection: "agy", status: "ok", vision: false },
+        { id: "gemini-4-hydrogen", label: "Gemini Hydrogen", connection: "agy", status: "ok", vision: false },
+        { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", connection: "agy", status: "ok", vision: false },
+        { id: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)", connection: "agy", status: "ok", vision: false },
+        { id: "claude-opus-5-5", label: "Claude Opus 5.5", connection: "agy", status: "ok", vision: false },
+        { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", connection: "agy", status: "ok", vision: false },
+      ],
+    },
+  ];
+}
+
 export function sniffImageBytes(bytes) {
   if (!bytes || bytes.length < 3) return null;
   if (
@@ -1822,6 +1854,7 @@ export function createDemoState() {
     participants,
     connections,
     models,
+    backends: buildDefaultBackends(models),
     sessions,
     itemsBySession,
     wikiPages,
@@ -2001,6 +2034,7 @@ export class LigandApi {
         participants: this.demo.participants,
         connections: this.demo.connections || [],
         models: this.demo.models,
+        backends: this.demo.backends || buildDefaultBackends(this.demo.models),
       };
     }
     try {
@@ -2011,6 +2045,8 @@ export class LigandApi {
         this.request("GET", "/api/connections").catch(() => ({ connections: [] })),
       ]);
       const features = { sandboxes: meRes?.features?.sandboxes === true };
+      const nativeModels = Array.isArray(models) ? models : models?.models || [];
+      const backends = Array.isArray(models?.backends) ? models.backends : buildDefaultBackends(nativeModels);
       return {
         demo: false,
         needsAuth: false,
@@ -2018,7 +2054,8 @@ export class LigandApi {
         features,
         participants: Array.isArray(participants) ? participants : participants?.participants || [],
         connections: Array.isArray(connRes) ? connRes : connRes?.connections || [],
-        models: Array.isArray(models) ? models : models?.models || [],
+        models: nativeModels,
+        backends,
       };
     } catch (err) {
       if (err && err.status === 401) {
@@ -2030,6 +2067,7 @@ export class LigandApi {
           participants: [],
           connections: [],
           models: [],
+          backends: [],
         };
       }
       this.demoMode = true;
@@ -2043,6 +2081,7 @@ export class LigandApi {
         participants: this.demo.participants,
         connections: this.demo.connections || [],
         models: this.demo.models,
+        backends: this.demo.backends || buildDefaultBackends(this.demo.models),
       };
     }
   }
@@ -2746,7 +2785,9 @@ export class LigandApi {
     }
     if (method === "GET" && p === "/api/participants") return this.demo.participants;
     if (method === "GET" && p === "/api/connections") return { connections: this.demo.connections || [] };
-    if (method === "GET" && p === "/api/models") return this.demo.models;
+    if (method === "GET" && p === "/api/models") {
+      return { models: this.demo.models, backends: this.demo.backends || buildDefaultBackends(this.demo.models) };
+    }
     if (method === "GET" && p === "/api/sessions") return [...this.demo.sessions];
 
     if (method === "GET" && p === "/api/search") {
@@ -3141,8 +3182,20 @@ export class LigandApi {
       const idx = this.demo.sessions.length;
       const demoHandle = `${adjs[idx % adjs.length]}-${nouns[(idx * 3 + 1) % nouns.length]}`;
       const nowIso = new Date().toISOString();
+      const backend = body?.backend || "native";
+      const demoBackends = this.demo.backends || buildDefaultBackends(this.demo.models);
+      const bEntry = demoBackends.find((b) => b.id === backend);
+      if (!bEntry) {
+        throw Object.assign(new Error(`backend must be one of ${demoBackends.map((b) => b.id).join(", ")}`), { status: 400 });
+      }
       const rawPl = body?.placement || { kind: "tin", path: "/home/iodide/ligand" };
       const sandboxed = body?.sandbox === true || rawPl.kind === "sandbox";
+      if (sandboxed && bEntry.sandboxes === false) {
+        throw Object.assign(
+          new Error(`the ${bEntry.label} backend doesn't run in sandboxed sessions yet`),
+          { status: 400 }
+        );
+      }
       if (sandboxed && this.demo.features?.sandboxes === false) {
         throw Object.assign(
           new Error(
@@ -3250,7 +3303,8 @@ export class LigandApi {
         participants: [this.demoActor],
         agent: body.agent || "ptc_ligand",
         handle: demoHandle,
-        model: body.model || "deepseek-v4.1-flash",
+        model: body.model || bEntry.models?.[0]?.id || "deepseek-v4.1-flash",
+        ...(backend !== "native" ? { backend } : {}),
         placement,
         workspace_status,
         jobs: [],
@@ -3298,6 +3352,22 @@ export class LigandApi {
           throw Object.assign(new Error("session is running; change it between turns"), { status: 409 });
         }
         const patch = {};
+        const oldBackend = ses.backend || "native";
+        const nextBackend = body && typeof body.backend === "string" ? body.backend : oldBackend;
+        const demoBackends = this.demo.backends || buildDefaultBackends(this.demo.models);
+        const bEntry = demoBackends.find((b) => b.id === nextBackend);
+        if (!bEntry) {
+          throw Object.assign(new Error(`backend must be one of ${demoBackends.map((b) => b.id).join(", ")}`), { status: 400 });
+        }
+        if (ses.placement?.kind === "sandbox" && bEntry.sandboxes === false) {
+          throw Object.assign(new Error(`the ${bEntry.label} backend doesn't run in sandboxed sessions yet`), { status: 400 });
+        }
+        if (body && typeof body.backend === "string") {
+          patch.backend = nextBackend;
+          if (nextBackend !== oldBackend && !(typeof body.model === "string" && body.model.trim())) {
+            patch.model = bEntry.models?.[0]?.id || ses.model;
+          }
+        }
         if (body && typeof body.title === "string" && body.title.trim()) patch.title = body.title.trim();
         if (body && typeof body.model === "string" && body.model.trim()) patch.model = body.model.trim();
         if (body && typeof body.mode === "string") patch.mode = body.mode;
