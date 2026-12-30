@@ -99,7 +99,7 @@ import time as _time
 import urllib.request as _url
 
 API = "https://api.hetzner.cloud/v1"
-CAPS = {"max_running": 3, "max_hours": 2.0}
+CAPS = {"max_running": None, "max_hours": None}   # none for now (Sylvia 12-30): she'll set them once she knows her usage
 LABEL = "ligand=job"
 
 
@@ -130,9 +130,9 @@ def create(api: Hetzner, job: str, ssh_key: str, image: str, hours: float, serve
            location: str = "nbg1", caps: dict = CAPS, now=None) -> dict:
     """Make the job's VM, within the caps. Returns {id, host}; raises RuntimeError (nothing made) past a cap."""
     now = now or _time.time()
-    if hours > caps["max_hours"]:
+    if caps.get("max_hours") and hours > caps["max_hours"]:
         raise RuntimeError(f"a VM job may run at most {caps['max_hours']:g} h (asked {hours:g})")
-    if len(api.jobs()) >= caps["max_running"]:
+    if caps.get("max_running") and len(api.jobs()) >= caps["max_running"]:
         raise RuntimeError(f"already {caps['max_running']} VM jobs running; this one waits")
     s = api.call("POST", "/servers", {
         "name": f"ligand-{_job_label(job)}"[:63].rstrip("-.").lower(), "server_type": server_type, "image": image,
@@ -160,7 +160,7 @@ def reap(api: Hetzner, caps: dict = CAPS, now=None) -> list[int]:
             created = _calendar.timegm(_time.strptime(s["created"][:19], "%Y-%m-%dT%H:%M:%S"))   # Hetzner gives UTC
         except (KeyError, TypeError, ValueError):
             created = None
-        too_old = created is not None and now > created + caps["max_hours"] * 3600
+        too_old = bool(caps.get("max_hours")) and created is not None and now > created + caps["max_hours"] * 3600
         if not deadline or now > deadline or too_old:
             delete(api, s["id"])
             gone.append(s["id"])

@@ -102,22 +102,25 @@ class FakeApi:
             return {}
 
 
+CAPS = {"max_running": 3, "max_hours": 2.0}
+
+
 class Lifecycle(unittest.TestCase):
     T0 = 1798664400.0   # 2026-12-30 21:00 UTC
 
     def test_create_labels_and_caps(self):
         f = FakeApi()
         api = V.Hetzner(call=f)
-        got = V.create(api, "job_Ab/1", "k", "img", 1.5, now=self.T0)
+        got = V.create(api, "job_Ab/1", "k", "img", 1.5, now=self.T0, caps=CAPS)
         self.assertEqual(got, {"id": 101, "host": "192.0.2.7"})
         lab = f.servers[0]["labels"]
         self.assertEqual((lab["ligand"], lab["job"], lab["deadline"]), ("job", "job_Ab-1", str(int(self.T0 + 5400))))
         with self.assertRaises(RuntimeError):
-            V.create(api, "j", "k", "img", 3, now=self.T0)          # over max_hours
-        V.create(api, "j2", "k", "img", 1, now=self.T0)
-        V.create(api, "j3", "k", "img", 1, now=self.T0)
+            V.create(api, "j", "k", "img", 3, now=self.T0, caps=CAPS)          # over max_hours
+        V.create(api, "j2", "k", "img", 1, now=self.T0, caps=CAPS)
+        V.create(api, "j3", "k", "img", 1, now=self.T0, caps=CAPS)
         with self.assertRaises(RuntimeError):
-            V.create(api, "j4", "k", "img", 1, now=self.T0)         # 3 running
+            V.create(api, "j4", "k", "img", 1, now=self.T0, caps=CAPS)         # 3 running
         self.assertEqual(len(f.servers), 3)
 
     def test_reap_only_ours_and_only_late(self):
@@ -127,8 +130,15 @@ class Lifecycle(unittest.TestCase):
         mine_nodl = {"id": 4, "labels": {"ligand": "job"}, "created": "2026-12-30T20:59:00Z"}
         other = {"id": 5, "labels": {"app": "x"}, "created": "2026-01-01T00:00:00Z"}
         f = FakeApi([mine_late, mine_ok, mine_old, mine_nodl, other])
-        self.assertEqual(sorted(V.reap(V.Hetzner(call=f), now=self.T0)), [1, 3, 4])
+        self.assertEqual(sorted(V.reap(V.Hetzner(call=f), now=self.T0, caps=CAPS)), [1, 3, 4])
         self.assertEqual(sorted(s["id"] for s in f.servers), [2, 5])
+
+    def test_no_caps_still_reaps_past_deadline(self):
+        f = FakeApi([{"id": 1, "labels": {"ligand": "job", "deadline": str(int(self.T0 - 1))}, "created": "2026-12-01T00:00:00Z"},
+                     {"id": 2, "labels": {"ligand": "job", "deadline": str(int(self.T0 + 60))}, "created": "2026-12-01T00:00:00Z"}])
+        self.assertEqual(V.reap(V.Hetzner(call=f), now=self.T0), [1])
+        for i in range(5):
+            V.create(V.Hetzner(call=f), f"j{i}", "k", "img", 30, now=self.T0)
 
 
 if __name__ == "__main__":
