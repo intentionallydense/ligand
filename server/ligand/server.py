@@ -51,6 +51,7 @@ class Api:
         self.wake = Wake(self)
         if runner.pewter:
             runner.idle_hooks.append(self.wake.turn_ended)
+            runner.vm_hooks = [*getattr(runner, "vm_hooks", []), self.wake.vm_finished]
         self.routes = [
             ("GET", r"/api/models", self.get_models),
             ("GET", r"/api/connections", self.get_connections),

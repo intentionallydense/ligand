@@ -34,6 +34,7 @@ SETTING = "pewter_session:{project}:{room}:{root}"
 CONTROL = "pewter-control"       # the participant behind the control key (Pewter's /_pewter/jobs bridge)
 CONTROL_TRUST = "pewter-control" # may stop (pause, resume) the jobs started here and nothing else (server.py _dispatch)
 ADMIN_POWER = 100                # who may name a folder (room v12 creators too)
+VM_KEY = "net.intentiondense.pewter.vm"           # in the message's content: true = a throwaway VM job (vmjobs.py)
 FOLDER_KEY = "net.intentiondense.pewter.folder"   # in the message's content: a path relative to the owner's home
 JOB_TYPE = "net.intentiondense.pewter.job"        # room state, state_key = the thread root (what #jobs shows)
 JOB = "pewter_job:{id}"          # a session (or swarm) started here: {"room", "thread", "content"}
@@ -137,6 +138,17 @@ def backend_choice(body: str, project: str) -> str | None:
     return picks.pop() if picks else None
 
 
+def vm_card(s: dict) -> dict:
+    """The job card's `vm` (pewter web, vm-jobs-ui): {state, server_type, cost_eur, branch} from the session's placement."""
+    pl = s.get("placement") or {}
+    v = pl.get("vm") or {}
+    from .vmjob import cost
+    done = v.get("state") == "deleted"
+    eur = v.get("cost_eur") if done else cost(pl.get("server_type") or "", pl.get("started") or time.time())
+    return {"state": "deleted" if done else "running", "server_type": pl.get("server_type") or "cx23",
+            "branch": pl.get("branch"), **({"cost_eur": eur} if isinstance(eur, (int, float)) else {})}
+
+
 class Wake:
     def __init__(self, api):
         self.api, self.store, self.runner = api, api.store, api.runner
@@ -212,7 +224,18 @@ class Wake:
             level = power(state, sender) if isinstance(state, list) else 0
             if level < MIN_POWER:
                 raise Refused("sender isn't a moderator or admin of the room")
-            folder, backend, no_start = None, None, None
+            folder, backend, no_start, vm = None, None, None, None
+            if not follow and c.get(VM_KEY) is True:   # a follow-up only resumes: the session keeps its placement
+                if level < ADMIN_POWER:
+                    raise Refused("only an admin (power 100) may start a VM job")
+                if FOLDER_KEY in c:
+                    raise Refused("a VM job clones the project's repo: it can't also name a folder")
+                gh = pw.projects[project].get("github")
+                if not isinstance(gh, str) or "/" not in gh:
+                    raise Refused(f"@ligand:{project} has no github repo configured (pewter.projects.{project}.github), so it can't run on a VM")
+                if getattr(self.runner, "vmjobs", None) is None:
+                    raise Refused("VM jobs aren't set up on this ligand (config vm)")
+                vm = {"repo": gh}
             if not follow and FOLDER_KEY in c:   # a follow-up only resumes: a folder there changes nothing
                 if level < ADMIN_POWER:
                     raise Refused("only an admin (power 100) may name a folder")
@@ -223,7 +246,7 @@ class Wake:
                 except Refused as x:
                     backend, no_start = None, str(x)
                 else:
-                    backend, no_start = self.backend_for(pw.projects[project], project, level, folder, pick)
+                    backend, no_start = self.backend_for(pw.projects[project], project, level, folder, pick, vm is not None)
         except Refused as x:
             return self.refuse(me, res, sender, str(x))
         except PW.MatrixError as x:
@@ -238,7 +261,7 @@ class Wake:
         try:
             with self._lock(f"{project}:{room}:{root}"):
                 out = {**res, **self.deliver(pw, me, project, room, root, eid, sender, resume_only=follow, folder=folder,
-                                             backend=backend, no_start=no_start)}
+                                             backend=backend, no_start=no_start, vm=vm)}
         except (PW.MatrixError, PW.Unreachable) as x:
             return {**res, "result": "error", "reason": str(x)[:200]}
         except Refused as x:   # the named folder (or the backend) didn't check out
@@ -246,7 +269,7 @@ class Wake:
         return out
 
     @staticmethod
-    def backend_for(p: dict, project: str, level: float, folder, pick: str | None) -> tuple[str, str | None]:
+    def backend_for(p: dict, project: str, level: float, folder, pick: str | None, vm: bool = False) -> tuple[str, str | None]:
         """(the backend a new session gets, why it can't be started or None). The project's own backend is anyone's; another
         only an admin's. Claude Code and agy run their own tools and can't be sandboxed: a sandboxed project or a folder
         (always sandboxed) refuses them rather than run them unsandboxed."""
@@ -256,6 +279,8 @@ class Wake:
             return backend, f"only an admin (power 100) may pick a backend other than @ligand:{project}'s ({default})"
         if backend != "native" and folder is not None:
             return backend, f"@ligand:{project} would use {backend}, which can't run in a sandboxed folder wake"
+        if backend != "native" and vm:   # they would run their own tools on tin, not on the VM (Mica 12-30)
+            return backend, f"{backend} runs its own tools on tin, so it can't be a VM job; use native"
         if backend != "native" and p.get("sandbox") is True:
             return backend, f"@ligand:{project} is sandboxed and {backend} can't run sandboxed"
         return backend, None
@@ -268,7 +293,7 @@ class Wake:
 
     # ---- start or resume -----------------------------------------------------------------------------------------------
     def deliver(self, pw, me, project, room, root, eid, sender, resume_only: bool = False, folder: str | None = None,
-                backend: str | None = None, no_start: str | None = None) -> dict:
+                backend: str | None = None, no_start: str | None = None, vm: dict | None = None) -> dict:
         key = SETTING.format(project=project, room=room, root=root)
         cid = "pewter:" + eid
         sid = self.store.setting(key)
@@ -304,7 +329,10 @@ class Wake:
         path, shown, sandbox = p["path"], p["path"], p.get("sandbox") is True
         if folder is not None:   # an admin's choice: anywhere in the owner's home that sandboxes don't hide, always sandboxed
             path, shown, sandbox = self.folder(folder), "~/" + folder, True
+        if vm is not None:   # the session's tools run on a new VM with a clone of the project's repo; not a folder on tin
+            sandbox, shown = False, vm["repo"]
         body = {"title": f"Pewter: {label}", "placement": {"kind": "tin", "path": path}, "sandbox": sandbox,
+                **({"vm": vm} if vm is not None else {}),
                 **({"backend": backend} if backend != "native" else {}),
                 # the project's model is for its own backend; another backend gets its default model
                 **({"model": p["model"]} if p.get("model") and backend == default else {})}
@@ -316,7 +344,7 @@ class Wake:
         t = int(time.time())
         self.store.set_setting(JOB.format(id=new["id"]), {"room": room, "thread": root, "content": {
             "session_id": new["id"], "project": project, "folder": shown, "model": new["model"], "sandbox": sandbox,
-            "backend": backend,
+            "backend": backend, **({"vm": vm_card(new)} if vm is not None else {}),
             "state": "running", "started_at": t, "updated_at": t, "room": room, "thread": root}}, actor=me["id"])
         self.job_update(new["id"])
         code, r = self.api._input(me, new, new["id"], {"text": text, "client_id": cid, "delivery": "queue"})
@@ -401,6 +429,12 @@ class Wake:
     def may_control(self, me: dict, target: str) -> bool:
         """The control key may touch a session or swarm only if a Pewter wake started it."""
         return me.get("trust") == CONTROL_TRUST and isinstance(target, str) and bool(self.store.setting(JOB.format(id=target)))
+
+    def vm_finished(self, sid: str) -> None:
+        """A VM job's VM is gone (vmjobs.finish): the card says so, with what it cost."""
+        s = self.store.session(sid)
+        if s and isinstance(self.store.setting(JOB.format(id=sid)), dict):
+            self.job_update(sid, vm=vm_card(s))
 
     def job_update(self, target: str, **patch) -> None:
         """Merge `patch` into the job's state event and PUT it into the room, with ligand's own token. Best effort: Pewter

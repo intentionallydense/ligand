@@ -787,5 +787,46 @@ class Script(Base):
         self.assertEqual(p.returncode, 1)
 
 
+class VmWake(Backends):
+    """`net.intentiondense.pewter.vm: true` on a start message: admin only, needs the project's github repo and config vm,
+    no folder, native only (cc/agy run their own tools on tin). The session body gets vm {repo}; the card gets vm."""
+    VM = {"net.intentiondense.pewter.vm": True}
+
+    def setUp(self):
+        super().setUp()
+        self.runner.pewter.projects["gh"] = {"path": self.work, "github": "o/r"}
+        self.runner.vmjobs = object()      # set up (what it does is vmjobs' tests)
+        self.addCleanup(setattr, self.runner, "vmjobs", None)
+        mock.patch.stopall()
+        orig = Api._new_session
+
+        def record(api, owner, body):   # what was asked for; made as a plain session (no VM in tests)
+            self.bodies.append(body)
+            return orig(api, owner, {k: v for k, v in body.items() if k not in ("backend", "model", "vm")} | {"model": "stub"})
+        mock.patch.object(Api, "_new_session", autospec=True, side_effect=record).start()
+
+    def test_vm_start(self):
+        r = self.start(SYL, "@ligand:gh go", project="gh", **self.VM)
+        self.assertEqual(r["result"], "started", r)
+        self.assertEqual(self.bodies[-1]["vm"], {"repo": "o/r"})
+        self.assertIs(self.bodies[-1]["sandbox"], False)
+        card = self.job_states(r["thread"])[0]
+        self.assertEqual(card["folder"], "o/r")
+        self.assertIn("vm", card)
+
+    def test_vm_refusals(self):
+        for who, body, proj, why in ((MICA, "@ligand:gh go", "gh", "only an admin"),
+                                     (SYL, "@ligand:ligand go", "ligand", "no github repo"),
+                                     (SYL, "@ligand:gh cc go", "gh", "can't be a VM job")):
+            r = self.start(who, body, project=proj, **self.VM)
+            self.assertEqual(r["result"], "refused", r)
+            self.assertIn(why, r["reason"])
+        r = self.start(SYL, "@ligand:gh go", project="gh", **self.VM, **{"net.intentiondense.pewter.folder": "x"})
+        self.assertIn("can't also name a folder", r["reason"])
+        self.runner.vmjobs = None
+        r = self.start(SYL, "@ligand:gh go", project="gh", **self.VM)
+        self.assertIn("aren't set up", r["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

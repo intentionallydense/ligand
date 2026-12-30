@@ -213,6 +213,11 @@ class VmJobs:
                 st = status(pl, {**out, "by": by})
                 self.runner.store.set_workspace_status(sid, {**(s.get("workspace_status") or {}), **st,
                                                             "updated_at": now()})
+            for hook in getattr(self.runner, "vm_hooks", ()):   # Pewter's #jobs card (pewter_wake.Wake.vm_finished)
+                try:
+                    hook(sid)
+                except Exception:  # noqa: BLE001 - a card is a nicety; the VM is gone either way
+                    pass
             return {"finished": True, **out, "branch": pl["branch"], "github": pl.get("github"),
                     "workspace_status": self.runner.store.session(sid).get("workspace_status")}
         finally:
