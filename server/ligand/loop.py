@@ -1124,7 +1124,8 @@ class Runner:
                                 say_late(t["id"], asked)
                             self.start_turn(sid, t)
                     if sid not in self.active and st.session(sid).get("state") != "rate_limited":
-                        self.folder.kick(sid)   # idle: fold older history into memories, if it's due
+                        if (st.session(sid).get("backend") or "native") == "native":   # Claude Code keeps its own context
+                            self.folder.kick(sid)   # idle: fold older history into memories, if it's due
                         self.project.state.kick(sid)   # and, if files changed, revise the project's AGENTS.md
                     elif sid in self.folder.manual:
                         self.jobs.ensure_watcher()   # resumes the interrupted "Fold now" after the backoff
