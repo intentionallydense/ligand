@@ -159,6 +159,33 @@ class ClaudeCodeBackend(unittest.TestCase):
         self.assertRegex(self.replies(s["id"])[-1], r"you said: after \(pid \d+, message 2\)")
         self.runner.cc.stop(s["id"])
 
+    def test_failed_write_stops_process(self):
+        # a timed-out write may leave half a line in the pipe, so the process must not be written to again
+        s = self.session()
+        self.say(s["id"], "hi")
+        self.idle(s["id"])
+        job = self.store.session(s["id"])["cc"]["job"]
+        real = self.runner.executor
+
+        def flaky(name, args, ctx):
+            if name == "job_write":
+                from ligand.tools import ToolResult
+                return ToolResult(False, "timed out writing to the job's input pipe", "error")
+            return real(name, args, ctx)
+        self.runner.executor = flaky
+        self.say(s["id"], "again")
+        self.idle(s["id"])
+        self.runner.executor = real
+        self.assertIsNone(self.store.session(s["id"])["cc"].get("job"))
+        st = json.loads(real("job_tail", {"dir": self.runner.jobs.job_dir(s["id"]), "job": job, "lines": 0},
+                             self.runner.tool_ctx(self.store.session(s["id"]))).text)
+        self.assertNotEqual(st["state"], "running")
+        self.say(s["id"], "third")      # a fresh process resumes the session, and the unsent message isn't lost
+        self.idle(s["id"])
+        self.assertRegex(self.replies(s["id"])[-1],
+                         r"you said: again\n\nthird \(pid \d+, message 1, resumed cc-sess-1\)")
+        self.runner.cc.stop(s["id"])
+
     def test_idle_process_ends(self):
         self.runner.cc.idle_secs = 0.5
         s = self.session()

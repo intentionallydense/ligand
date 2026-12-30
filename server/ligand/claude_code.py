@@ -185,7 +185,8 @@ class Driver:
             text = "\n\n".join(t for t in (_input_text(i) for i in items) if t.strip())
             if text:
                 w = r.executor("job_write", {"dir": jdir, "job": jid, "data": self.user_line(text)}, ctx)
-                if not w.ok:
+                if not w.ok:      # a write that timed out may have left half a line in the pipe: never write after it
+                    self.stop(sid)
                     return False
                 state["sent"] += 1
             self._cc(sid, seen=items[-1]["seq"])
@@ -231,6 +232,9 @@ class Driver:
             if not cancel.is_set() and state["result"] is None:   # people wrote while it worked: give it to Claude Code now, it reads them in order
                 late = self.pending(st.session(sid), st.items(sid))
                 if late and not send(late):
+                    st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text":
+                                "could not pass a new message to Claude Code; it was stopped and resumes next turn"})
+                    r.failed[sid] = "error"
                     break
             if not got.get("more"):
                 time.sleep(POLL_SECS)

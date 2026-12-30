@@ -856,6 +856,7 @@ def job_write(ctx: Ctx, dir: str, job: str, data: str) -> ToolResult:
         if not _st.S_ISFIFO(os.fstat(fd).st_mode):
             return ToolResult(False, "the job's input isn't a pipe", "error")
         buf = data.encode()
+        deadline = time.monotonic() + 10      # its own 10 s, apart from the wait for the pipe to open
         while buf:
             try:
                 buf = buf[os.write(fd, buf):]
