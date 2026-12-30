@@ -99,7 +99,7 @@ def spec(session: dict, cache_root: str | None = None, ro_paths=(), peers=()) ->
     if cache_root is None:
         from .loop import SPILL_DIR
         cache_root = SPILL_DIR
-    keys = ("workspace", "root", "upper", "work", "repo", "git_dir", "branch")
+    keys = ("workspace", "root", "upper", "work", "repo", "git_dir", "branch", "vm")
     return {**{k: pl[k] for k in keys if k in pl}, "cache": cache_dir(session["id"], cache_root),
             "toolbox": TB.folder(session["id"]),
             **({"ro_paths": list(ro_paths)} if ro_paths else {}),
@@ -397,6 +397,14 @@ class Passthrough:
 RUNNER = Bwrap()
 
 
+def runner_for(sp: dict | None):
+    """The runner for a spec: a VM session's own VM (vm.VmRunner), else RUNNER."""
+    if sp and sp.get("vm"):
+        from .vm import VmRunner
+        return VmRunner(sp["vm"])
+    return RUNNER
+
+
 def prepare(sp: dict) -> dict:
     """Worker side: absolute paths; the session's spill dir (read-only inside) and its private /tmp exist.
     The session cache dir itself, and its jobs/ dir, are never mounted into the sandbox."""
@@ -419,10 +427,11 @@ def job_prefix(ctx: T.Ctx) -> list[str]:
     """argv prefix for a background job's command (empty when unsandboxed). Raises if the sandbox is unavailable."""
     if not ctx.sandbox:
         return []
-    err = RUNNER.unavailable()
+    runner = runner_for(ctx.sandbox)
+    err = runner.unavailable()
     if err:
         raise RuntimeError(err)
-    return RUNNER.argv(prepare(ctx.sandbox), [], chdir=ctx.cwd)
+    return runner.argv(prepare(ctx.sandbox), [], chdir=ctx.cwd)
 
 
 def dispatch(name: str, args: dict, ctx: T.Ctx) -> T.ToolResult:
@@ -449,7 +458,8 @@ def log_egress(sid: str, trail: dict) -> None:
 
 def run_sandboxed(name: str, args: dict, ctx: T.Ctx, tries: int = 5) -> T.ToolResult:
     asked = args
-    err = RUNNER.unavailable()
+    runner = runner_for(ctx.sandbox)
+    err = runner.unavailable()
     if err:
         return T.ToolResult(False, err, "no sandbox")
     unseen: list[str] = []
@@ -467,7 +477,7 @@ def run_sandboxed(name: str, args: dict, ctx: T.Ctx, tries: int = 5) -> T.ToolRe
         sp["ro"] = sp["ro"] + mounts
     inner = [sys.executable, *(["-P"] if sys.version_info >= (3, 11) else []), "-m", "ligand.sandbox"]
     try:
-        argv = RUNNER.argv(sp, inner, chdir="/")
+        argv = runner.argv(sp, inner, chdir="/")
     except NetError as e:
         return T.ToolResult(False, str(e), "no sandbox")
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in (PKG_ROOT, os.environ.get("PYTHONPATH")) if p)}
