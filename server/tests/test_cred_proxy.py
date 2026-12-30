@@ -171,6 +171,20 @@ class RefGuardUnitTests(unittest.TestCase):
             ],
         )
 
+    def test_exact_per_job_branch_prefix_blocks_sibling_job_branches_and_allows_force_push_to_own_branch(self):
+        # Per-job grant `branch_prefix='refs/heads/ligand/job-42'` (no trailing slash):
+        # allows exact `refs/heads/ligand/job-42` and `refs/heads/ligand/job-42/sub`,
+        # blocks `refs/heads/ligand/job-99` AND prefix-collision `refs/heads/ligand/job-420`!
+        prefix = "refs/heads/ligand/job-42"
+        for ok_ref in ("refs/heads/ligand/job-42", "refs/heads/ligand/job-42/step-2"):
+            body = make_receive_body([f"{OID_A} {OID_B} {ok_ref}\x00report-status".encode()])
+            cmds = CP.check_receive_pack_refs(body, branch_prefix=prefix)
+            self.assertEqual(cmds[0].refname, ok_ref)
+        for nope_ref in ("refs/heads/ligand/job-99", "refs/heads/ligand/job-420", "refs/heads/ligand/", "refs/heads/main"):
+            body = make_receive_body([f"{OID_A} {OID_B} {nope_ref}\x00report-status".encode()])
+            with self.assertRaises(CP.RefGuardError, msg=nope_ref):
+                CP.check_receive_pack_refs(body, branch_prefix=prefix)
+
     def test_rejects_main_tags_pull_empty_leaf_and_traversal(self):
         bad_refs = [
             "refs/heads/main",
@@ -455,15 +469,17 @@ class RealGitEndToEndTests(unittest.TestCase):
         return subprocess.run(["git", "-C", cwd, *args], env=env, capture_output=True, text=True, check=check, timeout=30)
 
     def test_real_git_clone_push_ligand_branch_and_block_main_tags_deletes_and_other_repo(self):
-        grant = self.proxy.grant("owner/widget")
-        vm_env = grant.vm_env(self.proxy.port)
+        grant = self.proxy.grant("owner/widget", branch_prefix="refs/heads/ligand/job-77")
+        self.assertTrue(grant.proxy_url.startswith("http://127.0.0.1:"))
+        self.assertIn(f"x-access-token:{grant.token}@127.0.0.1:", grant.repo_url)
+        vm_env = grant.vm_env()
         helper_cfg = f"credential.helper={grant.git_credential_helper()}"
 
         # 1. Clone inside the "VM" using only LIGAND_PROXY_URL + LIGAND_PROXY_TOKEN (no token embedded in URL!)
         work = os.path.join(self.tmp, "vm-work")
         os.makedirs(work, exist_ok=True)
         clone_res = subprocess.run(
-            ["git", "-c", helper_cfg, "clone", grant.remote_url(self.proxy.port), work],
+            ["git", "-c", helper_cfg, "clone", grant.remote_url(), work],
             env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": self.tmp, "GIT_TERMINAL_PROMPT": "0", **vm_env},
             capture_output=True,
             text=True,
@@ -491,6 +507,24 @@ class RealGitEndToEndTests(unittest.TestCase):
         ok_push = self._git(work, "push", "origin", "HEAD:refs/heads/ligand/job-77", env_extra=vm_env)
         self.assertEqual(ok_push.returncode, 0, ok_push.stderr)
         self.assertEqual(self._git(self.bare_repo, "rev-parse", "refs/heads/ligand/job-77").stdout.strip(), new_sha)
+
+        # 2b. Force-push (non-ff) to THIS job's own branch (`refs/heads/ligand/job-77`) succeeds,
+        # while pushing or force-pushing to ANOTHER job's branch (`refs/heads/ligand/job-other`) is refused 403!
+        self._git(work, "commit", "--amend", "-m", "implement feature 77 (amended)")
+        amended_sha = self._git(work, "rev-parse", "HEAD").stdout.strip()
+        self.assertNotEqual(amended_sha, new_sha)
+        force_own = self._git(work, "push", "--force", "origin", "HEAD:refs/heads/ligand/job-77", env_extra=vm_env)
+        self.assertEqual(force_own.returncode, 0, force_own.stderr)
+        self.assertEqual(self._git(self.bare_repo, "rev-parse", "refs/heads/ligand/job-77").stdout.strip(), amended_sha)
+        new_sha = amended_sha
+
+        bad_sibling = self._git(work, "push", "--force", "origin", "HEAD:refs/heads/ligand/job-other", env_extra=vm_env, check=False)
+        self.assertNotEqual(bad_sibling.returncode, 0)
+        self.assertIn("403", bad_sibling.stderr)
+
+        # Widen grant for the remaining multi-branch namespace tests (`refs/heads/ligand/`)
+        grant = self.proxy.grant("owner/widget", branch_prefix="refs/heads/ligand/")
+        vm_env = grant.vm_env()
 
         # 3. Forbidden push to `refs/heads/main` fails 403 and leaves upstream `main` untouched!
         bad_main = self._git(work, "push", "origin", "HEAD:refs/heads/main", env_extra=vm_env, check=False)

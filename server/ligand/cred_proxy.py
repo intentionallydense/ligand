@@ -107,6 +107,21 @@ def valid_git_refname(refname: str) -> bool:
     return True
 
 
+def ref_matches_prefix(refname: str, branch_prefix: str) -> bool:
+    """Check whether `refname` falls within `branch_prefix` on a clean ref-path boundary.
+
+    - Trailing slash (`'refs/heads/ligand/'`): allows any branch strictly beneath that namespace.
+    - Exact job branch (`'refs/heads/ligand/job-42'`): allows `'refs/heads/ligand/job-42'` and
+      sub-branches `'refs/heads/ligand/job-42/*'`, while refusing sibling jobs (`'refs/heads/ligand/job-99'`
+      or prefix collision `'refs/heads/ligand/job-420'`).
+    """
+    if not branch_prefix or not branch_prefix.startswith("refs/"):
+        return False
+    if branch_prefix.endswith("/"):
+        return refname.startswith(branch_prefix) and len(refname) > len(branch_prefix)
+    return refname == branch_prefix or refname.startswith(branch_prefix + "/")
+
+
 def check_receive_pack_refs(
     body: bytes,
     branch_prefix: str = DEFAULT_BRANCH_PREFIX,
@@ -203,7 +218,7 @@ def check_receive_pack_refs(
 
         if not valid_git_refname(refname):
             raise RefGuardError(f"invalid git refname {refname!r}")
-        if not refname.startswith(branch_prefix) or len(refname) <= len(branch_prefix):
+        if not ref_matches_prefix(refname, branch_prefix):
             raise RefGuardError(f"ref {refname!r} is outside allowed prefix {branch_prefix!r}")
 
         commands.append(RefCommand(old_oid=old_oid.lower(), new_oid=new_oid.lower(), refname=refname))
@@ -228,27 +243,41 @@ class Grant:
     repo: str
     branch_prefix: str
     expires_at: float
+    proxy_url: str = ""
+    repo_url: str = ""
     allow_delete: bool = False
 
     def expired(self, now: float | None = None) -> bool:
         t = time.monotonic() if now is None else now
         return t >= self.expires_at
 
-    def proxy_url(self, port: int, host: str = "127.0.0.1") -> str:
+    def for_port(self, port: int, host: str = "127.0.0.1") -> Grant:
+        """Return a copy with `proxy_url` and `repo_url` bound to the VM's reverse-forwarded `host:port`."""
         h = f"[{host}]" if ":" in host and not host.startswith("[") else host
-        return f"http://{h}:{int(port)}"
+        p_url = f"http://{h}:{int(port)}"
+        r_url = f"http://x-access-token:{self.token}@{h}:{int(port)}/git/{self.repo}.git"
+        return Grant(
+            id=self.id,
+            token=self.token,
+            repo=self.repo,
+            branch_prefix=self.branch_prefix,
+            expires_at=self.expires_at,
+            proxy_url=p_url,
+            repo_url=r_url,
+            allow_delete=self.allow_delete,
+        )
 
-    def remote_url(self, port: int, host: str = "127.0.0.1", *, embed_token: bool = False) -> str:
-        base = self.proxy_url(port=port, host=host)
+    def remote_url(self, port: int | None = None, host: str = "127.0.0.1", *, embed_token: bool = False) -> str:
+        g = self.for_port(port, host=host) if port is not None else self
         if embed_token:
-            scheme, rest = base.split("://", 1)
-            return f"{scheme}://x-access-token:{self.token}@{rest}/git/{self.repo}.git"
-        return f"{base}/git/{self.repo}.git"
+            return g.repo_url
+        return f"{g.proxy_url}/git/{g.repo}.git"
 
-    def vm_env(self, port: int, host: str = "127.0.0.1") -> dict[str, str]:
+    def vm_env(self, port: int | None = None, host: str = "127.0.0.1") -> dict[str, str]:
+        g = self.for_port(port, host=host) if port is not None else self
         return {
-            PROXY_URL_ENV: self.proxy_url(port=port, host=host),
-            PROXY_TOKEN_ENV: self.token,
+            PROXY_URL_ENV: g.proxy_url,
+            PROXY_TOKEN_ENV: g.token,
         }
 
     @staticmethod
@@ -420,6 +449,7 @@ class CredProxy:
         upstream_base: str = "https://github.com",
         key_spec: str | None = None,
         token_fn: Callable[[], str | None] | None = None,
+        auth_header_fn: Callable[[], str | None] | None = None,
         upstream_auth: str | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
@@ -434,6 +464,7 @@ class CredProxy:
         self.upstream_base = upstream_base.rstrip("/")
         self.key_spec = key_spec
         self.token_fn = token_fn
+        self.auth_header_fn = auth_header_fn
         self._fixed_upstream_auth = upstream_auth
         self._cached_key: str | None = None
         self.host = host
@@ -512,6 +543,8 @@ class CredProxy:
         *,
         branch_prefix: str | None = DEFAULT_BRANCH_PREFIX,
         ttl_s: float = DEFAULT_TTL_S,
+        rport: int | None = None,
+        rhost: str = "127.0.0.1",
         allow_delete: bool = False,
     ) -> Grant:
         norm_repo = normalize_repo(repo)
@@ -522,6 +555,7 @@ class CredProxy:
             raise ValueError("branch_prefix must start with 'refs/' (or be '' / None for read-only)")
         gid = secrets.token_hex(6)
         tok = f"vmtok_{gid}_{secrets.token_hex(24)}"
+        eff_port = int(rport) if rport is not None else (self.port if self._server is not None else self._bind_port)
         g = Grant(
             id=gid,
             token=tok,
@@ -529,7 +563,7 @@ class CredProxy:
             branch_prefix=prefix,
             expires_at=time.monotonic() + float(ttl_s),
             allow_delete=bool(allow_delete),
-        )
+        ).for_port(eff_port, host=rhost)
         with self._lock:
             self._prune_expired_locked()
             self._grants[gid] = g
@@ -577,6 +611,9 @@ class CredProxy:
     def _upstream_auth_header(self) -> str | None:
         if self._fixed_upstream_auth is not None:
             return self._fixed_upstream_auth or None
+        if self.auth_header_fn is not None:
+            hdr = self.auth_header_fn()
+            return hdr.strip() if hdr and hdr.strip() else None
         if self.token_fn is not None:
             tok = self.token_fn()
             return _basic_github_auth(tok) if tok else None
