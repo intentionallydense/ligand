@@ -20,6 +20,7 @@ from . import vm as V
 
 RPORT = 18080          # on the VM, 127.0.0.1 only: the far end of the reverse forward (a fresh VM has nothing there)
 WS = "/root/ws"
+ENV_FILE = "/run/ligand.env"   # tmpfs: gone with the VM's memory
 EUR_HOUR = {"cx23": 0.0105, "cpx11": 0.0105, "cax11": 0.0115}   # gross, Germany/Finland, 12-30
 
 
@@ -42,7 +43,7 @@ class VmJob:
 
     @property
     def root(self) -> str:
-        return f"{WS}/{self.repo.rsplit('/', 1)[-1]}"
+        return f"{WS}/{self.repo.removesuffix('.git').rsplit('/', 1)[-1]}"
 
     def ssh(self, command: str, env: dict | None = None, check: bool = True, timeout: float = 600):
         """One command on the VM, over the job's master. The env (the proxy token among it) goes in on stdin, so it is
@@ -72,6 +73,7 @@ class VmJob:
         master = [("ControlMaster=yes" if a == "ControlMaster=auto" else a) for a in V.ssh_argv(self.vm)[:-2]] + [
             "-o", "ExitOnForwardFailure=yes", "-f", "-N", "-R", f"127.0.0.1:{RPORT}:127.0.0.1:{self.proxy.port}", host]
         self.run(master, check=True, capture_output=True, timeout=60)
+        self.push_package()
         self.grant = self.proxy.grant(self.repo, branch_prefix=f"refs/heads/{self.branch}", ttl_s=self.hours * 3600,
                                       rport=RPORT)
         env = {**self.grant.vm_env(), **_git_env(self.grant.git_credential_helper())}
@@ -79,16 +81,33 @@ class VmJob:
         self.ssh("command -v git >/dev/null || (apt-get -qq update && apt-get -qq install -y git >/dev/null); "
                  f"mkdir -p {WS} && git clone -q {shlex.quote(url)} {shlex.quote(self.root)} && "
                  f"git -C {shlex.quote(self.root)} switch -q -c {shlex.quote(self.branch)}", env=env)
-        self.vm["env"] = env
+        # for tool calls: the env in a 0600 file on the VM's tmpfs (vm.remote_command sources it), not in any argv
+        self.ssh(f"umask 077 && cat > {ENV_FILE} <<'LIGAND_ENV'\n" +
+                 "".join(f"{k}={shlex.quote(str(v))}\n" for k, v in env.items()) + "LIGAND_ENV")
+        self.vm["env_file"] = ENV_FILE
+        self.env = env
         self.log("running", host=self.server["host"])
         return dict(self.vm)
 
+    def push_package(self) -> None:
+        """The worker's own ligand package to /opt/ligand on the VM (what VmRunner runs there), as a tar over the master."""
+        import io
+        import tarfile
+        from .sandbox import PKG_ROOT
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as t:
+            t.add(os.path.join(PKG_ROOT, "ligand"), arcname="ligand",
+                  filter=lambda i: None if "__pycache__" in i.name else i)
+        vm = {**self.vm, "env": {}}
+        argv = V.ssh_argv(vm) + [f"rm -rf {V.REMOTE_PKG} && mkdir -p {V.REMOTE_PKG} && tar -C {V.REMOTE_PKG} -xzf -"]
+        self.run(argv, input=buf.getvalue(), capture_output=True, check=True, timeout=120)
+
     def finish(self, push: bool = True) -> None:
         try:
-            if push and self.grant and self.vm.get("env"):
+            if push and self.grant and getattr(self, "env", None):
                 self.log("pushing")
                 self.ssh(f"cd {shlex.quote(self.root)} && git push -q origin HEAD:refs/heads/{shlex.quote(self.branch)}",
-                         env=self.vm["env"], check=False)
+                         env=self.env, check=False)
         finally:
             if self.grant:
                 self.proxy.revoke(self.grant.token)

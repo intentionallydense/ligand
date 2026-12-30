@@ -48,7 +48,9 @@ def remote_command(vm: dict, chdir: str, argv: list[str]) -> str:
     """One shell string for the VM: go to chdir, set the env, exec argv (each word quoted)."""
     env = [("PYTHONPATH", vm.get("pkg", REMOTE_PKG)), *BASE_ENV, *sorted((vm.get("env") or {}).items())]
     sets = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env)
-    return f"cd {shlex.quote(chdir)} && exec env {sets} {' '.join(shlex.quote(w) for w in argv)}"
+    # secrets (the proxy token) live in a 0600 file on the VM, never in an argv: sourced here, before the exec
+    src = f"set -a && . {shlex.quote(vm['env_file'])} && set +a && " if vm.get("env_file") else ""
+    return f"{src}cd {shlex.quote(chdir)} && exec env {sets} {' '.join(shlex.quote(w) for w in argv)}"
 
 
 def remote_inner(vm: dict, inner: list[str]) -> list[str]:

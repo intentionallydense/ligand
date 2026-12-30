@@ -33,6 +33,15 @@ class Quoting(unittest.TestCase):
         out = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True).stdout
         self.assertEqual(out, "a b|$HOME|'q'|x;y|")
 
+    def test_env_file_is_sourced(self):
+        d = tempfile.mkdtemp()
+        f = os.path.join(d, "e")
+        with open(f, "w") as fh:
+            fh.write("SECRET_X='a b'\n")
+        cmd = V.remote_command({"env_file": f}, "/", ["sh", "-c", 'echo "$SECRET_X"'])
+        self.assertNotIn("a b", cmd)
+        self.assertEqual(subprocess.run(["sh", "-c", cmd], capture_output=True, text=True).stdout, "a b\n")
+
     def test_worker_python_becomes_the_vms(self):
         self.assertEqual(V.remote_inner({}, [sys.executable, "-m", "x"]), ["python3", "-m", "x"])
         self.assertEqual(V.remote_inner({"python": "/usr/bin/python3.12"}, ["bash"]), ["bash"])
@@ -176,8 +185,9 @@ class Job(unittest.TestCase):
         self.calls, self.states = [], []
 
         def run(argv, **kw):
-            self.calls.append(argv + ([kw["input"]] if kw.get("input") else []))
-            bad = fail_on and any(fail_on in a for a in argv + [kw.get("input") or ""])
+            inp = kw.get("input")
+            self.calls.append(argv + ([inp if isinstance(inp, str) else "<bytes>"] if inp else []))
+            bad = fail_on and any(fail_on in a for a in argv + [kw["input"] if isinstance(kw.get("input"), str) else ""])
             if bad and kw.get("check"):
                 raise subprocess.CalledProcessError(1, argv)
             return subprocess.CompletedProcess(argv, 1 if bad else 0, "", "")
@@ -193,11 +203,14 @@ class Job(unittest.TestCase):
         master = next(a for a in self.calls if "-R" in a)
         self.assertIn("127.0.0.1:18080:127.0.0.1:40404", master)
         self.assertIn("ControlMaster=yes", master)
-        clone = self.calls[-1][-1]
+        clone = next(c[-1] for c in self.calls if "git clone" in c[-1])
+        self.assertTrue(any("tar -C /opt/ligand -xzf -" in c[-2] for c in self.calls))   # the package went first
+        self.assertEqual(vm["env_file"], "/run/ligand.env")
+        self.assertNotIn("env", vm)
         self.assertIn("git clone -q http://127.0.0.1:18080/git/o/r.git /root/ws/r", clone)
         self.assertNotIn("vmtok_x@", clone)                    # the token is never in a URL on the VM
         self.assertFalse(any("vmtok_x" in a for c in self.calls for a in c[:-1]))   # nor in any argv: stdin only
-        self.assertEqual(vm["env"]["LIGAND_PROXY_TOKEN"], "vmtok_x")
+        self.assertIn("LIGAND_PROXY_TOKEN=vmtok_x", self.calls[-1][-1])   # written to the env file, via stdin
         j.finish()
         self.assertIn("git push -q origin HEAD:refs/heads/ligand/job_A1", self.calls[-2][-1])
         self.assertEqual(self.proxy.revoked, ["vmtok_x"])
