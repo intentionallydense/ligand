@@ -1117,6 +1117,48 @@ including ended ones, whose sandbox has unmerged work, oldest first:
 For the UI (Mica #250): a Pending Merges section from this list, and a global badge from `count` (or from list
 items with `workspace_status.pending` true; it is false once discarded).
 
+## VM jobs (12-30) — draft, server only (design: ligand-design/vm-jobs.md)
+A session whose tool calls run on a throwaway Hetzner Cloud VM instead of in bwrap. The loop, the transcript and the
+model keys stay on this machine; only tool execution moves (vm.py `VmRunner`: the same `python -m ligand.sandbox` over ssh).
+Native backend only. The VM holds no credential of ours: git goes through the credential proxy (cred_proxy.py) over an ssh
+reverse forward, with a token that can only fetch the one repo and push `ligand/<session id>`.
+
+- Config `"vm"` (read at server start; no `vm` = no VM jobs, `POST /api/sessions` with `vm` answers 503 `vm_disabled`):
+  ```json
+  "vm": { "hcloud_token_file": "/run/secrets/hetzner_api_key",   // the server's user reads it; the session user must not
+          "github_token_file": "/run/secrets/ligand_github",     // the proxy's upstream auth (x-access-token)
+          "image": "debian-13", "server_type": "cx23", "location": "nbg1",   // defaults; image needs Python >= 3.12
+          "hours": 2,                                            // default deadline when the request names none
+          "proxy_port": 0 }                                      // 0 = any free loopback port
+  ```
+  No caps for now (Sylvia 12-30). Every VM carries the labels `ligand=job`, `job=<session id>`, `deadline=<unix s>`;
+  `HCLOUD_TOKEN_FILE=… python ligand/vm.py reap` (its own timer, as the server's user) deletes any past its deadline.
+- `POST /api/sessions` `{..., "vm": {"repo": "owner/repo", "hours"?: 1.5}}`: makes the VM and sets it up before it
+  answers (about 1-3 min): the worker's ssh key on Hetzner (once) → create → grant → the worker waits for ssh
+  (host key accepted once, into the job's own known_hosts), opens the job's ssh master with the reverse forward, puts
+  ligand at /opt/ligand, writes the token to `/run/ligand.env` (0600, over stdin), clones and switches to `ligand/<sid>`.
+  400 bad repo / hours / backend; 502 if a step failed (the VM is deleted again, nothing is stored). The placement:
+  ```json
+  { "kind": "sandbox", "workspace": "vm", "path": "/root/ws/<repo>", "root": "/root/ws/<repo>", "github": "owner/repo",
+    "branch": "ligand/ses_…", "server_id": 123, "server_type": "cx23", "hours": 2, "started": 1798669290.4,
+    "vm": { "host": "…", "key": "…", "known_hosts": "…", "control": "…", "env_file": "/run/ligand.env", "python": "python3" } }
+  ```
+  No secret in it. `workspace_status`: `workspace: "vm"`, never `pending`; `merge_blocker` says where the work is.
+- Nothing to diff or merge here: `GET /diff`, `POST /merge` and switching the sandbox off answer 409 `reason: "vm"`
+  with the branch. The `sandboxes` config key doesn't apply (a VM isn't bwrap).
+- The job ends (push `HEAD` to `ligand/<sid>`, close the master, revoke the token, delete the VM: delete always) on:
+  `POST /api/sessions/{id}/vm/finish` `{push?: true}` (the session's owner or this ligand's owner; 200
+  `{finished, pushed, uncommitted?, error?, delete_error?, branch, github, workspace_status}`, 409 if held),
+  `POST /discard` (the same, as `{discarded: true, …}`), and archiving the session (in the background, after the turn).
+  Only commits are pushed; `uncommitted` counts the files that weren't. After it `placement.vm` is `{state: "deleted",
+  deleted_at, pushed, cost_eur}`, `workspace_status.state` is `"discarded"` and the session takes no more input.
+- Worker side (the session user): the ssh key `~/.cache/ligand/vm/id_ed25519` (0600, made once), per-job known_hosts
+  and the master sockets, all in `~/.cache/ligand/vm`, which no sandbox mounts (and is a hidden place, so no
+  `sandbox_ro_paths` entry may contain it). The Hetzner token and the GitHub auth never reach the worker.
+- Known gaps: a server restart forgets the proxy's grants (and its port), and a worker restart ends the ssh masters:
+  a running VM job's tool calls go on (a new master is made), its git through the proxy doesn't; finish it and start
+  another. Instruction files (AGENTS.md…) on the VM aren't read into the prompt. cc/agy can't run on a VM yet.
+
 ## Context (12-15) — confirmed by Mica
 What is in a session's context window, what the memory system is doing with it, and a few human controls. Anyone who can
 read the session can read it; every write is **humans only** (403). Writes answer 404 for a session the caller can't see,
