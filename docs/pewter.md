@@ -235,7 +235,7 @@ When a wake starts a session, ligand puts a state event into the room with its o
 ### Backend choice (`@ligand:<project> cc`)
 
 - A launch may pick the session's backend with the word right after the mention (one or more spaces between, nothing else):
-  `cc`, `claude`, `claude-code` -> `claude-code`; `agy`, `antigravity` -> `agy`; `native`. Case doesn't matter; trailing
+  `cc`, `claude-code` -> `claude-code` (not bare `claude`: "@ligand:x claude thinks…" is prose); `agy`, `antigravity` -> `agy`; `native`. Case doesn't matter; trailing
   `.,:;!?` is dropped (`@ligand:x agy, look at...`). Any other word, or a backend word further on (`@ligand:x use cc`), is just
   text. A mention that ends a sentence (`@ligand:x. cc`) picks nothing. Two different picks for the same project in one
   message are refused.

@@ -499,7 +499,7 @@ class BackendWord(unittest.TestCase):
     """backend_choice: only the word right after the mention, aliases mapped, anything else is text."""
 
     def test_words(self):
-        for body, want in (("@ligand:p cc fix it", "claude-code"), ("@ligand:p Claude please", "claude-code"),
+        for body, want in (("@ligand:p cc fix it", "claude-code"), ("@ligand:p Claude please", None),
                            ("@ligand:p CLAUDE-CODE", "claude-code"), ("@ligand:p agy, look", "agy"),
                            ("hey @ligand:p antigravity.", "agy"), ("@ligand:p native", "native"),
                            ("@ligand:p  agy", "agy"), ("@ligand:p\u200b agy", "agy"),

@@ -45,7 +45,7 @@ EVENT_ID = re.compile(r"^\$[A-Za-z0-9._~+/=:-]{1,255}$")
 USER_ID = re.compile(r"^@[a-z0-9._=/+-]+:[A-Za-z0-9.-]+(?::\d+)?$")
 LEGACY_ROOM_VERSIONS = {str(v) for v in range(1, 12)}        # as the waker: anything else has privileged creators
 # `@ligand:<project> <word>`: the word right after the mention may pick the backend (claude_code.BACKENDS); any other word is text
-BACKEND_WORDS = {"cc": "claude-code", "claude": "claude-code", "claude-code": "claude-code",
+BACKEND_WORDS = {"cc": "claude-code", "claude-code": "claude-code",
                  "agy": "agy", "antigravity": "agy", "native": "native"}
 NEXT_WORD = re.compile(r"[ \t]+([^\s]+)")
 
