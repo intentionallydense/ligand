@@ -45,11 +45,12 @@ class VmJob:
         return f"{WS}/{self.repo.rsplit('/', 1)[-1]}"
 
     def ssh(self, command: str, env: dict | None = None, check: bool = True, timeout: float = 600):
-        """One command on the VM, over the job's master. env goes in the command (never in argv of a local process
-        listing beyond this one call)."""
-        vm = {**self.vm, "env": env or {}}
-        argv = V.ssh_argv(vm) + [V.remote_command(vm, "/", ["bash", "-c", command])]
-        return self.run(argv, capture_output=True, text=True, check=check, timeout=timeout)
+        """One command on the VM, over the job's master. The env (the proxy token among it) goes in on stdin, so it is
+        never in an argv that `ps` shows, here or on the VM."""
+        vm = {**self.vm, "env": {}}
+        argv = V.ssh_argv(vm) + [V.remote_command(vm, "/", ["bash", "-s"])]
+        script = "".join(f"export {k}={shlex.quote(str(v))}\n" for k, v in (env or {}).items()) + command + "\n"
+        return self.run(argv, input=script, capture_output=True, text=True, check=check, timeout=timeout)
 
     def start(self) -> dict:
         self.log("creating", server_type=self.server_type, branch=self.branch)

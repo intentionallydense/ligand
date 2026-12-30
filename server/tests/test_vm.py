@@ -176,8 +176,8 @@ class Job(unittest.TestCase):
         self.calls, self.states = [], []
 
         def run(argv, **kw):
-            self.calls.append(argv)
-            bad = fail_on and any(fail_on in a for a in argv)
+            self.calls.append(argv + ([kw["input"]] if kw.get("input") else []))
+            bad = fail_on and any(fail_on in a for a in argv + [kw.get("input") or ""])
             if bad and kw.get("check"):
                 raise subprocess.CalledProcessError(1, argv)
             return subprocess.CompletedProcess(argv, 1 if bad else 0, "", "")
@@ -196,6 +196,7 @@ class Job(unittest.TestCase):
         clone = self.calls[-1][-1]
         self.assertIn("git clone -q http://127.0.0.1:18080/git/o/r.git /root/ws/r", clone)
         self.assertNotIn("vmtok_x@", clone)                    # the token is never in a URL on the VM
+        self.assertFalse(any("vmtok_x" in a for c in self.calls for a in c[:-1]))   # nor in any argv: stdin only
         self.assertEqual(vm["env"]["LIGAND_PROXY_TOKEN"], "vmtok_x")
         j.finish()
         self.assertIn("git push -q origin HEAD:refs/heads/ligand/job_A1", self.calls[-2][-1])
