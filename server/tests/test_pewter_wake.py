@@ -495,6 +495,117 @@ class Folders(InAHome):
         self.assertEqual(len(self.bodies), 1)
 
 
+class BackendWord(unittest.TestCase):
+    """backend_choice: only the word right after the mention, aliases mapped, anything else is text."""
+
+    def test_words(self):
+        for body, want in (("@ligand:p cc fix it", "claude-code"), ("@ligand:p Claude please", None),
+                           ("@ligand:p CLAUDE-CODE", "claude-code"), ("@ligand:p agy, look", "agy"),
+                           ("hey @ligand:p antigravity.", "agy"), ("@ligand:p native", "native"),
+                           ("@ligand:p  agy", "agy"), ("@ligand:p\u200b agy", "agy"),
+                           ("@ligand:p please use cc", None), ("@ligand:p ccx", None), ("@ligand:p claude's idea", None),
+                           ("@ligand:p. cc is down", None), ("@ligand:p\ncc", None), ("@ligand:other cc @ligand:p hi", None),
+                           ("@ligand:p", None), ("@ligand:p cc and again @ligand:p cc", "claude-code")):
+            self.assertEqual(PWW.backend_choice(body, "p"), want, body)
+
+    def test_two_picks_refused(self):
+        with self.assertRaises(PWW.Refused):
+            PWW.backend_choice("@ligand:p cc or @ligand:p agy", "p")
+
+
+class Backends(Base):
+    """`@ligand:<project> cc|agy|native` on a start message: the project's own backend is anyone's, another only an admin's;
+    never sandboxed (a sandboxed project or a folder refuses it); a resume keeps the session's backend. Sessions here are
+    made native (no claude or agy in tests): what was asked for is what counts."""
+
+    def setUp(self):
+        super().setUp()
+        self.runner.pewter.projects["agyproj"] = {"path": self.work, "backend": "agy", "model": "gemini-x"}
+        self.runner.pewter.projects["boxed"] = {"path": self.work, "sandbox": True}
+        self.bodies = []
+        orig = Api._new_session
+
+        def record(api, owner, body):
+            self.bodies.append(body)
+            return orig(api, owner, {k: v for k, v in body.items() if k not in ("backend", "model")} | {"model": "stub"})
+        mock.patch.object(Api, "_new_session", autospec=True, side_effect=record).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def start(self, sender, body, project="ligand", room=GENERAL, **content):
+        eid = self.fake.add(room, sender, body, **content)
+        return self.wake(eid, sender=sender, room=room, projects=(project,))[1]["results"][0]
+
+    def test_admin_picks_a_backend(self):
+        r = self.start(SYL, "@ligand:ligand cc fix the waker")
+        self.assertEqual(r["result"], "started", r)
+        self.assertEqual(self.bodies[-1]["backend"], "claude-code")
+        self.assertNotIn("model", self.bodies[-1])                     # the project's model is for its own backend
+        self.assertIs(self.bodies[-1]["sandbox"], False)
+        self.assertEqual(self.job_states(r["thread"])[0]["backend"], "claude-code")
+        r = self.start(WEFT, "@ligand:ligand Antigravity: look", room=NEW)   # a room v12 creator
+        self.assertEqual((r["result"], self.bodies[-1]["backend"]), ("started", "agy"))
+        r = self.start(SYL, "@ligand:agyproj native", project="agyproj")   # back to native from an agy project
+        self.assertEqual(r["result"], "started", r)
+        self.assertNotIn("backend", self.bodies[-1])
+        self.assertEqual(self.job_states(r["thread"])[0]["backend"], "native")
+
+    def test_default_and_the_projects_own_are_anyones(self):
+        r = self.start(MICA, "@ligand:ligand go")
+        self.assertEqual(r["result"], "started", r)
+        self.assertNotIn("backend", self.bodies[-1])
+        self.assertEqual(self.bodies[-1]["model"], "stub")
+        self.assertEqual(self.job_states(r["thread"])[0]["backend"], "native")
+        r = self.start(MICA, "@ligand:ligand native go")
+        self.assertEqual(r["result"], "started", r)
+        r = self.start(MICA, "@ligand:agyproj agy go", project="agyproj")
+        self.assertEqual(r["result"], "started", r)
+        self.assertEqual((self.bodies[-1]["backend"], self.bodies[-1]["model"]), ("agy", "gemini-x"))
+        self.assertEqual(self.job_states(r["thread"])[0]["backend"], "agy")
+        r = self.start(MICA, "@ligand:ligand use cc please")           # not right after the mention: just text
+        self.assertEqual(r["result"], "started", r)
+        self.assertNotIn("backend", self.bodies[-1])
+
+    def test_moderator_may_not_pick_another(self):
+        n = len(self.bodies)
+        for body, project in (("@ligand:ligand cc", "ligand"), ("@ligand:agyproj native", "agyproj"),
+                              ("@ligand:ligand agy", "ligand")):
+            r = self.start(MICA, body, project=project)
+            self.assertEqual(r["result"], "refused", (body, r))
+            self.assertIn("only an admin (power 100) may pick a backend", r["reason"])
+        self.assertEqual(len(self.bodies), n)
+        self.assertEqual(self.store.sessions(), [])
+        self.assertEqual(self.refusals()[-1]["sender"], MICA)
+
+    def test_never_sandboxed(self):
+        r = self.start(SYL, "@ligand:boxed cc", project="boxed")
+        self.assertEqual(r["result"], "refused", r)
+        self.assertEqual(r["reason"], "@ligand:boxed is sandboxed and claude-code can't run sandboxed")
+        r = self.start(SYL, "@ligand:ligand agy", **{PWW.FOLDER_KEY: "src"})
+        self.assertEqual(r["result"], "refused", r)
+        self.assertIn("can't run in a sandboxed folder wake", r["reason"])
+        self.assertEqual(self.bodies, [])
+        self.assertEqual(self.store.sessions(), [])
+
+    def test_two_picks_refused(self):
+        r = self.start(SYL, "@ligand:ligand cc or @ligand:ligand agy")
+        self.assertEqual((r["result"], r["reason"]), ("refused", "the message picks more than one backend for @ligand:ligand"))
+
+    def test_a_resume_keeps_its_backend(self):
+        root = self.say(MICA, "@ligand:ligand start")
+        sid = self.wake(root)[1]["results"][0]["session"]
+        self.settle(sid)
+        for body in ("@ligand:ligand cc now", "@ligand:ligand agy"):    # a moderator's word on a resume: ignored, not refused
+            r = self.wake(self.say(MICA, body, thread=root))[1]["results"][0]
+            self.assertEqual((r["result"], r["session"]), ("resumed", sid), body)
+            self.settle(sid)
+        reply = self.say(SYL, "cc", thread=root)                          # a follow-up: never reads the word
+        job = {"events": [{"room": GENERAL, "event_id": reply, "sender": SYL, "thread": root, "projects": ["ligand"]}]}
+        r = self.req("POST", "/api/pewter/wake", job)[1]["results"][0]
+        self.assertEqual((r["result"], r["session"]), ("resumed", sid))
+        self.assertEqual(len(self.bodies), 1)
+        self.assertEqual({c.get("backend") for c in self.job_states(root)}, {"native"})
+
+
 class Picker(InAHome):
     """GET /api/pewter/projects and /api/pewter/dirs: the control key or the owner; folders under the owner's home that
     sandboxes don't hide, no dot-folders, no symlinks."""
