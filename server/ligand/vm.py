@@ -78,11 +78,93 @@ class VmRunner:
 
 
 def main(args: list[str]) -> None:
+    if args[:1] == ["reap"]:   # from its own timer: token from HCLOUD_TOKEN_FILE (never argv, never printed)
+        with open(os.environ["HCLOUD_TOKEN_FILE"]) as f:
+            print(json.dumps({"deleted": reap(Hetzner(f.read().strip()))}))
+        return
     if len(args) < 4 or args[0] != "run" or args[3] != "--":
-        sys.exit("usage: vm.py run CONF CHDIR -- ARGV...")
+        sys.exit("usage: vm.py run CONF CHDIR -- ARGV... | vm.py reap")
     vm, chdir = json.loads(args[1]), args[2]
     argv = ssh_argv(vm) + [remote_command(vm, chdir, remote_inner(vm, args[4:]))]
     os.execvp(argv[0], argv)
+
+
+# ---- lifecycle: Hetzner Cloud ------------------------------------------------------------------------------
+# Every VM we make carries the label ligand=job, the job id and a deadline (unix seconds). The reaper deletes any labelled
+# VM past its deadline or older than MAX_HOURS, whatever the worker thinks: it runs from its own timer, so a crashed
+# worker or a lost job can't leave a box running. Caps (Sylvia's, see vm-jobs.md) are checked before every create.
+import calendar as _calendar
+import re as _re
+import time as _time
+import urllib.request as _url
+
+API = "https://api.hetzner.cloud/v1"
+CAPS = {"max_running": 3, "max_hours": 2.0}
+LABEL = "ligand=job"
+
+
+class Hetzner:
+    """The few calls we use. `call` is injectable (tests): (method, path, body|None) -> dict."""
+
+    def __init__(self, token: str | None = None, call=None):
+        self.token, self._call = token, call
+
+    def call(self, method: str, path: str, body: dict | None = None) -> dict:
+        if self._call:
+            return self._call(method, path, body)
+        req = _url.Request(API + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+                           headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
+        with _url.urlopen(req, timeout=30) as r:
+            raw = r.read()
+        return json.loads(raw) if raw else {}
+
+    def jobs(self) -> list[dict]:
+        return self.call("GET", f"/servers?label_selector={LABEL.replace('=', '%3D')}&per_page=50").get("servers", [])
+
+
+def _job_label(job: str) -> str:
+    return _re.sub(r"[^A-Za-z0-9_.-]", "-", job)[:63]
+
+
+def create(api: Hetzner, job: str, ssh_key: str, image: str, hours: float, server_type: str = "cx22",
+           location: str = "nbg1", caps: dict = CAPS, now=None) -> dict:
+    """Make the job's VM, within the caps. Returns {id, host}; raises RuntimeError (nothing made) past a cap."""
+    now = now or _time.time()
+    if hours > caps["max_hours"]:
+        raise RuntimeError(f"a VM job may run at most {caps['max_hours']:g} h (asked {hours:g})")
+    if len(api.jobs()) >= caps["max_running"]:
+        raise RuntimeError(f"already {caps['max_running']} VM jobs running; this one waits")
+    s = api.call("POST", "/servers", {
+        "name": f"ligand-{_job_label(job)}"[:63].rstrip("-.").lower(), "server_type": server_type, "image": image,
+        "location": location, "ssh_keys": [ssh_key], "start_after_create": True,
+        "labels": {"ligand": "job", "job": _job_label(job), "deadline": str(int(now + hours * 3600))}})["server"]
+    return {"id": s["id"], "host": (s.get("public_net") or {}).get("ipv4", {}).get("ip")}
+
+
+def delete(api: Hetzner, server_id: int) -> None:
+    api.call("DELETE", f"/servers/{int(server_id)}")
+
+
+def reap(api: Hetzner, caps: dict = CAPS, now=None) -> list[int]:
+    """Delete every ligand job VM past its deadline or older than max_hours. Returns the ids deleted."""
+    now, gone = now or _time.time(), []
+    for s in api.jobs():
+        labels = s.get("labels") or {}
+        if labels.get("ligand") != "job":
+            continue          # never anything we didn't make
+        try:
+            deadline = int(labels.get("deadline", 0))
+        except ValueError:
+            deadline = 0
+        try:
+            created = _calendar.timegm(_time.strptime(s["created"][:19], "%Y-%m-%dT%H:%M:%S"))   # Hetzner gives UTC
+        except (KeyError, TypeError, ValueError):
+            created = None
+        too_old = created is not None and now > created + caps["max_hours"] * 3600
+        if not deadline or now > deadline or too_old:
+            delete(api, s["id"])
+            gone.append(s["id"])
+    return gone
 
 
 if __name__ == "__main__":

@@ -83,5 +83,53 @@ class Calls(unittest.TestCase):
         self.assertEqual(out.stdout, "z  b\nhttp://proxy:1\n", out.stderr)
 
 
+class FakeApi:
+    def __init__(self, servers=()):
+        self.servers, self.calls, self.n = list(servers), [], 100
+
+    def __call__(self, method, path, body):
+        self.calls.append((method, path))
+        if method == "GET":
+            return {"servers": [s for s in self.servers if (s.get("labels") or {}).get("ligand") == "job"]}
+        if method == "POST":
+            self.n += 1
+            s = {"id": self.n, "labels": body["labels"], "created": "2026-12-30T21:00:00+00:00",
+                 "public_net": {"ipv4": {"ip": "192.0.2.7"}}, "name": body["name"]}
+            self.servers.append(s)
+            return {"server": s}
+        if method == "DELETE":
+            self.servers = [s for s in self.servers if f"/servers/{s['id']}" != path]
+            return {}
+
+
+class Lifecycle(unittest.TestCase):
+    T0 = 1798664400.0   # 2026-12-30 21:00 UTC
+
+    def test_create_labels_and_caps(self):
+        f = FakeApi()
+        api = V.Hetzner(call=f)
+        got = V.create(api, "job_Ab/1", "k", "img", 1.5, now=self.T0)
+        self.assertEqual(got, {"id": 101, "host": "192.0.2.7"})
+        lab = f.servers[0]["labels"]
+        self.assertEqual((lab["ligand"], lab["job"], lab["deadline"]), ("job", "job_Ab-1", str(int(self.T0 + 5400))))
+        with self.assertRaises(RuntimeError):
+            V.create(api, "j", "k", "img", 3, now=self.T0)          # over max_hours
+        V.create(api, "j2", "k", "img", 1, now=self.T0)
+        V.create(api, "j3", "k", "img", 1, now=self.T0)
+        with self.assertRaises(RuntimeError):
+            V.create(api, "j4", "k", "img", 1, now=self.T0)         # 3 running
+        self.assertEqual(len(f.servers), 3)
+
+    def test_reap_only_ours_and_only_late(self):
+        mine_late = {"id": 1, "labels": {"ligand": "job", "deadline": str(int(self.T0 - 1))}, "created": "2026-12-30T20:30:00Z"}
+        mine_ok = {"id": 2, "labels": {"ligand": "job", "deadline": str(int(self.T0 + 600))}, "created": "2026-12-30T20:55:00Z"}
+        mine_old = {"id": 3, "labels": {"ligand": "job", "deadline": str(int(self.T0 + 99999))}, "created": "2026-12-30T18:00:00Z"}
+        mine_nodl = {"id": 4, "labels": {"ligand": "job"}, "created": "2026-12-30T20:59:00Z"}
+        other = {"id": 5, "labels": {"app": "x"}, "created": "2026-01-01T00:00:00Z"}
+        f = FakeApi([mine_late, mine_ok, mine_old, mine_nodl, other])
+        self.assertEqual(sorted(V.reap(V.Hetzner(call=f), now=self.T0)), [1, 3, 4])
+        self.assertEqual(sorted(s["id"] for s in f.servers), [2, 5])
+
+
 if __name__ == "__main__":
     unittest.main()
