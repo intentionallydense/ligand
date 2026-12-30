@@ -142,5 +142,76 @@ class Lifecycle(unittest.TestCase):
             V.create(V.Hetzner(call=f), f"j{i}", "k", "img", 30, now=self.T0)
 
 
+class FakeGrant:
+    token, proxy_url = "vmtok_x", "http://127.0.0.1:18080"
+
+    def vm_env(self):
+        return {"LIGAND_PROXY_URL": self.proxy_url, "LIGAND_PROXY_TOKEN": self.token}
+
+    def remote_url(self):
+        return self.proxy_url + "/git/o/r.git"
+
+    @staticmethod
+    def git_credential_helper():
+        return "!f() { :; }; f"
+
+
+class FakeProxy:
+    port = 40404
+
+    def __init__(self):
+        self.granted, self.revoked = [], []
+
+    def grant(self, repo, branch_prefix, ttl_s, rport):
+        self.granted.append((repo, branch_prefix, rport))
+        return FakeGrant()
+
+    def revoke(self, tok):
+        self.revoked.append(tok)
+
+
+class Job(unittest.TestCase):
+    def make(self, fail_on=None):
+        from ligand import vmjob as VJ
+        self.calls, self.states = [], []
+
+        def run(argv, **kw):
+            self.calls.append(argv)
+            bad = fail_on and any(fail_on in a for a in argv)
+            if bad and kw.get("check"):
+                raise subprocess.CalledProcessError(1, argv)
+            return subprocess.CompletedProcess(argv, 1 if bad else 0, "", "")
+        self.api, self.proxy = FakeApi(), FakeProxy()
+        return VJ.VmJob("job_A1", "o/r", api=V.Hetzner(call=self.api), proxy=self.proxy, key_name="k", key_path="/k",
+                        cache=tempfile.mkdtemp(), hours=1, run=run, sleep=lambda s: None,
+                        log=lambda st, **kw: self.states.append(st))
+
+    def test_start_and_finish(self):
+        j = self.make()
+        vm = j.start()
+        self.assertEqual(self.proxy.granted, [("o/r", "refs/heads/ligand/job_A1", 18080)])
+        master = next(a for a in self.calls if "-R" in a)
+        self.assertIn("127.0.0.1:18080:127.0.0.1:40404", master)
+        self.assertIn("ControlMaster=yes", master)
+        clone = self.calls[-1][-1]
+        self.assertIn("git clone -q http://127.0.0.1:18080/git/o/r.git /root/ws/r", clone)
+        self.assertNotIn("vmtok_x@", clone)                    # the token is never in a URL on the VM
+        self.assertEqual(vm["env"]["LIGAND_PROXY_TOKEN"], "vmtok_x")
+        j.finish()
+        self.assertIn("git push -q origin HEAD:refs/heads/ligand/job_A1", self.calls[-2][-1])
+        self.assertEqual(self.proxy.revoked, ["vmtok_x"])
+        self.assertEqual(self.api.servers, [])
+        self.assertEqual(self.states, ["creating", "running", "pushing", "deleted"])
+
+    def test_failed_clone_still_deletes(self):
+        j = self.make(fail_on="git clone")
+        with self.assertRaises(subprocess.CalledProcessError):
+            j.start()
+        j.finish()
+        self.assertEqual(self.api.servers, [])
+        self.assertEqual(self.proxy.revoked, ["vmtok_x"])
+        self.assertNotIn("pushing", self.states)
+
+
 if __name__ == "__main__":
     unittest.main()
