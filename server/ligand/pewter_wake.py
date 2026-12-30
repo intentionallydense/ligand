@@ -434,7 +434,7 @@ class Wake:
         """A VM job's VM is gone (vmjobs.finish): the card says so, with what it cost."""
         s = self.store.session(sid)
         if s and isinstance(self.store.setting(JOB.format(id=sid)), dict):
-            self.job_update(sid, vm=vm_card(s))
+            self.job_update(sid, vm=vm_card(s), state="done", waiting_for_human=False)
 
     def job_update(self, target: str, **patch) -> None:
         """Merge `patch` into the job's state event and PUT it into the room, with ligand's own token. Best effort: Pewter
@@ -450,6 +450,8 @@ class Wake:
             if s:
                 from .swarm import tokens
                 content["tokens_used"] = tokens(s)
+                if "vm" in content:   # the cost goes on ticking while the VM is up (Mica 12-30)
+                    content["vm"] = vm_card(s)
                 sw = (s.get("swarm") or {}).get("id")
                 if sw:
                     content["swarm_id"] = sw

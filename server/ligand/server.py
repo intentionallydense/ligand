@@ -708,12 +708,13 @@ class Api:
     def post_vm_finish(self, me, body, q, sid):
         """{push?: true}: end a VM session's job now: push its branch, delete the VM. The session's owner or this ligand's owner."""
         from .vmjobs import VmError, is_vm
-        s = self._session_for(me, sid)
-        if not s:
+        control = self.wake.may_control(me, sid)   # Pewter's #jobs bridge, for a VM job a Pewter wake started (its admin-only button)
+        s = self.store.session(sid)
+        if not s or not (self._visible(me, s) or control):
             return 404, {"error": "no such session"}
         if not is_vm(s):
             return 400, {"error": "this session doesn't work on a VM"}
-        if me["kind"] != "human" or not (me["id"] == s.get("owner") or self._is_owner(me)):
+        if not control and (me["kind"] != "human" or not (me["id"] == s.get("owner") or self._is_owner(me))):
             return 403, {"error": "only the session's owner or this ligand's owner can finish its VM"}
         if not self.runner.vmjobs:
             return 503, {"error": "VM jobs aren't set up on this server (config \"vm\")", "reason": "vm_disabled"}
@@ -1262,7 +1263,7 @@ def make_handler(api: Api):
             if me.get("trust") == "pewter" and (method, u.path) != ("POST", "/api/pewter/wake"):
                 return self._send(403, {"error": "this key is only for Pewter wakes"})  # the waker's (pewter_wake.py)
             if me.get("trust") == "pewter-control":   # Pewter's #jobs bridge: stop/pause/resume what a Pewter wake started
-                ctl = re.fullmatch(r"/api/sessions/(ses_\w+)/interrupt|/api/swarms/(swm_\w+)/(?:pause|resume|end)", u.path)
+                ctl = re.fullmatch(r"/api/sessions/(ses_\w+)/(?:interrupt|vm/finish)|/api/swarms/(swm_\w+)/(?:pause|resume|end)", u.path)
                 picker = method == "GET" and u.path in ("/api/pewter/projects", "/api/pewter/dirs")
                 if not picker and (method != "POST" or not ctl or not api.wake.may_control(me, ctl.group(1) or ctl.group(2))):
                     return self._send(403, {"error": "this key only stops jobs that Pewter started"})
