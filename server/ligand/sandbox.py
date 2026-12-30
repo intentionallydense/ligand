@@ -43,7 +43,9 @@ HIDE_HOME = (".ssh", ".gnupg", ".config/sops*", ".password-store", ".local/share
              ".config/git/credentials", ".pypirc", ".npmrc", ".docker/config.json", ".claude/.credentials.json",
              ".codex/auth.json", ".local/share/opencode/auth.json", ".config/with-secret",
              # Pewter's and the letters' credentials, T3's and Gemini's state, the nix config's secrets (sops files)
-             ".config/pewter*", ".config/agent-letters*", ".t3*", ".gemini*", "nix-config/secrets*")
+             ".config/pewter*", ".config/agent-letters*", ".t3*", ".gemini*", "nix-config/secrets*",
+             # VM jobs (vmjob.py): the worker's ssh key to every job VM, their master sockets (root on each VM)
+             ".cache/ligand/vm")
 HIDE_SYSTEM = ("/run/secrets", "/run/secrets.d", "/run/secrets-for-users", "/run/credentials", "/run/agenix",
                "/run/agenix.d", "/run/keys", "/var/lib/sops-nix", "/var/lib/ligand", "/srv/app-tray",
                # sockets that would let the sandbox act outside it: the user's session bus, gpg/ssh agents
@@ -658,6 +660,9 @@ def refresh(runner, sid: str, raw: dict | None = None, ending_turn: bool = False
     prev = s.get("workspace_status") or {}
     if prev.get("state") == "discarded":
         return prev
+    if pl.get("workspace") == "vm":   # nothing on this machine to look at: the work is a branch (vmjobs.py)
+        from .vmjobs import status as vm_status
+        return _put(runner, sid, pl, {**merge_status(prev, vm_status(pl), s["created"]), "stale": False, "error": None})
     running = any(j.get("state") == "running" for j in s.get("jobs") or [])
     if raw is None and (running or (runner.busy(sid) and not ending_turn)):
         st = {**prev, "stale": True}

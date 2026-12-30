@@ -352,6 +352,7 @@ class Runner:
         self.toolbox_seen: dict[str, str] = {}   # session -> how condensed its history was when its toolbox was read
         self.folder_lost: set[str] = set()   # sessions sent back to their own folder during the calls of one reply (_moved)
         self.executor = executor or local_executor   # RemoteExecutor(socket) in production
+        self.vmjobs = None                            # config `vm` (vmjobs.VmJobs; __main__ sets it up)
         self.hooks: H.Hooks | None = None             # Claude-Code-compatible hooks (__main__ sets them up)
         self.hook_started: set[str] = set()           # sessions whose SessionStart hooks ran in this process
         self.finishing: set[str] = set()              # sessions whose turn has ended, while what follows from it is worked out
@@ -540,7 +541,8 @@ class Runner:
     # ---- public ----------------------------------------------------------------------------
     def sandbox_off(self, session: dict | None) -> bool:
         """A sandboxed session while the `sandboxes` config key is off: it can be viewed and discarded, not run."""
-        return not self.sandboxes and ((session or {}).get("placement") or {}).get("kind") == "sandbox"
+        pl = (session or {}).get("placement") or {}
+        return not self.sandboxes and pl.get("kind") == "sandbox" and pl.get("workspace") != "vm"   # a VM isn't bwrap
 
     def in_use(self, sid: str) -> dict | None:
         """409 body if the session's sandbox is in use (merge, discard, turn, background job), else None."""

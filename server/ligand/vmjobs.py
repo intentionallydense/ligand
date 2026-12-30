@@ -1,0 +1,232 @@
+"""VM jobs, server side (docs/wire.md "VM jobs"; design: ligand-design/vm-jobs.md).
+
+The server process holds what the session user must never read: the Hetzner token and the credential proxy with the
+GitHub auth (cred_proxy.CredProxy, one per server, started at the first VM job). The worker does everything ssh
+(vmjob.vm_attach / vm_detach, as the session user). One job:
+  start:  the worker's .pub on Hetzner (once) → create the VM (labels + deadline) → grant (repo, refs/heads/ligand/<job>)
+          → vm_attach → the placement. Any failure: revoke, delete, nothing stored.
+  finish: vm_detach (push the branch, close the master) → revoke → delete. Delete always; `vm.py reap` (its own timer)
+          deletes any VM past its deadline, so a lost finish costs at most the hours asked for.
+No caps (Sylvia 12-30). Config `vm`: {hcloud_token_file, github_token_file, image?, server_type?, location?, hours?}.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import threading
+import time
+import urllib.error
+
+from . import cred_proxy as CP
+from . import vm as V
+from . import vmjob as VJ
+from .store import now
+from .tools import Ctx
+
+DEFAULTS = {"image": "debian-13", "server_type": "cx23", "location": "nbg1", "hours": 2.0}
+ATTACH_SECONDS = 600     # wait for ssh (≤ 3 min) + package + apt git + clone
+DETACH_SECONDS = 600
+VM_KEYS = ("host", "key", "known_hosts", "control", "env_file", "python")   # what the placement keeps: no secrets
+KEYS = ("hcloud_token_file", "github_token_file", "image", "server_type", "location", "hours", "proxy_port")
+
+
+class VmError(Exception):
+    pass
+
+
+def check_config(conf) -> dict:
+    """The `vm` config section, with defaults; ValueError says what is wrong."""
+    if not isinstance(conf, dict):
+        raise ValueError("config vm must be {hcloud_token_file, github_token_file, image?, server_type?, location?, hours?}")
+    bad = set(conf) - set(KEYS)
+    if bad:
+        raise ValueError(f"config vm: unknown key(s) {', '.join(sorted(bad))}")
+    for k in ("hcloud_token_file", "github_token_file"):
+        if not isinstance(conf.get(k), str) or not conf[k].startswith("/"):
+            raise ValueError(f"config vm.{k} must be an absolute path")
+    out = {**DEFAULTS, **conf}
+    if not isinstance(out["hours"], (int, float)) or isinstance(out["hours"], bool) or out["hours"] <= 0:
+        raise ValueError("config vm.hours must be a positive number")
+    return out
+
+
+def status(pl: dict, finished: dict | None = None) -> dict:
+    """The workspace_status of a VM session: nothing to diff or merge here, the work is a branch on GitHub."""
+    branch = pl.get("branch")
+    where = f"the work is on branch {branch} of {pl.get('github')}"
+    st = {"state": "active", "workspace": "vm", "branch": branch, "base_rev": None, "target_branch": None,
+          "pending": False, "mergeable": False, "fingerprint": None, "files": 0,
+          "merge_blocker": where + (" (pushed when the VM job finishes)" if not finished else ""),
+          "merge_blocker_code": "vm"}
+    if finished:
+        st.update({"state": "discarded", "discarded_at": now(), "discarded_by": finished.get("by"),
+                   "pushed": finished.get("pushed"), "push_error": finished.get("error"),
+                   "uncommitted": finished.get("uncommitted"), "cleanup_error": finished.get("delete_error")})
+    return st
+
+
+def refusal(pl: dict) -> dict:
+    """409 body for diff / merge / switching off a VM session."""
+    return {"error": f"this session works on a VM: its work is on branch {pl.get('branch')} of {pl.get('github')}, "
+                     "pushed when the VM job finishes (POST /vm/finish, archive or discard); there is nothing to "
+                     "diff or merge here", "reason": "vm", "branch": pl.get("branch"), "github": pl.get("github")}
+
+
+def is_vm(s: dict | None) -> bool:
+    pl = (s or {}).get("placement") or {}
+    return pl.get("kind") == "sandbox" and pl.get("workspace") == "vm"
+
+
+class VmJobs:
+    """One per server (runner.vmjobs). api / proxy injectable (tests)."""
+
+    def __init__(self, runner, conf: dict, api: V.Hetzner | None = None, proxy: CP.CredProxy | None = None):
+        self.runner, self.conf = runner, check_config(conf)
+        self._api, self._proxy = api, proxy
+        self.lock = threading.Lock()
+        self.grants: dict[str, str] = {}      # session -> grant id (in memory: a restarted server has no grants)
+        self.finishing: set[str] = set()
+        self.key_name: str | None = None
+        self.ws = VJ.WS
+
+    # ---- what only the server holds ------------------------------------------------------------------------------
+    @property
+    def api(self) -> V.Hetzner:
+        if self._api is None:
+            with open(self.conf["hcloud_token_file"]) as f:
+                self._api = V.Hetzner(f.read().strip())
+        return self._api
+
+    def proxy(self) -> CP.CredProxy:
+        with self.lock:
+            if self._proxy is None:
+                self._proxy = CP.CredProxy(key_spec="file:" + self.conf["github_token_file"],
+                                           port=int(self.conf.get("proxy_port") or 0))
+            return self._proxy.start()
+
+    def _key(self) -> str:
+        """The Hetzner name of the worker's ssh key, uploaded if it isn't there."""
+        r = self.runner.executor("vm_key", {}, Ctx(cwd="/", timeout=60))
+        if not r.ok:
+            raise VmError(r.text)
+        pub = json.loads(r.text)["public"]
+        words = pub.split()[:2]
+        if self.key_name and self.key_name.endswith(hashlib.sha256(" ".join(words).encode()).hexdigest()[:12]):
+            return self.key_name
+        for k in self.api.call("GET", "/ssh_keys?per_page=50").get("ssh_keys", []):
+            if (k.get("public_key") or "").split()[:2] == words:
+                self.key_name = k["name"]
+                return k["name"]
+        name = "ligand-worker-" + hashlib.sha256(" ".join(words).encode()).hexdigest()[:12]
+        self.api.call("POST", "/ssh_keys", {"name": name, "public_key": pub, "labels": {"ligand": "worker"}})
+        self.key_name = name
+        return name
+
+    # ---- start ---------------------------------------------------------------------------------------------------
+    def start(self, sid: str, repo: str, hours: float | None = None) -> dict:
+        """Create, grant and attach; the session's placement. VmError / ValueError (bad repo) on failure, with nothing
+        left behind (the VM is deleted, the grant revoked)."""
+        repo = CP.normalize_repo(repo)
+        hours = float(hours or self.conf["hours"])
+        branch, root = VJ.branch_for(sid), VJ.root_for(repo, self.ws)
+        try:
+            key = self._key()
+            proxy = self.proxy()
+        except (OSError, urllib.error.URLError, KeyError, ValueError) as e:   # token files, Hetzner, the proxy's port
+            raise VmError(f"VM jobs can't start here: {e}") from e
+        try:
+            server = V.create(self.api, sid, key, self.conf["image"], hours, server_type=self.conf["server_type"],
+                              location=self.conf["location"])
+        except (OSError, urllib.error.URLError, KeyError, RuntimeError) as e:
+            raise VmError(f"couldn't create the VM: {e}") from e
+        grant = None
+        try:
+            if not server.get("host"):
+                raise VmError("Hetzner gave the new VM no IPv4 address")
+            grant = proxy.grant(repo, branch_prefix=f"refs/heads/{branch}", ttl_s=hours * 3600, rport=VJ.RPORT)
+            env = {**grant.vm_env(), **VJ.git_env(grant.git_credential_helper())}
+            r = self.runner.executor("vm_attach", {"host": server["host"], "job": sid, "lport": proxy.port,
+                                                   "repo_url": grant.remote_url(), "branch": branch, "root": root,
+                                                   "env": env, "rport": VJ.RPORT},
+                                     Ctx(cwd="/", timeout=ATTACH_SECONDS))
+            if not r.ok:
+                raise VmError(r.text)
+            vm = json.loads(r.text)
+        except BaseException:
+            if grant:
+                proxy.revoke(grant.id)
+            self._delete(server["id"])
+            raise
+        with self.lock:
+            self.grants[sid] = grant.id
+        return {"kind": "sandbox", "workspace": "vm", "path": root, "root": root, "github": repo, "branch": branch,
+                "vm": {k: vm[k] for k in VM_KEYS if k in vm},
+                "server_id": server["id"], "server_type": self.conf["server_type"], "hours": hours,
+                "started": time.time()}
+
+    def _delete(self, server_id) -> str | None:
+        """Delete, whatever; an error (the reaper is the backstop) as text. A VM that is gone already is deleted."""
+        try:
+            V.delete(self.api, server_id)
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                return f"Hetzner said {e.code} to deleting VM {server_id}; it is deleted at its deadline"
+        except Exception as e:  # noqa: BLE001
+            return f"couldn't delete VM {server_id} ({e}); it is deleted at its deadline"
+        return None
+
+    # ---- finish --------------------------------------------------------------------------------------------------
+    def finish(self, sid: str, by: str | None = None, push: bool = True) -> dict:
+        """Push, revoke, delete (always), and mark the session's VM gone. Idempotent."""
+        with self.lock:
+            if sid in self.finishing:
+                return {"finished": False, "error": "this VM job is being finished already", "reason": "busy"}
+            self.finishing.add(sid)
+        try:
+            s = self.runner.store.session(sid)
+            if not is_vm(s):
+                raise VmError("this session doesn't work on a VM")
+            pl = s["placement"]
+            vm = pl.get("vm") or {}
+            if vm.get("state") == "deleted":
+                return {"finished": True, "already": True, "workspace_status": s.get("workspace_status")}
+            out: dict = {"pushed": False}
+            try:
+                if vm.get("host"):
+                    r = self.runner.executor("vm_detach", {"vm": vm, "root": pl["root"], "branch": pl["branch"],
+                                                           "push": push}, Ctx(cwd="/", timeout=DETACH_SECONDS))
+                    if r.ok:
+                        out.update(json.loads(r.text))
+                    else:
+                        out["error"] = r.text[:500]
+            finally:
+                with self.lock:
+                    gid = self.grants.pop(sid, None)
+                if gid and self._proxy is not None:
+                    self._proxy.revoke(gid)
+                err = self._delete(pl["server_id"]) if pl.get("server_id") else None
+                if err:
+                    out["delete_error"] = err
+                gone = {"state": "deleted", "deleted_at": now(), "pushed": out.get("pushed"),
+                        "cost_eur": VJ.cost(pl.get("server_type") or "", pl.get("started") or time.time())}
+                self.runner.store.update_session(sid, {"placement": {**pl, "vm": gone}}, actor=by)
+                st = status(pl, {**out, "by": by})
+                self.runner.store.set_workspace_status(sid, {**(s.get("workspace_status") or {}), **st,
+                                                            "updated_at": now()})
+            return {"finished": True, **out, "branch": pl["branch"], "github": pl.get("github"),
+                    "workspace_status": self.runner.store.session(sid).get("workspace_status")}
+        finally:
+            with self.lock:
+                self.finishing.discard(sid)
+
+    def finish_later(self, sid: str, by: str | None, wait_s: float = 600.0) -> None:
+        """For archive: in the background, once no turn or job holds the session (at most wait_s, then anyway)."""
+        def run():
+            end = time.monotonic() + wait_s
+            while not self.runner.store.closing.is_set():
+                with self.runner.hold(sid, "finishing its VM") as busy:
+                    if not busy or time.monotonic() > end:
+                        self.finish(sid, by)
+                        return
+                time.sleep(2)
+        self.runner.store.spawn(run, name=f"vm-finish-{sid}")

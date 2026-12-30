@@ -97,6 +97,9 @@ def main(argv=None):
                     board=bool(cfg.get("board")), pewter=cfg.get("pewter"),
                     claude_code=cfg.get("claude_code"), agy=cfg.get("agy"))   # pewter: {homeserver, token: "file:...", projects?, owner?, wake_key?}: docs/pewter.md
     runner.connection_meta = cfg["providers"]
+    if cfg.get("vm"):   # VM jobs (vmjobs.py; docs/wire.md "VM jobs"): {hcloud_token_file, github_token_file, ...}
+        from .vmjobs import VmJobs
+        runner.vmjobs = VmJobs(runner, cfg["vm"])
     from .hooks import Hooks   # Claude-Code-compatible hooks: ligand's "hooks" + the session user's ~/.claude/settings.json
     runner.hooks = Hooks(runner.executor, cfg.get("hooks"), cfg.get("claude_settings_hooks", True),
                          cfg.get("claude_settings_events"), runner.sandbox_ro_paths)   # default: PreToolUse + PostToolUse only

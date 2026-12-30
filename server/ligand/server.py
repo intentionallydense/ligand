@@ -21,6 +21,7 @@ from . import context as CX
 from . import media
 from . import memory as M
 from . import switch as SW
+from . import vmjobs as VJS
 from . import search as S
 from .loop import Runner
 from .wiki import WikiError
@@ -77,6 +78,7 @@ class Api:
             ("POST", r"/api/sessions/(ses_\w+)/merge", self.post_merge),
             ("POST", r"/api/sessions/(ses_\w+)/discard", self.post_discard),
             ("POST", r"/api/sessions/(ses_\w+)/sandbox", self.post_sandbox),
+            ("POST", r"/api/sessions/(ses_\w+)/vm/finish", self.post_vm_finish),
             ("POST", r"/api/sessions/(ses_\w+)/previews/(\d{1,5})/ticket", self.preview_ticket),
             ("GET", r"/api/pending-merges", self.pending_merges),
             ("POST", r"/api/sessions/(ses_\w+)/jobs/(job_\w+)/kill", self.kill_job),
@@ -634,6 +636,8 @@ class Api:
         model = body.get("model") or self._default_model_for(backend)
         if not self._valid_model_for(backend, model):
             return (400, {"error": f"unknown model {model}"}), None
+        if body.get("vm") is not None:
+            return self._new_vm_session(me, body, agent, backend, model)
         pl = body.get("placement") or {}
         if pl.get("kind") not in ("tin", "sandbox"):
             return (400, {"error": "placement.kind must be \"tin\" (with sandbox: true for a sandboxed session)"}), None
@@ -668,6 +672,58 @@ class Api:
             from .sandbox import merge_status
             s["workspace_status"] = merge_status(None, {**ws, "error": None}, t)
         return None, s
+
+    def _new_vm_session(self, me, body, agent, backend, model):
+        """body.vm = {repo: "owner/repo", hours?}: a session whose tools run on a new VM (vmjobs.py). The VM is made
+        and set up before the answer (≈1-3 min); a failure leaves nothing behind."""
+        from .vmjobs import VmError, status as vm_status
+        v = body["vm"]
+        if not isinstance(v, dict) or not isinstance(v.get("repo"), str) or not v["repo"].strip():
+            return (400, {"error": "vm must be {repo: \"owner/repo\", hours?}"}), None
+        hours = v.get("hours")
+        if hours is not None and (isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 < hours <= 24 * 30):
+            return (400, {"error": "vm.hours must be a number of hours above 0"}), None
+        if backend != "native":
+            return (400, {"error": "VM sessions run on the native backend only"}), None
+        if not self.runner.vmjobs:
+            return (503, {"error": "VM jobs aren't set up on this server (config \"vm\")", "reason": "vm_disabled"}), None
+        sid, t = new_id("ses"), now()
+        handle = self.store.reserve_session_handle()
+        try:
+            placement = self.runner.vmjobs.start(sid, v["repo"].strip(), hours)
+        except ValueError as e:      # the repo's name
+            return (400, {"error": str(e)}), None
+        except VmError as e:
+            return (502, {"error": str(e)}), None
+        s = {"id": sid, "title": (body.get("title") or "").strip() or UNTITLED, "owner": me["id"],
+             "participants": sorted({me["id"], agent["id"]}), "agent": agent["id"], "model": model,
+             "placement": placement, "workspace_status": None,
+             "mode": "bypass", "grants": [], "state": "idle", "backoff_until": None,
+             "project_state_seq": 0, "created": t, "updated": t, "handle": handle}
+        from .sandbox import merge_status
+        s["workspace_status"] = merge_status(None, {**vm_status(placement), "error": None}, t)
+        return None, s
+
+    def post_vm_finish(self, me, body, q, sid):
+        """{push?: true}: end a VM session's job now: push its branch, delete the VM. The session's owner or this ligand's owner."""
+        from .vmjobs import VmError, is_vm
+        s = self._session_for(me, sid)
+        if not s:
+            return 404, {"error": "no such session"}
+        if not is_vm(s):
+            return 400, {"error": "this session doesn't work on a VM"}
+        if me["kind"] != "human" or not (me["id"] == s.get("owner") or self._is_owner(me)):
+            return 403, {"error": "only the session's owner or this ligand's owner can finish its VM"}
+        if not self.runner.vmjobs:
+            return 503, {"error": "VM jobs aren't set up on this server (config \"vm\")", "reason": "vm_disabled"}
+        with self.runner.hold(sid, "finishing its VM") as busy:
+            if busy:
+                return 409, busy
+            try:
+                out = self.runner.vmjobs.finish(sid, me["id"], body.get("push", True) is not False)
+            except VmError as e:
+                return 400, {"error": str(e)}
+        return (200 if out.get("finished") else 409), out
 
     def get_session(self, me, body, q, sid):
         s = self.store.session(sid)
@@ -708,6 +764,9 @@ class Api:
             return 400, {"error": "unknown model"}
         if backend != old_backend or (patch.get("archived") and not self.runner.busy(sid)):
             self._stop_driver(sid, old_backend)
+        if patch.get("archived") and self.runner.vmjobs and VJS.is_vm(s) and \
+                ((s["placement"].get("vm") or {}).get("state") != "deleted"):
+            self.runner.vmjobs.finish_later(sid, me["id"])   # an archived VM job is over: push, delete
         if patch or set(body) != {"archived"}:
             s = self.store.update_session(sid, patch, actor=me["id"])
         if {"notes", "model", "backend"} & set(patch):
@@ -831,6 +890,10 @@ class Api:
 
     def _discarded(self, sid) -> dict:
         """409 body for a session whose sandbox is gone; on its way back to the real folder (switch.py) it is only busy."""
+        if VJS.is_vm(self.store.session(sid)):
+            pl = self.store.session(sid)["placement"]
+            return {"error": f"this session's VM job has finished (its work is on branch {pl.get('branch')} of "
+                             f"{pl.get('github')}); start a new session to go on", "reason": "discarded"}
         with self.runner.lock:
             return self.runner.in_use(sid) if sid in self.runner.held else {
                 "error": "this session's sandbox was discarded; switch the sandbox off to go on in the real folder, or "
@@ -946,6 +1009,8 @@ class Api:
         s, err = self._sandbox(me, sid, human=True)   # snapshot content: humans only (it's for review)
         if err:
             return err
+        if VJS.is_vm(s):
+            return 409, {**VJS.refusal(s["placement"]), "workspace_status": s.get("workspace_status")}
         busy = self.runner.in_use(sid)
         if busy:   # the agent may be writing: the last status, not a diff of a moving target
             return 409, {**busy, "workspace_status": {**(s.get("workspace_status") or {}), "stale": True}}
@@ -965,6 +1030,8 @@ class Api:
         s, err = self._sandbox(me, sid, human=True)
         if err:
             return err
+        if VJS.is_vm(s):
+            return 409, {**VJS.refusal(s["placement"]), "workspace_status": s.get("workspace_status")}
         if not self.runner.sandboxes:
             return 503, dict(SANDBOXES_OFF)
         fp = body.get("fingerprint")
@@ -1004,6 +1071,11 @@ class Api:
             if busy:
                 return 409, busy
             s, err = self._sandbox(me, sid, human=True)
+            if not err and VJS.is_vm(s):   # discarding a VM job = finishing it: the branch is pushed, the VM deleted
+                if not self.runner.vmjobs:
+                    return 503, {"error": "VM jobs aren't set up on this server (config \"vm\")", "reason": "vm_disabled"}
+                out = self.runner.vmjobs.finish(s["id"], me["id"])
+                return (200, {"discarded": True, **out}) if out.get("finished") else (409, out)
             return err or SW.discard(self.runner, me["id"], s)
 
     def post_sandbox(self, me, body, q, sid):
@@ -1018,6 +1090,8 @@ class Api:
             return 400, {"error": "`on` must be true or false"}
         if on and (refusal := self._sandbox_refusal(s.get("backend") or "native")):
             return 400, {"error": refusal}
+        if VJS.is_vm(s):
+            return 409, VJS.refusal(s["placement"])
         code, out = SW.on(self.runner, me, sid, body.get("allow_dirty") is True,
                           body.get("allow_processes") is True) if on else \
             SW.off(self.runner, me, sid, body.get("discard") is True)

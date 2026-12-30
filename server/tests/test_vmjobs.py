@@ -1,0 +1,256 @@
+"""VM jobs end to end in one process, without a VM or money: the server half (vmjobs.VmJobs, the API) with a fake
+Hetzner and a real CredProxy on loopback, and the worker half's tools with a fake ssh. The "VM" that tool calls reach
+is this machine (vm["ssh"] = sh -c), as in test_vm.py."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import test_sandbox as TS  # noqa: E402
+from ligand import cred_proxy as CP  # noqa: E402
+from ligand import sandbox as SB  # noqa: E402
+from ligand import tools as T  # noqa: E402
+from ligand import vm as V  # noqa: E402
+from ligand import vmjob as VJ  # noqa: E402
+from ligand import vmjobs as VJS  # noqa: E402
+
+CONF = {"hcloud_token_file": "/nonexistent/hcloud", "github_token_file": "/nonexistent/gh"}
+
+
+class FakeHetzner:
+    def __init__(self):
+        self.servers, self.keys, self.calls, self.n = [], [], [], 100
+
+    def __call__(self, method, path, body):
+        self.calls.append((method, path, body))
+        if path.startswith("/ssh_keys"):
+            if method == "GET":
+                return {"ssh_keys": list(self.keys)}
+            self.keys.append({"id": len(self.keys) + 1, **body})
+            return {"ssh_key": self.keys[-1]}
+        if method == "GET":
+            return {"servers": list(self.servers)}
+        if method == "POST":
+            self.n += 1
+            s = {"id": self.n, "labels": body["labels"], "created": "2026-12-30T21:00:00+00:00", "name": body["name"],
+                 "public_net": {"ipv4": {"ip": "192.0.2.7"}}, "server_type": body["server_type"],
+                 "location": body["location"], "image": body["image"], "ssh_keys": body["ssh_keys"]}
+            self.servers.append(s)
+            return {"server": s}
+        if method == "DELETE":
+            self.servers = [s for s in self.servers if f"/servers/{s['id']}" != path]
+            return {}
+
+
+class Base(TS.Base):
+    def setUp(self):
+        super().setUp()
+        self.hz = FakeHetzner()
+        self.proxy = CP.CredProxy(upstream_auth="")
+        self.addCleanup(self.proxy.close)
+        self.ws = os.path.join(self.tmp, "vmws")
+        self.mgr = VJS.VmJobs(self.runner, CONF, api=V.Hetzner(call=self.hz), proxy=self.proxy)
+        self.mgr.ws = self.ws
+        self.runner.vmjobs = self.mgr
+        self.worker_calls, self.fail_attach = [], None
+        real = self.runner.executor
+
+        def executor(name, args, ctx):   # the worker, with ssh replaced: everything else is the real one
+            if name in ("vm_key", "vm_attach", "vm_detach"):
+                self.worker_calls.append((name, json.loads(json.dumps(args))))
+            if name == "vm_key":
+                return T.ToolResult(True, json.dumps({"public": "ssh-ed25519 AAAAC3fake ligand-vm"}), "ok")
+            if name == "vm_attach":
+                if self.fail_attach:
+                    return T.ToolResult(False, self.fail_attach, "error")
+                os.makedirs(args["root"], exist_ok=True)
+                return T.ToolResult(True, json.dumps({"host": args["host"], "ssh": ["sh", "-c"], "python": sys.executable,
+                                                      "pkg": SB.PKG_ROOT, "key": "/k"}), "ok")
+            if name == "vm_detach":
+                return T.ToolResult(True, json.dumps({"pushed": True, "uncommitted": 0}), "ok")
+            return real(name, args, ctx)
+        self.runner.executor = executor
+        old = VJS.VM_KEYS
+        VJS.VM_KEYS = old + ("ssh", "pkg")      # the local transport; production keeps paths only
+        self.addCleanup(setattr, VJS, "VM_KEYS", old)
+        self.other, _ = self.store.add_participant("mica-h", "human", "Mica")
+
+    def vm_session(self, **vm):
+        return self.api.create_session(self.human, {"model": "m", "vm": {"repo": "o/r", **vm}}, {})
+
+
+class Sessions(Base):
+    def test_create_run_finish(self):
+        code, s = self.vm_session(hours=1.5)
+        self.assertEqual(code, 201, s)
+        sid, pl = s["id"], s["placement"]
+        self.assertEqual((pl["kind"], pl["workspace"], pl["branch"], pl["github"]), ("sandbox", "vm", f"ligand/{sid}", "o/r"))
+        self.assertEqual(pl["root"], os.path.join(self.ws, "r"))
+        self.assertEqual(pl["server_id"], 101)
+        # Hetzner: the worker's key uploaded once and named in create; labels with the job and a deadline
+        self.assertEqual(len(self.hz.keys), 1)
+        srv = self.hz.servers[0]
+        self.assertEqual(srv["ssh_keys"], [self.hz.keys[0]["name"]])
+        self.assertEqual((srv["image"], srv["server_type"], srv["location"]), ("debian-13", "cx23", "nbg1"))
+        self.assertEqual(srv["labels"]["job"], sid)
+        # the grant crossed to the worker once, in the request; nothing secret in the session or its events
+        _, att = next(c for c in self.worker_calls if c[0] == "vm_attach")
+        tok = att["env"]["LIGAND_PROXY_TOKEN"]
+        self.assertTrue(tok.startswith("vmtok_"))
+        self.assertEqual(att["lport"], self.proxy.port)
+        self.assertNotIn(tok, att["repo_url"])
+        self.assertNotIn(tok, json.dumps(self.store.session(sid)))
+        self.assertNotIn(tok, json.dumps(list(self.store.events_after(0, limit=100000)), default=str))
+        g = self.proxy._verify_token(tok)
+        self.assertEqual((g.repo, g.branch_prefix), ("o/r", f"refs/heads/ligand/{sid}"))
+        # the spec carries the vm; a turn's tool call runs through the VM runner, in the clone
+        self.assertEqual(SB.spec(self.store.session(sid), self.runner.jobs.root)["vm"]["host"], "192.0.2.7")
+        items = self.say(sid, "fg: pwd")
+        res = self.result(items)
+        self.assertTrue(res["ok"], res)
+        self.assertIn(pl["root"], res["text"])
+        # nothing to diff, merge or switch off: a clear answer, not a crash
+        for r in (self.api.get_diff(self.human, {}, {}, sid), self.api.post_merge(self.human, {"fingerprint": "x"}, {}, sid),
+                  self.api.post_sandbox(self.human, {"on": False}, {}, sid)):
+            self.assertEqual((r[0], r[1]["reason"]), (409, "vm"), r)
+            self.assertIn(f"ligand/{sid}", r[1]["error"])
+        st = SB.refresh(self.runner, sid)
+        self.assertEqual((st["workspace"], st["pending"], st["branch"]), ("vm", False, f"ligand/{sid}"))
+        self.assertEqual(self.api.pending_merges(self.human, {}, {})[1]["count"], 0)
+        # finish: someone else can't; the owner can. Push, revoke, delete
+        self.assertEqual(self.api.post_vm_finish(self.other, {}, {}, sid)[0], 403)
+        code, out = self.api.post_vm_finish(self.human, {}, {}, sid)
+        self.assertEqual(code, 200, out)
+        self.assertTrue(out["pushed"])
+        self.assertEqual(self.worker_calls[-1][0], "vm_detach")
+        self.assertEqual(self.worker_calls[-1][1]["branch"], f"ligand/{sid}")
+        self.assertIsNone(self.proxy._verify_token(tok))
+        self.assertEqual(self.hz.servers, [])
+        s = self.store.session(sid)
+        self.assertEqual(s["placement"]["vm"]["state"], "deleted")
+        self.assertEqual(s["workspace_status"]["state"], "discarded")
+        # after: no more turns, and the runner says why if one gets there
+        code, out = self.api.post_input(self.human, {"text": "hi", "client_id": "c1"}, {}, sid)
+        self.assertEqual(code, 409, out)
+        self.assertIn("finished", out["error"])
+        self.assertIsNotNone(SB.runner_for(SB.spec(s, self.runner.jobs.root)).unavailable())
+        n = len(self.worker_calls)
+        self.assertEqual(self.api.post_vm_finish(self.human, {}, {}, sid)[1].get("already"), True)   # idempotent
+        self.assertEqual(len(self.worker_calls), n)
+
+    def test_discard_finishes(self):
+        sid = self.vm_session()[1]["id"]
+        code, out = self.api.post_discard(self.human, {}, {}, sid)
+        self.assertEqual(code, 200, out)
+        self.assertTrue(out["discarded"])
+        self.assertEqual(self.hz.servers, [])
+        self.assertEqual(self.proxy.revoke_all(), 0)
+
+    def test_archive_finishes(self):
+        sid = self.vm_session()[1]["id"]
+        code, _ = self.api.patch_session(self.human, {"archived": True}, {}, sid)
+        self.assertEqual(code, 200)
+        t0 = time.time()
+        while self.hz.servers and time.time() - t0 < 10:
+            time.sleep(0.02)
+        self.assertEqual(self.hz.servers, [])
+        t0 = time.time()
+        while (self.store.session(sid)["placement"]["vm"].get("state") != "deleted") and time.time() - t0 < 10:
+            time.sleep(0.02)
+        self.assertEqual(self.store.session(sid)["placement"]["vm"]["state"], "deleted")
+
+    def test_failed_attach_leaves_nothing(self):
+        self.fail_attach = "VM setup failed: the VM never answered ssh"
+        n = len(self.store.sessions())
+        code, out = self.vm_session()
+        self.assertEqual(code, 502, out)
+        self.assertIn("never answered", out["error"])
+        self.assertEqual(self.hz.servers, [])
+        self.assertEqual(self.proxy.revoke_all(), 0)
+        self.assertEqual(len(self.store.sessions()), n)
+
+    def test_refusals(self):
+        self.assertEqual(self.vm_session(hours=-1)[0], 400)
+        self.assertEqual(self.api.create_session(self.human, {"model": "m", "vm": {"repo": "../x"}}, {})[0], 400)
+        self.assertEqual(self.api.create_session(self.human, {"model": "m", "vm": True}, {})[0], 400)
+        self.assertEqual(self.api.create_session(self.human, {"vm": {"repo": "o/r"}, "backend": "claude-code"}, {})[0], 400)
+        self.assertEqual(self.hz.servers, [])
+        self.runner.vmjobs = VJS.VmJobs(self.runner, CONF)   # its Hetzner token file isn't there
+        code, out = self.vm_session()
+        self.assertEqual(code, 502, out)
+        self.assertIn("/nonexistent/hcloud", out["error"])
+        self.runner.vmjobs = None
+        self.assertEqual(self.vm_session()[0], 503)
+
+    def test_key_uploaded_once(self):
+        self.vm_session()
+        self.vm_session()
+        self.assertEqual(len(self.hz.keys), 1)
+        self.assertEqual(len(self.hz.servers), 2)
+
+    def test_config(self):
+        self.assertEqual(VJS.check_config(CONF)["server_type"], "cx23")
+        for bad in ({}, {**CONF, "hcloud_token_file": "rel"}, {**CONF, "hours": 0}, {**CONF, "max": 3}, "x"):
+            with self.assertRaises(ValueError):
+                VJS.check_config(bad)
+
+
+class WorkerSide(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(__import__("tempfile").mkdtemp(prefix="ligand-vmw-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        old = VJ.VM_DIR
+        VJ.VM_DIR = os.path.join(self.tmp, "vm")
+        self.addCleanup(setattr, VJ, "VM_DIR", old)
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "no ssh-keygen")
+    def test_key_made_once_private(self):
+        r = T.INTERNAL["vm_key"](T.Ctx(cwd="/"))
+        self.assertTrue(r.ok, r.text)
+        pub = json.loads(r.text)["public"]
+        self.assertTrue(pub.startswith("ssh-ed25519 "))
+        key = os.path.join(VJ.VM_DIR, VJ.KEY_NAME)
+        self.assertEqual(os.stat(key).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(VJ.VM_DIR).st_mode & 0o777, 0o700)
+        self.assertEqual(json.loads(T.INTERNAL["vm_key"](T.Ctx(cwd="/")).text)["public"], pub)
+
+    def test_sandboxes_never_see_it(self):
+        self.assertIn(".cache/ligand/vm", SB.HIDE_HOME)
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(os.path.join(home, ".cache", "ligand", "vm"))
+        self.assertIsNotNone(SB.hidden_overlap(os.path.join(home, ".cache"), "/nonexistent", home=home))
+
+    def test_attach_and_detach_over_a_fake_ssh(self):
+        calls = []
+
+        def run(argv, **kw):
+            inp = kw.get("input")
+            calls.append((argv, inp if isinstance(inp, str) else None))
+            return subprocess.CompletedProcess(argv, 0, "uncommitted=2\n", "")
+        env = {"LIGAND_PROXY_URL": "http://127.0.0.1:18080", "LIGAND_PROXY_TOKEN": "vmtok_abc_secret"}
+        vm = VJ.attach("192.0.2.9", "ses_X", lport=4444, repo_url="http://127.0.0.1:18080/git/o/r.git",
+                       branch="ligand/ses_X", root="/root/ws/r", env=env, key="/k", run=run, sleep=lambda s: None)
+        self.assertEqual(vm["known_hosts"], os.path.join(VJ.VM_DIR, "ses_X", "known_hosts"))
+        self.assertTrue(vm["control"].startswith(VJ.VM_DIR + "/c-"))
+        self.assertLess(len(vm["control"].replace("%C", "x" * 40)) + 17, 108)
+        self.assertNotIn("vmtok_abc_secret", json.dumps(vm))
+        self.assertFalse(any("vmtok_abc_secret" in a for argv, _ in calls for a in argv))   # stdin only
+        master = next(argv for argv, _ in calls if "-R" in argv)
+        self.assertIn("127.0.0.1:18080:127.0.0.1:4444", master)
+        self.assertIn("ControlPersist=yes", master)
+        self.assertNotIn("ControlPersist=600", master)
+        self.assertIn("StrictHostKeyChecking=accept-new", calls[0][0])
+        out = VJ.detach(vm, "/root/ws/r", "ligand/ses_X", run=run)
+        self.assertEqual(out, {"pushed": True, "uncommitted": 2})
+        self.assertIn("git push -q origin HEAD:refs/heads/ligand/ses_X", calls[-2][1])
+        self.assertEqual(calls[-1][0][-3:-1], ["-O", "exit"])
+        self.assertFalse(os.path.exists(os.path.dirname(vm["known_hosts"])))
+
+
+if __name__ == "__main__":
+    unittest.main()
