@@ -5,7 +5,8 @@ The agent loop, transcript and API keys stay on the worker. Only tool execution 
 The VM holds no credentials of ours: git and API traffic go through the credential proxy (LIGAND_PROXY_URL plus a
 per-job capability token, the only secrets it is given, both scoped to the one job).
 
-A session is a VM session when its sandbox spec carries `vm`: {host, user?, port?, key?, python?, pkg?, ssh?, env?}.
+A session is a VM session when its sandbox spec carries `vm`: {host, user?, port?, key?, known_hosts?, control?, python?,
+pkg?, ssh?, env?}. Image: debian-13 or later.
 `ssh` replaces the transport (tests: ["sh", "-c"] runs the remote command locally); everything else is ssh's.
 
 `python ligand/vm.py run CONF CHDIR -- ARGV...` is the local end: it quotes ARGV for the remote shell and execs ssh.
@@ -38,6 +39,8 @@ def ssh_argv(vm: dict) -> list[str]:
         a += ["-i", vm["key"], "-o", "IdentitiesOnly=yes"]
     if vm.get("port"):
         a += ["-p", str(int(vm["port"]))]
+    if vm.get("control"):   # one ssh connection per job, reused by every call: ~1.5 s of handshake each otherwise
+        a += ["-o", "ControlMaster=auto", "-o", f"ControlPath={vm['control']}", "-o", "ControlPersist=600"]
     return a + [f"{vm.get('user', 'root')}@{vm['host']}", "--"]
 
 
@@ -126,7 +129,8 @@ def _job_label(job: str) -> str:
     return _re.sub(r"[^A-Za-z0-9_.-]", "-", job)[:63]
 
 
-def create(api: Hetzner, job: str, ssh_key: str, image: str, hours: float, server_type: str = "cx22",
+# ligand needs Python >= 3.12 (debian-12 has 3.11: its f-strings fail to parse). cx22 is gone; cx23 is 2 vCPU / 4 GB.
+def create(api: Hetzner, job: str, ssh_key: str, image: str, hours: float, server_type: str = "cx23",
            location: str = "nbg1", caps: dict = CAPS, now=None) -> dict:
     """Make the job's VM, within the caps. Returns {id, host}; raises RuntimeError (nothing made) past a cap."""
     now = now or _time.time()

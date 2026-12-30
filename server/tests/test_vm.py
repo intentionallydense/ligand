@@ -25,6 +25,7 @@ class Quoting(unittest.TestCase):
         self.assertIn("BatchMode=yes", a)
         self.assertIn("StrictHostKeyChecking=yes", a)
         self.assertEqual(a[a.index("-p") + 1], "2222")
+        self.assertIn("ControlPath=/c/%C", V.ssh_argv({"host": "h", "control": "/c/%C"}))
 
     def test_remote_command_survives_a_shell(self):
         argv = ["printf", "%s|", "a b", "$HOME", "'q'", "x;y"]
