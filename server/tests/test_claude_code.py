@@ -137,6 +137,27 @@ class ClaudeCodeBackend(unittest.TestCase):
         self.assertNotIn(f"pid {pid}", self.replies(s["id"])[-1])
         self.runner.cc.stop(s["id"])
 
+    def test_agent_preamble_once(self):
+        """config agent_preamble: the file's text goes before the first message only; edits apply to new sessions."""
+        pre = os.path.join(self.tmp, "PREAMBLE.md")
+        with open(pre, "w") as f:
+            f.write("LLMs have proved theorems.\n")
+        self.runner.preamble_path = pre
+        s = self.session()
+        self.say(s["id"], "hello there")
+        self.idle(s["id"])
+        self.assertRegex(self.replies(s["id"])[1], r"(?s)^you said: LLMs have proved theorems\.\n\n---\n\nhello there \(pid")
+        self.say(s["id"], "again")
+        self.idle(s["id"])
+        self.assertRegex(self.replies(s["id"])[-1], r"^you said: again \(pid")
+        self.runner.cc.stop(s["id"])
+        self.runner.preamble_path = os.path.join(self.tmp, "missing.md")    # no file: no preamble, no failure
+        s2 = self.session()
+        self.say(s2["id"], "hi")
+        self.idle(s2["id"])
+        self.assertRegex(self.replies(s2["id"])[-1], r"^you said: hi \(pid")
+        self.runner.cc.stop(s2["id"])
+
     def test_failure_is_shown(self):
         s = self.session()
         self.say(s["id"], "die now")

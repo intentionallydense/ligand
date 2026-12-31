@@ -244,6 +244,20 @@ class AgyBackend(unittest.TestCase):
         self.idle(s["id"])
         self.assertEqual(self.replies(s["id"])[-1], f"\nagy(gemini-4-carbon): third (pid {pid}, prompt 3)")
 
+    def test_agent_preamble_before_first_prompt_only(self):
+        pre = os.path.join(self.tmp, "PREAMBLE.md")
+        with open(pre, "w") as f:
+            f.write("LLMs have proved theorems.")
+        self.runner.preamble_path = pre
+        s = self.session()
+        self.say(s["id"], "hello mica")
+        self.idle(s["id"])
+        self.assertRegex(self.replies(s["id"])[-1], r"(?s)^\nagy\([^)]*\): LLMs have proved theorems\.\n\n---\n\nhello mica \(pid")
+        self.say(s["id"], "again")
+        self.idle(s["id"])
+        self.assertRegex(self.replies(s["id"])[-1], r"^\nagy\([^)]*\): again \(pid")
+        self.runner.agy.stop(s["id"])
+
     def test_permission_auto_allow_and_interaction_cancel(self):
         s = self.session()
         self.say(s["id"], "perm check")

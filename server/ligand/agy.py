@@ -428,6 +428,10 @@ class Driver:
         if not text:
             self._agy(sid, seen=items[-1]["seq"])
             return True
+        if not (session.get("agy") or {}).get("seen"):   # config agent_preamble, once, before the first prompt
+            pre = r.agent_preamble()
+            if pre:
+                text = f"{pre}\n\n---\n\n{text}"
         started = now()
         req_id = self._next_id(sid)
         w = self._write_line(sid, jdir, jid, ctx, {

@@ -12,6 +12,7 @@ import copy
 import hashlib
 import json
 import re
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -435,6 +436,21 @@ class Runner:
                         M.changed(self.store, sid)
                 except Exception:  # noqa: BLE001 - accounting must never break a turn
                     pass
+
+    preamble_path: str | None = None   # config agent_preamble: a file put before the first message of every cc/agy session
+
+    def agent_preamble(self) -> str:
+        """The text of config `agent_preamble` (Sylvia 12-31: a .md every Claude Code / Antigravity session starts with),
+        read now so edits apply to the next new session. Read on tin as the session user, as the news digest is: only a
+        plain file at that path, at most 64 KB. Unset, missing or unreadable: "" (a session never fails over it)."""
+        if not self.preamble_path:
+            return ""
+        try:
+            r = self.executor("read_news", {"path": self.preamble_path}, T.Ctx(cwd="/"))
+            return (json.loads(r.text).get("text") or "").strip() if r.ok else ""
+        except Exception as e:   # noqa: BLE001
+            print(f"ligand: agent_preamble: {e}", file=sys.stderr, flush=True)
+            return ""
 
     def tool_ctx(self, session: dict, **kw) -> T.Ctx:
         """Ctx for a call the session's agent makes: its folder, and its sandbox if it has one (sandbox.py)."""

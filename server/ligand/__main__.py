@@ -97,6 +97,7 @@ def main(argv=None):
                     board=bool(cfg.get("board")), pewter=cfg.get("pewter"),
                     claude_code=cfg.get("claude_code"), agy=cfg.get("agy"))   # pewter: {homeserver, token: "file:...", projects?, owner?, wake_key?}: docs/pewter.md
     runner.connection_meta = cfg["providers"]
+    runner.preamble_path = cfg.get("agent_preamble")   # a .md put before the first message of every cc/agy session
     if cfg.get("vm"):   # VM jobs (vmjobs.py; docs/wire.md "VM jobs"): {hcloud_token_file, github_token_file, ...}
         from .vmjobs import VmJobs
         runner.vmjobs = VmJobs(runner, cfg["vm"])

@@ -190,3 +190,12 @@ persisted in `store` settings) routed over `ligand`'s fixed loopback `/mcp/pewte
 grants are revoked as soon as the driver stops (idle archive, backend switch to `native`, or `vm/finish`). On `tin`
 itself, all unsandboxed `claude-code` / `agy` sessions share the single worker UNIX user (just as they share
 `~/.claude` and `~/.t3` above), so a `tin` session could read another `tin` session's `<job_dir>/mcp-*.json`.
+
+## Agent preamble (Sylvia 12-31)
+Config `agent_preamble` (a path, e.g. `~/.agents/PREAMBLE.md`) names a Markdown file whose text goes before the first
+message of every new Claude Code and Antigravity session, followed by a `---` line. Sylvia's use: what LLMs have
+already done, so agents calibrate their self-models. It is read when the session's first message is sent (edits apply
+to the next new session, no restart), on tin as the session user, with the news digest's rules (a plain file at that
+path, at most 64 KB); unset, missing or unreadable means no preamble, never a failed turn. It is sent once: a resumed or
+long conversation doesn't get it again, and Claude Code's own compaction may summarise it. Native sessions have
+`LIGAND.md` (house rules) for the same purpose and don't get it.
