@@ -754,6 +754,7 @@ class Control(Base):
         code, r = self.req("PATCH", f"/api/sessions/{sid}", {"model": "stub"}, key=self.ctl)
         self.assertEqual(code, 200, r)
         self.assertEqual(r["model"], "stub")
+        self.assertEqual((self.job_states(root)[-1]["model"], self.job_states(root)[-1]["backend"]), ("stub", "native"))
         for body in ({}, {"title": "x"}, {"model": "stub", "mode": "bypass"}, {"archived": True}, {"notes": "hi"}):
             self.assertEqual(self.req("PATCH", f"/api/sessions/{sid}", body, key=self.ctl)[0], 400, body)
         self.assertEqual(self.req("PATCH", f"/api/sessions/{sid}", {"model": "nope-x"}, key=self.ctl)[0], 400)

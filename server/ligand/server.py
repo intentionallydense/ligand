@@ -816,6 +816,11 @@ class Api:
             s = self.store.update_session(sid, patch, actor=me["id"])
         if {"notes", "model", "backend"} & set(patch):
             M.changed(self.store, sid, me["id"])
+        if {"model", "backend"} & set(patch) and getattr(self, "wake", None) is not None:   # the #jobs card says it too, or
+            try:                                                                   # its dropdowns snap back (Mica 12-31)
+                self.wake.job_update(sid, backend=s.get("backend") or "native", model=s["model"])
+            except Exception:  # noqa: BLE001 - a card is a nicety
+                pass
         return 200, s
 
     # ---- what's in the context window (context.py; docs/wire.md, Context) ------------------------------------
