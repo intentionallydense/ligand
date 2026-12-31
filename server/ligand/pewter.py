@@ -97,6 +97,7 @@ class Pewter:
         self.end = None
         # job accounts (job_accounts.py, docs/job-accounts.md): an appservice whose users @<prefix>* the #jobs agents post as
         self.on_account_failed = None
+        self.on_account_use = None
         a = config.get("appservice")
         if a is not None and not (isinstance(a, dict) and set(a) <= {"token", "prefix"} and isinstance(a.get("token"), str)
                                   and a["token"].partition(":")[0] in ("file", "env", "secret")
@@ -170,18 +171,21 @@ class Pewter:
     def as_author(self, session: dict, room: str | None, do):
         """(do(author), author or None, why not the session's own account or None). `author` is the session's job account
         in the job's own room (room None: anywhere), else None = ligand's. If Pewter won't have the job account do it, it is
-        done as ligand and the job's thread is told. A rate limit or a size limit isn't about the account: no way round it."""
+        done as ligand and the job's thread is told. Only for a refusal (400, 401, 403, 404, no token): after a 5xx the post may be in
+        the room already, and a rate or size limit isn't about the account. Those are errors for the agent."""
         uid = session.get("pewter_user")
         if not uid:
             return do(None), None, None
         if room is not None and room != session.get("pewter_room"):   # the account is only in the job's room
             return do(None), None, f"{uid} is only in the job's own room"
+        if self.on_account_use:
+            self.on_account_use(session)     # it may still be on its way back into the room
         try:
             if not self.is_job_user(uid):
                 raise MatrixError(0, "LIGAND_APPSERVICE", "the appservice isn't set up here any more")
             return do(uid), uid, None
         except MatrixError as e:
-            if e.status in (413, 429):
+            if e.status not in (0, 400, 401, 403, 404):
                 raise
             why = str(e)[:300]
         out = do(None)

@@ -398,6 +398,7 @@ class Wake:
                 self.say_blocked(pw, room, root, sid, why, person)
                 return {"result": "blocked", "reason": why, "session": sid}
             before = ((self.store.setting(JOB.format(id=sid)) or {}).get("content") or {})
+            self.accounts.rejoin(sid)     # (if it left: the start of this job failed, and this is the waker's retry)
             self.job_update(sid, state="running", waiting_for_human=False)   # before the turn: its end comes after
             code, r = self.api._input(me, s, sid, {"text": text, "client_id": cid, "delivery": "queue"}, person=person)
             if code >= 400:   # no turn after all: the header goes back to what it said
@@ -694,11 +695,16 @@ class Wake:
             peer = self.store.create_session(peer, s["owner"])
             if not isinstance(crew, dict):
                 self.store.update_session(sid, {"crew": {"job": sid, "name": "coordinator"}})
-            room, thread = job["room"], job["thread"]
-            uid = self.accounts.open(peer["id"], room, thread)
-            members.append({"name": name, "session": peer["id"], "state": "working", "model": peer_model,
-                            **({"mxid": uid} if uid else {})})
+            members.append({"name": name, "session": peer["id"], "state": "working", "model": peer_model})
             self.job_update(sid, members=members)
+        room, thread = job["room"], job["thread"]
+        uid = self.accounts.open(peer["id"], room, thread)      # Pewter may be slow: not under the crew's lock
+        if uid:
+            with self._lock("crew:" + sid):
+                members = list((self.store.setting(JOB.format(id=sid)) or {}).get("content", {}).get("members") or [])
+                self.job_update(sid, members=[{**m, "mxid": uid} if m.get("session") == peer["id"] else m for m in members])
+                if any(m.get("session") == peer["id"] and m.get("state") in ("ended", "done") for m in members):
+                    self.accounts.leave(peer["id"])       # ended while it was being let in
         prefix = "" if uid else f"{name}: "
         own = f" You post as your own Pewter account, {uid}: no need to put your name in front." if uid else ""
         text = (f"You are '{name}', a peer in a #jobs VM job. The coordinator (session {sid}) started you with this task:\n\n"
@@ -816,7 +822,8 @@ class Wake:
         short = set(re.findall(r"(?<![\w@])@([a-z][a-z0-9-]{0,15})\b", body))
         text = PW.clean(body)
         ids = {*mentions, *(u.rstrip(".") for u in PW.MXID.findall(text))}
-        local = {u.rstrip(".") for u in PW.SHORT.findall(text)}
+        # an account without its server, also as `@job-x-neon: look` (PW.SHORT takes no colon after a name)
+        local = {u.rstrip(".") for u in re.findall(r"(?<![\w@])@([a-z0-9._=/+-]+)(?![\w-])(?!:[A-Za-z0-9])", text)}
         handle = (self.store.session(coord) or {}).get("handle") or ""
 
         def by_account(m: dict) -> bool:

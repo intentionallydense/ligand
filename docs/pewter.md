@@ -309,14 +309,15 @@ in the same key specs as `token`, read at every call; `prefix` (default `job-`) 
   state event gets `mxid` (the coordinator's) and `mxid` in each `members` entry. Jobs that were already running when the
   config key was added go on as `@ligand`.
 - **End**: the account leaves the room, after the session's last turn, on Finish, `end_peer`, a VM found deleted (`vm_gone`),
-  archiving, and discarding a sandbox. It isn't deactivated. Unarchiving brings it back.
+  archiving, and discarding a sandbox. It isn't deactivated. Unarchiving brings it back (not if its sandbox or VM is gone). A
+  leave that fails is said in the thread and tried again at the next of these, and when the server starts.
 - **Posting**: `pewter_post` in the job's room and `pewter_fetch` go out as the account (`user_id=` with the appservice token);
   a `name:` the agent still puts in front is dropped. In any other room the agent posts as `@ligand` with its name in front,
   since the account is only in the job's room; the tool's answer says so. Reading stays `@ligand`'s.
-- **When a step fails** (setting the account up, a post, a fetch) the agent goes on as `@ligand` with its name in front, and
+- **When a step is refused** (setting the account up, a post, a fetch) the agent goes on as `@ligand` with its name in front, and
   `@ligand` says so in the job's thread, once per job and reason; every time is in the event log (`pewter.account_failed`). The next
-  post tries the account again. A rate limit (429) or a file that is too large (413) is an error for the agent, not a reason to
-  post as someone else.
+  post tries the account again. A 5xx or no answer (the post may be in the room: a second one would double it), a rate limit (429)
+  and a file that is too large (413) are errors the agent sees, not a reason to post as someone else.
 - **Loops**: every sender `@<prefix>*`, and the appservice's own `@job` (the prefix without its `-`), on ligand's own server is ligand itself (`Pewter.owns`), whatever its power: the wake sink
   refuses its messages as "ligand's own message", and the inbox doesn't show them as unread. Crew wakes stay internal.
 - **Mentions**: a follow-up or a crew post wakes a peer named by `@<peer name>` or by its account: in `m.mentions.user_ids`, by

@@ -30,6 +30,7 @@ class AsFake(WakeFake):
     def __init__(self):
         super().__init__()
         self.users, self.names, self.invited, self.log = set(), {}, set(), []
+        self.after_send = None   # (status, errcode): the answer to a post that is in the room all the same
         self.fail = {}       # step -> (status, errcode)
 
     def handle(self, method, path, query, body):
@@ -81,6 +82,8 @@ class AsFake(WakeFake):
         code, out = super().handle(method, path, query, body)
         if step == "send" and code == 200:
             room["events"][-1]["sender"] = user or ME
+            if self.after_send:
+                return self.after_send[0], {"errcode": self.after_send[1], "error": "late"}
         return code, out
 
     def posts(self):
@@ -219,7 +222,7 @@ class Accounts(TW.Crew):
                 self.assertNotIn("mxid", self.job_states(root)[-1])
                 [note] = self.fake.notes()                                       # two agents, one job, one note
                 self.assertIn("M_EXCLUSIVE", note)
-                self.assertIn("posts as @ligand", note)
+                self.assertIn("goes on as @ligand", note)
                 self.assertEqual(self.fake.sent[0][2]["m.relates_to"]["event_id"], root)
                 self.assertIn('text="neon: ...', self.user_messages(peer)[0]["text"])   # told to say who it is, as before
                 self.post(peer, "neon: hi", root)
@@ -255,6 +258,13 @@ class Accounts(TW.Crew):
         res = PW.pewter_post(self.runner.pewter, self.store.session(sid), room=GENERAL, text="x", thread=root)
         self.assertFalse(res.ok)
         self.assertEqual((self.fake.posts(), self.fake.notes()), ([], []))
+
+    def test_a_5xx_is_never_posted_twice(self):
+        sid, root = self.coordinator()
+        self.fake.after_send = (504, "M_UNKNOWN")
+        res = PW.pewter_post(self.runner.pewter, self.store.session(sid), room=GENERAL, text="x", thread=root)
+        self.assertFalse(res.ok)                                                       # the agent is told
+        self.assertEqual([x for x, _ in self.fake.posts()], [self.store.session(sid)["pewter_user"]])
 
     # ---- leaving -----------------------------------------------------------------------------------------------------------
     def test_end_peer_leaves(self):
@@ -299,6 +309,67 @@ class Accounts(TW.Crew):
         self.until(self.fake.notes)
         self.assertIn("couldn't leave the room", self.fake.notes()[0])
 
+        self.fake.fail = {}
+        self.assertEqual(len(self.members()), 2)
+        self.httpd_wake().crew_leaves(sid)                                                # the next occasion tries again
+        self.until(lambda: not self.members())
+
+    def test_no_appservice_to_leave_with_is_said(self):
+        sid, root, _ = self.crew()
+        self.runner.pewter.appservice = None
+        self.runner.pewter.end(self.store.session(sid), name="neon")
+        self.until(self.fake.notes)
+        self.assertIn("isn't set up here any more", self.fake.notes()[0])
+
+    def test_a_stop_leaves_it_for_the_next_start(self):
+        sid, _ = self.coordinator()
+        acc = self.httpd_wake().accounts
+        with mock.patch.dict(self.runner.active, {sid: mock.Mock()}), \
+                mock.patch.object(self.store.closing, "wait", return_value=True):          # stopped in mid-turn
+            acc.leave(sid)
+            time.sleep(0.2)
+        self.assertEqual((len(self.members()), self.store.session(sid)["pewter_left"]), (1, "leaving"))
+        acc.sweep()
+        self.until(lambda: self.store.session(sid)["pewter_left"] is True)
+        self.assertEqual(self.members(), set())
+
+    def test_a_post_waits_for_the_way_back(self):
+        sid = self.start(SYL, "@ligand:ligand hi")["session"]
+        root = self.store.setting(PWW.JOB.format(id=sid))["thread"]
+        self.settle(sid)
+        self.req("PATCH", f"/api/sessions/{sid}", {"archived": True}, key=self.syl_key)
+        self.until(lambda: self.store.session(sid)["pewter_left"] is True)
+        acc = self.httpd_wake().accounts
+        with mock.patch.object(self.store, "spawn"):                                      # its thread hasn't run yet
+            self.store.update_session(sid, {"archived": None})
+            acc.archived(sid)
+        self.post(sid, "back", root)
+        self.assertEqual(self.fake.posts(), [(self.store.session(sid)["pewter_user"], "back")])
+        self.assertEqual(self.fake.notes(), [])
+
+    def test_the_wakers_retry_of_a_failed_start(self):
+        eid = self.say(SYL, "@ligand:ligand hi")
+        with mock.patch.object(Api, "_input", return_value=(503, {"error": "busy"})):
+            r = self.wake(eid, sender=SYL)[1]["results"][0]
+        self.assertEqual(r["result"], "error")
+        self.until(lambda: not self.members())
+        self.assertEqual(self.wake(eid, sender=SYL)[1]["results"][0]["result"], "resumed")
+        self.until(lambda: len(self.members()) == 1)
+
+    def test_whats_over_doesnt_come_back(self):
+        sid, root, peer = self.crew()
+        acc = self.httpd_wake().accounts
+        acc.leave(peer)
+        self.until(lambda: self.store.session(peer)["pewter_left"] is True)
+        pl = self.store.session(sid)["placement"]
+        self.store.update_session(sid, {"placement": {**pl, "vm": {"state": "deleted"}}})     # the coordinator's VM: the peer's too
+        acc.rejoin(peer)
+        self.assertIs(self.store.session(peer)["pewter_left"], True)
+        self.store.update_session(sid, {"placement": pl})
+        self.store.set_workspace_status(peer, {"state": "discarded"})
+        acc.rejoin(peer)
+        self.assertIs(self.store.session(peer)["pewter_left"], True)
+
     # ---- loops and mentions ------------------------------------------------------------------------------------------------
     def follow(self, eid, root, sender):
         job = {"events": [{"room": GENERAL, "event_id": eid, "sender": sender, "thread": root, "projects": ["gh"]}]}
@@ -334,7 +405,8 @@ class Accounts(TW.Crew):
         self.settle(other)
         slug, uid = self.store.session(sid)["handle"], self.store.session(neon)["pewter_user"]
         for body, extra in (("look at this", {"m.mentions": {"user_ids": [uid]}}), (f"{uid}: and this", {}),
-                            (f"ask {uid}.", {}), (f"@{slug} · neon (Gemini Neon) and this", {}), (f"@job-{slug}-neon this", {})):
+                            (f"ask {uid}.", {}), (f"@{slug} · neon (Gemini Neon) and this", {}), (f"@job-{slug}-neon this", {}),
+                            (f"@job-{slug}-neon: this", {})):
             with self.subTest(body):
                 n, o, c = (len(self.user_messages(x)) for x in (neon, other, sid))
                 eid = self.fake.add(GENERAL, SYL, body, **{"m.relates_to": {"rel_type": "m.thread", "event_id": root}}, **extra)

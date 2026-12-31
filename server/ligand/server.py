@@ -57,7 +57,8 @@ class Api:
             runner.pewter.end = self.wake.end_peer
             runner.vm_gone_hooks = [*getattr(runner, "vm_gone_hooks", []), self.wake.crew_leaves]      # job accounts
             runner.vm_peer_hooks = [*getattr(runner, "vm_peer_hooks", []), self.wake.accounts.leave]
-            runner.pewter.on_account_failed = self.wake.accounts.failed
+            runner.pewter.on_account_failed, runner.pewter.on_account_use = self.wake.accounts.failed, self.wake.accounts.ready
+            self.wake.accounts.sweep()
         self.routes = [
             ("GET", r"/api/models", self.get_models),
             ("GET", r"/api/connections", self.get_connections),
@@ -818,10 +819,8 @@ class Api:
             self.runner.vmjobs.finish_later(sid, me["id"])   # an archived VM job is over: push, delete
         if patch or set(body) != {"archived"}:
             s = self.store.update_session(sid, patch, actor=me["id"])
-        if patch.get("archived"):   # a job that is put away: its Pewter account leaves the room, and comes back with it
-            self.wake.accounts.leave(sid)
-        elif "archived" in patch:
-            self.wake.accounts.rejoin(sid)
+        if "archived" in patch:   # a job that is put away: its Pewter account leaves the room, and comes back with it
+            self.wake.accounts.archived(sid)
         if {"notes", "model", "backend"} & set(patch):
             M.changed(self.store, sid, me["id"])
         if {"model", "backend"} & set(patch) and getattr(self, "wake", None) is not None:   # the #jobs card says it too, or
@@ -991,7 +990,7 @@ class Api:
                 return 409, self._discarded(sid)
             if me["kind"] == "human" and s.get("archived"):   # someone is using it again
                 self.store.update_session(sid, {"archived": None}, actor=me["id"])
-                self.wake.accounts.rejoin(sid)
+                self.wake.accounts.archived(sid)
             running = self.runner.active_turn.get(sid)
             if running and delivery == "steer":
                 # recorded as its own (already ended) turn for client_id dedupe; the item joins the running turn,

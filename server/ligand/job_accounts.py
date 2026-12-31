@@ -4,7 +4,7 @@ The accounts belong to a Matrix application service (config `pewter.appservice`)
 anything and every agent posts as @ligand, as before. This is the lifecycle: make the account and bring it into the job's
 room when an agent starts, take it out when the agent is done. pewter.py posts as it, and tells `failed` when it couldn't.
 
-Best effort, but never silent: when a step fails the agent posts as @ligand with its name in front, and ligand says so in
+Best effort, but never silent: when a step fails the agent posts as @ligand (`name:` in front), and ligand says so in
 the job's thread, once per job and reason. The appservice token stays in this process (Pewter._auth): it can post as
 every job, so no VM, worker, event or message ever gets it."""
 from __future__ import annotations
@@ -36,7 +36,7 @@ def base_name(handle: str, peer: str | None = None) -> str:
 class Accounts:
     def __init__(self, wake):
         self.wake, self.store, self.runner = wake, wake.store, wake.runner
-        self._claim_lock = threading.Lock()
+        self._claim_lock, self._state, self._archive_lock = threading.Lock(), threading.Lock(), threading.Lock()
 
     @property
     def pw(self) -> PW.Pewter | None:
@@ -120,25 +120,42 @@ class Accounts:
                 raise e from None      # the invite is what went wrong
         pw.call("POST", f"/rooms/{PW.q(room)}/join", {}, as_user=uid)
 
+    # `pewter_left` on the session: "leaving" (to do, or it failed: tried again at the next occasion and at a restart), True (it
+    # left), "joining" (to come back), absent or False (in the room). Set under _state; the network calls are under "account:".
+    def _over(self, s: dict) -> bool:
+        """No more turns for this session: its sandbox or VM (a peer's is its coordinator's) is gone."""
+        def gone(x):
+            return x.get("state") == "ended" or (x.get("workspace_status") or {}).get("state") == "discarded" \
+                or ((x.get("placement") or {}).get("vm") or {}).get("state") == "deleted"
+        coord = self._of(s)[0]
+        return gone(s) or (coord != s["id"] and gone(self.store.session(coord) or {}))
+
+    def _set(self, sid: str, state) -> None:
+        self.store.update_session(sid, {"pewter_left": state})
+
     def leave(self, sid: str) -> None:
         """The agent is done: its account leaves the room (in the background). Not deactivated: the history keeps its name."""
-        s = self.store.session(sid)
-        if self.pw is None or not s or not s.get("pewter_user") or s.get("pewter_left"):
-            return
-        self.store.update_session(sid, {"pewter_left": True})
+        with self._state:
+            s = self.store.session(sid)
+            if not s or not s.get("pewter_user") or s.get("pewter_left") is True:
+                return
+            if s.get("pewter_left") != "leaving":
+                self._set(sid, "leaving")
         self.store.spawn(self._leave, (sid,), name=f"pewter-leave-{sid}")
 
     def _leave(self, sid: str) -> None:
         end = time.monotonic() + LEAVE_WAIT_S
         while sid in self.runner.active and time.monotonic() < end:   # its last turn may still have a word to post
             if self.store.closing.wait(0.2):
-                break
+                return      # sweep() takes it out after the restart
         with self.wake._lock("account:" + sid):
             s, pw = self.store.session(sid), self.pw
-            if not s.get("pewter_left") or pw is None:    # taken up again meanwhile
+            if s.get("pewter_left") != "leaving":    # taken up again meanwhile, or it left already
                 return
             uid, room = s["pewter_user"], s["pewter_room"]
             try:
+                if pw is None:
+                    raise PW.MatrixError(0, "LIGAND_APPSERVICE", "the appservice isn't set up here any more")
                 try:
                     pw.call("POST", f"/rooms/{PW.q(room)}/leave", {}, as_user=uid)
                 except PW.MatrixError:
@@ -146,25 +163,55 @@ class Accounts:
                         raise
             except Exception as e:  # noqa: BLE001
                 self._say_for(s, f"{uid} is done but couldn't leave the room", self.reason(e), fallback=False)
+                return
+            self._settle(sid, "leaving", True)
+
+    def _settle(self, sid: str, was: str, state) -> None:
+        with self._state:
+            if (self.store.session(sid) or {}).get("pewter_left") == was:   # nobody asked for the other thing meanwhile
+                self._set(sid, state)
 
     def rejoin(self, sid: str) -> None:
-        """An archived job is taken up again (unarchived): its account comes back."""
-        s = self.store.session(sid)
-        if self.pw is None or not s or not s.get("pewter_left") \
-                or ((s.get("placement") or {}).get("vm") or {}).get("state") == "deleted":
-            return
-        self.store.update_session(sid, {"pewter_left": False})
+        """A job is taken up again (unarchived, or resumed after a failed start): its account comes back."""
+        with self._state:
+            s = self.store.session(sid)
+            if self.pw is None or not s or not s.get("pewter_left") or self._over(s):
+                return
+            self._set(sid, "joining")
         self.store.spawn(self._rejoin, (sid,), name=f"pewter-rejoin-{sid}")
 
     def _rejoin(self, sid: str) -> None:
         with self.wake._lock("account:" + sid):
             s, pw = self.store.session(sid), self.pw
-            if s.get("pewter_left") or pw is None:
+            if s.get("pewter_left") != "joining" or pw is None:
                 return
             try:
                 self._enter(pw, s["pewter_user"], s["pewter_room"])
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001 - the next post tries again (ready)
                 self._say_for(s, f"{s['pewter_user']} couldn't come back into the room", self.reason(e))
+                return
+            self._settle(sid, "joining", False)
+
+    def ready(self, session: dict) -> None:
+        """Before a post: an account that is on its way back is let in first."""
+        if (self.store.session(session["id"]) or {}).get("pewter_left") == "joining":
+            self._rejoin(session["id"])
+
+    def archived(self, sid: str) -> None:
+        """The session was archived or unarchived: go by what it is now, so two changes at once end up right."""
+        with self._archive_lock:
+            s = self.store.session(sid) or {}
+            if s.get("archived"):
+                self.leave(sid)
+            else:
+                self.rejoin(sid)
+
+    def sweep(self) -> None:
+        """At a start: the accounts that didn't get to leave before the last stop."""
+        if self.pw is not None:
+            for s in self.store.sessions():
+                if s.get("pewter_left") == "leaving":
+                    self.leave(s["id"])
 
     def rename(self, sid: str) -> None:
         """The session has another model: its display name says so (in the background)."""
@@ -200,7 +247,7 @@ class Accounts:
         with self.wake._lock("said:" + coord):
             if self.store.setting(key):
                 return
-            tail = "; it posts as @ligand instead, with its name in front" if fallback else ""
+            tail = "; it goes on as @ligand" if fallback else ""
             try:
                 self.runner.pewter.call(
                     "PUT", f"/rooms/{PW.q(room)}/send/m.room.message/{uuid.uuid4().hex}",
