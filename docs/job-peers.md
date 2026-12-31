@@ -8,7 +8,8 @@ coordinator what's needed; it starts peer agents on that machine and they coordi
 - **Coordinator** = the session the start message made (as today). It alone gets the tool
   `spawn_peer {name, task, model?}`. At most `PEERS_MAX = 4` peers per job (Sylvia: no caps on VMs; this is a
   count of agents, not money, and can go up).
-- **Peer** = a new ligand session, native backend, on **the same VM**: it shares the coordinator's ssh master and
+- **Peer** = a new ligand session on **the same VM** (taking the coordinator's backend, and `model` if passed to `spawn_peer`
+  else the coordinator's model): it shares the coordinator's ssh master and
   `vm` dict, but works in its own `git worktree` at `/root/ws/<repo>-<name>` on local branch `ligand/<job>-<name>`.
   Peers never push. The coordinator merges their branches (same repo, so `git merge ligand/<job>-<name>` just
   works) and only the coordinator's branch `ligand/<job>` is pushed at Finish, as today. No change to the
