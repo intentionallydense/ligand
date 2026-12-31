@@ -825,6 +825,9 @@ def job_tail(ctx: Ctx, dir: str, job: str, lines: int = 40) -> ToolResult:
     return ToolResult(True, _json.dumps(_job_state(dir, job, max(1, min(int(lines or 40), 500)))), "ok")
 
 
+JOB_LINE_MAX = 48 << 20   # job_read: the longest single line it reads on for (bytes)
+
+
 def job_read(ctx: Ctx, dir: str, job: str, offset: int = 0, most: int = 262144) -> ToolResult:
     """The job's state plus its log from byte `offset` on (at most `most` bytes, cut at the last whole line while it
     runs), for a reader that follows the output as it comes: the Claude Code backend (claude_code.py)."""
@@ -835,9 +838,21 @@ def job_read(ctx: Ctx, dir: str, job: str, offset: int = 0, most: int = 262144) 
         with _open_ro(st["log"]) as f:
             f.seek(off)
             data = f.read(most)
+            # one line longer than `most` (Claude Code's Read of an image is a single multi-MB JSON line): read on to its
+            # end, or the reader would get nothing forever and the turn hang (Sylvia 12-31). Past LINE_MAX it's cut.
+            while len(data) >= most and b"\n" not in data and len(data) < JOB_LINE_MAX:
+                more = f.read(min(4 << 20, JOB_LINE_MAX - len(data)))
+                if not more:
+                    break
+                data += more
+                if b"\n" in more:
+                    data = data[:data.index(b"\n") + 1]
+                    break
     except OSError:
         data = b""
-    if st["state"] == "running" or len(data) == most:
+    if b"\n" not in data and len(data) >= JOB_LINE_MAX:   # a monster line: pass it on cut, so the reader moves past it
+        pass
+    elif st["state"] == "running" or len(data) >= most:
         cut = data.rfind(b"\n") + 1      # only whole lines; the rest comes with the next read
         data = data[:cut]
     st["data"], st["next"] = data.decode("utf-8", errors="replace"), off + len(data)

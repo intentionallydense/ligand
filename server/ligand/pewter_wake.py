@@ -328,7 +328,7 @@ class Wake:
 
     BLOCKED = {"cap": "this job has taken {n} agent-woken turns since a person last wrote, so it waits for one "
                        "(the owner's messages always go through)",
-               "interrupted": "this job was stopped; a person's message starts it again",
+               "interrupted": "this job was stopped; the owner's message (or one in ligand) starts it again",
                "paused": "this swarm is paused"}
 
     def say_blocked(self, pw, room, root, sid, why, person):
@@ -368,7 +368,7 @@ class Wake:
             # a person's follow-up is a new word: only a Stop (since their last one) or a paused swarm holds it back, never
             # the cap on agent-woken turns (Sylvia 12-31: her 6th message in a cc job thread was dropped as "cap")
             why = self.runner.jobs.wake_blocked(sid)
-            if why and not (person and why == "cap"):   # not a second session beside one that is meant to stay still
+            if why and not (person and why in ("cap", "interrupted")):   # a person's message restarts a Stopped job, as in ligand   # not a second session beside one that is meant to stay still
                 self.say_blocked(pw, room, root, sid, why, person)
                 return {"result": "blocked", "reason": why, "session": sid}
             before = ((self.store.setting(JOB.format(id=sid)) or {}).get("content") or {})

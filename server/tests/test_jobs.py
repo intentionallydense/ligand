@@ -746,3 +746,29 @@ if "rewrite-me" in cmd:
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class JobReadLongLine(unittest.TestCase):
+    """Sylvia 12-31: Claude Code's Read of an image is one multi-MB stream-json line; job_read returned nothing for it
+    (no newline in its 256 KB window), forever, and the turn hung. Now it reads on to the line's end."""
+
+    def test_a_line_longer_than_the_window(self):
+        from ligand import tools as T
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        log = os.path.join(d, "j.log")
+        big = json.dumps({"type": "user", "x": "A" * 3_000_000}) + "\n"
+        with open(log, "wb") as f:
+            f.write((big + '{"type":"result"}\n').encode())
+        with unittest.mock.patch.object(T, "_job_state", lambda dir, job: {"state": "running", "log": log,
+                                                                         "bytes": os.path.getsize(log)}):
+            r = json.loads(T.job_read(None, d, "j", 0).text)
+            self.assertEqual(r["data"], big)
+            self.assertTrue(r["more"])
+            r2 = json.loads(T.job_read(None, d, "j", r["next"]).text)
+            self.assertEqual(r2["data"], '{"type":"result"}\n')
+            # a line still being written stays unread until its newline comes
+            with open(log, "ab") as f:
+                f.write(b'{"partial": "' + b"B" * 400_000)
+            r3 = json.loads(T.job_read(None, d, "j", r2["next"]).text)
+            self.assertEqual((r3["data"], r3["next"]), ("", r2["next"]))

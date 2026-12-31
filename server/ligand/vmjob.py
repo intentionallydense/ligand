@@ -195,6 +195,7 @@ def reattach(vm: dict, *, lport: int, env: dict, rport: int = RPORT, run=subproc
     argv = V.ssh_argv(vm)
     run(argv[:-2] + ["-O", "exit", argv[-2]], capture_output=True, timeout=15)   # gone already is fine
     _connect(vm, lport, rport, run, sleep, lambda: False, tries, new_host=False)
+    push_package(vm, run)   # after a ligand upgrade the VM runs the new worker code too (job_read's long lines, 12-31)
     _write_env(vm, env, run)
     if agents:
         install_agents(vm, agents, run)

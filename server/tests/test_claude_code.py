@@ -123,7 +123,7 @@ class ClaudeCodeBackend(unittest.TestCase):
         cc = self.store.session(s["id"])["cc"]
         self.assertEqual(cc["session_id"], "cc-sess-1")
         u = self.store.session(s["id"])["usage"]
-        self.assertEqual((u["prompt_tokens"], u["completion_tokens"], u["cached_tokens"]), (10, 20, 300))
+        self.assertEqual((u["prompt_tokens"], u["completion_tokens"], u["cached_tokens"]), (310, 20, 300))   # input + cache reads (Messages API usage)
         self.assertEqual(self.prov.calls, 0)      # the native provider was never asked
         pid = re.search(r"pid (\d+)", self.replies(s["id"])[1]).group(1)
         # the second turn goes to the same process: message 2, no --resume
@@ -241,3 +241,13 @@ class ClaudeCodeBackend(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CcUsage(unittest.TestCase):
+    def test_prompt_counts_the_cache(self):
+        from ligand import claude_code as CC
+        from ligand import usage as U
+        u = U.normalize(CC._cc_usage({"input_tokens": 5, "cache_read_input_tokens": 1000,
+                                      "cache_creation_input_tokens": 200, "output_tokens": 9}))
+        self.assertEqual((u["prompt_tokens"], u["cached_tokens"]), (1205, 1000))
+        self.assertEqual(CC._cc_usage({"input_tokens": 5}), {"input_tokens": 5})

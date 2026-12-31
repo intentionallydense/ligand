@@ -259,6 +259,16 @@ class Wakes(Base):
         notes = [m for m in self.fake.sent if "not delivered" in json.dumps(m)]
         self.assertEqual(len(notes), 1, self.fake.sent)                    # said once in the thread, not on every wake
 
+    def test_the_owner_restarts_a_stopped_job(self):
+        """After Stop, the owner's Pewter message starts the job again (as a message in ligand does); an agent's doesn't."""
+        root = self.say(SYL, "@ligand:ligand one")
+        sid = self.wake(root, sender=SYL)[1]["results"][0]["session"]
+        self.settle(sid)
+        with mock.patch.object(self.runner.jobs, "wake_blocked", return_value="interrupted"):
+            self.assertEqual(self.wake(self.say(MICA, "@ligand:ligand go", thread=root))[1]["results"][0]["result"], "blocked")
+            self.assertEqual(self.wake(self.say(SYL, "@ligand:ligand go on", thread=root), sender=SYL)[1]["results"][0]["result"],
+                             "resumed")
+
     def test_the_owner_is_never_capped(self):
         """Sylvia's follow-ups are a person's word: they resume past the cap and start its count again."""
         root = self.say(MICA, "@ligand:ligand one")

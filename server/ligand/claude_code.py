@@ -29,7 +29,9 @@ MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,80}")
 DEFAULT_MODELS = ["opus", "sonnet", "fable", "haiku",   # Claude Code's own aliases (the newest of each); any full model id works too
                   # and named versions, older ones included (Sylvia 12-31: "beyond the most recent (incl opus 5.5)")
                   "claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5",
-                  "claude-fable-5-2", "claude-fable-5-1", "claude-haiku-5-5"]
+                  "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-opus-5", "claude-sonnet-5",
+                  "claude-haiku-5-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5",
+                  "claude-sonnet-4-6", "claude-haiku-4-5"]   # the older ids: what Mica found `claude` accepts (12-31)
 MODEL_LABELS = {
     "opus": "Claude Opus",
     "sonnet": "Claude Sonnet",
@@ -42,6 +44,15 @@ MODEL_LABELS = {
     "claude-fable-5-2": "Fable 5.2",
     "claude-fable-5-1": "Fable 5.1",
     "claude-haiku-5-5": "Haiku 5.5",
+    "claude-fable-5": "Fable 5",
+    "claude-opus-5": "Opus 5",
+    "claude-sonnet-5": "Sonnet 5",
+    "claude-opus-4-8": "Opus 4.8",
+    "claude-opus-4-7": "Opus 4.7",
+    "claude-opus-4-6": "Opus 4.6",
+    "claude-opus-4-5": "Opus 4.5",
+    "claude-sonnet-4-6": "Sonnet 4.6",
+    "claude-haiku-4-5": "Haiku 4.5",
 }
 POLL_SECS = 0.25
 SETTLE_SECS = 1.0         # after a result, how long to wait for output from a message that went in just before it
@@ -84,6 +95,18 @@ def _result_text(content) -> str:
                 out.append("[image]")
         return "\n".join(out)
     return "" if content is None else json.dumps(content)
+
+
+def _cc_usage(u):
+    """Claude Code's usage is the Messages API's: input_tokens leaves out the cache reads and writes, so the prompt is all
+    three (else the sidebar's cache share read "8809063%", Mica 12-31). Other providers' input counts include them."""
+    if not isinstance(u, dict):
+        return u
+    extra = sum(v for v in (u.get("cache_read_input_tokens"), u.get("cache_creation_input_tokens"))
+                if isinstance(v, int) and not isinstance(v, bool))
+    if extra and isinstance(u.get("input_tokens"), int) and "prompt_tokens" not in u:
+        return {**u, "input_tokens": u["input_tokens"] + extra}
+    return u
 
 
 class Driver:
@@ -299,7 +322,7 @@ class Driver:
         try:   # accounting must never break a turn
             self.runner.store.record_usage({
                 "session": sid, "turn": turn["id"], "kind": "turn", "model": state["model"], "connection": "claude-code",
-                "started": started, "ended": now(), "finish": res.get("subtype"), **U.normalize(res.get("usage")),
+                "started": started, "ended": now(), "finish": res.get("subtype"), **U.normalize(_cc_usage(res.get("usage"))),
                 "cost_usd": res.get("total_cost_usd"), "num_turns": res.get("num_turns")})
         except Exception:  # noqa: BLE001
             pass
