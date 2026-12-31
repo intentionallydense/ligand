@@ -141,6 +141,18 @@ def serve(fake):
                         "data": raw,
                     })
                 code, out = 200, {"content_uri": uri}
+            elif method == "GET" and u.path.startswith("/_matrix/client/v1/media/download/"):
+                uri = "mxc://" + urllib.parse.unquote(u.path[len("/_matrix/client/v1/media/download/"):])
+                hit = next((x for x in fake.uploads if x["uri"] == uri), None)
+                if hit is None:
+                    code, out = 404, {"errcode": "M_NOT_FOUND", "error": "no such media"}
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", hit["content_type"] or "application/octet-stream")
+                    self.send_header("Content-Length", str(len(hit["data"])))
+                    self.end_headers()
+                    self.wfile.write(hit["data"])
+                    return
             elif not u.path.startswith(prefix):
                 code, out = 404, {"errcode": "M_UNRECOGNIZED", "error": "?"}
             else:

@@ -52,7 +52,7 @@ MCP_VM_ENV = "LIGAND_MCP_VM"
 MCP_MAX_BODY_BYTES = 16 * 1024 * 1024   # fits a 10 MiB file attachment (base64 ~13.34 MiB) + caption JSON
 BRIDGE_TIMEOUT = 150.0   # `spawn_peer` runs `git worktree add` over ssh (timeout=120s); Matrix calls take <= 30s
 SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
-VM_TOOLS = ("pewter_read", "pewter_post", "spawn_peer")
+VM_TOOLS = ("pewter_read", "pewter_post", "pewter_fetch", "spawn_peer")
 MCP_BACKENDS = ("claude-code", "agy")
 
 _GID_SETTING = "pewter_mcp_gid:{gid}"
@@ -480,6 +480,9 @@ class PewterMcpBridge:
         except BrokenPipeError:
             return
 
+    def _fetch(self, pw, session, url, vm_scope):
+        return _fetch_payload(pw, session, url, vm_scope)
+
     def handle_call(self, headers, raw_body: bytes) -> tuple[int, dict]:
         """Authenticate `mcptok_`, check session liveness & VM thread scope, and execute one allowlisted Pewter tool."""
         from . import vmjobs as VJS
@@ -575,6 +578,8 @@ class PewterMcpBridge:
         if extra:
             return 200, {"ok": False, "text": f"bad arguments for {name}: unexpected {', '.join(extra)}",
                          "summary": "bad arguments"}
+        if name == "pewter_fetch":
+            return 200, self._fetch(pw, s, call_args.get("url"), vm_scope if on_vm else None)
         try:
             if on_vm and name == "pewter_read":
                 res = _vm_pewter_read(pw, s, bound_room=vm_scope[0], bound_thread=vm_scope[1], **call_args)
@@ -590,6 +595,44 @@ class PewterMcpBridge:
         except Exception as exc:  # noqa: BLE001 - never drop the HTTP connection on a tool failure (e.g. spawn_peer)
             res = T.ToolResult(False, f"{name} failed: {exc}", "tool error")
         return 200, {"ok": bool(res.ok), "text": res.text, "summary": res.summary}
+
+
+def _fetch_payload(pw, session: dict, url, vm_scope) -> dict:
+    """pewter_fetch over the bridge: the bytes go back (base64) and the stdio side saves them in the session's own
+    environment. A VM session may fetch only media posted in its own job thread (its scope; Mica's VM rule)."""
+    if not isinstance(url, str) or not PW.MXC_RE.fullmatch(url.strip()):
+        return {"ok": False, "text": "url: the mxc://server/id of an image or file, as pewter_read shows it", "summary": "bad url"}
+    url = url.strip()
+    try:
+        if vm_scope is not None:
+            seen = _vm_pewter_read(pw, session, bound_room=vm_scope[0], bound_thread=vm_scope[1], room=vm_scope[0],
+                                   limit=PW.READ_MAX)
+            if url not in seen.text:
+                return {"ok": False, "text": "VM sessions may fetch only what was posted in their own job thread",
+                        "summary": "not in this thread"}
+        name, mime, data = PW.fetch_media(pw, url)
+    except ValueError as e:
+        return {"ok": False, "text": str(e), "summary": "bad url"}
+    except (PW.MatrixError, PW.Unreachable) as e:
+        return {"ok": False, "text": f"Pewter said {e}", "summary": "Pewter error"}
+    return {"ok": True, "text": f"{url}: {mime}, {len(data)} bytes", "summary": "fetched",
+            "file": {"name": name, "mime": mime, "b64": base64.b64encode(data).decode("ascii")}}
+
+
+FETCH_DIR = "~/pewter-media"   # where the stdio side saves pewter_fetch downloads (the session's own home)
+
+
+def _save_fetched(f: dict) -> tuple[bool, str]:
+    try:
+        data = base64.b64decode(f["b64"], validate=True)
+        d = os.path.expanduser(FETCH_DIR)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        path = os.path.join(d, PW.safe_filename(f.get("name")))
+        with open(path, "wb") as out:
+            out.write(data)
+    except (KeyError, TypeError, ValueError, binascii.Error, OSError) as e:
+        return False, f"couldn't save the download: {e}"
+    return True, f"saved {path} ({f.get('mime')}, {len(data)} bytes): open it with your file/image reading tool"
 
 
 # ---- stdio MCP server (`python3 .../pewter_mcp.py`) ------------------------------------------------------------------
@@ -646,8 +689,10 @@ def call_bridge(url: str, token: str, tool: str, arguments: dict, timeout: float
     )
     try:
         with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
-            raw = resp.read(PW.MAX_BODY + 65536)
+            raw = resp.read((PW.FETCH_MAX * 4 // 3 + 65536) if tool == "pewter_fetch" else PW.MAX_BODY + 65536)
         payload = json.loads(raw.decode("utf-8") or "{}")
+        if tool == "pewter_fetch" and payload.get("ok") and isinstance(payload.get("file"), dict):
+            return _save_fetched(payload["file"])
         return bool(payload.get("ok")), str(payload.get("text") if "text" in payload else payload.get("error") or "")
     except urllib.error.HTTPError as err:
         try:

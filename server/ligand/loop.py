@@ -248,6 +248,38 @@ def _view_image(runner, session: dict, path: str) -> T.ToolResult:
                         f"image {name}{px}", attachments=[att])
 
 
+def _pewter_fetch(runner, session: dict, url: str = "") -> T.ToolResult:
+    """pewter_fetch for a native session: an image is shown to the model as view_image shows one (Sylvia 12-31: a job
+    couldn't see the picture she posted); another file is described, not opened."""
+    pw = getattr(runner, "pewter", None)
+    if pw is None:
+        return T.ToolResult(False, "Pewter isn't set up on this ligand (config `pewter`)", "not set up")
+    try:
+        name, mime, data = PW.fetch_media(pw, url)
+    except ValueError as e:
+        return T.ToolResult(False, str(e), "bad url")
+    except (PW.MatrixError, PW.Unreachable) as e:
+        return T.ToolResult(False, f"Pewter said {e}", "Pewter error")
+    if not mime.startswith("image/"):
+        return T.ToolResult(True, f"{url} is {mime}, {len(data)} bytes ({name}): only images can be shown in a native "
+                                  "session", "not an image")
+    if not runner.supports_images(session["model"]):
+        return T.ToolResult(False, f"{session['model']} can't see images, so nothing was attached", "model can't see images")
+    try:
+        mime, dims = media.check(data, media.VIEW_MAX)
+    except ValueError as e:
+        return T.ToolResult(False, f"{name}: {e}", "not an image")
+    if media.too_big(dims):
+        return T.ToolResult(False, f"{name} is {dims[0]}x{dims[1]} px; the limit is {media.MAX_SIDE} px per side", "too large")
+    ref = runner.store.put_blob(data, mime)
+    att = {"blob_id": ref["blob_id"], "name": name, "mime": mime, "size": len(data), "path": url}
+    if dims:
+        att["width"], att["height"] = dims
+    px = f", {dims[0]}x{dims[1]}" if dims else ""
+    return T.ToolResult(True, f"Attached {url} ({mime}{px}, {len(data)} bytes); it follows as an image.",
+                        f"image {name}{px}", attachments=[att])
+
+
 NOTES_MAX = 6000
 
 
@@ -1625,6 +1657,8 @@ class Runner:
                                     file_data = (PW.safe_filename(d["path"]), raw_bytes)
                 if file_err is not None:
                     res = file_err
+                elif name == "pewter_fetch":
+                    res = _pewter_fetch(self, session, **pw_args)
                 elif name == "pewter_post":
                     res = PW.PEWTER_TOOLS[name][1](self.pewter, session, _file_data=file_data, **pw_args)
                 else:
