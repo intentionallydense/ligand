@@ -8062,3 +8062,163 @@ test("Backend picker helpers, demo API switching, and sandbox refusal for claude
   assert.equal(backToNative.backend, "native");
   assert.equal(backToNative.model, "deepseek-v4.1-flash");
 });
+
+test("VM jobs and spawn_peer subagents group under coordinator repo folder and render clean VM labels", async () => {
+  const {
+    isVmSession,
+    sessionPeerCoordinatorId,
+    sessionSourcePath,
+    formatPlacementLabel,
+    renderLocationPopoverHtml,
+  } = await import("./harness.js");
+
+  const coord = {
+    id: "ses_01MB5HW0WETDAKNR2XWBBYEQ3Y",
+    handle: "spry-swallow",
+    title: "Pewter: #jobs",
+    state: "idle",
+    backend: "claude-code",
+    model: "opus",
+    created: "2026-12-31T08:02:00Z",
+    updated: "2026-12-31T08:10:00Z",
+    crew: { job: "ses_01MB5HW0WETDAKNR2XWBBYEQ3Y", name: "coordinator" },
+    placement: {
+      kind: "sandbox",
+      workspace: "vm",
+      path: "/root/ws/group-approximation",
+      root: "/root/ws/group-approximation",
+      github: "SauersML/group-approximation",
+      branch: "ligand/ses_01MB5HW0WETDAKNR2XWBBYEQ3Y",
+      server_type: "cx33",
+    },
+    workspace_status: {
+      state: "active",
+      workspace: "vm",
+      branch: "ligand/ses_01MB5HW0WETDAKNR2XWBBYEQ3Y",
+      pending: false,
+      mergeable: false,
+      files: 0,
+      merge_blocker: "the work is on branch ligand/ses_01MB5HW0WETDAKNR2XWBBYEQ3Y (pushed when the VM job finishes)",
+      merge_blocker_code: "vm",
+    },
+  };
+
+  const olderVm = {
+    id: "ses_01MB5OLDVM",
+    handle: "quiet-heron",
+    title: "Pewter: #jobs (older)",
+    state: "idle",
+    backend: "claude-code",
+    model: "opus",
+    created: "2026-12-31T07:00:00Z",
+    updated: "2026-12-31T08:12:00Z",
+    placement: {
+      kind: "sandbox",
+      workspace: "vm",
+      path: "/root/ws/group-approximation",
+      root: "/root/ws/group-approximation",
+      github: "SauersML/group-approximation",
+      branch: "ligand/ses_01MB5OLDVM",
+      server_type: "cx23",
+    },
+    workspace_status: { state: "active", workspace: "vm", branch: "ligand/ses_01MB5OLDVM", pending: false, mergeable: false },
+  };
+
+  // Peer updated MORE recently than both olderVm and coord, and its placement.path has `-${peerName}` suffix without placement.source
+  const peer = {
+    id: "ses_01MB5PEERMATH",
+    handle: "calm-otter",
+    title: "Pewter: #jobs · mathread",
+    state: "running",
+    backend: "claude-code",
+    model: "claude-fable-5-2",
+    created: "2026-12-31T08:05:00Z",
+    updated: "2026-12-31T08:15:00Z",
+    crew: { job: coord.id, name: "mathread" },
+    placement: {
+      kind: "sandbox",
+      workspace: "vm",
+      path: "/root/ws/group-approximation-mathread",
+      root: "/root/ws/group-approximation-mathread",
+      github: "SauersML/group-approximation",
+      branch: "ligand/ses_01MB5HW0WETDAKNR2XWBBYEQ3Y-mathread",
+      server_type: "cx33",
+      peer_of: coord.id,
+    },
+    workspace_status: {
+      state: "active",
+      workspace: "vm",
+      branch: "ligand/ses_01MB5HW0WETDAKNR2XWBBYEQ3Y-mathread",
+      pending: false,
+      mergeable: false,
+      files: 0,
+      merge_blocker_code: "vm",
+    },
+  };
+
+  assert.equal(isVmSession(coord), true);
+  assert.equal(isVmSession(peer), true);
+  assert.equal(sessionPeerCoordinatorId(coord), null);
+  assert.equal(sessionPeerCoordinatorId(peer), coord.id);
+
+  // Resolves to coordinator's repo folder both with session map and via standalone fallback
+  assert.equal(sessionSourcePath(peer, [coord, peer]), "/root/ws/group-approximation");
+  assert.equal(sessionSourcePath(peer), "/root/ws/group-approximation");
+
+  const uiState = {
+    me: { id: "ptc_sylvia", kind: "human" },
+    features: { sandboxes: false }, // VM sessions remain writable even when local tin bwrap sandboxes are off
+    projects: [{ path: "/home/iodide/ligand", name: "ligand", is_git: true }],
+    pinnedProjects: [],
+    collapsedProjects: new Set(),
+    sessions: [peer, olderVm, coord],
+  };
+
+  assert.equal(isSessionReadOnly(coord, uiState), false);
+  assert.equal(isSessionReadOnly(peer, uiState), false);
+
+  const groups = buildProjectGroups(uiState);
+  assert.equal(groups.length, 2);
+  const vmGroup = groups.find((g) => g.path === "/root/ws/group-approximation");
+  assert.ok(vmGroup, "peer must share coordinator's project group instead of creating group-approximation-mathread");
+  assert.equal(vmGroup.is_local, false);
+  // Active peer bubbles the crew above olderVm, with coordinator ordered directly above its peer
+  assert.deepEqual(
+    vmGroup.sessions.map((s) => s.id),
+    [coord.id, peer.id, olderVm.id]
+  );
+
+  const sidebarHtml = renderSidebarGroupsHtml(uiState, peer);
+  assert.doesNotMatch(sidebarHtml, /group-approximation-mathread/);
+  assert.match(sidebarHtml, /is-peer"[^>]*data-session-row="ses_01MB5PEERMATH"[^>]*data-peer-of="ses_01MB5HW0WETDAKNR2XWBBYEQ3Y"/);
+  assert.match(sidebarHtml, /<code class="session-item-handle"[^>]*>mathread<\/code>/);
+  assert.match(sidebarHtml, /VM peer/);
+  assert.match(sidebarHtml, /VM · cx33/);
+  // Remote VM-only group renders VM tag rather than a broken tin `+` session button
+  assert.doesNotMatch(sidebarHtml, /data-new-in-project="\/root\/ws\/group-approximation"/);
+
+  // Placement labels, workspace bar, location pill & popover show VM details without false `blocked` or broken tin diff/merge controls
+  assert.equal(formatPlacementLabel(coord), "VM · cx33 · ligand/ses_01MB5HW0WETDAKNR2XWBBYEQ3Y");
+  assert.equal(formatPlacementLabel(peer), "VM peer (mathread) · cx33 · ligand/ses_01MB5HW0WETDAKNR2XWBBYEQ3Y-mathread");
+
+  const wsBar = renderWorkspaceBarHtml(peer, uiState);
+  assert.match(wsBar, /VM peer · mathread/);
+  assert.doesNotMatch(wsBar, /btn-review-diff|btn-merge-ws|workspace-bar-blocked/);
+
+  const locPill = renderLocationPillHtml(peer, uiState);
+  assert.match(locPill, /VM peer \(mathread\) · /);
+  assert.match(locPill, /group-approximation/);
+
+  const locPop = renderLocationPopoverHtml(peer, uiState);
+  assert.match(locPop, /spry-swallow/);
+  assert.doesNotMatch(locPop, /loc-btn-review-merge|loc-btn-work-real/);
+
+  // Finished VM read-only bar shows VM finished notice without broken `Continue in real folder` button
+  const finishedVm = {
+    ...coord,
+    workspace_status: { ...coord.workspace_status, state: "discarded", pushed: true },
+  };
+  const roBar = renderComposerReadOnlyBarHtml(finishedVm, uiState);
+  assert.match(roBar, /VM job finished/);
+  assert.doesNotMatch(roBar, /btn-revive-in-folder/);
+});

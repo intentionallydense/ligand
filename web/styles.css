@@ -5719,6 +5719,50 @@ details[open] > summary .disclosure-chevron {
   color: var(--text-secondary);
 }
 
+.session-item-wrap.is-peer {
+  margin-left: 13px;
+  padding-left: 3px;
+  border-left: 2px solid var(--line);
+  border-top-left-radius: 2px;
+  border-bottom-left-radius: 2px;
+}
+
+.session-item-wrap.is-peer.active {
+  border-left-color: var(--accent);
+}
+
+.session-item-name-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+.session-item-name-row .session-item-name {
+  flex: 1 1 0;
+}
+
+.session-peer-glyph {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-weight: 500;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.project-vm-tag {
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 1px 6px;
+  margin-right: 4px;
+}
+
 .session-archive-btn {
   flex: 0 0 auto;
   display: inline-flex;
