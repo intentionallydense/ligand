@@ -772,7 +772,12 @@ class Api:
 
     def patch_session(self, me, body, q, sid):
         s = self.store.session(sid)
-        if not s or not self._visible(me, s):
+        if me.get("trust") == "pewter-control":   # Pewter's #jobs bridge: a job's backend / model only (Sylvia 12-31)
+            if not s or not self.wake.may_control(me, sid):
+                return 404, {"error": "no such session"}
+            if not body or set(body) - {"backend", "model"}:
+                return 400, {"error": "Pewter may change only backend and model"}
+        elif not s or not self._visible(me, s):
             return 404, {"error": "no such session"}
         if "notes" in body:   # the session's notes may be edited any time (the agent re-reads them each step)
             if not isinstance(body["notes"], str) or len(body["notes"]) > NOTES_MAX:
@@ -1325,8 +1330,12 @@ def make_handler(api: Api):
                 return self._send(403, {"error": "this key is only for Pewter wakes"})  # the waker's (pewter_wake.py)
             if me.get("trust") == "pewter-control":   # Pewter's #jobs bridge: stop/pause/resume what a Pewter wake started
                 ctl = re.fullmatch(r"/api/sessions/(ses_\w+)/(?:interrupt|vm/finish|vm/resize)|/api/swarms/(swm_\w+)/(?:pause|resume|end)", u.path)
+                switch = method == "PATCH" and re.fullmatch(r"/api/sessions/(ses_\w+)", u.path)   # backend/model (patch_session)
                 picker = method == "GET" and u.path in ("/api/pewter/projects", "/api/pewter/dirs")
-                if not picker and (method != "POST" or not ctl or not api.wake.may_control(me, ctl.group(1) or ctl.group(2))):
+                if switch:
+                    if not api.wake.may_control(me, switch.group(1)):
+                        return self._send(403, {"error": "this key only changes jobs that Pewter started"})
+                elif not picker and (method != "POST" or not ctl or not api.wake.may_control(me, ctl.group(1) or ctl.group(2))):
                     return self._send(403, {"error": "this key only stops jobs that Pewter started"})
             if method != "GET" and self.headers.get("X-Ligand") != "1":
                 return self._send(403, {"error": "missing X-Ligand: 1"})

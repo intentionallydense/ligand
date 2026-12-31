@@ -26,12 +26,22 @@ from .store import new_id, now
 
 BACKENDS = ("native", "claude-code", "agy")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,80}")
-DEFAULT_MODELS = ["opus", "sonnet", "fable", "haiku"]   # Claude Code's own aliases; any full model id works too
+DEFAULT_MODELS = ["opus", "sonnet", "fable", "haiku",   # Claude Code's own aliases (the newest of each); any full model id works too
+                  # and named versions, older ones included (Sylvia 12-31: "beyond the most recent (incl opus 5.5)")
+                  "claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5",
+                  "claude-fable-5-2", "claude-fable-5-1", "claude-haiku-5-5"]
 MODEL_LABELS = {
     "opus": "Claude Opus",
     "sonnet": "Claude Sonnet",
     "fable": "Claude Fable",
     "haiku": "Claude Haiku",
+    "claude-opus-5-6": "Opus 5.6",
+    "claude-opus-5-5": "Opus 5.5",
+    "claude-sonnet-5-6": "Sonnet 5.6",
+    "claude-sonnet-5-5": "Sonnet 5.5",
+    "claude-fable-5-2": "Fable 5.2",
+    "claude-fable-5-1": "Fable 5.1",
+    "claude-haiku-5-5": "Haiku 5.5",
 }
 POLL_SECS = 0.25
 SETTLE_SECS = 1.0         # after a result, how long to wait for output from a message that went in just before it

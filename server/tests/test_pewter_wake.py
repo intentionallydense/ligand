@@ -747,6 +747,18 @@ class Control(Base):
             self.assertEqual(self.req("POST", f"/api/sessions/{sid}/interrupt", {}, key=self.ctl), (200, {"interrupted": True}))
         it.assert_called_once_with(sid)
 
+    def test_switches_backend_and_model_only(self):
+        """Sylvia 12-31: a model/backend dropdown in the #jobs thread: the bridge may PATCH those two, nothing else."""
+        root, sid = self.pewter_session()
+        self.wait_state(root, "waiting")
+        code, r = self.req("PATCH", f"/api/sessions/{sid}", {"model": "stub"}, key=self.ctl)
+        self.assertEqual(code, 200, r)
+        self.assertEqual(r["model"], "stub")
+        for body in ({}, {"title": "x"}, {"model": "stub", "mode": "bypass"}, {"archived": True}, {"notes": "hi"}):
+            self.assertEqual(self.req("PATCH", f"/api/sessions/{sid}", body, key=self.ctl)[0], 400, body)
+        self.assertEqual(self.req("PATCH", f"/api/sessions/{sid}", {"model": "nope-x"}, key=self.ctl)[0], 400)
+        self.assertEqual(self.req("PATCH", "/api/sessions/ses_NOPE", {"model": "stub"}, key=self.ctl)[0], 403)
+
     def test_nothing_else(self):
         root, sid = self.pewter_session()
         own = self.req("POST", "/api/sessions", {"title": "t", "model": "stub", "placement": {"kind": "tin", "path": self.work}},
@@ -754,7 +766,7 @@ class Control(Base):
         for m, path in (("POST", f"/api/sessions/{own}/interrupt"),             # not started by Pewter
                         ("POST", "/api/sessions/ses_NOPE/interrupt"), ("POST", "/api/swarms/swm_NOPE/end"),
                         ("POST", "/api/swarms/swm_NOPE/pause"), ("GET", f"/api/sessions/{sid}"),
-                        ("POST", f"/api/sessions/{sid}/input"), ("PATCH", f"/api/sessions/{sid}"), ("GET", "/api/sessions"),
+                        ("POST", f"/api/sessions/{sid}/input"), ("PATCH", f"/api/sessions/{own}"), ("GET", "/api/sessions"),
                         ("POST", "/api/sessions"), ("GET", "/api/events"), ("POST", "/api/pewter/wake"), ("GET", "/api/me"),
                         ("POST", "/api/auth/session"), ("POST", "/api/blobs"), ("GET", "/api/board/posts"),
                         ("GET", "/api/participants"), ("GET", f"/api/sessions/{sid}/interrupt")):

@@ -203,7 +203,10 @@ When a wake starts a session, ligand puts a state event into the room with its o
 - Participant `pewter-control`, trust `"pewter-control"`, made and written exactly as the wake key (`open_key`: a fresh key at
   each start, 0640, `O_NOFOLLOW`, atomic, takes the setgid directory's group). Config `pewter.control_key: {"path": ...}`; on
   tin `/run/ligand-pewter/control.key` (same directory, so the same group `pewter-wake`: the bridge's user must be in it).
-- In `_dispatch` this trust may call only `POST /api/sessions/{ses_id}/interrupt` and `POST /api/swarms/{swm_id}/(pause|resume|end)`,
+- In `_dispatch` this trust may call only `POST /api/sessions/{ses_id}/(interrupt|vm/finish|vm/resize)`,
+  `PATCH /api/sessions/{ses_id}` with a body of `backend` and/or `model` only (the #jobs thread's backend/model dropdown;
+  any other key is 400; the usual checks apply: valid model for the backend, a VM job only the agent installed on its VM, 409
+  while a turn runs) and `POST /api/swarms/{swm_id}/(pause|resume|end)`,
   and only for an id with a `pewter_job:<id>` setting, i.e. one a Pewter wake started, plus the picker's two GETs below;
   everything else is 403 (no other GET, no SSE, no input, no cookie login, not the wake endpoint). The handlers check the
   same again; the owner's key keeps its rights.
