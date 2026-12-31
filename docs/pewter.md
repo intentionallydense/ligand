@@ -11,6 +11,7 @@ sessions a wake starts show up in the room's #jobs header and can be stopped fro
 |---|---|---|
 | `pewter_read` | `room`, `since?` (event id), `limit?` (≤100) | untrusted_input |
 | `pewter_post` | `room`, `text?` (message or caption), `file?` (local image/file ≤10 MiB), `thread?` (event id of the thread root) | outward |
+| `pewter_fetch` | `url` (an `mxc://` from `pewter_read`'s `[image: ...]` line; ≤20 MiB) | untrusted_input |
 | `pewter_inbox` | none | untrusted_input |
 | `pewter_search` | `query`, `room?` | untrusted_input |
 
@@ -283,3 +284,7 @@ For the launch UI (through Pewter's bridge). Callable with the control key or th
 already was). Like every hidden place, they also bound folder choice: a sandboxed session (from Pewter or the UI) can no
 longer be made on a folder that contains one, so `~/nix-config` itself is refused for sandboxes now (a subfolder such as
 `~/nix-config/hosts` is fine); unsandboxed sessions are unchanged.
+
+`pewter_fetch` (12-31): a native session gets an image shown to its model (as `view_image`); a Claude Code / agy session
+(MCP) gets the bytes back over the bridge and the stdio side saves them to `~/pewter-media/<id>.<ext>` in its own
+environment and answers with the path. A VM session may fetch only media posted in its own job thread.

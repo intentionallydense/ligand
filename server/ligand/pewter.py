@@ -32,6 +32,8 @@ INBOX_MAX = 50          # per room in one pewter_inbox
 SEARCH_MAX = 20
 POST_MAX = 30_000       # characters: Matrix events are capped at 64 KiB, JSON and all
 UPLOAD_MAX = 10 * 1024 * 1024   # bytes per attached file/image (Pewter server caps uploads at 25 MiB)
+FETCH_MAX = 20 * 1024 * 1024    # bytes per pewter_fetch download
+MXC_RE = re.compile(r"mxc://([A-Za-z0-9.:\[\]-]{1,255})/([A-Za-z0-9_-]{1,255})")
 MEDIA_TYPES = {"image": "m.image", "audio": "m.audio", "video": "m.video"}
 SETTINGS_TYPE = "net.intentiondense.pewter.wake"   # the rooms project's per-room setting ({"follow": false} = not in the inbox)
 # bidi controls, zero-width/format characters, Unicode Tags (U+E0000-E007F) and Hangul fillers (as the CLI and the waker)
@@ -152,6 +154,29 @@ class Pewter:
             raise MatrixError(e.code, err.get("errcode", "M_UNKNOWN"), err.get("error", e.reason)) from None
         except (urllib.error.URLError, OSError) as e:
             raise Unreachable(f"can't reach Pewter ({self.hs}): {getattr(e, 'reason', e)}") from None
+
+    def download(self, mxc: str, most: int = FETCH_MAX) -> tuple[bytes, str]:
+        """An mxc:// media's bytes and content type (authenticated media, Matrix v1.11)."""
+        m = MXC_RE.fullmatch(mxc or "")
+        if not m:
+            raise ValueError("not an mxc:// URL")
+        url = f"{self.hs}/_matrix/client/v1/media/download/{q(m.group(1))}/{q(m.group(2))}"
+        req = urllib.request.Request(url, headers={"Authorization": "Bearer " + self._token(), "User-Agent": "ligand/0.1"})
+        try:
+            with urllib.request.urlopen(req, timeout=UPLOAD_TIMEOUT) as r:
+                data = r.read(most + 1)
+                ctype = (r.headers.get("Content-Type") or "application/octet-stream").split(";")[0].strip()
+        except urllib.error.HTTPError as e:
+            try:
+                err = json.loads(e.read(65536) or b"{}")
+            except ValueError:
+                err = {}
+            raise MatrixError(e.code, err.get("errcode", "M_UNKNOWN"), err.get("error", e.reason)) from None
+        except (urllib.error.URLError, OSError) as e:
+            raise Unreachable(f"can't reach Pewter ({self.hs}): {getattr(e, 'reason', e)}") from None
+        if len(data) > most:
+            raise ValueError(f"over {most // (1024 * 1024)} MiB")
+        return data, ctype
 
     @property
     def user_id(self) -> str:
@@ -324,6 +349,30 @@ def pewter_read(pw: Pewter, session: dict, room: str = "", since: str | None = N
                               f"{more}]\n\n" + "\n".join(shown), f"{len(shown)} message(s) in {name}")
 
 
+def fetch_media(pw: "Pewter", url: str) -> tuple[str, str, bytes]:
+    """(file name, mime, bytes) of a Pewter media URL. ValueError says why not."""
+    if not isinstance(url, str) or not MXC_RE.fullmatch(url.strip()):
+        raise ValueError("url: the mxc://server/id of an image or file, as pewter_read shows it ([image: name size ... mxc://...])")
+    url = url.strip()
+    data, ctype = pw.download(url)
+    if not data:
+        raise ValueError("the file is empty")
+    mime = media.sniff(data) or ctype or "application/octet-stream"
+    ext = mimetypes.guess_extension(mime) or ""
+    name = safe_filename(url.rsplit("/", 1)[-1] + ext)
+    return name, mime, data
+
+
+@_guard
+def pewter_fetch(pw: Pewter, session: dict, url: str = "") -> T.ToolResult:
+    """Reached only where nothing better is set up (native sessions show it, MCP sessions save it: loop / pewter_mcp)."""
+    try:
+        name, mime, data = fetch_media(pw, url)
+    except ValueError as e:
+        return T.ToolResult(False, str(e), "bad url")
+    return T.ToolResult(True, f"{url}: {mime}, {len(data)} bytes ({name}); this session can't open it here", "fetched")
+
+
 @_guard
 def pewter_post(
     pw: Pewter,
@@ -486,6 +535,11 @@ PEWTER_TOOLS = {
                                "file": {"type": "string", "description": "local path of an image or file (up to 10 MiB) to upload and attach"},
                                "thread": {"type": "string", "description": "event id ($...) of a thread's first message, to reply in that thread"}},
                               ["room"]), pewter_post),
+    "pewter_fetch": (T._schema("pewter_fetch", "Download an image or file someone posted in Pewter, by the mxc:// URL that "
+                               "pewter_read shows for it ([image: name size WxH mxc://...]), up to 20 MiB. Native sessions see "
+                               "an image directly; Claude Code / Antigravity sessions get it saved to a local file and the path "
+                               "to open (e.g. with Read).",
+                               {"url": {"type": "string", "description": "the mxc://server/id URL"}}, ["url"]), pewter_fetch),
     "pewter_inbox": (T._schema("pewter_inbox", "What is unread in the Pewter rooms this ligand follows (and its direct messages), plus pending "
                                "invites. Marks them read.", {}, []), pewter_inbox),
     "pewter_search": (T._schema("pewter_search", "Search the Pewter rooms this ligand is in (server-side full text).",

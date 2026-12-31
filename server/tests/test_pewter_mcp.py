@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 
@@ -80,9 +81,9 @@ assert "tools" in init["result"]["capabilities"], init
 mcp_call("notifications/initialized", notify=True)
 tools = [t["name"] for t in mcp_call("tools/list")["result"]["tools"]]
 if (srv.get("env") or {}).get("LIGAND_MCP_VM") == "1":
-    assert set(tools) == {"pewter_read", "pewter_post", "spawn_peer"}, tools
+    assert set(tools) == {"pewter_read", "pewter_post", "pewter_fetch", "spawn_peer"}, tools
 else:
-    assert set(tools) == {"pewter_read", "pewter_post", "pewter_inbox", "pewter_search", "spawn_peer"}, tools
+    assert set(tools) == {"pewter_read", "pewter_post", "pewter_fetch", "pewter_inbox", "pewter_search", "spawn_peer"}, tools
 
 sid = argv[argv.index("--resume") + 1] if "--resume" in argv else f"cc-mcp-{os.getpid()}"
 def emit(o):
@@ -555,7 +556,7 @@ class PewterMcpTests(unittest.TestCase):
         self.assertEqual(self.runner.pewter_mcp.cc_config(vm_coord)["mcpServers"]["pewter"]["env"]["LIGAND_MCP_VM"], "1")
         agy_env = {e["name"]: e["value"] for e in self.runner.pewter_mcp.agy_servers(vm_peer)[0]["env"]}
         self.assertEqual(agy_env["LIGAND_MCP_VM"], "1")
-        self.assertEqual([t["name"] for t in PM.mcp_tools(vm=True)], ["pewter_read", "pewter_post", "spawn_peer"])
+        self.assertEqual([t["name"] for t in PM.mcp_tools(vm=True)], ["pewter_read", "pewter_post", "pewter_fetch", "spawn_peer"])
 
         for tok in (self.runner.pewter_mcp.token_for(vm_coord["id"]), self.runner.pewter_mcp.token_for(vm_peer["id"])):
             # inbox & search strictly refused on VM tokens
@@ -670,6 +671,42 @@ class PewterMcpTests(unittest.TestCase):
             self.assertIn("raw file paths are not accepted", forged_out["text"])
             self.assertNotIn(TOKEN, json.dumps(forged_out))
             self.assertEqual(len(self.fake_pw.uploads), uploads_before)
+
+    def test_mcp_fetch_saves_in_the_session_and_vm_only_its_thread(self):
+        """Sylvia 12-31: a job couldn't see the picture she posted. pewter_fetch saves it where the agent runs; a VM job
+        may fetch only media from its own job thread."""
+        import struct
+        png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sIIBBBBB", 13, b"IHDR", 64, 48, 8, 2, 0, 0, 0) + b"\x00" * 512
+        job_root = self.fake_pw.add(GENERAL, "@sylvia:pewter.test", "render something like this")
+        vm_coord = self.make_session(
+            backend="claude-code", model="opus",
+            placement={"kind": "sandbox", "workspace": "vm", "path": "/work/repo", "root": "/work/repo",
+                       "branch": "ligand/j-fetch", "github": "o/r", "vm": {"host": "127.0.0.1"}},
+        )
+        self.store.set_setting(PWW.JOB.format(id=vm_coord["id"]), {
+            "room": GENERAL, "thread": job_root,
+            "content": {"session_id": vm_coord["id"], "room": GENERAL, "thread": job_root, "vm": {"state": "running"}},
+        })
+        vm_tok = self.runner.pewter_mcp.token_for(vm_coord["id"])
+        mine = self.runner.pewter.upload(png, "image/png", "ref.png")
+        elsewhere = self.runner.pewter.upload(b"secret", "text/plain", "other.txt")
+        self.fake_pw.add(GENERAL, "@sylvia:pewter.test", "ref.png", msgtype="m.image", url=mine, info={"size": len(png)},
+                         **{"m.relates_to": {"rel_type": "m.thread", "event_id": job_root}})
+        home = os.path.join(self.tmp, "home")
+        with CP.CredProxy(upstream_auth="", mcp_handler=self.runner.pewter_mcp.handle_call) as proxy, \
+                unittest.mock.patch.dict(os.environ, {"HOME": home}):
+            url = f"{proxy.base_url}/mcp/pewter"
+            ok, txt = PM.call_bridge(url, vm_tok, "pewter_fetch", {"url": mine})
+            self.assertTrue(ok, txt)
+            path = os.path.join(home, "pewter-media", mine.rsplit("/", 1)[1] + ".png")
+            self.assertIn(path, txt)
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), png)
+            ok, txt = PM.call_bridge(url, vm_tok, "pewter_fetch", {"url": elsewhere})   # not in its thread
+            self.assertFalse(ok)
+            self.assertIn("own job thread", txt)
+            ok, txt = PM.call_bridge(url, vm_tok, "pewter_fetch", {"url": "https://example.com/x.png"})
+            self.assertFalse(ok)
 
     def test_restart_persistence_archive_busy_backend_switch_and_tool_exceptions(self):
         import threading as _th
