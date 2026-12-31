@@ -55,6 +55,10 @@ class Api:
             runner.vm_resize_hooks = [*getattr(runner, "vm_resize_hooks", []), self.wake.vm_resized]
             runner.pewter.on_post, runner.pewter.spawn = self.wake.member_posted, self.wake.spawn_peer   # #jobs crews
             runner.pewter.end = self.wake.end_peer
+            runner.vm_gone_hooks = [*getattr(runner, "vm_gone_hooks", []), self.wake.crew_leaves]      # job accounts
+            runner.vm_peer_hooks = [*getattr(runner, "vm_peer_hooks", []), self.wake.accounts.leave]
+            runner.pewter.on_account_failed, runner.pewter.on_account_use = self.wake.accounts.failed, self.wake.accounts.ready
+            self.wake.accounts.sweep()
         self.routes = [
             ("GET", r"/api/models", self.get_models),
             ("GET", r"/api/connections", self.get_connections),
@@ -815,11 +819,14 @@ class Api:
             self.runner.vmjobs.finish_later(sid, me["id"])   # an archived VM job is over: push, delete
         if patch or set(body) != {"archived"}:
             s = self.store.update_session(sid, patch, actor=me["id"])
+        if "archived" in patch:   # a job that is put away: its Pewter account leaves the room, and comes back with it
+            self.wake.accounts.archived(sid)
         if {"notes", "model", "backend"} & set(patch):
             M.changed(self.store, sid, me["id"])
         if {"model", "backend"} & set(patch) and getattr(self, "wake", None) is not None:   # the #jobs card says it too, or
             try:                                                                   # its dropdowns snap back (Mica 12-31)
                 self.wake.job_update(sid, backend=s.get("backend") or "native", model=s["model"])
+                self.wake.accounts.rename(sid)
             except Exception:  # noqa: BLE001 - a card is a nicety
                 pass
         return 200, s
@@ -983,6 +990,7 @@ class Api:
                 return 409, self._discarded(sid)
             if me["kind"] == "human" and s.get("archived"):   # someone is using it again
                 self.store.update_session(sid, {"archived": None}, actor=me["id"])
+                self.wake.accounts.archived(sid)
             running = self.runner.active_turn.get(sid)
             if running and delivery == "steer":
                 # recorded as its own (already ended) turn for client_id dedupe; the item joins the running turn,
@@ -1129,7 +1137,10 @@ class Api:
                     return 503, {"error": "VM jobs aren't set up on this server (config \"vm\")", "reason": "vm_disabled"}
                 out = self.runner.vmjobs.finish(s["id"], me["id"])
                 return (200, {"discarded": True, **out}) if out.get("finished") else (409, out)
-            return err or SW.discard(self.runner, me["id"], s)
+            res = err or SW.discard(self.runner, me["id"], s)
+        if res[0] == 200:
+            self.wake.accounts.leave(sid)
+        return res
 
     def post_sandbox(self, me, body, q, sid):
         """{on: true, allow_dirty?, allow_processes?} / {on: false, discard?}: start or stop sandboxing a live session (switch.py)."""

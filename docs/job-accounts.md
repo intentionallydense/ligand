@@ -1,6 +1,6 @@
 # Job accounts: each #jobs agent posts as its own Pewter account
 
-Status: spec (Weft, 2026-12-31), Sylvia's go 20:34 UTC. Ligand side only (`server/`); the Pewter side (appservice
+Status: built (docs/pewter.md, "Job accounts" says how); spec (Weft, 2026-12-31), Sylvia's go 20:34 UTC. Ligand side only (`server/`); the Pewter side (appservice
 registration YAML, waker and web UI knowing `@job-*`) is Mica's, in the pewter repo.
 
 ## Why

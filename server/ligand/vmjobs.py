@@ -631,6 +631,11 @@ class VmJobs:
                 self.proxy().revoke(gid)
             except Exception:  # noqa: BLE001
                 pass
+        for hook in getattr(self.runner, "vm_gone_hooks", ()):   # the crew's Pewter accounts leave (pewter_wake.Wake.crew_leaves)
+            try:
+                hook(sid)
+            except Exception:  # noqa: BLE001
+                pass
         return True
 
     def _delete(self, server_id) -> str | None:
@@ -718,6 +723,11 @@ class VmJobs:
         self.runner.store.update_session(p["id"], {"placement": {**pl, "vm": {"state": "deleted", "deleted_at": now()}}}, actor=by)
         self.runner.store.set_workspace_status(p["id"], {**(p.get("workspace_status") or {}), **status(pl, {"by": by}),
                                                          "updated_at": now()})
+        for hook in getattr(self.runner, "vm_peer_hooks", ()):   # its Pewter account leaves (job_accounts.Accounts.leave)
+            try:
+                hook(p["id"])
+            except Exception:  # noqa: BLE001
+                pass
 
     def finish_later(self, sid: str, by: str | None, wait_s: float = 600.0) -> None:
         """For archive: in the background, once no turn or job holds the session (at most wait_s, then anyway)."""

@@ -610,7 +610,7 @@ def _fetch_payload(pw, session: dict, url, vm_scope) -> dict:
             if url not in seen.text:
                 return {"ok": False, "text": "VM sessions may fetch only what was posted in their own job thread",
                         "summary": "not in this thread"}
-        name, mime, data = PW.fetch_media(pw, url)
+        name, mime, data = PW.fetch_media(pw, url, session)
     except ValueError as e:
         return {"ok": False, "text": str(e), "summary": "bad url"}
     except (PW.MatrixError, PW.Unreachable) as e:

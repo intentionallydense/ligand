@@ -44,6 +44,7 @@ MXID = re.compile(r"(?<![\w@])@[a-z0-9._=/+-]+:[A-Za-z0-9.-]+(?::\d+)?")
 SHORT = re.compile(r"(?<![\w@])@([a-z0-9._=/+-]+)(?![\w:-])")
 ROOM = re.compile(r"^[!#]?[^\s/]{1,255}$")
 PROJECT = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")   # the <name> in @ligand:<name>
+AS_PREFIX = re.compile(r"^[a-z][a-z0-9-]{0,30}-$")     # pewter.appservice.prefix: the accounts @<prefix>* are ligand's own
 
 
 def clean(s) -> str:
@@ -94,6 +95,16 @@ class Pewter:
         self.on_post = None
         self.spawn = None
         self.end = None
+        # job accounts (job_accounts.py, docs/job-accounts.md): an appservice whose users @<prefix>* the #jobs agents post as
+        self.on_account_failed = None
+        self.on_account_use = None
+        a = config.get("appservice")
+        if a is not None and not (isinstance(a, dict) and set(a) <= {"token", "prefix"} and isinstance(a.get("token"), str)
+                                  and a["token"].partition(":")[0] in ("file", "env", "secret")
+                                  and isinstance(a.get("prefix", "job-"), str) and AS_PREFIX.match(a.get("prefix", "job-"))):
+            raise ValueError('config pewter.appservice must be {"token": "file:/path" | "env:NAME" | "secret:NAME", "prefix"?: "job-"} '
+                             '(prefix: lowercase letters, digits and -, ending in -)')
+        self.appservice: dict | None = {"prefix": "job-", **a} if a is not None else None
         self.owner = config.get("owner")
         if self.owner is not None and not isinstance(self.owner, str):
             raise ValueError("config pewter.owner must be a participant handle")
@@ -110,11 +121,90 @@ class Pewter:
         from .provider import _read_key   # read at each call: a rotated token works without a restart
         return _read_key(self.token_spec)
 
-    def call(self, method: str, path: str, body=None, params=None) -> dict:
+    def _as_token(self) -> str:
+        """The appservice's token, for this process only: it can post as every job. An error never quotes it."""
+        from .provider import _read_key
+        try:
+            tok = _read_key(self.appservice["token"])
+        except Exception as e:  # noqa: BLE001 - one kind of failure for the callers: fall back to ligand's account
+            raise MatrixError(0, "LIGAND_APPSERVICE", f"can't read the appservice token ({type(e).__name__})") from None
+        if not re.fullmatch(r"[\x21-\x7e]+", tok):   # http.client would put a bad header's value in its error
+            raise MatrixError(0, "LIGAND_APPSERVICE", "the appservice token is empty or malformed")
+        return tok
+
+    def _auth(self, as_user: str | None) -> tuple[str, dict]:
+        """(token, query parameters): ligand's own account, or the appservice's identity assertion for a job account."""
+        if as_user is None:
+            return self._token(), {}
+        if not self.is_job_user(as_user):
+            raise ValueError("not one of the appservice's users")
+        return self._as_token(), {"user_id": as_user}
+
+    @property
+    def server_name(self) -> str:
+        return self.user_id.split(":", 1)[1]
+
+    def is_job_user(self, uid) -> bool:
+        if not self.appservice or not isinstance(uid, str):
+            return False
+        local, _, server = uid.partition(":")
+        return local.startswith("@" + self.appservice["prefix"]) and server == self.server_name
+
+    def owns(self, uid) -> bool:
+        """Is this sender ligand itself: its account, any job account, or the appservice's own (`@job`, the prefix without its
+        `-`)? Their messages never wake anything from outside."""
+        return uid == self.user_id or self.is_job_user(uid) \
+            or bool(self.appservice) and uid == f"@{self.appservice['prefix'][:-1]}:{self.server_name}"
+
+    def register(self, local: str) -> None:
+        """Make the appservice user, if it isn't there. inhibit_login: no access token is made that nobody would keep."""
+        try:
+            self._send("POST", "/register", {"type": "m.login.application_service", "username": local, "inhibit_login": True},
+                       None, self._as_token())
+        except MatrixError as e:
+            if e.errcode != "M_USER_IN_USE":
+                raise
+
+    def set_display_name(self, uid: str, name: str) -> None:
+        self.call("PUT", f"/profile/{q(uid)}/displayname", {"displayname": name}, as_user=uid)
+
+    def as_author(self, session: dict, room: str | None, do):
+        """(do(author), author or None, why not the session's own account or None). `author` is the session's job account
+        in the job's own room (room None: anywhere), else None = ligand's. If Pewter won't have the job account do it, it is
+        done as ligand and the job's thread is told. Only for a refusal (400, 401, 403, 404, no token): after a 5xx the post may be in
+        the room already, and a rate or size limit isn't about the account. Those are errors for the agent."""
+        uid = session.get("pewter_user")
+        if not uid:
+            return do(None), None, None
+        if room is not None and room != session.get("pewter_room"):   # the account is only in the job's room
+            return do(None), None, f"{uid} is only in the job's own room"
+        if self.on_account_use and (why := self.on_account_use(session)):     # out of the room: no use trying
+            return do(None), None, why
+        try:
+            if not self.is_job_user(uid):
+                raise MatrixError(0, "LIGAND_APPSERVICE", "the appservice isn't set up here any more")
+            return do(uid), uid, None
+        except MatrixError as e:
+            if e.status not in (0, 400, 401, 403, 404):
+                raise
+            why = str(e)[:300]
+        out = do(None)
+        if self.on_account_failed:
+            try:
+                self.on_account_failed(session, why)
+            except Exception:  # noqa: BLE001 - what was asked for is done, and its result says how
+                pass
+        return out, None, why
+
+    def call(self, method: str, path: str, body=None, params=None, as_user: str | None = None) -> dict:
+        token, who = self._auth(as_user)
+        return self._send(method, path, body, {**(params or {}), **who}, token)
+
+    def _send(self, method: str, path: str, body, params, token: str) -> dict:
         params = {k: v for k, v in (params or {}).items() if v is not None}
         url = self.hs + "/_matrix/client/v3" + path + ("?" + urllib.parse.urlencode(params) if params else "")
         req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(), method=method,
-                                     headers={"Authorization": "Bearer " + self._token(), "Content-Type": "application/json",
+                                     headers={"Authorization": "Bearer " + token, "Content-Type": "application/json",
                                               "User-Agent": "ligand/0.1"})
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
@@ -131,10 +221,11 @@ class Pewter:
         except (urllib.error.URLError, OSError) as e:
             raise Unreachable(f"can't reach Pewter ({self.hs}): {getattr(e, 'reason', e)}") from None
 
-    def upload(self, data: bytes, content_type: str, filename: str) -> str:
-        url = self.hs + "/_matrix/media/v3/upload?" + urllib.parse.urlencode({"filename": filename})
+    def upload(self, data: bytes, content_type: str, filename: str, as_user: str | None = None) -> str:
+        token, who = self._auth(as_user)
+        url = self.hs + "/_matrix/media/v3/upload?" + urllib.parse.urlencode({"filename": filename, **who})
         req = urllib.request.Request(url, data=data, method="POST",
-                                     headers={"Authorization": "Bearer " + self._token(),
+                                     headers={"Authorization": "Bearer " + token,
                                               "Content-Type": content_type,
                                               "Content-Length": str(len(data)),
                                               "User-Agent": "ligand/0.1"})
@@ -156,13 +247,15 @@ class Pewter:
         except (urllib.error.URLError, OSError) as e:
             raise Unreachable(f"can't reach Pewter ({self.hs}): {getattr(e, 'reason', e)}") from None
 
-    def download(self, mxc: str, most: int = FETCH_MAX) -> tuple[bytes, str]:
+    def download(self, mxc: str, most: int = FETCH_MAX, as_user: str | None = None) -> tuple[bytes, str]:
         """An mxc:// media's bytes and content type (authenticated media, Matrix v1.11)."""
         m = MXC_RE.fullmatch(mxc or "")
         if not m:
             raise ValueError("not an mxc:// URL")
-        url = f"{self.hs}/_matrix/client/v1/media/download/{q(m.group(1))}/{q(m.group(2))}"
-        req = urllib.request.Request(url, headers={"Authorization": "Bearer " + self._token(), "User-Agent": "ligand/0.1"})
+        token, who = self._auth(as_user)
+        url = f"{self.hs}/_matrix/client/v1/media/download/{q(m.group(1))}/{q(m.group(2))}" \
+            + ("?" + urllib.parse.urlencode(who) if who else "")
+        req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token, "User-Agent": "ligand/0.1"})
         try:
             with urllib.request.urlopen(req, timeout=UPLOAD_TIMEOUT) as r:
                 data = r.read(most + 1)
@@ -225,8 +318,8 @@ class Pewter:
                     raise
         return self.messages(room, direction="b", limit=limit)["chunk"][::-1]
 
-    def mark_read(self, room: str, event_id: str) -> None:
-        self.call("POST", f"/rooms/{q(room)}/read_markers", {"m.fully_read": event_id, "m.read": event_id})
+    def mark_read(self, room: str, event_id: str, as_user: str | None = None) -> None:
+        self.call("POST", f"/rooms/{q(room)}/read_markers", {"m.fully_read": event_id, "m.read": event_id}, as_user=as_user)
 
     def label(self, room: str) -> str:
         a = self.state(room, "m.room.canonical_alias")
@@ -301,10 +394,11 @@ def _show(ev) -> str:
     return f"{head}\n{clean(c.get('body', ''))}\n"
 
 
-def _visible(ev, me: str | None = None) -> bool:
+def _visible(ev, pw: "Pewter | None" = None) -> bool:
+    """A message to show; with `pw`, only others' (not ligand's own, job accounts included)."""
     c = ev.get("content", {})
     return (ev.get("type") == "m.room.message" and "body" in c and (c.get("m.relates_to") or {}).get("rel_type") != "m.replace"
-            and ev.get("sender") != me)
+            and not (pw and pw.owns(ev.get("sender"))))
 
 
 def _room_arg(room) -> str | None:
@@ -350,12 +444,13 @@ def pewter_read(pw: Pewter, session: dict, room: str = "", since: str | None = N
                               f"{more}]\n\n" + "\n".join(shown), f"{len(shown)} message(s) in {name}")
 
 
-def fetch_media(pw: "Pewter", url: str) -> tuple[str, str, bytes]:
-    """(file name, mime, bytes) of a Pewter media URL. ValueError says why not."""
+def fetch_media(pw: "Pewter", url: str, session: dict | None = None) -> tuple[str, str, bytes]:
+    """(file name, mime, bytes) of a Pewter media URL, fetched as the session's own account if it has one. ValueError
+    says why not."""
     if not isinstance(url, str) or not MXC_RE.fullmatch(url.strip()):
         raise ValueError("url: the mxc://server/id of an image or file, as pewter_read shows it ([image: name size ... mxc://...])")
     url = url.strip()
-    data, ctype = pw.download(url)
+    (data, ctype), _, _ = pw.as_author(session or {}, None, lambda who: pw.download(url, as_user=who))
     if not data:
         raise ValueError("the file is empty")
     mime = media.sniff(data) or ctype or "application/octet-stream"
@@ -368,10 +463,23 @@ def fetch_media(pw: "Pewter", url: str) -> tuple[str, str, bytes]:
 def pewter_fetch(pw: Pewter, session: dict, url: str = "") -> T.ToolResult:
     """Reached only where nothing better is set up (native sessions show it, MCP sessions save it: loop / pewter_mcp)."""
     try:
-        name, mime, data = fetch_media(pw, url)
+        name, mime, data = fetch_media(pw, url, session)
     except ValueError as e:
         return T.ToolResult(False, str(e), "bad url")
     return T.ToolResult(True, f"{url}: {mime}, {len(data)} bytes ({name}); this session can't open it here", "fetched")
+
+
+def _named(session: dict) -> str:
+    """The name in front of what a job's agent posts as @ligand: a peer's name, else the session's handle."""
+    name = (session.get("crew") or {}).get("name")
+    return name if name and name != "coordinator" else session.get("handle") or name or "job"
+
+
+def _unprefixed(session: dict, text: str) -> str:
+    """The text without `name:` in front (models imitate the old way): the account says who it is."""
+    names = {n for n in ((session.get("crew") or {}).get("name"), session.get("handle")) if n}
+    m = re.match(r"\s*\**(" + "|".join(map(re.escape, sorted(names))) + r")\**:\**\s+(?=\S)", text, re.I) if names else None
+    return text[m.end():] if m else text
 
 
 @_guard
@@ -424,7 +532,6 @@ def pewter_post(
             head = data[:1024].lstrip()
             if head.startswith((b"<svg", b"<?xml")) and b"<svg" in head:
                 mime = "image/svg+xml"
-        mxc = pw.upload(data, mime, fname)
         msgtype = MEDIA_TYPES.get(mime.split("/", 1)[0], "m.file")
         info: dict[str, object] = {"mimetype": mime, "size": int(len(data))}
         if msgtype == "m.image" and (wh := media.dimensions(data, mime)):
@@ -434,12 +541,10 @@ def pewter_post(
             "msgtype": msgtype,
             "body": caption or fname,
             "filename": fname,
-            "url": mxc,
             "info": info,
             "m.mentions": pw.mentions(r, caption) if caption else {"user_ids": []},
             "net.intentiondense.ligand": meta,
         }
-        mline = _media_line(content)
     else:
         content = {
             "msgtype": "m.text",
@@ -452,9 +557,27 @@ def pewter_post(
     if thread:
         content["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread, "is_falling_back": True,
                                    "m.in_reply_to": {"event_id": thread}}
-    # the txn id makes a retry by the HTTP layer the same event, not a second one
-    eid = pw.call("PUT", f"/rooms/{q(r)}/send/m.room.message/{uuid.uuid4().hex}", content)["event_id"]
-    pw.mark_read(r, eid)
+    own = bool(session.get("pewter_user"))   # a #jobs agent with an account of its own (job_accounts.py)
+
+    def send(who: str | None) -> tuple[str, dict]:
+        c = content
+        if own:
+            said = _unprefixed(session, text)
+            if who is None:
+                said = f"{_named(session)}: {said if said.strip() else content['body']}"
+            c = {**content, "body": said if said.strip() else content["body"]}
+        if _file_data is not None:
+            c["url"] = pw.upload(data, mime, fname, as_user=who)
+        # the txn id makes a retry by the HTTP layer the same event, not a second one
+        return pw.call("PUT", f"/rooms/{q(r)}/send/m.room.message/{uuid.uuid4().hex}", c, as_user=who)["event_id"], c
+    (eid, sent), who, why = pw.as_author(session, r, send)
+    if _file_data is not None:
+        mline = _media_line(sent)
+    try:
+        pw.mark_read(r, eid, as_user=who)
+    except (MatrixError, Unreachable):
+        if not own:
+            raise   # (for a job's agent the post is what counts: told "failed", it would post again)
     if pw.on_post:
         try:
             note = f"{mline}\n{text}" if (mline and text.strip()) else (mline or text)
@@ -463,7 +586,8 @@ def pewter_post(
             pass
     name = pw.label(r)
     extra = f" {mline}" if mline else ""
-    return T.ToolResult(True, f"posted {eid}{extra} in {name} [{r}]" + (f", in thread {thread}" if thread else ""), f"posted in {name}")
+    return T.ToolResult(True, f"posted {eid}{extra} in {name} [{r}]" + (f", in thread {thread}" if thread else "")
+                        + (f", as {who}" if who else f", as @ligand with your name in front ({why})" if why else ""), f"posted in {name}")
 
 
 @_guard
@@ -484,7 +608,7 @@ def pewter_inbox(pw: Pewter, session: dict) -> T.ToolResult:
             continue
         marker = (pw.account_data("m.fully_read", r) or {}).get("event_id")
         evs = pw.after(r, marker, INBOX_MAX if marker else 10)   # no marker yet (a new room): the latest few
-        new = [e for e in evs if _visible(e, me)]
+        new = [e for e in evs if _visible(e, pw)]
         if evs:
             pw.mark_read(r, evs[-1]["event_id"])
         if new:
