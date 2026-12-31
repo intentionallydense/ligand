@@ -554,7 +554,9 @@ class Wake:
                     "participants": list(s.get("participants") or [s["owner"], s["agent"]]), "agent": s["agent"],
                     "model": s["model"], "placement": placement, "mode": s.get("mode", "bypass"), "grants": [],
                     "state": "idle", "backoff_until": None, "created": t, "updated": t,
-                    "crew": {"job": sid, "name": name}, "workspace_status": None}
+                    "crew": {"job": sid, "name": name}, "workspace_status": None,
+                    # the coordinator's backend: its agent is the one installed on this VM (Mica 12-31)
+                    **({"backend": s["backend"]} if s.get("backend") and s["backend"] != "native" else {})}
             peer["workspace_status"] = merge_status(None, {**vm_status(placement), "error": None}, t)
             peer = self.store.create_session(peer, s["owner"])
             if not isinstance(crew, dict):

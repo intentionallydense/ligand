@@ -884,10 +884,18 @@ class Crew(VmWake):
         self.assertEqual(peer["placement"]["peer_of"], sid)
         self.assertEqual((peer["placement"]["root"], peer["placement"]["branch"]), ("/root/ws/r-scout", f"ligand/{sid}-scout"))
         self.assertNotIn("server_id", peer["placement"])                       # a peer can never delete the VM
+        self.assertNotIn("backend", peer)                                       # native, as its coordinator
         self.assertEqual(self.store.session(sid)["crew"], {"job": sid, "name": "coordinator"})
         self.settle(peer["id"])
         self.assertIn("look around", self.user_messages(peer["id"])[0]["text"])
         self.assertEqual(self.job_states(root)[-1]["members"][0]["state"], "idle")   # its turn ended
+
+    def test_peer_takes_the_coordinators_backend(self):
+        sid, root = self.coordinator()
+        self.store.update_session(sid, {"backend": "claude-code"})
+        self.assertTrue(self.spawn(sid).ok)
+        peer = self.store.session(self.job_states(root)[-1]["members"][0]["session"])
+        self.assertEqual(peer["backend"], "claude-code")    # the agent on this VM (Mica 12-31)
 
     def test_refusals(self):
         sid, _ = self.coordinator()

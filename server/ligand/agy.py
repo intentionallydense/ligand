@@ -389,7 +389,8 @@ class Driver:
 
     def run_turn(self, session: dict, turn: dict, cancel: threading.Event) -> None:
         r, st, sid, agent = self.runner, self.runner.store, session["id"], session["agent"]
-        if (session.get("placement") or {}).get("kind") == "sandbox":
+        pl = session.get("placement") or {}
+        if pl.get("kind") == "sandbox" and pl.get("workspace") != "vm":   # a VM is not bwrap: the agent runs there (Mica 12-31)
             st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text":
                         "the Antigravity backend doesn't run in sandboxed sessions yet"})
             r.failed[sid] = "error"

@@ -170,3 +170,8 @@ of tin's `~/.claude` could break tin's login: a long-lived `claude setup-token` 
 (read by the server, into the VM's 0600 env file as `CLAUDE_CODE_OAUTH_TOKEN`, with `IS_SANDBOX=1` for bypass as root).
 The driver's long-lived process is a background job whose FIFO stays here: `tools.job_start` makes ssh's stdin the FIFO.
 Tried on a real VM first (agy: init, session, a tool call; cc: installer 10 s, 2.1.358).
+Trust (Mica's audit 12-31): the agent runs as root in bypass mode on the VM, so it can read `/run/ligand.env` (the
+proxy token, Claude Code's setup-token) and `/run/agy`: a VM job on an untrusted repo exposes those to whatever the
+repo makes the agent run. Known gap: cc / agy don't have ligand's Pewter tools yet (no MCP server), so in a #jobs
+thread they can't read or post; their work shows in ligand's session view (Mica is writing a stdio MCP shim that goes
+back through the job's reverse tunnel, so Pewter's token stays off the VM).
