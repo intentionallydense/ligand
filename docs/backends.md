@@ -192,10 +192,13 @@ itself, all unsandboxed `claude-code` / `agy` sessions share the single worker U
 `~/.claude` and `~/.t3` above), so a `tin` session could read another `tin` session's `<job_dir>/mcp-*.json`.
 
 ## Agent preamble (Sylvia 12-31)
-Config `agent_preamble` (a path, e.g. `~/.agents/PREAMBLE.md`) names a Markdown file whose text goes before the first
-message of every new Claude Code and Antigravity session, followed by a `---` line. Sylvia's use: what LLMs have
-already done, so agents calibrate their self-models. It is read when the session's first message is sent (edits apply
-to the next new session, no restart), on tin as the session user, with the news digest's rules (a plain file at that
-path, at most 64 KB); unset, missing or unreadable means no preamble, never a failed turn. It is sent once: a resumed or
-long conversation doesn't get it again, and Claude Code's own compaction may summarise it. Native sessions have
-`LIGAND.md` (house rules) for the same purpose and don't get it.
+Config `agent_preamble` (a path, e.g. `~/.agents/PREAMBLE.md`) names a Markdown file for every Claude Code and
+Antigravity session. Sylvia's use: what LLMs have already done, so agents calibrate their self-models, and how to use
+Pewter. It is read on tin as the session user, with the news digest's rules (a plain file at that path, at most 64 KB);
+unset, missing or unreadable means no preamble, never a failed turn. Edits apply without a restart.
+- Claude Code: `--append-system-prompt` at every process start (tin and VM alike), so it is part of the system prompt,
+  like a CLAUDE.md (Sylvia's suggestion), and compaction never drops it. Not a CLAUDE.md file: on tin
+  `~/.claude/CLAUDE.md` is already LIGAND.md, and a fresh VM has none.
+- Antigravity: before the first prompt of the session, followed by a `---` line (once; it isn't known yet whether agy
+  reads a GEMINI.md from its `--gemini-dir`).
+- Native sessions have `LIGAND.md` (house rules) for the same purpose and don't get it.

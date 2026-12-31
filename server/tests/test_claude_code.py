@@ -22,6 +22,7 @@ a = sys.argv[1:]
 assert "--input-format" in a and a[a.index("--input-format") + 1] == "stream-json"
 model = a[a.index("--model") + 1]
 resume = a[a.index("--resume") + 1] if "--resume" in a else None
+sysp = a[a.index("--append-system-prompt") + 1] if "--append-system-prompt" in a else None
 def out(o):
     print(json.dumps(o), flush=True)
 sid = resume or "cc-sess-1"
@@ -51,7 +52,7 @@ for raw in sys.stdin:
     out({"type": "user", "session_id": sid, "message": {"content": [
         {"type": "tool_result", "tool_use_id": "toolu_%d" % n, "content": [{"type": "text", "text": "a.txt\nb.txt"}]}]}})
     out({"type": "assistant", "session_id": sid, "message": {"content": [
-        {"type": "text", "text": "you said: %s (pid %d, message %d%s)" % (prompt, os.getpid(), n,
+        {"type": "text", "text": ("[sys: %s] " % sysp if sysp else "") + "you said: %s (pid %d, message %d%s)" % (prompt, os.getpid(), n,
                                                                          ", resumed " + resume if resume else "")}]}})
     out({"type": "result", "subtype": "success", "is_error": False, "session_id": sid, "result": "done",
          "total_cost_usd": 0.0123, "num_turns": 2,
@@ -137,8 +138,9 @@ class ClaudeCodeBackend(unittest.TestCase):
         self.assertNotIn(f"pid {pid}", self.replies(s["id"])[-1])
         self.runner.cc.stop(s["id"])
 
-    def test_agent_preamble_once(self):
-        """config agent_preamble: the file's text goes before the first message only; edits apply to new sessions."""
+    def test_agent_preamble_in_system_prompt(self):
+        """config agent_preamble: appended to Claude Code's system prompt at every process start (so compaction keeps
+        it); the user's messages are untouched; a missing file means no flag."""
         pre = os.path.join(self.tmp, "PREAMBLE.md")
         with open(pre, "w") as f:
             f.write("LLMs have proved theorems.\n")
@@ -146,17 +148,14 @@ class ClaudeCodeBackend(unittest.TestCase):
         s = self.session()
         self.say(s["id"], "hello there")
         self.idle(s["id"])
-        self.assertRegex(self.replies(s["id"])[1], r"(?s)^you said: LLMs have proved theorems\.\n\n---\n\nhello there \(pid")
-        self.say(s["id"], "again")
-        self.idle(s["id"])
-        self.assertRegex(self.replies(s["id"])[-1], r"^you said: again \(pid")
+        self.assertRegex(self.replies(s["id"])[1], r"^\[sys: LLMs have proved theorems\.\] you said: hello there \(pid")
         self.runner.cc.stop(s["id"])
-        self.runner.preamble_path = os.path.join(self.tmp, "missing.md")    # no file: no preamble, no failure
-        s2 = self.session()
-        self.say(s2["id"], "hi")
-        self.idle(s2["id"])
-        self.assertRegex(self.replies(s2["id"])[-1], r"^you said: hi \(pid")
-        self.runner.cc.stop(s2["id"])
+        self.say(s["id"], "again")          # a new process resumes the session: still in its system prompt
+        self.idle(s["id"])
+        self.assertRegex(self.replies(s["id"])[-1], r"^\[sys: LLMs have proved theorems\.\] you said: again \(pid \d+, message 1, resumed")
+        self.runner.cc.stop(s["id"])
+        self.runner.preamble_path = os.path.join(self.tmp, "missing.md")
+        self.assertNotIn("--append-system-prompt", self.runner.cc.command(self.store.session(s["id"])))
 
     def test_failure_is_shown(self):
         s = self.session()

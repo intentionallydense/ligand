@@ -120,6 +120,9 @@ class Driver:
                 "--model", session["model"], "--permission-mode", "bypassPermissions", *self.extra]
         if mcp_config:
             argv += ["--mcp-config", mcp_config]
+        pre = self.runner.agent_preamble()   # config agent_preamble: in the system prompt, so compaction never drops it
+        if pre:
+            argv += ["--append-system-prompt", pre]
         if cc.get("session_id"):
             argv += ["--resume", cc["session_id"]]
         return " ".join(shlex.quote(a) for a in argv)
@@ -199,14 +202,8 @@ class Driver:
         jdir, ctx, started = r.jobs.job_dir(sid), r.tool_ctx(session), now()
         state = {"calls": {}, "result": None, "stray": [], "model": session["model"], "sent": 0}
 
-        first = not (session.get("cc") or {}).get("seen") and not (session.get("cc") or {}).get("session_id")
-
         def send(items) -> bool:
-            nonlocal first
             text = "\n\n".join(t for t in (_input_text(i) for i in items) if t.strip())
-            if text and first:   # config agent_preamble, once, at the very start of this Claude Code conversation
-                pre = r.agent_preamble()
-                text, first = (f"{pre}\n\n---\n\n{text}" if pre else text), False
             if text:
                 w = r.executor("job_write", {"dir": jdir, "job": jid, "data": self.user_line(text)}, ctx)
                 if not w.ok:      # a write that timed out may have left half a line in the pipe: never write after it
