@@ -55,6 +55,9 @@ class WakeFake(Fake):
                 return 403, {"errcode": "M_FORBIDDEN", "error": "you don't have permission to post that to the room"}
             self.puts.append((parts[2], parts[4], parts[5], body))
             return 200, {"event_id": f"$state{len(self.puts)}"}
+        if method == "GET" and len(parts) == 6 and parts[3] == "state" and parts[4] == "m.room.pinned_events":   # the last pins put
+            put = [c for r, t, k, c in self.puts if (r, t, k) == (parts[2], parts[4], parts[5])]
+            return (200, put[-1]) if put else (404, {"errcode": "M_NOT_FOUND", "error": "no state"})
         if len(parts) == 4 and parts[1] == "rooms" and parts[3] == "state" and parts[2] in self.state:
             return 200, self.state[parts[2]]
         if len(parts) == 5 and parts[1] == "rooms" and parts[3] == "event":
@@ -415,6 +418,26 @@ class JobState(Base):
             time.sleep(0.02)
         self.assertGreaterEqual(len(failed), 2)                               # at the start and after the turn: logged
         self.assertEqual((failed[0]["session"], failed[0]["room"]), (sid, GENERAL))
+        self.assertNotIn(TOKEN, json.dumps(failed))
+
+    def test_a_new_job_is_pinned_once(self):
+        """Sylvia 12-31: however a job was launched, its root is pinned in the room, next to what was pinned before."""
+        pins = lambda: [c["pinned"] for r, t, k, c in self.fake.puts if (r, t, k) == (GENERAL, "m.room.pinned_events", "")]  # noqa: E731
+        first = self.say(MICA, "@ligand:ligand one")
+        sid = self.wake(first)[1]["results"][0]["session"]
+        self.assertEqual(pins(), [[first]])
+        self.settle(sid)
+        self.wake(self.say(MICA, "@ligand:ligand more", thread=first))      # a resume pins nothing again
+        second = self.say(MICA, "@ligand:ligand two")
+        self.wake(second)
+        self.assertEqual(pins(), [[first], [first, second]])
+
+    def test_a_refused_pin_doesnt_stop_the_job(self):
+        self.fake.state_forbidden = True
+        root = self.say(MICA, "@ligand:ligand go")
+        self.assertEqual(self.wake(root)[1]["results"][0]["result"], "started")
+        failed = [d for _, t, _, d in self.store.events_after(0, limit=10000) if t == "pewter.pin_failed"]
+        self.assertEqual([(d["room"], d["thread"]) for d in failed], [(GENERAL, root)])
         self.assertNotIn(TOKEN, json.dumps(failed))
 
     def test_sessions_not_from_pewter_write_nothing(self):

@@ -442,6 +442,7 @@ class Wake:
             "state": "running", "started_at": t, "updated_at": t, "room": room, "thread": root}}, actor=me["id"])
         uid = self.accounts.open(new["id"], room, root)
         self.job_update(new["id"], **({"mxid": uid} if uid else {}))
+        self.pin(room, root)
         if uid:
             new = self.store.session(new["id"])
             text += f" You post there as your own Pewter account, {uid}: no need to put a name in front."
@@ -563,6 +564,21 @@ class Wake:
         s = self.store.session(sid)
         if s and isinstance(self.store.setting(JOB.format(id=sid)), dict):
             self.job_update(sid, vm=vm_card(s))
+
+    def pin(self, room: str, root: str) -> None:
+        """Pin a new job's root in the room (m.room.pinned_events), however it was launched: web and `pewter post --vm` pin
+        on their side, other launches didn't (Sylvia 12-31: a job that doesn't show up top looks like it never started).
+        Best effort, like the card: ligand has power 50 in #jobs, which pinning needs."""
+        pw = self.runner.pewter
+        if pw is None:
+            return
+        try:
+            with self._lock("pins:" + room):
+                cur = list((pw.state(room, "m.room.pinned_events") or {}).get("pinned") or [])
+                if root not in cur:
+                    pw.call("PUT", f"/rooms/{PW.q(room)}/state/m.room.pinned_events/", {"pinned": cur + [root]})
+        except Exception as x:  # noqa: BLE001 - an unpinned job still runs
+            self.store.emit("pewter.pin_failed", {"room": room, "thread": root, "reason": f"{type(x).__name__}: {x}"[:200]})
 
     def job_update(self, target: str, **patch) -> None:
         """Merge `patch` into the job's state event and PUT it into the room, with ligand's own token. Best effort: Pewter

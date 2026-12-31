@@ -14,6 +14,7 @@ import time
 
 from . import memory as M
 from .store import new_id, now
+from .vmjobs import is_vm
 
 DELAY = 2.0              # seconds an idle session waits for more posts before it wakes: a burst is one notice
 RETRY = 5.0              # ... and after which it is tried again when it couldn't be woken (rate limit, a merge)
@@ -60,18 +61,22 @@ class Delivery:
             self._later(sid, DELAY)
 
     def _again(self, t: dict) -> None:
+        """A VM job's turns (coordinator and peers) begin again whatever woke them: nobody is watching a job's crew to
+        restart it by hand, and a switch of tin would otherwise leave every worker standing (12-31, the Balatro swarm)."""
         r, st, sid = self.runner, self.store, t["session"]
         with r.lock:
             s = st.session(sid)
-            if t.get("wake") != "board" or t.get("again") or not s or s.get("archived") or s["state"] == "ended" or sid in r.active \
-                    or sid in r.held or r.jobs.wake_blocked(sid, but=t["id"]):
+            vm = is_vm(s)
+            if (t.get("wake") != "board" and not vm) or t.get("again") or not s or s.get("archived") or s["state"] == "ended" \
+                    or sid in r.active or sid in r.held or r.jobs.wake_blocked(sid, but=t["id"]):
                 return
             new = st.create_turn({"id": new_id("trn"), "session": sid, "actor": s["agent"], "client_id": None, "started": now(),
-                                  "ended": None, "wake": "board", "again": True})
+                                  "ended": None, "wake": t.get("wake"), "again": True})
             live = M.live(st.items(sid))
-            person = any(i["turn"] == t["id"] and i.get("kind") == "board" and i.get("person") for i in live)
+            humans = {p["id"] for p in st.participants() if p["kind"] == "human"}
+            person = any(i["turn"] == t["id"] and r.jobs._from_person(i, humans) for i in live)
             said = [i for i in live if i["type"] in ("message", "tool_call", "tool_result") or i.get("kind") in ("job", "board", "late")]
-            if person or said and said[-1]["type"] == "message" and said[-1].get("role") == "assistant":
+            if vm or person or said and said[-1]["type"] == "message" and said[-1].get("role") == "assistant":
                 # a request can't end with the model's own words, and she is owed an answer
                 st.add_item(sid, new["id"], s["agent"], "notice", {"kind": "late", "asked": person,
                                                                    "text": "ligand restarted while you were working: go on with what you haven't finished."})

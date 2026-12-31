@@ -465,6 +465,49 @@ class Delivery(unittest.TestCase):
             self.assertEqual((len(self.model.seen), self.model.seen[0][-1]["role"]), (tries, "user"))
             self.assertIn("ligand restarted", str(self.model.seen[0][-1]))
 
+    def cut_any(self, b, wake, *items):
+        """A turn of b woken by `wake` (None: a person), with these items, cut off by a restart; start_turn recorded, not run."""
+        t = self.st.create_turn({"id": new_id("trn"), "session": b["id"], "actor": b["agent"], "client_id": None, "started": now(), "ended": None, "wake": wake})
+        for type_, body in items:
+            self.st.add_item(b["id"], t["id"], b["agent"], type_, body)
+        self.st.recover()
+        started = []
+        with mock.patch.object(self.r, "start_turn", lambda sid, turn: started.append((sid, turn))):
+            self.r.delivery.resume()
+        return started
+
+    def vm(self, **pl):
+        return self.session(placement={"kind": "sandbox", "workspace": "vm", "path": self.d, "source": self.d, "root": self.d, "branch": "x", **pl})
+
+    def test_a_vm_jobs_cut_turns_begin_again_whatever_woke_them(self):
+        """12-31: a tin switch left a swarm's four peers standing until Sylvia restarted each by hand."""
+        for wake, pl in ((None, {}), ("job", {}), (None, {"peer_of": "ses_x"})):
+            b = self.vm(**pl)
+            started = self.cut_any(b, wake, ("message", {"role": "user", "text": "go"}), ("tool_call", {"name": "bash", "call_id": "c", "args": {}}))
+            self.assertEqual([sid for sid, _ in started], [b["id"]])
+            self.assertTrue(started[0][1]["again"])
+            notes = [i for i in self.st.items(b["id"]) if i["turn"] == started[0][1]["id"]]
+            self.assertIn("ligand restarted while you were working", str(notes))
+            # once: the turn begun again is itself cut off by the next restart, and stays so
+            self.assertEqual(self.cut_again(b), [])
+
+    def cut_again(self, b):
+        self.st.recover()
+        started = []
+        with mock.patch.object(self.r, "start_turn", lambda sid, turn: started.append((sid, turn))):
+            self.r.delivery.resume()
+        return [x for x in started if x[0] == b["id"]]
+
+    def test_other_cut_turns_still_dont(self):
+        self.assertEqual(self.cut_any(self.session(), None, ("message", {"role": "user", "text": "go"})), [])
+        self.assertEqual(self.cut_any(self.sandboxed(), "job", ("message", {"role": "user", "text": "go"})), [])
+
+    def test_a_stopped_vm_job_stays_stopped(self):
+        b = self.vm()
+        t = self.st.create_turn({"id": new_id("trn"), "session": b["id"], "actor": b["agent"], "client_id": None, "started": now(), "ended": now(), "wake": None})
+        self.st.add_item(b["id"], t["id"], b["agent"], "notice", {"kind": "info", "text": "interrupted", "interrupted": True})
+        self.assertEqual(self.cut_any(b, "job", ("message", {"role": "assistant", "text": "x"})), [])
+
     def test_the_cut_turn_doesnt_count_to_the_cap(self):
         b = self.session()
         for _ in range(4):
