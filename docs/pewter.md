@@ -248,7 +248,8 @@ When a wake starts a session, ligand puts a state event into the room with its o
   `sandbox: true`, or together with a folder (always sandboxed), is refused; the session is never quietly unsandboxed. An admin
   may pick `native` for a claude-code/agy project, folder included.
 - With another backend than the project's, the session gets that backend's default model (the project's `model` is for its
-  own backend). The job's `backend` says which one it got.
+  own backend), unless the admin also passes `"net.intentiondense.pewter.model": "<model_id>"` in the event content (power >= 100,
+  validated against the chosen backend's valid models; ignored on a resume). The job's `backend` and `model` say which ones it got.
 - Only for a new session: a wake in a thread with a live session resumes it with the backend it has, and the word is neither
   read nor refused (so a moderator's "`@ligand:x claude` thinks..." in a running thread is fine). Follow-ups ignore it.
 
@@ -257,8 +258,9 @@ When a wake starts a session, ligand puts a state event into the room with its o
 For the launch UI (through Pewter's bridge). Callable with the control key or the owner's key; anyone else 403; 503 without
 `pewter.projects`.
 
-- `GET /api/pewter/projects` -> `{"projects": [{"name": "ligand", "folder": "~/src/ligand"}, ...]}`, the allowlist sorted by
-  name; a folder under the owner's home is shown as `~/...`, one elsewhere as configured.
+- `GET /api/pewter/projects` -> `{"projects": [{"name": "ligand", "folder": "~/src/ligand", "sandbox"?: true, "backend"?: ..., "model"?: ..., "has_vm"?: true}, ...], "backends": [...]}`:
+  the allowlist sorted by name (a folder under the owner's home is shown as `~/...`, one elsewhere as configured) plus the
+  per-backend model lists from `get_models` so Pewter's `#jobs` starter card can offer a live Model picker.
 - `GET /api/pewter/dirs?path=<rel>` -> `{"path": "<rel>", "dirs": [{"name": "src", "path": "src"}, ...]}`: the immediate
   subfolders of `~/<rel>`, sorted (case-insensitive), at most 500. `rel` is checked exactly as the folder key (empty or absent
   = the home itself); its real path must be the home (empty) or strictly inside it and not overlap a hidden place. Listed by

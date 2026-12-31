@@ -567,6 +567,33 @@ class Backends(Base):
         self.assertEqual(r["result"], "started", r)
         self.assertNotIn("backend", self.bodies[-1])
 
+    def test_admin_picks_a_model(self):
+        r = self.start(SYL, "@ligand:ligand cc fix the waker", **{"net.intentiondense.pewter.model": "sonnet"})
+        self.assertEqual(r["result"], "started", r)
+        self.assertEqual((self.bodies[-1]["backend"], self.bodies[-1]["model"]), ("claude-code", "sonnet"))
+        r = self.start(SYL, "@ligand:ligand agy look", **{"net.intentiondense.pewter.model": "gemini-4-carbon"})
+        self.assertEqual((r["result"], self.bodies[-1]["backend"], self.bodies[-1]["model"]),
+                         ("started", "agy", "gemini-4-carbon"))
+        # non-admin or invalid model for the chosen backend: refused cleanly without starting a session
+        n = len(self.bodies)
+        r = self.start(MICA, "@ligand:ligand go", **{"net.intentiondense.pewter.model": "stub"})
+        self.assertEqual(r["result"], "refused", r)
+        self.assertIn("only an admin", r["reason"])
+        r = self.start(SYL, "@ligand:ligand go", **{"net.intentiondense.pewter.model": "no-such-native-model"})
+        self.assertEqual(r["result"], "refused", r)
+        self.assertIn("unknown model", r["reason"])
+        r = self.start(SYL, "@ligand:ligand cc go", **{"net.intentiondense.pewter.model": "bad model with spaces"})
+        self.assertEqual(r["result"], "refused", r)
+        self.assertEqual(len(self.bodies), n)
+        # model key on a resume message is ignored rather than refusing the reply
+        started = self.start(SYL, "@ligand:ligand go")
+        self.settle(started["session"])
+        resumed = self.wake(self.fake.add(
+            GENERAL, MICA, "@ligand:ligand next",
+            **{"m.relates_to": {"rel_type": "m.thread", "event_id": started["thread"]},
+               "net.intentiondense.pewter.model": "sonnet"}))[1]["results"][0]
+        self.assertEqual((resumed["result"], resumed["session"]), ("resumed", started["session"]))
+
     def test_moderator_may_not_pick_another(self):
         n = len(self.bodies)
         for body, project in (("@ligand:ligand cc", "ligand"), ("@ligand:agyproj native", "agyproj"),
@@ -629,9 +656,21 @@ class Picker(InAHome):
         return self.req("GET", "/api/pewter/dirs" + (f"?path={quote(path)}" if path is not None else ""), key=key or self.ctl)
 
     def test_projects(self):
+        self.runner.vmjobs = object()
+        self.addCleanup(setattr, self.runner, "vmjobs", None)
+        self.runner.pewter.projects["boxed"] = {"path": os.path.join(self.home, "src/a"), "sandbox": True,
+                                                "model": "stub", "github": "o/r"}
         code, r = self.req("GET", "/api/pewter/projects", key=self.ctl)
-        self.assertEqual((code, r), (200, {"projects": [{"name": "ligand", "folder": "~/src/a"}, {"name": "other", "folder": "/opt/x"},
-                                                        {"name": "tilde", "folder": "~/src/b"}]}))
+        self.assertEqual(code, 200)
+        self.assertEqual(r["projects"], [
+            {"name": "boxed", "folder": "~/src/a", "sandbox": True, "model": "stub", "has_vm": True},
+            {"name": "ligand", "folder": "~/src/a"},
+            {"name": "other", "folder": "/opt/x"},
+            {"name": "tilde", "folder": "~/src/b"},
+        ])
+        self.assertEqual([b["id"] for b in r["backends"]], ["native", "claude-code", "agy"])
+        self.assertTrue(any(m["id"] == "opus" for m in r["backends"][1]["models"]))
+        self.assertTrue(any(m["id"] == "gemini-4-neon" for m in r["backends"][2]["models"]))
         self.assertEqual(self.req("GET", "/api/pewter/projects", key=self.syl_key)[0], 200)
         self.assertEqual(self.req("GET", "/api/pewter/projects")[0], 403)                   # the wake key
         mica_key = self.store.add_participant("mica", "human", "Mica")[1]                    # a person, not the owner
@@ -867,8 +906,8 @@ class Crew(VmWake):
         self.store.update_session(sid, {"placement": pl})
         return sid, r["thread"]
 
-    def spawn(self, sid, name="scout", task="look around"):
-        return self.runner.pewter.spawn(self.store.session(sid), name=name, task=task)
+    def spawn(self, sid, name="scout", task="look around", model=""):
+        return self.runner.pewter.spawn(self.store.session(sid), name=name, task=task, model=model)
 
     def test_spawn_peer(self):
         sid, root = self.coordinator()
@@ -892,10 +931,15 @@ class Crew(VmWake):
 
     def test_peer_takes_the_coordinators_backend(self):
         sid, root = self.coordinator()
-        self.store.update_session(sid, {"backend": "claude-code"})
+        self.store.update_session(sid, {"backend": "claude-code", "model": "opus"})
         self.assertTrue(self.spawn(sid).ok)
         peer = self.store.session(self.job_states(root)[-1]["members"][0]["session"])
-        self.assertEqual(peer["backend"], "claude-code")    # the agent on this VM (Mica 12-31)
+        self.assertEqual((peer["backend"], peer["model"]), ("claude-code", "opus"))    # the agent on this VM (Mica 12-31)
+        # coordinator may also pick a specific valid model for a peer (e.g. sonnet for a helper)
+        self.assertTrue(self.spawn(sid, name="fast", model="sonnet").ok)
+        fast_peer = self.store.session(self.job_states(root)[-1]["members"][1]["session"])
+        self.assertEqual((fast_peer["backend"], fast_peer["model"]), ("claude-code", "sonnet"))
+        self.assertEqual(self.spawn(sid, name="badm", model="not a model").summary, "bad model")
 
     def test_refusals(self):
         sid, _ = self.coordinator()
