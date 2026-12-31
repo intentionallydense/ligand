@@ -30,6 +30,7 @@ class AsFake(WakeFake):
     def __init__(self):
         super().__init__()
         self.users, self.names, self.invited, self.log = set(), {}, set(), []
+        self.lost = set()        # steps that are done, but answered with a 504
         self.after_send = None   # (status, errcode): the answer to a post that is in the room all the same
         self.fail = {}       # step -> (status, errcode)
 
@@ -71,6 +72,8 @@ class AsFake(WakeFake):
                 return 403, {"errcode": "M_FORBIDDEN", "error": "not invited"}
             self.invited.discard(user)
             room["members"].append(user)
+            if step in self.lost:
+                return 504, {"errcode": "M_UNKNOWN", "error": "late"}
             return 200, {}
         if step == "leave":
             if user not in room["members"]:
@@ -218,7 +221,6 @@ class Accounts(TW.Crew):
                 self.fake.sent.clear()
                 self.fake.fail = {step: (403, "M_EXCLUSIVE")}
                 sid, root, peer = self.crew()
-                self.assertNotIn("pewter_user", self.store.session(sid))
                 self.assertNotIn("mxid", self.job_states(root)[-1])
                 [note] = self.fake.notes()                                       # two agents, one job, one note
                 self.assertIn("M_EXCLUSIVE", note)
@@ -385,6 +387,44 @@ class Accounts(TW.Crew):
         self.assertEqual(res.summary, "not started", res.text)
         self.until(lambda: not self.members())
         self.assertEqual(self.user_messages(self.job_states(root)[-1]["members"][0]["session"]), [])
+
+    def test_a_join_whose_answer_is_lost_is_undone(self):
+        self.fake.lost = {"join"}
+        sid, root = self.coordinator()
+        self.until(lambda: self.store.session(sid).get("pewter_left") is True)
+        self.assertEqual(self.members(), set())                                          # not stuck in the room
+        self.post(sid, "hi", root)
+        self.assertEqual(self.fake.posts(), [(ME, f"{self.store.session(sid)['handle']}: hi")])
+        self.assertEqual(len(self.fake.notes()), 1)
+
+    def test_a_failed_way_back_is_one_note(self):
+        sid, root = self.coordinator()
+        acc = self.httpd_wake().accounts
+        acc.leave(sid)
+        self.until(lambda: self.store.session(sid)["pewter_left"] is True)
+        self.fake.fail = {"join": (500, "M_UNKNOWN")}
+        acc.rejoin(sid)
+        self.until(self.fake.notes)
+        sends = len([x for x in self.fake.log if x[0] == "send" and x[1]])
+        self.assertIn("isn't in the room", self.post(sid, "one", root).text)
+        self.assertEqual(len([x for x in self.fake.log if x[0] == "send" and x[1]]), sends)     # the account wasn't tried
+        self.assertEqual((self.fake.posts()[-1][0], len(self.fake.notes())), (ME, 1))
+        self.fake.fail = {}
+        self.post(sid, "two", root)                                                       # the next post lets it back in
+        self.assertEqual(self.fake.posts()[-1], (self.store.session(sid)["pewter_user"], "two"))
+
+    def test_leaving_still_has_its_last_word(self):
+        sid, root = self.coordinator()
+        with mock.patch.dict(self.runner.active, {sid: mock.Mock()}):
+            self.httpd_wake().accounts.leave(sid)
+            self.post(sid, "last", root)
+        self.assertEqual(self.fake.posts()[-1][0], self.store.session(sid)["pewter_user"])
+        self.until(lambda: not self.members())
+
+    def test_no_session_no_crash(self):
+        acc = self.httpd_wake().accounts
+        for f in (acc._leave, acc._rejoin, acc.leave, acc.rejoin):
+            f("ses_gone")
 
     # ---- loops and mentions ------------------------------------------------------------------------------------------------
     def follow(self, eid, root, sender):

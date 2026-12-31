@@ -94,11 +94,14 @@ class Accounts:
             uid = who = f"@{local}:{pw.server_name}"
             pw.register(local)
             pw.set_display_name(uid, self.display(s))
+            # kept before it goes in: if the answer to the join is lost, the account may be in the room, and must leave it
+            self.store.update_session(sid, {"pewter_user": uid, "pewter_room": room})
             self._enter(pw, uid, room)
         except Exception as e:  # noqa: BLE001 - the job runs either way
             self.say(self._of(s)[0], room, thread, f"couldn't set up {who}", self.reason(e))
+            self.store.update_session(sid, {"pewter_failed": True})     # for good: this session posts as @ligand
+            self.leave(sid)
             return None
-        self.store.update_session(sid, {"pewter_user": uid, "pewter_room": room})
         return uid
 
     @staticmethod
@@ -144,13 +147,14 @@ class Accounts:
         self.store.spawn(self._leave, (sid,), name=f"pewter-leave-{sid}")
 
     def _leave(self, sid: str) -> None:
-        end = time.monotonic() + LEAVE_WAIT_S
+        failed = (self.store.session(sid) or {}).get("pewter_failed")     # never used: nothing to wait for
+        end = time.monotonic() + (0 if failed else LEAVE_WAIT_S)
         while sid in self.runner.active and time.monotonic() < end:   # its last turn may still have a word to post
             if self.store.closing.wait(0.2):
                 return      # sweep() takes it out after the restart
         with self.wake._lock("account:" + sid):
             s, pw = self.store.session(sid), self.pw
-            if s.get("pewter_left") != "leaving":    # taken up again meanwhile, or it left already
+            if not s or s.get("pewter_left") != "leaving":    # taken up again meanwhile, or it left already
                 return
             uid, room = s["pewter_user"], s["pewter_room"]
             try:
@@ -162,7 +166,10 @@ class Accounts:
                     if uid in pw.call("GET", f"/rooms/{PW.q(room)}/joined_members")["joined"]:
                         raise
             except Exception as e:  # noqa: BLE001
-                self._say_for(s, f"{uid} is done but couldn't leave the room", self.reason(e), fallback=False)
+                if failed:     # the thread knows that this account didn't work
+                    self.store.emit("pewter.account_failed", {"session": sid, "what": "leave", "reason": self.reason(e)})
+                else:
+                    self._say_for(s, f"{uid} is done but couldn't leave the room", self.reason(e), fallback=False)
                 return
             self._settle(sid, "leaving", True)
 
@@ -175,7 +182,7 @@ class Accounts:
         """A job is taken up again (unarchived, or resumed after a failed start): its account comes back."""
         with self._state:
             s = self.store.session(sid)
-            if self.pw is None or not s or not s.get("pewter_left") or self.over(s):
+            if self.pw is None or not s or not s.get("pewter_left") or s.get("pewter_failed") or self.over(s):
                 return
             self._set(sid, "joining")
         self.store.spawn(self._rejoin, (sid,), name=f"pewter-rejoin-{sid}")
@@ -183,7 +190,7 @@ class Accounts:
     def _rejoin(self, sid: str) -> None:
         with self.wake._lock("account:" + sid):
             s, pw = self.store.session(sid), self.pw
-            if s.get("pewter_left") != "joining" or pw is None:
+            if not s or s.get("pewter_left") != "joining" or pw is None:
                 return
             try:
                 self._enter(pw, s["pewter_user"], s["pewter_room"])
@@ -192,10 +199,16 @@ class Accounts:
                 return
             self._settle(sid, "joining", False)
 
-    def ready(self, session: dict) -> None:
-        """Before a post: an account that is on its way back is let in first."""
-        if (self.store.session(session["id"]) or {}).get("pewter_left") == "joining":
-            self._rejoin(session["id"])
+    def ready(self, session: dict) -> str | None:
+        """Before a post: an account that is on its way back is let in first. Why the account can't be used, or None. The
+        thread was told already when it failed. One that is "leaving" is still in the room, for its last turn."""
+        sid = session["id"]
+        if (self.store.session(sid) or {}).get("pewter_left") == "joining":
+            self._rejoin(sid)
+        s = self.store.session(sid) or session
+        if s.get("pewter_failed") or s.get("pewter_left") in ("joining", True):
+            return f"{s.get('pewter_user')} isn't in the room"
+        return None
 
     def archived(self, sid: str) -> None:
         """The session was archived or unarchived: go by what it is now, so two changes at once end up right."""

@@ -1173,7 +1173,8 @@ reverse forward, with a token that can only fetch the one repo and push `ligand/
   `started`, `cost_before_eur` (what it cost until then; the card and Finish add it) and `resized: [{at, from, to, by}]`.
 - Job accounts (docs/pewter.md, "Job accounts"; only with config `pewter.appservice` `{token, prefix?}`): a session started by
   a Pewter wake, or by `spawn_peer`, has `pewter_user` (`"@job-honest-toad-neon:<server>"`, the account it posts as) and
-  `pewter_room` (the only room that account is in); `pewter_left`: `"leaving"`, `true` once it left, `"joining"` on its way back, else false or absent. The #jobs state event has `mxid` for the
+  `pewter_room` (the only room that account is in); `pewter_left`: `"leaving"`, `true` once it left, `"joining"` on its way back, else false or absent. `pewter_failed: true`: the account couldn't be set up, so this
+  session posts as `@ligand` throughout. The #jobs state event has `mxid` for the
   coordinator and in each `members` entry. All absent when the agent posts as `@ligand`.
 - Worker side (the session user): the ssh key `~/.cache/ligand/vm/id_ed25519` (0600, made once), per-job known_hosts
   and the master sockets, all in `~/.cache/ligand/vm`, which no sandbox mounts (and is a hidden place, so no

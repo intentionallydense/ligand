@@ -315,8 +315,9 @@ in the same key specs as `token`, read at every call; `prefix` (default `job-`) 
   a `name:` the agent still puts in front is dropped. In any other room the agent posts as `@ligand` with its name in front,
   since the account is only in the job's room; the tool's answer says so. Reading stays `@ligand`'s.
 - **When a step is refused** (setting the account up, a post, a fetch) the agent goes on as `@ligand` with its name in front, and
-  `@ligand` says so in the job's thread, once per job and reason; every time is in the event log (`pewter.account_failed`). The next
-  post tries the account again. A 5xx or no answer (the post may be in the room: a second one would double it), a rate limit (429)
+  `@ligand` says so in the job's thread, once per job and reason; every time is in the event log (`pewter.account_failed`). After a
+  refused post the next one tries the account again; a session whose account couldn't be set up stays with `@ligand`, and that
+  account leaves the room if it got in. A 5xx or no answer (the post may be in the room: a second one would double it), a rate limit (429)
   and a file that is too large (413) are errors the agent sees, not a reason to post as someone else.
 - **Loops**: every sender `@<prefix>*`, and the appservice's own `@job` (the prefix without its `-`), on ligand's own server is ligand itself (`Pewter.owns`), whatever its power: the wake sink
   refuses its messages as "ligand's own message", and the inbox doesn't show them as unread. Crew wakes stay internal.

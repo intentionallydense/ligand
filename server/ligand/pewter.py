@@ -178,8 +178,8 @@ class Pewter:
             return do(None), None, None
         if room is not None and room != session.get("pewter_room"):   # the account is only in the job's room
             return do(None), None, f"{uid} is only in the job's own room"
-        if self.on_account_use:
-            self.on_account_use(session)     # it may still be on its way back into the room
+        if self.on_account_use and (why := self.on_account_use(session)):     # out of the room: no use trying
+            return do(None), None, why
         try:
             if not self.is_job_user(uid):
                 raise MatrixError(0, "LIGAND_APPSERVICE", "the appservice isn't set up here any more")
