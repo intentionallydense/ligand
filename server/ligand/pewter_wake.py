@@ -39,6 +39,7 @@ CONTROL_TRUST = "pewter-control" # may stop (pause, resume) the jobs started her
 ADMIN_POWER = 100                # who may name a folder (room v12 creators too)
 VM_KEY = "net.intentiondense.pewter.vm"           # in the message's content: true = a throwaway VM job (vmjobs.py)
 FOLDER_KEY = "net.intentiondense.pewter.folder"   # in the message's content: a path relative to the owner's home
+MODEL_KEY = "net.intentiondense.pewter.model"     # in the message's content: admin-chosen model id for a new session
 JOB_TYPE = "net.intentiondense.pewter.job"        # room state, state_key = the thread root (what #jobs shows)
 JOB = "pewter_job:{id}"          # a session (or swarm) started here: {"room", "thread", "content"}
 FOLDER_MAX = 512
@@ -230,7 +231,7 @@ class Wake:
             level = power(state, sender) if isinstance(state, list) else 0
             if level < MIN_POWER:
                 raise Refused("sender isn't a moderator or admin of the room")
-            folder, backend, no_start, vm = None, None, None, None
+            folder, backend, model_pick, no_start, vm = None, None, None, None, None
             if not follow and c.get(VM_KEY) is True:   # a follow-up only resumes: the session keeps its placement
                 if level < ADMIN_POWER:
                     raise Refused("only an admin (power 100) may start a VM job")
@@ -246,13 +247,23 @@ class Wake:
                 if level < ADMIN_POWER:
                     raise Refused("only an admin (power 100) may name a folder")
                 folder = folder_arg(c[FOLDER_KEY])
-            if not follow:   # which backend a new session would get; checked only if one is started (a resume keeps its own)
+            if not follow:   # which backend/model a new session would get; checked only if one is started (a resume keeps its own)
                 try:
                     pick = backend_choice(c.get("body") if isinstance(c.get("body"), str) else "", project)
                 except Refused as x:
                     backend, no_start = None, str(x)
                 else:
                     backend, no_start = self.backend_for(pw.projects[project], project, level, folder, pick, vm is not None)
+                if MODEL_KEY in c and c[MODEL_KEY] not in (None, ""):
+                    raw_m = c[MODEL_KEY]
+                    if not isinstance(raw_m, str) or not raw_m.strip() or len(raw_m) > 120:
+                        no_start = no_start or "the model must be a non-empty string"
+                    else:
+                        model_pick = raw_m.strip()
+                        if level < ADMIN_POWER:
+                            no_start = no_start or "only an admin (power 100) may pick a model"
+                        elif not no_start and backend and not self.api._valid_model_for(backend, model_pick):
+                            no_start = f"unknown model {model_pick} for {backend}"
         except Refused as x:
             return self.refuse(me, res, sender, str(x))
         except PW.MatrixError as x:
@@ -267,8 +278,8 @@ class Wake:
         try:
             with self._lock(f"{project}:{room}:{root}"):
                 out = {**res, **self.deliver(pw, me, project, room, root, eid, sender, resume_only=follow, folder=folder,
-                                             backend=backend, no_start=no_start, vm=vm,
-                                             body=c.get("body") if isinstance(c.get("body"), str) else "")}
+                                             backend=backend, model=model_pick, no_start=no_start, vm=vm,
+                                             body=c.get("body") if isinstance(c.get("body") , str) else "")}
         except (PW.MatrixError, PW.Unreachable) as x:
             return {**res, "result": "error", "reason": str(x)[:200]}
         except Refused as x:   # the named folder (or the backend) didn't check out
@@ -300,7 +311,8 @@ class Wake:
 
     # ---- start or resume -----------------------------------------------------------------------------------------------
     def deliver(self, pw, me, project, room, root, eid, sender, resume_only: bool = False, folder: str | None = None,
-                backend: str | None = None, no_start: str | None = None, vm: dict | None = None, body: str = "") -> dict:
+                backend: str | None = None, model: str | None = None, no_start: str | None = None, vm: dict | None = None,
+                body: str = "") -> dict:
         key = SETTING.format(project=project, room=room, root=root)
         cid = "pewter:" + eid
         sid = self.store.setting(key)
@@ -340,11 +352,12 @@ class Wake:
             path, shown, sandbox = self.folder(folder), "~/" + folder, True
         if vm is not None:   # the session's tools run on a new VM with a clone of the project's repo; not a folder on tin
             sandbox, shown = False, vm["repo"]
+        chosen_model = model or (p["model"] if p.get("model") and backend == default else None)
         body = {"title": f"Pewter: {label}", "placement": {"kind": "tin", "path": path}, "sandbox": sandbox,
                 **({"vm": vm} if vm is not None else {}),
                 **({"backend": backend} if backend != "native" else {}),
-                # the project's model is for its own backend; another backend gets its default model
-                **({"model": p["model"]} if p.get("model") and backend == default else {})}
+                # an admin-picked model, else the project's model for its own backend, else the backend's default
+                **({"model": chosen_model} if chosen_model else {})}
         no, new = self.api._new_session(owner, body)
         if no:
             return {"result": "error", "reason": str(no[1].get("error", ""))[:200]}
@@ -358,7 +371,7 @@ class Wake:
         self.job_update(new["id"])
         if vm is not None:   # docs/job-peers.md
             text += ("\n\nThis job has its own VM and you coordinate it. If the work splits into separate parts, you can start "
-                     "peer agents on this VM with the pewter tool spawn_peer(name, task); they work in their own git worktrees, "
+                     "peer agents on this VM with the pewter tool spawn_peer(name, task, model?); they work in their own git worktrees, "
                      "post in this thread, and you merge their branches before the job is finished. Their posts wake you; "
                      "yours wake only the peers you @name (@all for everyone).")
         code, r = self.api._input(me, new, new["id"], {"text": text, "client_id": cid, "delivery": "queue"})
@@ -410,12 +423,22 @@ class Wake:
             h = self.home()
         except Refused:
             h = None
+        has_vm_cfg = getattr(self.runner, "vmjobs", None) is not None
         out = []
         for name, p in sorted(pw.projects.items()):
             f = p["path"]
             if h and h != "/" and (f == h or f.startswith(h + "/")):
                 f = "~" + f[len(h):]
-            out.append({"name": name, "folder": f})
+            gh = p.get("github")
+            has_vm = bool(has_vm_cfg and isinstance(gh, str) and "/" in gh)
+            out.append({
+                "name": name,
+                "folder": f,
+                **({"sandbox": True} if p.get("sandbox") is True else {}),
+                **({"backend": p["backend"]} if p.get("backend") else {}),
+                **({"model": p["model"]} if p.get("model") else {}),
+                **({"has_vm": True} if has_vm else {}),
+            })
         return out
 
     def dirs(self, rel) -> dict:
@@ -518,7 +541,7 @@ class Wake:
         return [coord] + [m["session"] for m in (job.get("content") or {}).get("members") or [] if isinstance(m, dict)
                           and isinstance(m.get("session"), str)]
 
-    def spawn_peer(self, session: dict, name: str = "", task: str = "") -> T.ToolResult:
+    def spawn_peer(self, session: dict, name: str = "", task: str = "", model: str = "") -> T.ToolResult:
         sid = session["id"]
         s = self.store.session(sid) or session
         crew = s.get("crew")
@@ -534,6 +557,14 @@ class Wake:
             return T.ToolResult(False, "name: 1-16 lowercase letters, digits or -, starting with a letter (not 'coordinator')", "bad name")
         if not isinstance(task, str) or not task.strip():
             return T.ToolResult(False, "task: what this peer should do", "no task")
+        peer_backend = s.get("backend") or "native"
+        if model is None:
+            model = ""
+        if not isinstance(model, str) or len(model) > 120:
+            return T.ToolResult(False, "model: optional model id string", "bad model")
+        peer_model = model.strip() or s["model"]
+        if model.strip() and not self.api._valid_model_for(peer_backend, peer_model):
+            return T.ToolResult(False, f"unknown model {peer_model!r} for {peer_backend}", "bad model")
         with self._lock("crew:" + sid):
             members = list((self.store.setting(JOB.format(id=sid)) or {}).get("content", {}).get("members") or [])
             if any(m.get("name") == name for m in members):
@@ -552,7 +583,7 @@ class Wake:
             t = now()
             peer = {"id": new_id("ses"), "title": f"{s.get('title') or 'job'} · {name}", "owner": s["owner"],
                     "participants": list(s.get("participants") or [s["owner"], s["agent"]]), "agent": s["agent"],
-                    "model": s["model"], "placement": placement, "mode": s.get("mode", "bypass"), "grants": [],
+                    "model": peer_model, "placement": placement, "mode": s.get("mode", "bypass"), "grants": [],
                     "state": "idle", "backoff_until": None, "created": t, "updated": t,
                     "crew": {"job": sid, "name": name}, "workspace_status": None,
                     # the coordinator's backend: its agent is the one installed on this VM (Mica 12-31)
@@ -561,7 +592,7 @@ class Wake:
             peer = self.store.create_session(peer, s["owner"])
             if not isinstance(crew, dict):
                 self.store.update_session(sid, {"crew": {"job": sid, "name": "coordinator"}})
-            members.append({"name": name, "session": peer["id"], "state": "working"})
+            members.append({"name": name, "session": peer["id"], "state": "working", "model": peer_model})
             self.job_update(sid, members=members)
         room, thread = job["room"], job["thread"]
         text = (f"You are '{name}', a peer in a #jobs VM job. The coordinator (session {sid}) started you with this task:\n\n"

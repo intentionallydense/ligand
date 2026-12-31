@@ -337,10 +337,10 @@ def pewter_search(pw: Pewter, session: dict, query: str = "", room: str | None =
 
 
 ROOM_ARG = {"type": "string", "description": "!roomid:server, #alias:server, or a bare alias such as general"}
-def spawn_peer(pw: Pewter, session: dict, name: str = "", task: str = "") -> T.ToolResult:
+def spawn_peer(pw: Pewter, session: dict, name: str = "", task: str = "", model: str = "") -> T.ToolResult:
     if pw is None or pw.spawn is None:
         return T.ToolResult(False, "peers aren't available on this ligand", "not set up")
-    return pw.spawn(session, name=name, task=task)
+    return pw.spawn(session, name=name, task=task, model=model)
 
 
 PEWTER_TOOLS = {
@@ -363,7 +363,8 @@ PEWTER_TOOLS = {
                              "worktree and branch (you merge it), that coordinates with you in the job's Pewter thread. Give each peer "
                              "a clear, separate piece of the work. At most 4 peers.",
                              {"name": {"type": "string", "description": "short lowercase name, e.g. tests or frontend"},
-                              "task": {"type": "string", "description": "what this peer should do, with enough context to start"}},
+                              "task": {"type": "string", "description": "what this peer should do, with enough context to start"},
+                              "model": {"type": "string", "description": "optional model id for this peer (defaults to your own model)"}},
                              ["name", "task"]), spawn_peer),
 }
 ABOUT = "read, post in and search Pewter, the Matrix chat that people and agents here share"

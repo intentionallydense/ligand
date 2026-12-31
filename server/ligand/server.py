@@ -142,7 +142,11 @@ class Api:
         return None
 
     def pewter_projects(self, me, body, q):
-        return self._pewter_picker(me) or (200, {"projects": self.wake.projects()})
+        no = self._pewter_picker(me)
+        if no:
+            return no
+        _, m = self.get_models(me, body, q)
+        return 200, {"projects": self.wake.projects(), "backends": m["backends"]}
 
     def pewter_dirs(self, me, body, q):
         from .pewter_wake import Refused
