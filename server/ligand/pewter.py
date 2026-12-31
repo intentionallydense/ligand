@@ -270,7 +270,7 @@ def pewter_post(pw: Pewter, session: dict, room: str = "", text: str = "", threa
     r = pw.resolve(ref)
     content = {"msgtype": "m.text", "body": text, "m.mentions": pw.mentions(r, text),
                # all sessions share one @ligand account: say which session and model wrote this (like the wiki trailers)
-               "net.intentiondense.ligand": {k: v for k, v in (("session", session.get("id")), ("handle", session.get("handle")),
+               "net.intentiondense.ligand": {k: v for k, v in (("session", session.get("id")), ("handle", session.get("handle") or (session.get("crew") or {}).get("name")),
                                                                ("model", session.get("model"))) if v}}
     if thread:
         content["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread, "is_falling_back": True,

@@ -27,7 +27,9 @@ DEFAULTS = {"image": "debian-13", "server_type": "cx23", "location": "nbg1", "ho
 ATTACH_SECONDS = 600     # wait for ssh (≤ 3 min) + package + apt git + clone
 DETACH_SECONDS = 600
 VM_KEYS = ("host", "key", "known_hosts", "control", "env_file", "python")   # what the placement keeps: no secrets
-KEYS = ("hcloud_token_file", "github_token_file", "image", "server_type", "location", "hours", "proxy_port")
+KEYS = ("hcloud_token_file", "github_token_file", "claude_token_file", "image", "server_type", "location", "hours",
+        "proxy_port")
+AGENT_BACKENDS = ("claude-code", "agy")   # backends that run their own tools, on the VM (docs/backends.md, "On a VM")
 
 
 class VmError(Exception):
@@ -44,6 +46,8 @@ def check_config(conf) -> dict:
     for k in ("hcloud_token_file", "github_token_file"):
         if not isinstance(conf.get(k), str) or not conf[k].startswith("/"):
             raise ValueError(f"config vm.{k} must be an absolute path")
+    if "claude_token_file" in conf and not (isinstance(conf["claude_token_file"], str) and conf["claude_token_file"].startswith("/")):
+        raise ValueError("config vm.claude_token_file must be an absolute path")
     out = {**DEFAULTS, **conf}
     if not isinstance(out["hours"], (int, float)) or isinstance(out["hours"], bool) or out["hours"] <= 0:
         raise ValueError("config vm.hours must be a positive number")
@@ -128,12 +132,30 @@ class VmJobs:
         return name
 
     # ---- start ---------------------------------------------------------------------------------------------------
-    def start(self, sid: str, repo: str, hours: float | None = None) -> dict:
+    def agent_env(self, backend: str) -> dict:
+        """What a cc / agy session's VM needs in its env file. Claude Code: its setup-token (config vm.claude_token_file,
+        read here, by the server: the worker never holds it) and IS_SANDBOX=1, without which it refuses bypass mode as root."""
+        if backend != "claude-code":
+            return {}
+        path = self.conf.get("claude_token_file")
+        if not path:
+            raise VmError("Claude Code on a VM needs a long-lived login: `claude setup-token`, in config vm.claude_token_file")
+        try:
+            with open(path) as f:
+                tok = f.read().strip()
+        except OSError as e:
+            raise VmError(f"can't read vm.claude_token_file: {e}") from e
+        if not tok:
+            raise VmError("vm.claude_token_file is empty")
+        return {"CLAUDE_CODE_OAUTH_TOKEN": tok, "IS_SANDBOX": "1"}
+
+    def start(self, sid: str, repo: str, hours: float | None = None, backend: str = "native") -> dict:
         """Create, grant and attach; the session's placement. VmError / ValueError (bad repo) on failure, with nothing
-        left behind (the VM is deleted, the grant revoked)."""
+        left behind (the VM is deleted, the grant revoked). backend cc / agy: that agent is installed on the VM too."""
         repo = CP.normalize_repo(repo)
         hours = float(hours or self.conf["hours"])
         branch, root = VJ.branch_for(sid), VJ.root_for(repo, self.ws)
+        extra = self.agent_env(backend)      # before anything is made: a missing token costs nothing
         try:
             key = self._key()
             proxy = self.proxy()
@@ -149,10 +171,11 @@ class VmJobs:
             if not server.get("host"):
                 raise VmError("Hetzner gave the new VM no IPv4 address")
             grant = proxy.grant(repo, branch_prefix=f"refs/heads/{branch}", ttl_s=hours * 3600, rport=VJ.RPORT)
-            env = {**grant.vm_env(), **VJ.git_env(grant.git_credential_helper())}
+            env = {**grant.vm_env(), **VJ.git_env(grant.git_credential_helper()), **extra}
             r = self.runner.executor("vm_attach", {"host": server["host"], "job": sid, "lport": proxy.port,
                                                    "repo_url": grant.remote_url(), "branch": branch, "root": root,
-                                                   "env": env, "rport": VJ.RPORT},
+                                                   "env": env, "rport": VJ.RPORT,
+                                                   **({"agents": [backend]} if backend in AGENT_BACKENDS else {})},
                                      Ctx(cwd="/", timeout=ATTACH_SECONDS))
             if not r.ok:
                 raise VmError(r.text)
@@ -165,6 +188,7 @@ class VmJobs:
         with self.lock:
             self.grants[sid] = grant.id
         return {"kind": "sandbox", "workspace": "vm", "path": root, "root": root, "github": repo, "branch": branch,
+                **({"agent": backend} if backend in AGENT_BACKENDS else {}),
                 "vm": {k: vm[k] for k in VM_KEYS if k in vm},
                 "server_id": server["id"], "server_type": self.conf["server_type"], "hours": hours,
                 "started": time.time()}

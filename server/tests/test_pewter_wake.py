@@ -826,10 +826,13 @@ class VmWake(Backends):
     def test_vm_refusals(self):
         for who, body, proj, why in ((MICA, "@ligand:gh go", "gh", "only an admin"),
                                      (SYL, "@ligand:ligand go", "ligand", "no github repo"),
-                                     (SYL, "@ligand:gh cc go", "gh", "can't be a VM job")):
+                                     ):
             r = self.start(who, body, project=proj, **self.VM)
             self.assertEqual(r["result"], "refused", r)
             self.assertIn(why, r["reason"])
+        r = self.start(SYL, "@ligand:gh cc go", project="gh", **self.VM)      # cc / agy run on the VM now (Sylvia 12-31)
+        self.assertEqual(r["result"], "started", r)
+        self.assertEqual((self.bodies[-1]["backend"], self.bodies[-1]["vm"]), ("claude-code", {"repo": "o/r"}))
         r = self.start(SYL, "@ligand:gh go", project="gh", **self.VM, **{"net.intentiondense.pewter.folder": "x"})
         self.assertIn("can't also name a folder", r["reason"])
         self.runner.vmjobs = None

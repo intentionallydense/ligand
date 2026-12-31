@@ -200,7 +200,9 @@ class Sessions(Base):
         self.assertEqual(self.vm_session(hours=-1)[0], 400)
         self.assertEqual(self.api.create_session(self.human, {"model": "m", "vm": {"repo": "../x"}}, {})[0], 400)
         self.assertEqual(self.api.create_session(self.human, {"model": "m", "vm": True}, {})[0], 400)
-        self.assertEqual(self.api.create_session(self.human, {"vm": {"repo": "o/r"}, "backend": "claude-code"}, {})[0], 400)
+        code, out = self.api.create_session(self.human, {"vm": {"repo": "o/r"}, "backend": "claude-code"}, {})
+        self.assertEqual(code, 502, out)                     # no setup-token configured: refused before anything is made
+        self.assertIn("claude setup-token", out["error"])
         self.assertEqual(self.hz.servers, [])
         self.runner.vmjobs = VJS.VmJobs(self.runner, CONF)   # its Hetzner token file isn't there
         code, out = self.vm_session()
@@ -208,6 +210,54 @@ class Sessions(Base):
         self.assertIn("/nonexistent/hcloud", out["error"])
         self.runner.vmjobs = None
         self.assertEqual(self.vm_session()[0], 503)
+
+    def test_agents_on_the_vm(self):
+        """cc / agy VM sessions (Sylvia 12-31): the agent is installed on the VM; Claude Code's setup-token goes in the
+        VM's env file only (read by the server, handed over once like the proxy token)."""
+        tok = os.path.join(self.tmp, "cc_token")
+        with open(tok, "w") as f:
+            f.write("sk-ant-oat01-fake\n")
+        self.mgr.conf["claude_token_file"] = tok
+        code, s = self.api.create_session(self.human, {"vm": {"repo": "o/r"}, "backend": "claude-code"}, {})
+        self.assertEqual(code, 201, s)
+        self.assertEqual((s["backend"], s["placement"]["agent"]), ("claude-code", "claude-code"))
+        _, att = [c for c in self.worker_calls if c[0] == "vm_attach"][-1]
+        self.assertEqual(att["agents"], ["claude-code"])
+        self.assertEqual((att["env"]["CLAUDE_CODE_OAUTH_TOKEN"], att["env"]["IS_SANDBOX"]), ("sk-ant-oat01-fake", "1"))
+        self.assertNotIn("sk-ant-oat01-fake", json.dumps(self.store.session(s["id"])))
+        self.assertNotIn("sk-ant-oat01-fake", json.dumps(list(self.store.events_after(0, limit=100000)), default=str))
+        from ligand import claude_code as CCM
+        self.assertTrue(CCM.Driver(self.runner).command(self.store.session(s["id"])).startswith("/root/.local/bin/claude "))
+        code, s = self.api.create_session(self.human, {"vm": {"repo": "o/r"}, "backend": "agy"}, {})
+        self.assertEqual(code, 201, s)
+        _, att = [c for c in self.worker_calls if c[0] == "vm_attach"][-1]
+        self.assertEqual(att["agents"], ["agy"])
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", att["env"])
+        from ligand import agy as AGY
+        cmd = AGY.Driver(self.runner).command(self.store.session(s["id"]))
+        self.assertIn("exec /opt/agents/antigravity acp", cmd)
+        self.assertIn("--gemini-dir /run/agy", cmd)
+
+    def test_stdin_job_on_the_vm(self):
+        """A long-lived cc / agy process: a background job on the VM whose stdin is the FIFO here, carried by ssh."""
+        sid = self.vm_session()[1]["id"]
+        s = self.store.session(sid)
+        d = self.runner.jobs.job_dir(sid)
+        r = self.runner.executor("job_start", {"dir": d, "job": "job_cat1", "command": "head -n 2", "stdin_fifo": True},
+                                 self.runner.tool_ctx(s))
+        self.assertTrue(r.ok, r.text)
+        for line in ("one\n", "two\n"):
+            w = self.runner.executor("job_write", {"dir": d, "job": "job_cat1", "data": line}, self.runner.tool_ctx(s))
+            self.assertTrue(w.ok, w.text)
+        deadline = time.time() + 10
+        st = {}
+        while time.time() < deadline:
+            st = json.loads(self.runner.executor("job_tail", {"dir": d, "job": "job_cat1", "lines": 5}, self.runner.tool_ctx(s)).text)
+            if st["state"] != "running":
+                break
+            time.sleep(0.05)
+        self.assertEqual((st["state"], st.get("exit_code")), ("exited", 0), st)
+        self.assertIn("one\ntwo", st.get("tail", ""))
 
     def test_key_uploaded_once(self):
         self.vm_session()

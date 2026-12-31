@@ -19,6 +19,7 @@ VmJob (create + grant + attach / detach + revoke + delete in one object) is what
 """
 from __future__ import annotations
 
+import glob
 import io
 import json
 import os
@@ -99,9 +100,62 @@ def push_package(vm: dict, run=subprocess.run) -> None:
     run(argv, input=buf.getvalue(), capture_output=True, check=True, timeout=120)
 
 
+AGENTS_DIR = "/opt/agents"           # agy's binary on the VM (Claude Code installs itself to /root/.local/bin)
+CLAUDE_BIN = "/root/.local/bin/claude"
+AGY_BIN = AGENTS_DIR + "/antigravity"
+AGY_HOME = "/run/agy"                # tmpfs, 0700: agy's login (three files), gone with the VM
+AGY_AUTH = ("antigravity-oauth-token", "acp_token.json", "installation_id")   # what agy needs to log in (tried on a VM 12-31)
+CLAUDE_INSTALL = "curl -fsSL https://claude.ai/install.sh | bash"
+
+
+def agy_local(t3: str | None = None) -> tuple[str, str]:
+    """(agy's binary, its signed-in provider dir) as T3 Code keeps them for the worker user (agy.Driver.command's rule:
+    active.json's release; the provider dir whose oauth token is newest). FileNotFoundError if either is missing."""
+    t3 = os.path.expanduser(t3 or os.environ.get("T3CODE_HOME") or "~/.t3")
+    binp = None
+    for plat in sorted(glob.glob(os.path.join(t3, "tools", "antigravity-acp", "*"))):
+        try:
+            with open(os.path.join(plat, "active.json")) as f:
+                rel = json.load(f).get("releaseId") or ""
+        except (OSError, ValueError):
+            continue
+        cand = os.path.join(plat, "versions", os.path.basename(rel), "antigravity")
+        if rel and os.access(cand, os.X_OK):
+            binp = cand
+            break
+    best, best_t = None, -1.0
+    for d in glob.glob(os.path.join(t3, "userdata", "providers", "antigravity", "*", "antigravity-acp")):
+        tok = os.path.join(d, AGY_AUTH[0])
+        if os.path.isfile(tok) and os.path.getmtime(tok) > best_t:
+            best, best_t = d, os.path.getmtime(tok)
+    if not binp or not best:
+        raise FileNotFoundError("Antigravity isn't installed and signed in for the ligand worker user (T3 Code's ~/.t3)")
+    return binp, best
+
+
+def install_agents(vm: dict, agents: list, run=subprocess.run, agy: tuple[str, str] | None = None) -> None:
+    """Claude Code (its installer) and/or agy (binary + login copied from the worker) on the VM, for a cc / agy session
+    whose own tools then run there (docs/backends.md, "On a VM"). Claude Code's login is CLAUDE_CODE_OAUTH_TOKEN in the
+    env file: a long-lived setup-token, never tin's ~/.claude (its refresh tokens rotate, so a copy would break tin's)."""
+    if "claude-code" in agents:
+        ssh_run(vm, f"command -v curl >/dev/null || (apt-get -qq update && apt-get -qq install -y curl >/dev/null); "
+                    f"({CLAUDE_INSTALL}) >/tmp/claude-install.log 2>&1 && {CLAUDE_BIN} --version", run=run, timeout=600)
+    if "agy" in agents:
+        binp, auth = agy or agy_local()
+        for src, names, dest, mode in ((os.path.dirname(binp), [os.path.basename(binp)], AGENTS_DIR, "755"),
+                                       (os.path.dirname(auth), [os.path.join(os.path.basename(auth), n) for n in AGY_AUTH
+                                                                if os.path.exists(os.path.join(auth, n))], AGY_HOME, "700")):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as t:
+                for n in names:
+                    t.add(os.path.join(src, n), arcname=n)
+            argv = V.ssh_argv({**vm, "env": {}}) + [f"mkdir -p -m {mode} {dest} && tar -C {dest} -xzf - --no-same-owner"]
+            run(argv, input=buf.getvalue(), capture_output=True, check=True, timeout=600)
+
+
 def attach(host: str, job: str, *, lport: int, repo_url: str, branch: str, root: str, env: dict, key: str,
            base: str | None = None, rport: int = RPORT, run=subprocess.run, sleep=time.sleep, cancelled=lambda: False,
-           tries: int = SSH_TRIES) -> dict:
+           tries: int = SSH_TRIES, agents: list | None = None) -> dict:
     """Worker side, after the server made the VM and the grant: everything up to a VM that tool calls can use. Returns
     the `vm` dict for the sandbox spec (vm.VmRunner): paths only, no secrets. Raises on failure (the server deletes the VM).
     env: the grant's vm_env + git_env, written to the VM's env file and used for the clone; never put in an argv."""
@@ -141,6 +195,8 @@ def attach(host: str, job: str, *, lport: int, repo_url: str, branch: str, root:
                 "git config --global user.name ligand && git config --global user.email ligand@intentiondense.net",
                 env=env, run=run)
     vm["env_file"] = ENV_FILE
+    if agents:
+        install_agents(vm, agents, run)
     return vm
 
 
@@ -184,12 +240,12 @@ def vm_key(ctx: T.Ctx) -> T.ToolResult:
 
 
 def vm_attach(ctx: T.Ctx, host: str, job: str, lport: int, repo_url: str, branch: str, root: str, env: dict,
-              rport: int = RPORT) -> T.ToolResult:
+              rport: int = RPORT, agents: list | None = None) -> T.ToolResult:
     """attach() as the session user; the answer is the `vm` dict for the placement (no secrets)."""
     try:
         key, _ = ensure_key()
         vm = attach(host, job, lport=lport, repo_url=repo_url, branch=branch, root=root, env=env, key=key, rport=rport,
-                    cancelled=ctx.cancelled)
+                    cancelled=ctx.cancelled, agents=agents)
     except subprocess.CalledProcessError as e:
         err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
         return T.ToolResult(False, f"VM setup failed (exit {e.returncode}): {err.strip()[-500:] or 'no output'}", "error")

@@ -114,7 +114,9 @@ class Driver:
         """The long-lived process: stream-json in and out, like the Agent SDK / T3 (Sylvia 12-30 01:06: one
         process per thread, not `claude -p` per turn). Messages go in through the job's stdin pipe."""
         cc = session.get("cc") or {}
-        argv = [self.bin, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        on_vm = (session.get("placement") or {}).get("workspace") == "vm"   # installed there by vmjob.install_agents
+        from .vmjob import CLAUDE_BIN
+        argv = [CLAUDE_BIN if on_vm else self.bin, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                 "--model", session["model"], "--permission-mode", "bypassPermissions", *self.extra]
         if cc.get("session_id"):
             argv += ["--resume", cc["session_id"]]

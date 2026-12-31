@@ -163,6 +163,13 @@ class Driver:
         tail += self.extra
         tail_q = " ".join(shlex.quote(a) for a in tail)
         env_prefix = "AGY_ACP_FORCE_FILE_STORAGE=1 AGY_CLI_DISABLE_AUTO_UPDATE=true"
+        if (session.get("placement") or {}).get("workspace") == "vm":   # binary and login copied there (vmjob.install_agents)
+            from .vmjob import AGY_BIN, AGY_HOME
+            # tin's gemini_dir / app_data_dir mean nothing there: the login is always at AGY_HOME
+            vm_tail = ["acp", "--stdio", "--dangerously-skip-permissions", "--disable-telemetry",
+                       "--gemini-dir", AGY_HOME, "--app-data-dir", "antigravity-acp", *self.extra]
+            return (f"export {env_prefix} GEMINI_HOME={AGY_HOME}\n"
+                    f"exec {AGY_BIN} " + " ".join(shlex.quote(a) for a in vm_tail))
         if self.bin != "antigravity":
             return f"{env_prefix} {shlex.quote(self.bin)} {tail_q}"
 

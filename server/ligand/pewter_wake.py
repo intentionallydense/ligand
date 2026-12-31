@@ -15,7 +15,8 @@ The session gets a pointer, never the message text: it reads the room itself (pe
 swarm, pause or resume) exactly those, with the control key (trust "pewter-control"). An admin (power 100) may name a
 folder under the owner's home (content key `net.intentiondense.pewter.folder`); such a session is always sandboxed.
 A start message may pick the session's backend with a word right after the mention (`@ligand:<project> cc`, BACKEND_WORDS):
-anything but the project's own backend only from an admin, and never sandboxed (Claude Code and agy run their own tools)."""
+anything but the project's own backend only from an admin, and never sandboxed (Claude Code and agy run their own tools).
+On a VM job they are installed on the VM and run there (vmjob.install_agents)."""
 from __future__ import annotations
 
 import os
@@ -285,8 +286,8 @@ class Wake:
             return backend, f"only an admin (power 100) may pick a backend other than @ligand:{project}'s ({default})"
         if backend != "native" and folder is not None:
             return backend, f"@ligand:{project} would use {backend}, which can't run in a sandboxed folder wake"
-        if backend != "native" and vm:   # they would run their own tools on tin, not on the VM (Mica 12-30)
-            return backend, f"{backend} runs its own tools on tin, so it can't be a VM job; use native"
+        if backend != "native" and vm:   # installed on the VM, so their own tools run there (vmjob.install_agents; Sylvia 12-31)
+            return backend, None
         if backend != "native" and p.get("sandbox") is True:
             return backend, f"@ligand:{project} is sandboxed and {backend} can't run sandboxed"
         return backend, None
@@ -628,7 +629,10 @@ class Wake:
             return
         coord, _ = c
         with self._lock("crew:" + coord):
-            members = list((self.store.setting(JOB.format(id=coord)) or {}).get("content", {}).get("members") or [])
+            content = (self.store.setting(JOB.format(id=coord)) or {}).get("content", {})
+            if content.get("state") == "done":   # the VM is gone: a stopped peer's turn end mustn't undo "done" (Mica)
+                return
+            members = list(content.get("members") or [])
             changed = False
             for m in members:
                 if isinstance(m, dict) and m.get("session") == sid and m.get("state") != state:

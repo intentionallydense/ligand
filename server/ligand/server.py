@@ -685,14 +685,12 @@ class Api:
         hours = v.get("hours")
         if hours is not None and (isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 < hours <= 24 * 30):
             return (400, {"error": "vm.hours must be a number of hours above 0"}), None
-        if backend != "native":
-            return (400, {"error": "VM sessions run on the native backend only"}), None
         if not self.runner.vmjobs:
             return (503, {"error": "VM jobs aren't set up on this server (config \"vm\")", "reason": "vm_disabled"}), None
         sid, t = new_id("ses"), now()
         handle = self.store.reserve_session_handle()
         try:
-            placement = self.runner.vmjobs.start(sid, v["repo"].strip(), hours)
+            placement = self.runner.vmjobs.start(sid, v["repo"].strip(), hours, backend=backend)
         except ValueError as e:      # the repo's name
             return (400, {"error": str(e)}), None
         except VmError as e:
@@ -701,7 +699,8 @@ class Api:
              "participants": sorted({me["id"], agent["id"]}), "agent": agent["id"], "model": model,
              "placement": placement, "workspace_status": None,
              "mode": "bypass", "grants": [], "state": "idle", "backoff_until": None,
-             "project_state_seq": 0, "created": t, "updated": t, "handle": handle}
+             "project_state_seq": 0, "created": t, "updated": t, "handle": handle,
+             **({"backend": backend} if backend != "native" else {})}
         from .sandbox import merge_status
         s["workspace_status"] = merge_status(None, {**vm_status(placement), "error": None}, t)
         return None, s

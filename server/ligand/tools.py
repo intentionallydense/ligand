@@ -756,7 +756,8 @@ def job_start(ctx: Ctx, dir: str, job: str, command: str, stdin_fifo: bool = Fal
     except OSError as e:
         return ToolResult(False, f"can't use the job dir: {e}", "error")
     if stdin_fifo:
-        if prefix:
+        on_vm = bool(prefix) and "vm" in (ctx.sandbox or {})
+        if prefix and not on_vm:
             return ToolResult(False, "a job with a stdin pipe can't run in a sandbox yet", "error")
         import shlex as _shlex
         fifo = os.path.join(d, job + ".in")
@@ -764,7 +765,10 @@ def job_start(ctx: Ctx, dir: str, job: str, command: str, stdin_fifo: bool = Fal
             os.mkfifo(fifo, 0o600)
         except OSError as e:
             return ToolResult(False, f"can't make the job's input pipe: {e}", "error")
-        command = f"exec 0<>{_shlex.quote(fifo)}\n{command}"
+        if on_vm:   # the FIFO is here, the process on the VM: ssh's stdin is the FIFO, and ssh carries it over
+            prefix = ["bash", "-c", 'exec 0<>"$0"; exec "$@"', fifo, *prefix]
+        else:
+            command = f"exec 0<>{_shlex.quote(fifo)}\n{command}"
     env = _shell_env(ctx)
     _toolbox_ready(ctx, command, env)
     argv = ["bash", "-c", JOB_WRAP, "ligand-job", command, log, exit_p, *prefix]

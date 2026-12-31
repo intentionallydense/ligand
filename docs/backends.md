@@ -159,3 +159,14 @@ For agy (Mica): ACP over stdio is the same shape, so it can use job_start stdin_
      existing trust boundary; before running untrusted repos or untrusted external inputs on `claude-code` / `agy`, we
      should either run each CLI driver under a dedicated UNIX user or execute tool commands via MCP / ACP client
      terminals inside `ligand`'s `bwrap` with `~/.claude` and `<gemini_dir>` unmounted.
+
+## On a VM (Sylvia 12-31)
+
+A #jobs VM job (or `POST /api/sessions` with `vm`) may use `backend: claude-code | agy`. The agent then runs on the VM,
+so its own tools do too: `vmjob.install_agents` runs Claude Code's installer there (`/root/.local/bin/claude`) or copies
+agy's binary (`/opt/agents/antigravity`) and its three login files (`/run/agy/antigravity-acp/`, tmpfs, 0700) from the
+worker user's T3 Code install. agy's Google refresh tokens don't rotate, so a copy is safe; Claude Code's do, so a copy
+of tin's `~/.claude` could break tin's login: a long-lived `claude setup-token` instead, config `vm.claude_token_file`
+(read by the server, into the VM's 0600 env file as `CLAUDE_CODE_OAUTH_TOKEN`, with `IS_SANDBOX=1` for bypass as root).
+The driver's long-lived process is a background job whose FIFO stays here: `tools.job_start` makes ssh's stdin the FIFO.
+Tried on a real VM first (agy: init, session, a tool call; cc: installer 10 s, 2.1.358).
