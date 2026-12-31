@@ -24,6 +24,8 @@ Both `claude` (2.1+) and `antigravity acp` (1.6+) probe `server/discover` before
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -47,7 +49,7 @@ MCP_PATH = "/mcp/pewter"
 MCP_URL_ENV = "LIGAND_MCP_URL"
 MCP_TOKEN_ENV = "LIGAND_MCP_TOKEN"
 MCP_VM_ENV = "LIGAND_MCP_VM"
-MCP_MAX_BODY_BYTES = 256 * 1024
+MCP_MAX_BODY_BYTES = 16 * 1024 * 1024   # fits a 10 MiB file attachment (base64 ~13.34 MiB) + caption JSON
 BRIDGE_TIMEOUT = 150.0   # `spawn_peer` runs `git worktree add` over ssh (timeout=120s); Matrix calls take <= 30s
 SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 VM_TOOLS = ("pewter_read", "pewter_post", "spawn_peer")
@@ -171,6 +173,8 @@ def _vm_pewter_post(
     room: str = "",
     text: str = "",
     thread: str | None = None,
+    file: str | None = None,
+    _file_data: tuple[str, bytes] | None = None,
 ) -> T.ToolResult:
     """Thread-locked `pewter_post` for throwaway VMs: only `bound_room` and `bound_thread`."""
     ref = PW._room_arg(room)
@@ -180,7 +184,7 @@ def _vm_pewter_post(
         return T.ToolResult(False, f"VM sessions may only post in their own job room ({bound_room})", "wrong room")
     if thread is not None and thread != "" and thread != bound_thread:
         return T.ToolResult(False, f"VM sessions may only post in their own job thread ({bound_thread})", "wrong thread")
-    return PW.pewter_post(pw, session, room=bound_room, text=text, thread=bound_thread)
+    return PW.pewter_post(pw, session, room=bound_room, text=text, thread=bound_thread, file=file, _file_data=_file_data)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -530,17 +534,57 @@ class PewterMcpBridge:
 
         schema, fn = PW.PEWTER_TOOLS[name]
         allowed = set((schema["function"]["parameters"].get("properties") or {}).keys())
-        extra = sorted(set(args) - allowed)
+        call_args = dict(args)
+        file_data: tuple[str, bytes] | None = None
+        if name == "pewter_post":
+            if call_args.get("file") is not None:
+                # Never open paths in the ligand server process: `pewter_mcp.py` reads `file` in the session's own
+                # environment (worker user on tin or root on the throwaway VM) and sends inline `_file_b64` bytes.
+                return 200, {
+                    "ok": False,
+                    "text": "raw file paths are not accepted by the MCP bridge; pass file through pewter_mcp stdio",
+                    "summary": "bad file",
+                }
+            call_args.pop("file", None)
+            fb = call_args.pop("_file_b64", None)
+            if fb is not None:
+                if not isinstance(fb, dict) or not isinstance(fb.get("name"), str) or not isinstance(fb.get("b64"), str):
+                    return 200, {"ok": False, "text": "invalid _file_b64 attachment payload", "summary": "bad file"}
+                max_b64 = ((PW.UPLOAD_MAX + 2) // 3) * 4 + 64
+                if len(fb["b64"]) > max_b64:
+                    return 200, {
+                        "ok": False,
+                        "text": f"file is over {PW.UPLOAD_MAX // (1024 * 1024)} MiB",
+                        "summary": "too large",
+                    }
+                try:
+                    raw_bytes = base64.b64decode(fb["b64"], validate=True)
+                except (binascii.Error, ValueError):
+                    return 200, {"ok": False, "text": "invalid base64 in _file_b64 attachment", "summary": "bad file"}
+                if not raw_bytes:
+                    return 200, {"ok": False, "text": "file is empty", "summary": "empty file"}
+                if len(raw_bytes) > PW.UPLOAD_MAX:
+                    return 200, {
+                        "ok": False,
+                        "text": f"file is {len(raw_bytes) / (1024 * 1024):.1f} MiB; pewter_post takes at most {PW.UPLOAD_MAX // (1024 * 1024)} MiB",
+                        "summary": "too large",
+                    }
+                file_data = (PW.safe_filename(fb["name"]), raw_bytes)
+
+        extra = sorted(set(call_args) - allowed)
         if extra:
             return 200, {"ok": False, "text": f"bad arguments for {name}: unexpected {', '.join(extra)}",
                          "summary": "bad arguments"}
         try:
             if on_vm and name == "pewter_read":
-                res = _vm_pewter_read(pw, s, bound_room=vm_scope[0], bound_thread=vm_scope[1], **args)
+                res = _vm_pewter_read(pw, s, bound_room=vm_scope[0], bound_thread=vm_scope[1], **call_args)
             elif on_vm and name == "pewter_post":
-                res = _vm_pewter_post(pw, s, bound_room=vm_scope[0], bound_thread=vm_scope[1], **args)
+                res = _vm_pewter_post(pw, s, bound_room=vm_scope[0], bound_thread=vm_scope[1],
+                                      _file_data=file_data, **call_args)
+            elif name == "pewter_post":
+                res = fn(pw, s, _file_data=file_data, **call_args)
             else:
-                res = fn(pw, s, **args)
+                res = fn(pw, s, **call_args)
         except TypeError as exc:
             res = T.ToolResult(False, f"bad arguments: {exc}", "bad arguments")
         except Exception as exc:  # noqa: BLE001 - never drop the HTTP connection on a tool failure (e.g. spawn_peer)
@@ -549,11 +593,46 @@ class PewterMcpBridge:
 
 
 # ---- stdio MCP server (`python3 .../pewter_mcp.py`) ------------------------------------------------------------------
+def _stage_local_file(raw_path: object) -> tuple[dict | None, str | None]:
+    """Read `file` inside the session's own environment (`tin` worker user or throwaway VM) before calling the bridge."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None, "file must be a non-empty path"
+    fp = os.path.abspath(os.path.expanduser(raw_path.strip()))
+    try:
+        st = os.stat(fp)
+        if not os.path.isfile(fp):
+            return None, f"{fp} is not a regular file"
+        if st.st_size == 0:
+            return None, f"{fp} is empty"
+        if st.st_size > PW.UPLOAD_MAX:
+            return None, f"{fp} is {st.st_size / (1024 * 1024):.1f} MiB; pewter_post takes at most {PW.UPLOAD_MAX // (1024 * 1024)} MiB"
+        with open(fp, "rb") as f:
+            data = f.read(PW.UPLOAD_MAX + 1)
+    except OSError as exc:
+        return None, f"can't read {fp}: {exc.strerror or exc}"
+    if not data:
+        return None, f"{fp} is empty"
+    if len(data) > PW.UPLOAD_MAX:
+        return None, f"{fp} grew past {PW.UPLOAD_MAX // (1024 * 1024)} MiB while being read"
+    return {
+        "name": PW.safe_filename(os.path.basename(fp)),
+        "b64": base64.b64encode(data).decode("ascii"),
+    }, None
+
+
 def call_bridge(url: str, token: str, tool: str, arguments: dict, timeout: float = BRIDGE_TIMEOUT) -> tuple[bool, str]:
     """Forward one MCP `tools/call` over loopback HTTP to `PewterMcpBridge`."""
     if not url or not token:
         return False, "Pewter MCP is not configured (missing LIGAND_MCP_URL or LIGAND_MCP_TOKEN)"
-    data = json.dumps({"tool": tool, "arguments": arguments}, ensure_ascii=False).encode("utf-8")
+    wire_args = dict(arguments)
+    if tool == "pewter_post" and "file" in wire_args:
+        raw_file = wire_args.pop("file")
+        if raw_file is not None:
+            staged, err = _stage_local_file(raw_file)
+            if err is not None:
+                return False, err
+            wire_args["_file_b64"] = staged
+    data = json.dumps({"tool": tool, "arguments": wire_args}, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=data,

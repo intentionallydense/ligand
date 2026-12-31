@@ -1598,7 +1598,34 @@ class Runner:
             elif name in B.BOARD_TOOLS:
                 res = B.BOARD_TOOLS[name][1](self.board, session, turn=turn["id"], **args)
             elif name in PW.PEWTER_TOOLS:   # not the worker, not a sandbox: the token stays with this process
-                res = PW.PEWTER_TOOLS[name][1](self.pewter, session, **args)
+                pw_args = dict(args)
+                file_data = None
+                file_err = None
+                if name == "pewter_post" and "file" in pw_args:
+                    raw_path = pw_args.pop("file")
+                    if raw_path is not None:
+                        if not isinstance(raw_path, str) or not raw_path.strip():
+                            file_err = T.ToolResult(False, "file must be a non-empty path", "bad file")
+                        else:
+                            # Read bytes via the session executor (worker uid + bwrap sandbox / VM), never as the ligand server user.
+                            rf = self.executor("read_image", {"path": raw_path.strip(), "max_bytes": PW.UPLOAD_MAX,
+                                                              "who": "pewter_post"}, ctx)
+                            if not rf.ok:
+                                file_err = T.ToolResult(False, rf.text, rf.summary or "bad file", cwd=rf.cwd)
+                            else:
+                                import base64 as _b64
+                                d = json.loads(rf.text)
+                                raw_bytes = _b64.b64decode(d["b64"])
+                                if not raw_bytes:
+                                    file_err = T.ToolResult(False, f"{d['path']} is empty", "empty file")
+                                else:
+                                    file_data = (PW.safe_filename(d["path"]), raw_bytes)
+                if file_err is not None:
+                    res = file_err
+                elif name == "pewter_post":
+                    res = PW.PEWTER_TOOLS[name][1](self.pewter, session, _file_data=file_data, **pw_args)
+                else:
+                    res = PW.PEWTER_TOOLS[name][1](self.pewter, session, **pw_args)
             else:
                 res = self.executor(name, args, ctx)
         except T.FolderGone as e:   # (from a worker in this process)

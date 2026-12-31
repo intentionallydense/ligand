@@ -702,7 +702,8 @@ class CredProxy:
             if self.mcp_handler is not None and handler.path == "/mcp/pewter":
                 if method != "POST":
                     raise _HttpError(405, "/mcp/pewter only accepts POST")
-                mcp_body = _read_http_body(handler.headers, handler.rfile, min(self.max_body_bytes, 256 * 1024))
+                from . import pewter_mcp as PM
+                mcp_body = _read_http_body(handler.headers, handler.rfile, min(self.max_body_bytes, PM.MCP_MAX_BODY_BYTES))
                 st_code, payload = self.mcp_handler(handler.headers, mcp_body)
                 self._reply_json(handler, st_code, payload)
                 return

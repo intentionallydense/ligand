@@ -10,7 +10,7 @@ sessions a wake starts show up in the room's #jobs header and can be stopped fro
 | tool | args | risk flags |
 |---|---|---|
 | `pewter_read` | `room`, `since?` (event id), `limit?` (≤100) | untrusted_input |
-| `pewter_post` | `room`, `text`, `thread?` (event id of the thread root) | outward |
+| `pewter_post` | `room`, `text?` (message or caption), `file?` (local image/file ≤10 MiB), `thread?` (event id of the thread root) | outward |
 | `pewter_inbox` | none | untrusted_input |
 | `pewter_search` | `query`, `room?` | untrusted_input |
 

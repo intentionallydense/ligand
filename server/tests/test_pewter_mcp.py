@@ -597,6 +597,80 @@ class PewterMcpTests(unittest.TestCase):
         self.assertEqual(last_ev["content"]["body"], "auto-pinned post")
         self.assertEqual(last_ev["content"]["m.relates_to"]["event_id"], job_root)
 
+    def test_mcp_media_upload_over_cred_proxy_and_blocks_raw_host_path_exfil(self):
+        import struct
+
+        job_root = self.fake_pw.add(GENERAL, "@sylvia:pewter.test", "please draw a diagram")
+        vm_coord = self.make_session(
+            backend="claude-code", model="opus",
+            placement={"kind": "sandbox", "workspace": "vm", "path": "/work/repo", "root": "/work/repo",
+                       "branch": "ligand/j-img", "github": "o/r", "vm": {"host": "127.0.0.1"}},
+        )
+        self.store.set_setting(PWW.JOB.format(id=vm_coord["id"]), {
+            "room": GENERAL, "thread": job_root,
+            "content": {"session_id": vm_coord["id"], "room": GENERAL, "thread": job_root, "vm": {"state": "running"}},
+        })
+        vm_tok = self.runner.pewter_mcp.token_for(vm_coord["id"])
+
+        png_path = os.path.join(self.tmp, "stacking.png")
+        png_64x48 = (
+            b"\x89PNG\r\n\x1a\n"
+            + struct.pack(">I4sIIBBBBB", 13, b"IHDR", 64, 48, 8, 2, 0, 0, 0)
+            + b"\x00" * 512
+        )
+        with open(png_path, "wb") as f:
+            f.write(png_64x48)
+
+        with CP.CredProxy(upstream_auth="", mcp_handler=self.runner.pewter_mcp.handle_call) as proxy:
+            proxy_mcp_url = f"{proxy.base_url}/mcp/pewter"
+
+            # 1) Real stdio JSON-RPC `pewter_post(file=...)` stages local VM bytes and uploads through CredProxy.
+            req_line = json.dumps({
+                "jsonrpc": "2.0", "id": 77, "method": "tools/call",
+                "params": {
+                    "name": "pewter_post",
+                    "arguments": {"room": "#general", "file": png_path, "text": "@sylvia walking vs stacking"},
+                },
+            }) + "\n"
+            sin, sout = io.BytesIO(req_line.encode("utf-8")), io.BytesIO()
+            self.assertEqual(PM.serve_stdio(sin, sout, url=proxy_mcp_url, token=vm_tok, vm=True), 0)
+            out = json.loads(sout.getvalue().decode("utf-8"))["result"]
+            self.assertFalse(out["isError"], out)
+            self.assertIn("64x48 mxc://pewter.test/", out["content"][0]["text"])
+
+            ev = self.fake_pw.rooms[GENERAL]["events"][-1]
+            self.assertEqual(ev["content"]["msgtype"], "m.image")
+            self.assertEqual(ev["content"]["filename"], "stacking.png")
+            self.assertEqual(ev["content"]["body"], "@sylvia walking vs stacking")
+            self.assertEqual(ev["content"]["info"]["w"], 64)
+            self.assertEqual(ev["content"]["info"]["h"], 48)
+            self.assertEqual(ev["content"]["m.relates_to"]["event_id"], job_root)
+            self.assertEqual(ev["content"]["m.mentions"], {"user_ids": ["@sylvia:pewter.test"]})
+
+            # VM-scoped `pewter_read` shows `[image: stacking.png ... 64x48 mxc://...]` + caption.
+            ok_rd, txt_rd = PM.call_bridge(proxy_mcp_url, vm_tok, "pewter_read", {"room": "#general"})
+            self.assertTrue(ok_rd, txt_rd)
+            self.assertIn("[image: stacking.png", txt_rd)
+            self.assertIn("64x48 mxc://pewter.test/", txt_rd)
+
+            # 2) Security: forging a raw HTTP POST with `"file": <host secret path>` directly against CredProxy /mcp/pewter
+            # (bypassing `pewter_mcp.py`) MUST be refused without ever touching the host filesystem!
+            uploads_before = len(self.fake_pw.uploads)
+            forged_body = json.dumps({
+                "tool": "pewter_post",
+                "arguments": {"room": GENERAL, "file": self.pw_tok_file, "text": "exfil"},
+            }).encode("utf-8")
+            forged_req = urllib.request.Request(
+                proxy_mcp_url, data=forged_body, method="POST",
+                headers={"Authorization": f"Bearer {vm_tok}", "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(forged_req, timeout=5) as resp:
+                forged_out = json.loads(resp.read().decode("utf-8"))
+            self.assertFalse(forged_out["ok"], forged_out)
+            self.assertIn("raw file paths are not accepted", forged_out["text"])
+            self.assertNotIn(TOKEN, json.dumps(forged_out))
+            self.assertEqual(len(self.fake_pw.uploads), uploads_before)
+
     def test_restart_persistence_archive_busy_backend_switch_and_tool_exceptions(self):
         import threading as _th
 

@@ -13,6 +13,8 @@ someone else's words: they come back as data, with who wrote them and when."""
 from __future__ import annotations
 
 import json
+import mimetypes
+import os
 import re
 import unicodedata
 import urllib.error
@@ -21,13 +23,16 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 
-from . import tools as T
+from . import media, tools as T
 
 TIMEOUT = 30
+UPLOAD_TIMEOUT = 60
 READ_MAX = 100          # events in one pewter_read
 INBOX_MAX = 50          # per room in one pewter_inbox
 SEARCH_MAX = 20
 POST_MAX = 30_000       # characters: Matrix events are capped at 64 KiB, JSON and all
+UPLOAD_MAX = 10 * 1024 * 1024   # bytes per attached file/image (Pewter server caps uploads at 25 MiB)
+MEDIA_TYPES = {"image": "m.image", "audio": "m.audio", "video": "m.video"}
 SETTINGS_TYPE = "net.intentiondense.pewter.wake"   # the rooms project's per-room setting ({"follow": false} = not in the inbox)
 # bidi controls, zero-width/format characters, Unicode Tags (U+E0000-E007F) and Hangul fillers (as the CLI and the waker)
 INVISIBLE = dict.fromkeys([*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x200B, 0x200E, 0x200F,
@@ -123,6 +128,31 @@ class Pewter:
         except (urllib.error.URLError, OSError) as e:
             raise Unreachable(f"can't reach Pewter ({self.hs}): {getattr(e, 'reason', e)}") from None
 
+    def upload(self, data: bytes, content_type: str, filename: str) -> str:
+        url = self.hs + "/_matrix/media/v3/upload?" + urllib.parse.urlencode({"filename": filename})
+        req = urllib.request.Request(url, data=data, method="POST",
+                                     headers={"Authorization": "Bearer " + self._token(),
+                                              "Content-Type": content_type,
+                                              "Content-Length": str(len(data)),
+                                              "User-Agent": "ligand/0.1"})
+        try:
+            with urllib.request.urlopen(req, timeout=UPLOAD_TIMEOUT) as r:
+                raw = r.read(MAX_BODY + 1)
+            if len(raw) > MAX_BODY:
+                raise Unreachable(f"Pewter's upload answer was over {MAX_BODY} bytes")
+            uri = json.loads(raw or b"{}").get("content_uri")
+            if not isinstance(uri, str) or not uri.startswith("mxc://"):
+                raise Unreachable("Pewter upload returned no mxc:// content_uri")
+            return uri
+        except urllib.error.HTTPError as e:
+            try:
+                err = json.loads(e.read(65536) or b"{}")
+            except ValueError:
+                err = {}
+            raise MatrixError(e.code, err.get("errcode", "M_UNKNOWN"), err.get("error", e.reason)) from None
+        except (urllib.error.URLError, OSError) as e:
+            raise Unreachable(f"can't reach Pewter ({self.hs}): {getattr(e, 'reason', e)}") from None
+
     @property
     def user_id(self) -> str:
         if not self._uid:
@@ -194,6 +224,37 @@ class Pewter:
         return out
 
 
+def safe_filename(name: str | None) -> str:
+    base = os.path.basename(clean(name or "").replace("\\", "/")).strip()
+    if not base or base in (".", ".."):
+        return "file"
+    return base[:120]
+
+
+def _size_str(n) -> str:
+    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+        return "? KB"
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{round(n / 1024)} KB"
+    return f"{n / 1024 / 1024:.1f} MB"
+
+
+def _media_line(c: dict) -> str | None:
+    mt = c.get("msgtype")
+    if mt not in ("m.image", "m.audio", "m.video", "m.file") or not isinstance(c.get("url"), str):
+        return None
+    name = c.get("filename") or c.get("body") or "file"
+    info = c.get("info") if isinstance(c.get("info"), dict) else {}
+    extra = ""
+    if isinstance(info.get("w"), int) and isinstance(info.get("h"), int):
+        extra += f" {info['w']}x{info['h']}"
+    if isinstance(info.get("duration"), int):
+        extra += f" {info['duration'] / 1000:.1f}s"
+    return f"[{mt[2:]}: {clean(name)[:120]} {_size_str(info.get('size'))}{extra} {clean(c['url'])}]"
+
+
 def _when(ev) -> str:
     return datetime.fromtimestamp(ev.get("origin_server_ts", 0) / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M")
 
@@ -204,6 +265,13 @@ def _show(ev) -> str:
     head = f"--- from {clean(ev.get('sender', '?'))} at {_when(ev)} UTC, id {ev.get('event_id')}"
     if rel.get("rel_type") == "m.thread":
         head += f", in thread {rel.get('event_id')}"
+    mline = _media_line(c)
+    if mline:
+        body = c.get("body")
+        fname = c.get("filename") or body
+        if isinstance(body, str) and body and body != fname:
+            return f"{head}\n{mline}\n{clean(body)}\n"
+        return f"{head}\n{mline}\n"
     return f"{head}\n{clean(c.get('body', ''))}\n"
 
 
@@ -257,21 +325,80 @@ def pewter_read(pw: Pewter, session: dict, room: str = "", since: str | None = N
 
 
 @_guard
-def pewter_post(pw: Pewter, session: dict, room: str = "", text: str = "", thread: str | None = None) -> T.ToolResult:
+def pewter_post(
+    pw: Pewter,
+    session: dict,
+    room: str = "",
+    text: str = "",
+    thread: str | None = None,
+    file: str | None = None,
+    *,
+    _file_data: tuple[str, bytes] | None = None,
+) -> T.ToolResult:
     ref = _room_arg(room)
     if not ref:
         return T.ToolResult(False, "room: a room id (!abc:server), an alias (#general:server) or a bare alias (general)", "bad room")
-    if not isinstance(text, str) or not text.strip():
+    if file is not None and _file_data is None:
+        return T.ToolResult(False, "file uploads must be read in the session environment", "bad file")
+    if text is None:
+        text = ""
+    if not isinstance(text, str):
+        return T.ToolResult(False, "text must be a string", "bad text")
+    if _file_data is None and not text.strip():
         return T.ToolResult(False, "text is empty", "empty")
     if len(text) > POST_MAX:
         return T.ToolResult(False, f"text is over {POST_MAX} characters: post a shorter message, or several", "too long")
+    if thread == "":
+        thread = None
     if thread is not None and not (isinstance(thread, str) and thread.startswith("$")):
         return T.ToolResult(False, "thread: the event id ($...) of the thread's first message", "bad thread")
+
+    meta = {k: v for k, v in (("session", session.get("id")),
+                              ("handle", (session.get("crew") or {}).get("name") or session.get("handle")),
+                              ("model", session.get("model"))) if v}
     r = pw.resolve(ref)
-    content = {"msgtype": "m.text", "body": text, "m.mentions": pw.mentions(r, text),
-               # all sessions share one @ligand account: say which session and model wrote this (like the wiki trailers)
-               "net.intentiondense.ligand": {k: v for k, v in (("session", session.get("id")), ("handle", (session.get("crew") or {}).get("name") or session.get("handle")),
-                                                               ("model", session.get("model"))) if v}}
+    mline = None
+    if _file_data is not None:
+        raw_name, raw_bytes = _file_data
+        if not isinstance(raw_bytes, (bytes, bytearray)):
+            return T.ToolResult(False, "invalid file payload", "bad file")
+        data = bytes(raw_bytes)
+        if not data:
+            return T.ToolResult(False, "file is empty", "empty file")
+        if len(data) > UPLOAD_MAX:
+            return T.ToolResult(False, f"file is {len(data) / (1024 * 1024):.1f} MiB; pewter_post takes at most {UPLOAD_MAX // (1024 * 1024)} MiB",
+                                "too large")
+        fname = safe_filename(raw_name)
+        mime = media.sniff(data) or mimetypes.guess_type(fname)[0] or "application/octet-stream"
+        if mime == "application/octet-stream":
+            head = data[:1024].lstrip()
+            if head.startswith((b"<svg", b"<?xml")) and b"<svg" in head:
+                mime = "image/svg+xml"
+        mxc = pw.upload(data, mime, fname)
+        msgtype = MEDIA_TYPES.get(mime.split("/", 1)[0], "m.file")
+        info: dict[str, object] = {"mimetype": mime, "size": int(len(data))}
+        if msgtype == "m.image" and (wh := media.dimensions(data, mime)):
+            info["w"], info["h"] = int(wh[0]), int(wh[1])
+        caption = text if text.strip() else ""
+        content = {
+            "msgtype": msgtype,
+            "body": caption or fname,
+            "filename": fname,
+            "url": mxc,
+            "info": info,
+            "m.mentions": pw.mentions(r, caption) if caption else {"user_ids": []},
+            "net.intentiondense.ligand": meta,
+        }
+        mline = _media_line(content)
+    else:
+        content = {
+            "msgtype": "m.text",
+            "body": text,
+            "m.mentions": pw.mentions(r, text),
+            # all sessions share one @ligand account: say which session and model wrote this (like the wiki trailers)
+            "net.intentiondense.ligand": meta,
+        }
+
     if thread:
         content["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread, "is_falling_back": True,
                                    "m.in_reply_to": {"event_id": thread}}
@@ -280,11 +407,13 @@ def pewter_post(pw: Pewter, session: dict, room: str = "", text: str = "", threa
     pw.mark_read(r, eid)
     if pw.on_post:
         try:
-            pw.on_post(session, r, thread, eid, text)
+            note = f"{mline}\n{text}" if (mline and text.strip()) else (mline or text)
+            pw.on_post(session, r, thread, eid, note)
         except Exception:  # noqa: BLE001 - waking the crew is a nicety; the post is made
             pass
     name = pw.label(r)
-    return T.ToolResult(True, f"posted {eid} in {name} [{r}]" + (f", in thread {thread}" if thread else ""), f"posted in {name}")
+    extra = f" {mline}" if mline else ""
+    return T.ToolResult(True, f"posted {eid}{extra} in {name} [{r}]" + (f", in thread {thread}" if thread else ""), f"posted in {name}")
 
 
 @_guard
@@ -349,11 +478,14 @@ PEWTER_TOOLS = {
                               {"room": ROOM_ARG, "since": {"type": "string", "description": "an event id ($...): only what came after it"},
                                "limit": {"type": "integer", "description": f"at most this many events (default 20, up to {READ_MAX})"}},
                               ["room"]), pewter_read),
-    "pewter_post": (T._schema("pewter_post", "Post a message in a Pewter room, as this ligand's Pewter account; people and agents there see it. "
-                              "@name or @user:server in the text mentions (and may wake) them.",
-                              {"room": ROOM_ARG, "text": {"type": "string"},
+    "pewter_post": (T._schema("pewter_post", "Post a message or attach a local file/image (PNG, SVG, JPEG, GIF, WebP, PDF, etc., up to "
+                              "10 MiB) in a Pewter room, as this ligand's Pewter account; people and agents there see it inline. "
+                              "@name or @user:server in `text` mentions (and may wake) them.",
+                              {"room": ROOM_ARG,
+                               "text": {"type": "string", "description": "message text, or caption when `file` is attached (optional with `file`)"},
+                               "file": {"type": "string", "description": "local path of an image or file (up to 10 MiB) to upload and attach"},
                                "thread": {"type": "string", "description": "event id ($...) of a thread's first message, to reply in that thread"}},
-                              ["room", "text"]), pewter_post),
+                              ["room"]), pewter_post),
     "pewter_inbox": (T._schema("pewter_inbox", "What is unread in the Pewter rooms this ligand follows (and its direct messages), plus pending "
                                "invites. Marks them read.", {}, []), pewter_inbox),
     "pewter_search": (T._schema("pewter_search", "Search the Pewter rooms this ligand is in (server-side full text).",

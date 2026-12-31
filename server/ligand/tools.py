@@ -438,8 +438,8 @@ def find_projects(ctx: Ctx, depth: int = 2) -> ToolResult:
     return ToolResult(True, _json.dumps(out), "ok")
 
 
-def read_image(ctx: Ctx, path: str, max_bytes: int = 5 * 1024 * 1024) -> ToolResult:
-    """Internal: an image file's bytes (base64), read as the session user for the view_image tool.
+def read_image(ctx: Ctx, path: str, max_bytes: int = 5 * 1024 * 1024, who: str = "view_image") -> ToolResult:
+    """Internal: a file's bytes (base64), read as the session user for view_image or pewter_post(file=...).
     The server checks what it is; this only refuses what is plainly too big to bother sending."""
     import base64
     import json as _json
@@ -449,12 +449,17 @@ def read_image(ctx: Ctx, path: str, max_bytes: int = 5 * 1024 * 1024) -> ToolRes
         if not os.path.isfile(fp):
             return ToolResult(False, f"{fp} is not a file", "not a file")
         if size > max_bytes:
-            return ToolResult(False, f"{fp} is {size / 1e6:.1f} MB; view_image takes at most {max_bytes / 1e6:.0f} MB. "
-                                     "ligand can't resize images itself: make a smaller copy first (e.g. `magick in.png "
-                                     "-resize 2000x2000 small.png`, or Python PIL if installed) and view that.",
+            if who == "view_image":
+                return ToolResult(False, f"{fp} is {size / 1e6:.1f} MB; view_image takes at most {max_bytes / 1e6:.0f} MB. "
+                                         "ligand can't resize images itself: make a smaller copy first (e.g. `magick in.png "
+                                         "-resize 2000x2000 small.png`, or Python PIL if installed) and view that.",
+                                  "too large")
+            return ToolResult(False, f"{fp} is {size / (1024 * 1024):.1f} MiB; {who} takes at most {max_bytes // (1024 * 1024)} MiB",
                               "too large")
         with open(fp, "rb") as f:
             data = f.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            return ToolResult(False, f"{fp} grew past {max_bytes // (1024 * 1024)} MiB while being read", "too large")
     except OSError as e:
         return ToolResult(False, f"can't read {fp}: {e.strerror or e}", "error")
     return ToolResult(True, _json.dumps({"path": fp, "b64": base64.b64encode(data).decode()}), f"{len(data)} bytes")

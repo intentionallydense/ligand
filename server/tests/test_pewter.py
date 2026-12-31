@@ -39,6 +39,7 @@ class Fake:
             {"type": "m.room.member", "state_key": ME, "sender": "@sylvia:pewter.test", "content": {"membership": "invite"}}]}}}
         self.forbidden = set()
         self.sent = []
+        self.uploads = []
         self.n = 0
 
     def add(self, room, sender, body, **content):
@@ -123,8 +124,23 @@ def serve(fake):
         def go(self, method):
             u = urllib.parse.urlsplit(self.path)
             prefix = "/_matrix/client/v3"
+            media_path = "/_matrix/media/v3/upload"
             if self.headers.get("Authorization") != f"Bearer {fake.token}":
                 code, out = 401, {"errcode": "M_UNKNOWN_TOKEN", "error": "Unknown access token"}
+            elif method == "POST" and u.path == media_path:
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n) if n else b""
+                q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+                with fake.lock:
+                    idx = len(fake.uploads) + 1
+                    uri = f"mxc://pewter.test/media{idx}"
+                    fake.uploads.append({
+                        "uri": uri,
+                        "filename": q.get("filename", ""),
+                        "content_type": self.headers.get("Content-Type", ""),
+                        "data": raw,
+                    })
+                code, out = 200, {"content_uri": uri}
             elif not u.path.startswith(prefix):
                 code, out = 404, {"errcode": "M_UNRECOGNIZED", "error": "?"}
             else:
@@ -212,11 +228,57 @@ class Tools(Base):
     def test_post_refusals(self):
         for args, why in (({"room": "general", "text": "  "}, "empty"), ({"room": "a b", "text": "x"}, "bad room"),
                           ({"room": "general", "text": "x" * (PW.POST_MAX + 1)}, "too long"),
-                          ({"room": "general", "text": "x", "thread": "not-an-event"}, "bad thread")):
+                          ({"room": "general", "text": "x", "thread": "not-an-event"}, "bad thread"),
+                          ({"room": "general", "file": "/etc/passwd"}, "bad file"),
+                          ({"room": "general", "_file_data": ("empty.png", b"")}, "empty file")):
             r = self.call("pewter_post", **args)
             self.assertFalse(r.ok)
             self.assertEqual(r.summary, why)
         self.assertEqual(self.fake.sent, [])
+        self.assertEqual(self.fake.uploads, [])
+
+    def test_post_image_and_svg_and_read_media_line(self):
+        import struct
+        png_32x16 = (
+            b"\x89PNG\r\n\x1a\n"
+            + struct.pack(">I4sIIBBBBB", 13, b"IHDR", 32, 16, 8, 2, 0, 0, 0)
+            + b"\x00\x00\x00\x00"
+        )
+        root = self.fake.add(GENERAL, "@sylvia:pewter.test", "draw it")
+        r = self.call("pewter_post", room="general", text="@sylvia walking vs stacking", thread=root,
+                      _file_data=("/tmp/diagram.png", png_32x16))
+        self.assertTrue(r.ok, r.text)
+        self.assertIn("[image: diagram.png", r.text)
+        self.assertIn("32x16 mxc://pewter.test/media1]", r.text)
+        self.assertEqual(len(self.fake.uploads), 1)
+        self.assertEqual(self.fake.uploads[0]["filename"], "diagram.png")
+        self.assertEqual(self.fake.uploads[0]["content_type"], "image/png")
+        self.assertEqual(self.fake.uploads[0]["data"], png_32x16)
+        _, _, body = self.fake.sent[-1]
+        self.assertEqual(body["msgtype"], "m.image")
+        self.assertEqual(body["filename"], "diagram.png")
+        self.assertEqual(body["body"], "@sylvia walking vs stacking")
+        self.assertEqual(body["url"], "mxc://pewter.test/media1")
+        self.assertEqual(body["info"], {"mimetype": "image/png", "size": len(png_32x16), "w": 32, "h": 16})
+        self.assertIs(type(body["info"]["w"]), int)
+        self.assertIs(type(body["info"]["h"]), int)
+        self.assertEqual(body["m.mentions"], {"user_ids": ["@sylvia:pewter.test"]})
+
+        # Uncaptioned SVG attachment: msgtype m.image, body defaults to filename, not duplicated in pewter_read.
+        svg_bytes = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><rect width="100" height="50"/></svg>'
+        r2 = self.call("pewter_post", room="general", _file_data=("copying.svg", svg_bytes))
+        self.assertTrue(r2.ok, r2.text)
+        _, _, body2 = self.fake.sent[-1]
+        self.assertEqual(body2["msgtype"], "m.image")
+        self.assertEqual(body2["info"]["mimetype"], "image/svg+xml")
+        self.assertEqual(body2["body"], "copying.svg")
+
+        rd = self.call("pewter_read", room="general", since=root)
+        self.assertTrue(rd.ok, rd.text)
+        self.assertIn("[image: diagram.png", rd.text)
+        self.assertIn("32x16 mxc://pewter.test/media1]\n@sylvia walking vs stacking", rd.text)
+        self.assertIn("[image: copying.svg", rd.text)
+        self.assertNotIn("mxc://pewter.test/media2]\ncopying.svg", rd.text)
 
     def test_inbox(self):
         seen = self.fake.add(GENERAL, "@mica:pewter.test", "already read")
@@ -352,6 +414,56 @@ class InASession(Base):
         self.assertEqual(self.fake.sent[-1][2]["body"], "hello from a session")
         self.assertNotIn(TOKEN, json.dumps(items))
         self.assertFalse([n for n in seen if n.startswith("pewter")], seen)
+
+    def test_turn_posts_file_via_session_executor(self):
+        import struct
+
+        class FileScripted:
+            def stream(self, model, messages, tools, session_id=None):
+                if messages[-1]["role"] == "user":
+                    yield ("tool_call", {"id": "call_pf1", "name": "pack_call", "arguments": json.dumps(
+                        {"pack": "pewter", "tool": "post",
+                         "args": {"room": "general", "file": "diagram.png", "text": "for @sylvia"}})})
+                else:
+                    yield ("text", "attached")
+                yield ("done", {"finish": "stop", "usage": None})
+
+        store = Store(os.path.join(self.tmp, "db_file"))
+        self.addCleanup(store.close)
+        human, _ = store.add_participant("sylvia", "human", "Sylvia")
+        from ligand.worker import local_executor
+        seen = []
+
+        def worker(name, args, ctx):
+            seen.append(name)
+            return local_executor(name, args, ctx)
+
+        runner = Runner(store, {"s": FileScripted()}, {"m": "s"}, executor=worker, board=False,
+                        house_rules=os.path.join(self.tmp, "none.md"), pewter=self.conf)
+        work = os.path.join(self.tmp, "work_file")
+        os.makedirs(work)
+        png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sIIBBBBB", 13, b"IHDR", 24, 12, 8, 2, 0, 0, 0) + b"\x00\x00\x00\x00"
+        with open(os.path.join(work, "diagram.png"), "wb") as f:
+            f.write(png)
+        t0 = now()
+        s = store.create_session({"id": new_id("ses"), "title": "t", "owner": human["id"], "participants": [human["id"]],
+                                  "agent": store.internal_agent()["id"], "model": "m", "placement": {"kind": "tin", "path": work},
+                                  "workspace_status": None, "mode": "bypass", "grants": [], "state": "idle", "backoff_until": None,
+                                  "created": t0, "updated": t0}, human["id"])
+        t = store.create_turn({"id": new_id("trn"), "session": s["id"], "actor": human["id"], "client_id": new_id("cli"),
+                               "started": now(), "ended": None})
+        store.add_item(s["id"], t["id"], human["id"], "message", {"role": "user", "text": "post diagram"})
+        self.assertTrue(runner.start_turn(s["id"], t))
+        deadline = time.time() + 10
+        while time.time() < deadline and not any(it["type"] == "tool_result" for it in store.items(s["id"])):
+            time.sleep(0.05)
+        items = store.items(s["id"])
+        res = next(it for it in items if it["type"] == "tool_result")
+        self.assertTrue(res["ok"], res)
+        self.assertIn("read_image", seen)   # file bytes read as the session user, never directly by the server
+        self.assertEqual(self.fake.sent[-1][2]["msgtype"], "m.image")
+        self.assertEqual(self.fake.sent[-1][2]["info"]["w"], 24)
+        self.assertNotIn("_file_b64", json.dumps(items))
 
 
 if __name__ == "__main__":
