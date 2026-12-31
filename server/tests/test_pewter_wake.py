@@ -787,6 +787,12 @@ class Script(Base):
         self.assertEqual(p.returncode, 1)
 
 
+class VmCard(unittest.TestCase):
+    def test_no_floats(self):
+        s = {"placement": {"server_type": "cx23", "branch": "ligand/x", "started": 0, "vm": {"state": "deleted", "cost_eur": 0.0105}}}
+        self.assertEqual(PWW.vm_card(s), {"state": "deleted", "server_type": "cx23", "branch": "ligand/x", "cost_cents": 2})
+
+
 class VmWake(Backends):
     """`net.intentiondense.pewter.vm: true` on a start message: admin only, needs the project's github repo and config vm,
     no folder, native only (cc/agy run their own tools on tin). The session body gets vm {repo}; the card gets vm."""
@@ -813,6 +819,7 @@ class VmWake(Backends):
         card = self.job_states(r["thread"])[0]
         self.assertEqual(card["folder"], "o/r")
         self.assertIn("vm", card)
+        self.assertFalse([k for k, v in card["vm"].items() if isinstance(v, float)], card["vm"])   # canonical JSON
 
     def test_vm_refusals(self):
         for who, body, proj, why in ((MICA, "@ligand:gh go", "gh", "only an admin"),

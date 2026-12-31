@@ -187,7 +187,7 @@ When a wake starts a session, ligand puts a state event into the room with its o
   `waiting_for_human: true`), `stopped` (the turn was interrupted: the owner's Stop or the bridge's), `paused` (with its
   swarm), `failed` (the turn ended in an error; a rate limit stays `running`, it retries). A Stop from the bridge with nothing
   running writes `stopped` at once; `done` when a VM job's VM was finished (pushed and deleted: `vm.state` `deleted`).
-  These are the values `normalizedJobUiState` knows. A VM job's `vm` ({state, server_type, branch, cost_eur}) is
+  These are the values `normalizedJobUiState` knows. A VM job's `vm` ({state, server_type, branch, cost_cents: whole euro cents, rounded up; Matrix state allows no floats}) is
   rewritten on every update, so its cost goes on ticking; the bridge may finish it with POST /api/sessions/<id>/vm/finish.
 - Each write replaces the whole content (Matrix state), in order per session (a lock: a turn that ends at once can't be
   overtaken by its own `running`). The content is also kept in the setting `pewter_job:<session id>` (`{room, thread,

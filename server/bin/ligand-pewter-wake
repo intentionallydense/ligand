@@ -7,7 +7,7 @@ text is never looked at: the last argument (the waker's text) is ignored.
 
   LIGAND_URL           default http://127.0.0.1:8790
   LIGAND_PEWTER_KEY    the wake key file (0640 at most, group-readable through its setgid directory), default /run/ligand-pewter/key
-  LIGAND_WAKE_TIMEOUT  seconds, default 25 (the sink's own timeout is 30)
+  LIGAND_WAKE_TIMEOUT  seconds, default 170 (a VM job's start waits for the VM: ~45-90 s; the sink's own timeout is 180)
   --url=URL --key=PATH  the same, as arguments before the waker's text
 
 Exit 0 when ligand answered 200 (every entry has a verdict: started, resumed, refused...; the results are on stdout), 1 otherwise
@@ -25,7 +25,7 @@ MAX_JOB = 1_000_000
 def main(argv: list[str]) -> int:
     url = os.environ.get("LIGAND_URL") or "http://127.0.0.1:8790"
     key_path = os.environ.get("LIGAND_PEWTER_KEY") or "/run/ligand-pewter/key"
-    timeout = float(os.environ.get("LIGAND_WAKE_TIMEOUT") or 25)
+    timeout = float(os.environ.get("LIGAND_WAKE_TIMEOUT") or 170)
     for a in argv[1:-1]:      # argv[-1] is the waker's text: never read
         if a.startswith("--url="):
             url = a[6:]
