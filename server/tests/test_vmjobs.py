@@ -556,6 +556,20 @@ class WorkerSide(unittest.TestCase):
         self.assertEqual(calls[-1][0][-3:-1], ["-O", "exit"])
         self.assertFalse(os.path.exists(os.path.dirname(vm["known_hosts"])))
 
+    def test_restore_pushes_todays_package(self):
+        """A woken job's VM comes from a snapshot holding the ligand of its day: restore puts today's back (via _connect) before the env goes on."""
+        calls = []
+
+        def run(argv, **kw):
+            inp = kw.get("input")
+            calls.append((argv, inp if isinstance(inp, (str, bytes)) else None))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        env = {"LIGAND_PROXY_URL": "http://127.0.0.1:18080", "LIGAND_PROXY_TOKEN": "vmtok_abc_secret"}
+        VJ.restore("192.0.2.10", "ses_Y", lport=4444, env=env, key="/k", run=run, sleep=lambda s: None)
+        pkg = next(i for i, (argv, _) in enumerate(calls) if any("tar -C /opt/ligand -xzf -" in a for a in argv))
+        envw = next(i for i, (_, inp) in enumerate(calls) if isinstance(inp, str) and "vmtok_abc_secret" in inp)
+        self.assertLess(pkg, envw)
+
 
 if __name__ == "__main__":
     unittest.main()
