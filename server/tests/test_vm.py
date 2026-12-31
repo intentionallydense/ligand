@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import json
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -238,6 +239,19 @@ class Job(unittest.TestCase):
         self.assertEqual(self.api.servers, [])
         self.assertEqual(self.proxy.revoked, ["vmtok_x"])
         self.assertNotIn("pushing", self.states)
+
+
+class HetznerErrors(unittest.TestCase):
+    def test_the_reason_comes_through(self):
+        """12-31: a job start said only "HTTP Error 412: Precondition Failed"; Hetzner's body says why."""
+        import io, urllib.error
+        body = json.dumps({"error": {"code": "resource_limit_exceeded", "message": "server limit exceeded"}}).encode()
+        e = V.HetznerError(412, *V._hz_error(urllib.error.HTTPError(V.API, 412, "Precondition Failed", None, io.BytesIO(body))))
+        self.assertEqual(str(e), "Hetzner 412 resource_limit_exceeded: server limit exceeded")
+        self.assertIsInstance(e, urllib.error.HTTPError)   # callers still check e.code == 404
+        self.assertEqual(e.code, 412)
+        bare = V.HetznerError(404, *V._hz_error(urllib.error.HTTPError(V.API, 404, "Not Found", None, io.BytesIO(b"<html>"))))
+        self.assertEqual((str(bare), bare.code), ("Hetzner HTTP 404", 404))
 
 
 if __name__ == "__main__":

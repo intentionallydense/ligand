@@ -19,6 +19,7 @@ anything but the project's own backend only from an admin, and never sandboxed (
 On a VM job they are installed on the VM and run there (vmjob.install_agents)."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shlex
@@ -344,8 +345,10 @@ class Wake:
     def say_not_started(self, pw, room, root, why):
         """A wake that named ligand but started or resumed nothing says why in the thread (Sylvia 12-31: two job starts
         with a VM size Hetzner couldn't give vanished without a word)."""
+        # one note per start message and reason (12-31 it came twice): Matrix keeps a txn id per token, so a repeat is a no-op
+        txn = "notstarted-" + hashlib.sha256(f"{root}\n{why}".encode()).hexdigest()[:32]
         try:
-            pw.call("PUT", f"/rooms/{PW.q(room)}/send/m.room.message/{uuid.uuid4().hex}",
+            pw.call("PUT", f"/rooms/{PW.q(room)}/send/m.room.message/{txn}",
                     {"msgtype": "m.notice", "body": f"(ligand) not started: {why}",
                      "m.relates_to": {"rel_type": "m.thread", "event_id": root, "is_falling_back": True,
                                       "m.in_reply_to": {"event_id": root}}})

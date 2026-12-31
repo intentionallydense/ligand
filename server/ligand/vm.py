@@ -101,11 +101,32 @@ def main(args: list[str]) -> None:
 import calendar as _calendar
 import re as _re
 import time as _time
+import urllib.error
 import urllib.request as _url
 
 API = "https://api.hetzner.cloud/v1"
 CAPS = {"max_running": None, "max_hours": None}   # none for now (Sylvia 12-30): she'll set them once she knows her usage
 LABEL = "ligand=job"
+
+
+class HetznerError(urllib.error.HTTPError):
+    """A Hetzner API error with its own code and message (e.g. 412 resource_limit_exceeded). Still an HTTPError with
+    `.code` = the HTTP status, so `except HTTPError: if e.code == 404` keeps working."""
+
+    def __init__(self, status: int, hz_code: str, message: str):
+        super().__init__(API, status, message or f"HTTP {status}", None, None)
+        self.hz_code, self.message = hz_code, message
+
+    def __str__(self) -> str:
+        return f"Hetzner {self.code} {self.hz_code}: {self.message}" if self.hz_code else f"Hetzner HTTP {self.code}"
+
+
+def _hz_error(e) -> tuple[str, str]:
+    try:
+        err = (json.loads(e.read(65536) or b"{}") or {}).get("error") or {}
+        return str(err.get("code") or "")[:80], str(err.get("message") or "")[:300]
+    except Exception:  # noqa: BLE001 - no body, or not JSON: the status alone
+        return "", ""
 
 
 class Hetzner:
@@ -119,8 +140,11 @@ class Hetzner:
             return self._call(method, path, body)
         req = _url.Request(API + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
-        with _url.urlopen(req, timeout=30) as r:
-            raw = r.read()
+        try:
+            with _url.urlopen(req, timeout=30) as r:
+                raw = r.read()
+        except _url.HTTPError as e:   # 12-31: "HTTP Error 412" alone hid Hetzner's reason (its error code and message)
+            raise HetznerError(e.code, *_hz_error(e)) from None
         return json.loads(raw) if raw else {}
 
     def jobs(self) -> list[dict]:
