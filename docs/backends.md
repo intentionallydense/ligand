@@ -173,10 +173,18 @@ Tried on a real VM first (agy: init, session, a tool call; cc: installer 10 s, 2
 Trust (Mica's audit 12-31): the agent runs as root in bypass mode on the VM, so it can read `/run/ligand.env` (the
 proxy token, Claude Code's setup-token) and `/run/agy`: a VM job on an untrusted repo exposes those to whatever the
 repo makes the agent run.
-Pewter MCP (`server/ligand/pewter_mcp.py`, Mica 12-31): when `config.pewter` is set, both local `tin` and VM
-`claude-code` / `agy` sessions (plus same-VM `spawn_peer` crew members) receive a stdio MCP server `"pewter"` exposing
-`pewter_read`, `pewter_post`, `pewter_inbox`, `pewter_search`, and `spawn_peer`. Each session gets its own in-memory
-capability token (`mcptok_<id>_<secret>`, passed via `0600` `--mcp-config` outside the git checkout for Claude Code and
-via `session/new` / `session/resume` `mcpServers` over the `0600` stdin FIFO for Antigravity) routed over loopback on
-`tin` or `http://127.0.0.1:18080/mcp/pewter` (`CredProxy` reverse SSH tunnel) on a VM, so Pewter's Matrix token never
-leaves the `ligand` server process and is revoked as soon as the session archives or its VM finishes.
+Pewter MCP (`server/ligand/pewter_mcp.py`, Mica 12-31): when `config.pewter` is set, local `tin` `claude-code` / `agy`
+sessions get a stdio MCP server `"pewter"` exposing `pewter_read`, `pewter_post`, `pewter_inbox`, `pewter_search`, and
+`spawn_peer`, while throwaway `#jobs` VM sessions (coordinator and same-VM `spawn_peer` crew members; standalone VMs
+without a Pewter `#jobs` thread get no Pewter MCP config) get a thread-scoped `"pewter"` MCP server (`LIGAND_MCP_VM=1`)
+exposing only `pewter_read`, `pewter_post`, and `spawn_peer`. Because the coordinator, peers, and repo scripts all share
+`root` on one VM and can read `/run/ligand-mcp-*.json` (so a peer or repo script could use the coordinator's token to
+call `spawn_peer`), VM capability tokens are hard-scoped on the host to the job's own `(room, thread)`: `pewter_inbox`
+and `pewter_search` are refused, `pewter_read` returns only events in the job's thread without moving `@ligand`'s
+room-wide read marker, and `pewter_post` can only post in the job's room and thread. Each session gets its own
+capability token (`mcptok_<gid>_<secret>`, passed via `0600` `--mcp-config` outside the git checkout for Claude Code and
+via `session/new` / `session/resume` `mcpServers` over the `0600` stdin FIFO for Antigravity, with only its BLAKE2b hash
+persisted in `store` settings) routed over `ligand`'s fixed loopback `/mcp/pewter` listener on `tin` or
+`http://127.0.0.1:18080/mcp/pewter` (`CredProxy` reverse SSH tunnel) on a VM, so live `claude` / `agy` processes survive
+`ligand` restarts and archive/unarchive while busy, Pewter's Matrix token never leaves the `ligand` server process, and
+grants are revoked as soon as the driver stops (idle archive, backend switch to `native`, or `vm/finish`).

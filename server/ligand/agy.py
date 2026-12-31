@@ -247,6 +247,8 @@ class Driver:
             self.runner.executor("job_kill", {"dir": self.runner.jobs.job_dir(sid), "job": agy["job"]},
                                  self.runner.tool_ctx(s))
             self._agy(sid, job=None, ready=False)
+        if getattr(self.runner, "pewter_mcp", None) is not None:
+            self.runner.pewter_mcp.revoke_session(sid)
 
     def _write_line(self, sid: str, jdir: str, jid: str, ctx, payload: dict):
         """Write one JSON-RPC line to the job's stdin pipe; kill the process on ANY failure so a timed-out or partial

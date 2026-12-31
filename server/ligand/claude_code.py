@@ -143,12 +143,14 @@ class Driver:
         return rd.ok and json.loads(rd.text).get("state") == "running"
 
     def stop(self, sid: str) -> None:
-        """End the session's process (a model change, the session ending); the next turn resumes in a new one."""
-        cc = self.runner.store.session(sid).get("cc") or {}
+        """End the session's process (a model change, backend switch, or the session ending); revokes its MCP grant."""
+        cc = (self.runner.store.session(sid) or {}).get("cc") or {}
         if cc.get("job"):
             self.runner.executor("job_kill", {"dir": self.runner.jobs.job_dir(sid), "job": cc["job"]},
                                  self.runner.tool_ctx(self.runner.store.session(sid)))
             self._cc(sid, job=None)
+        if getattr(self.runner, "pewter_mcp", None) is not None:
+            self.runner.pewter_mcp.revoke_session(sid)
 
     def _ensure(self, session: dict) -> tuple[str | None, str | None]:
         """The session's running process (started if there is none, or if the model changed): its job id, or the

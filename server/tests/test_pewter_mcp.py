@@ -33,9 +33,9 @@ from ligand import vm as V  # noqa: E402
 from ligand import vmjobs as VJS  # noqa: E402
 from ligand.loop import Runner  # noqa: E402
 from ligand.provider import Stub  # noqa: E402
-from ligand.server import Api  # noqa: E402
+from ligand.server import Api, serve  # noqa: E402
 from ligand.store import Store, new_id, now  # noqa: E402
-from test_pewter import GENERAL, TOKEN  # noqa: E402
+from test_pewter import DM, GENERAL, QUIET, TOKEN  # noqa: E402
 from test_pewter import serve as serve_fake  # noqa: E402
 from test_pewter_wake import SYL, WakeFake  # noqa: E402
 from test_vmjobs import CONF as VM_CONF, FakeHetzner  # noqa: E402
@@ -79,7 +79,10 @@ init = mcp_call("initialize", {"protocolVersion": "2025-11-25", "clientInfo": {"
 assert "tools" in init["result"]["capabilities"], init
 mcp_call("notifications/initialized", notify=True)
 tools = [t["name"] for t in mcp_call("tools/list")["result"]["tools"]]
-assert set(tools) == {"pewter_read", "pewter_post", "pewter_inbox", "pewter_search", "spawn_peer"}, tools
+if (srv.get("env") or {}).get("LIGAND_MCP_VM") == "1":
+    assert set(tools) == {"pewter_read", "pewter_post", "spawn_peer"}, tools
+else:
+    assert set(tools) == {"pewter_read", "pewter_post", "pewter_inbox", "pewter_search", "spawn_peer"}, tools
 
 sid = argv[argv.index("--resume") + 1] if "--resume" in argv else f"cc-mcp-{os.getpid()}"
 def emit(o):
@@ -505,6 +508,191 @@ class PewterMcpTests(unittest.TestCase):
         self.assertEqual(fin_code, 200, fin_out)
         self.assertIsNone(self.runner.pewter_mcp.verify_token(coord_tok))
         self.assertIsNone(self.runner.pewter_mcp.verify_token(peer_tok))
+
+    # ---- 4. Weft review guards: VM room+thread scoping, restart survival, archive-while-busy, cc->native -------
+    def test_vm_token_room_and_thread_isolation_and_standalone_vm_denied(self):
+        # Populate secret DMs, another room, main-channel chatter in GENERAL, and a sibling #jobs thread.
+        self.fake_pw.add(DM, SYL, "top-secret-dm-body")
+        self.fake_pw.add(QUIET, SYL, "quiet-room-secret")
+        self.fake_pw.add(GENERAL, SYL, "unthreaded-general-chatter")
+        other_root = self.fake_pw.add(GENERAL, SYL, "other job root")
+        self.fake_pw.add(GENERAL, SYL, "other job secret reply",
+                         **{"m.relates_to": {"rel_type": "m.thread", "event_id": other_root}})
+
+        # 1) Standalone VM session without a Pewter #jobs record gets NO Pewter MCP config and 403 on bridge.
+        standalone_vm = self.make_session(
+            backend="claude-code", model="opus",
+            placement={"kind": "sandbox", "workspace": "vm", "path": "/work/repo", "root": "/work/repo",
+                       "branch": "ligand/s1", "github": "o/r", "vm": {"host": "127.0.0.1"}},
+        )
+        self.assertIsNone(self.runner.pewter_mcp.cc_config(standalone_vm))
+        self.assertEqual(self.runner.pewter_mcp.agy_servers(standalone_vm), [])
+        forged_tok = self.runner.pewter_mcp.token_for(standalone_vm["id"])
+        url = self.runner.pewter_mcp.local_url()
+        ok_st, msg_st = PM.call_bridge(url, forged_tok, "pewter_read", {"room": GENERAL})
+        self.assertFalse(ok_st)
+        self.assertIn("403", msg_st)
+
+        # 2) #jobs VM session bound to (GENERAL, job_root) + peer session bound via crew.job.
+        job_root = self.fake_pw.add(GENERAL, SYL, "@ligand:ligand cc my vm job", **{PWW.VM_KEY: True})
+        self.fake_pw.add(GENERAL, SYL, "in-thread follow-up for this job",
+                         **{"m.relates_to": {"rel_type": "m.thread", "event_id": job_root}})
+        vm_coord = self.make_session(
+            backend="claude-code", model="opus",
+            placement={"kind": "sandbox", "workspace": "vm", "path": "/work/repo", "root": "/work/repo",
+                       "branch": "ligand/j1", "github": "o/r", "vm": {"host": "127.0.0.1"}},
+        )
+        self.store.set_setting(PWW.JOB.format(id=vm_coord["id"]), {
+            "room": GENERAL, "thread": job_root,
+            "content": {"session_id": vm_coord["id"], "room": GENERAL, "thread": job_root, "vm": {"state": "running"}},
+        })
+        vm_peer = self.make_session(
+            backend="agy", model="gemini-4-neon",
+            crew={"job": vm_coord["id"], "name": "scout"},
+            placement={"kind": "sandbox", "workspace": "vm", "path": "/work/repo-scout", "root": "/work/repo-scout",
+                       "branch": "ligand/j1-scout", "github": "o/r", "vm": {"host": "127.0.0.1"}},
+        )
+        self.assertEqual(self.runner.pewter_mcp.cc_config(vm_coord)["mcpServers"]["pewter"]["env"]["LIGAND_MCP_VM"], "1")
+        agy_env = {e["name"]: e["value"] for e in self.runner.pewter_mcp.agy_servers(vm_peer)[0]["env"]}
+        self.assertEqual(agy_env["LIGAND_MCP_VM"], "1")
+        self.assertEqual([t["name"] for t in PM.mcp_tools(vm=True)], ["pewter_read", "pewter_post", "spawn_peer"])
+
+        for tok in (self.runner.pewter_mcp.token_for(vm_coord["id"]), self.runner.pewter_mcp.token_for(vm_peer["id"])):
+            # inbox & search strictly refused on VM tokens
+            ok_ib, txt_ib = PM.call_bridge(url, tok, "pewter_inbox", {})
+            self.assertFalse(ok_ib)
+            self.assertNotIn("top-secret-dm-body", txt_ib)
+            ok_sr, txt_sr = PM.call_bridge(url, tok, "pewter_search", {"query": "secret"})
+            self.assertFalse(ok_sr)
+            self.assertNotIn("secret", txt_sr.replace("scoped", ""))
+
+            # reading other rooms / DMs refused
+            ok_dm, txt_dm = PM.call_bridge(url, tok, "pewter_read", {"room": DM})
+            self.assertFalse(ok_dm)
+            self.assertNotIn("top-secret-dm-body", txt_dm)
+            ok_q, txt_q = PM.call_bridge(url, tok, "pewter_read", {"room": "#quiet"})
+            self.assertFalse(ok_q)
+            self.assertNotIn("quiet-room-secret", txt_q)
+
+            # reading GENERAL returns ONLY job_root + its replies, never main-channel or sibling-thread messages,
+            # and does NOT advance @ligand's room-wide m.fully_read marker!
+            marker_before = (self.fake_pw.room_account.get(GENERAL) or {}).get("m.fully_read")
+            ok_rd, txt_rd = PM.call_bridge(url, tok, "pewter_read", {"room": "#general"})
+            self.assertTrue(ok_rd, txt_rd)
+            self.assertIn("my vm job", txt_rd)
+            self.assertIn("in-thread follow-up for this job", txt_rd)
+            self.assertNotIn("unthreaded-general-chatter", txt_rd)
+            self.assertNotIn("other job", txt_rd)
+            self.assertNotIn(other_root, txt_rd)
+            self.assertEqual((self.fake_pw.room_account.get(GENERAL) or {}).get("m.fully_read"), marker_before)
+
+            # posting to DM or another thread in GENERAL refused; omitted thread auto-pins to job_root
+            self.assertFalse(PM.call_bridge(url, tok, "pewter_post", {"room": DM, "text": "exfil"})[0])
+            self.assertFalse(PM.call_bridge(url, tok, "pewter_post",
+                                            {"room": GENERAL, "thread": other_root, "text": "hijack"})[0])
+        ok_p, txt_p = PM.call_bridge(url, self.runner.pewter_mcp.token_for(vm_coord["id"]),
+                                     "pewter_post", {"room": GENERAL, "text": "auto-pinned post"})
+        self.assertTrue(ok_p, txt_p)
+        last_ev = self.fake_pw.rooms[GENERAL]["events"][-1]
+        self.assertEqual(last_ev["content"]["body"], "auto-pinned post")
+        self.assertEqual(last_ev["content"]["m.relates_to"]["event_id"], job_root)
+
+    def test_restart_persistence_archive_busy_backend_switch_and_tool_exceptions(self):
+        import threading as _th
+
+        # 1) Serve on a fixed loopback port, mint token, restart Store+Runner+serve on the same port & DB dir.
+        db_dir = os.path.join(self.tmp, "restart-db")
+        pw_conf = {
+            "homeserver": f"http://127.0.0.1:{self.httpd_pw.server_address[1]}",
+            "token": "file:" + self.pw_tok_file,
+            "owner": "sylvia",
+            "projects": {"ligand": {"path": self.work, "model": "stub"}},
+        }
+        st1 = Store(db_dir)
+        syl1, _ = st1.add_participant("sylvia", "human", "Sylvia")
+        ag1 = st1.internal_agent()
+        r1 = Runner(st1, {"stub": Stub()}, {"stub": "stub"}, model_meta=self.models, owner="sylvia",
+                    board=False, house_rules=os.path.join(self.tmp, "none.md"), pewter=pw_conf,
+                    claude_code={"bin": self.fake_cc}, agy={"bin": self.fake_agy})
+        httpd1 = serve(st1, r1, self.models, "127.0.0.1", 0)
+        port = int(httpd1.server_address[1])
+        t = now()
+        ses = st1.create_session({
+            "id": new_id("ses"), "title": "restart-test", "owner": syl1["id"], "participants": [syl1["id"]],
+            "agent": ag1["id"], "model": "opus", "backend": "claude-code",
+            "placement": {"kind": "tin", "path": self.work}, "workspace_status": None,
+            "mode": "bypass", "grants": [], "state": "idle", "backoff_until": None,
+            "created": t, "updated": t,
+        }, syl1["id"])
+        url = r1.pewter_mcp.url_for(ses)
+        self.assertEqual(url, f"http://127.0.0.1:{port}/mcp/pewter")
+        tok = r1.pewter_mcp.token_for(ses["id"])
+        self.assertTrue(PM.call_bridge(url, tok, "pewter_inbox", {})[0])
+
+        # Reverse-proxy headers (X-Forwarded-For / X-Real-IP) must get 404 on /mcp/pewter.
+        fwd_req = urllib.request.Request(url, data=b'{"tool":"pewter_inbox"}', method="POST",
+                                         headers={"Authorization": f"Bearer {tok}",
+                                                  "Content-Type": "application/json",
+                                                  "X-Forwarded-For": "203.0.113.9"})
+        with self.assertRaises(urllib.error.HTTPError) as cm404:
+            urllib.request.urlopen(fwd_req, timeout=5)
+        self.assertEqual(cm404.exception.code, 404)
+
+        # Verify plaintext token is NEVER written anywhere in ligand.db or event chain.
+        self.assertNotIn(tok, json.dumps(list(st1.events_after(0, limit=10000)), default=str))
+        httpd1.shutdown()
+        httpd1.server_close()
+        st1.close()
+        with open(os.path.join(db_dir, "ligand.db"), "rb") as dbf:
+            self.assertNotIn(tok.encode("ascii"), dbf.read())
+
+        # Restart fresh Store + Runner + serve on the SAME port: existing live process's `url` and `tok` still work!
+        st2 = Store(db_dir)
+        self.addCleanup(st2.close)
+        r2 = Runner(st2, {"stub": Stub()}, {"stub": "stub"}, model_meta=self.models, owner="sylvia",
+                    board=False, house_rules=os.path.join(self.tmp, "none.md"), pewter=pw_conf,
+                    claude_code={"bin": self.fake_cc}, agy={"bin": self.fake_agy})
+        httpd2 = serve(st2, r2, self.models, "127.0.0.1", port)
+        self.addCleanup(httpd2.server_close)
+        self.addCleanup(httpd2.shutdown)
+        ok_re, txt_re = PM.call_bridge(url, tok, "pewter_inbox", {})
+        self.assertTrue(ok_re, txt_re)
+
+        # 2) Archive while busy -> 403 while archived, then unarchive before turn ends -> same token works again!
+        s_busy = self.make_session(backend="claude-code", model="opus")
+        busy_url = self.runner.pewter_mcp.local_url()
+        busy_tok = self.runner.pewter_mcp.token_for(s_busy["id"])
+        self.runner.active[s_busy["id"]] = ("trn_busy", _th.Event())
+        try:
+            self.assertEqual(self.api.patch_session(self.syl, {"archived": True}, {}, s_busy["id"])[0], 200)
+            ok_arch, msg_arch = PM.call_bridge(busy_url, busy_tok, "pewter_inbox", {})
+            self.assertFalse(ok_arch)
+            self.assertIn("403", msg_arch)
+            # Unarchive while still busy: live process wasn't stopped, so its token must work again immediately.
+            self.assertEqual(self.api.patch_session(self.syl, {"archived": False}, {}, s_busy["id"])[0], 200)
+            ok_unarch, txt_unarch = PM.call_bridge(busy_url, busy_tok, "pewter_inbox", {})
+            self.assertTrue(ok_unarch, txt_unarch)
+        finally:
+            self.runner.active.pop(s_busy["id"], None)
+
+        # 3) Switching cc -> native immediately revokes the MCP token (even when idle with no running job).
+        self.assertEqual(self.api.patch_session(self.syl, {"backend": "native", "model": "stub"}, {}, s_busy["id"])[0], 200)
+        self.assertIsNone(self.runner.pewter_mcp.verify_token(busy_tok))
+        ok_nat, msg_nat = PM.call_bridge(busy_url, busy_tok, "pewter_inbox", {})
+        self.assertFalse(ok_nat)
+        self.assertIn("403", msg_nat)
+
+        # 4) Unexpected runtime error in a tool (e.g. spawn_peer raising RuntimeError) returns clean error, never drops HTTP.
+        s_err = self.make_session(backend="agy", model="gemini-4-neon")
+        err_tok = self.runner.pewter_mcp.token_for(s_err["id"])
+        old_spawn = self.runner.pewter.spawn
+        self.runner.pewter.spawn = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("ssh worktree exploded"))
+        try:
+            ok_boom, txt_boom = PM.call_bridge(busy_url, err_tok, "spawn_peer", {"name": "scout", "task": "x"})
+            self.assertFalse(ok_boom)
+            self.assertIn("spawn_peer failed: ssh worktree exploded", txt_boom)
+        finally:
+            self.runner.pewter.spawn = old_spawn
 
 
 if __name__ == "__main__":
