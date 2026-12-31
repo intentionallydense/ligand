@@ -26,6 +26,7 @@ class FakeHetzner:
     def __init__(self):
         self.servers, self.keys, self.calls, self.n = [], [], [], 100
         self.fail_resize = None
+        self.images = []
 
     def __call__(self, method, path, body):
         self.calls.append((method, path, body))
@@ -37,6 +38,10 @@ class FakeHetzner:
         if "/actions/" in path:      # shutdown / poweroff / change_type / poweron: done at once
             sid, act = int(path.split("/")[2]), path.rsplit("/", 1)[1]
             srv = next(x for x in self.servers if x["id"] == sid)
+            if act == "create_image":
+                self.n += 1
+                self.images.append({"id": self.n, "labels": body["labels"], "from": sid})
+                return {"image": {"id": self.n}, "action": {"id": 2, "command": act, "status": "success"}}
             if act == "change_type":
                 if self.fail_resize:
                     return {"action": {"id": 9, "command": act, "status": "error", "error": {"message": self.fail_resize}}}
@@ -54,6 +59,9 @@ class FakeHetzner:
                  "location": body["location"], "image": body["image"], "ssh_keys": body["ssh_keys"]}
             self.servers.append(s)
             return {"server": s}
+        if method == "DELETE" and path.startswith("/images/"):
+            self.images = [i for i in self.images if f"/images/{i['id']}" != path]
+            return {}
         if method == "DELETE":
             self.servers = [s for s in self.servers if f"/servers/{s['id']}" != path]
             return {}
@@ -69,11 +77,11 @@ class Base(TS.Base):
         self.mgr = VJS.VmJobs(self.runner, CONF, api=V.Hetzner(call=self.hz), proxy=self.proxy)
         self.mgr.ws = self.ws
         self.runner.vmjobs = self.mgr
-        self.worker_calls, self.fail_attach = [], None
+        self.worker_calls, self.fail_attach, self.master_dead, self.fail_reattach = [], None, False, None
         real = self.runner.executor
 
         def executor(name, args, ctx):   # the worker, with ssh replaced: everything else is the real one
-            if name in ("vm_key", "vm_attach", "vm_detach", "vm_reattach"):
+            if name in ("vm_key", "vm_attach", "vm_detach", "vm_reattach", "vm_restore", "vm_check"):
                 self.worker_calls.append((name, json.loads(json.dumps(args))))
             if name == "vm_key":
                 return T.ToolResult(True, json.dumps({"public": "ssh-ed25519 AAAAC3fake ligand-vm"}), "ok")
@@ -81,12 +89,19 @@ class Base(TS.Base):
                 if self.fail_attach:
                     return T.ToolResult(False, self.fail_attach, "error")
                 os.makedirs(args["root"], exist_ok=True)
-                return T.ToolResult(True, json.dumps({"host": args["host"], "ssh": ["sh", "-c"], "python": sys.executable,
+                return T.ToolResult(True, json.dumps({"host": args["host"], "ssh": ["sh", "-c"], "control": "/fake-c", "python": sys.executable,
                                                       "pkg": SB.PKG_ROOT, "key": "/k"}), "ok")
             if name == "vm_detach":
                 return T.ToolResult(True, json.dumps({"pushed": True, "uncommitted": 0}), "ok")
             if name == "vm_reattach":
+                if self.fail_reattach:
+                    return T.ToolResult(False, self.fail_reattach, "error")
                 return T.ToolResult(True, json.dumps(args["vm"]), "ok")
+            if name == "vm_check":
+                return T.ToolResult(not self.master_dead, "no master" if self.master_dead else "alive", "ok")
+            if name == "vm_restore":
+                return T.ToolResult(True, json.dumps({"host": args["host"], "ssh": ["sh", "-c"], "control": "/fake-c", "python": sys.executable,
+                                                      "pkg": SB.PKG_ROOT, "key": "/k"}), "ok")
             return real(name, args, ctx)
         self.runner.executor = executor
         old = VJS.VM_KEYS
@@ -283,12 +298,57 @@ class Sessions(Base):
         self.mgr.ensure_attached(sid)
         self.assertEqual(len([1 for n, a in self.worker_calls if n == "vm_reattach"]), n + 1)
         self.assertIn(sid, self.mgr.grants)
+        self.master_dead = True                        # a worker restart killed the master, the grant is still here
+        self.mgr.ensure_attached(sid)
+        self.assertEqual(len([1 for n, a in self.worker_calls if n == "vm_reattach"]), n + 2)
+        self.master_dead = False
+        n += 1
         self.mgr.grants.clear()                        # tried just now: not again before HEAL_RETRY_S
         self.mgr.ensure_attached(sid)
         self.assertEqual(len([1 for n, a in self.worker_calls if n == "vm_reattach"]), n + 1)
+        self.fail_reattach = "ssh: remote port forwarding failed"   # Mica 12-31: a failed reattach keeps no grant
+        self.mgr.grants.clear()
+        self.assertEqual(self.mgr.reattach_all(), {sid: "ssh: remote port forwarding failed"})
+        self.assertNotIn(sid, self.mgr.grants)
+        self.fail_reattach = None
+        self.mgr._heal_tried.clear()                   # (the steps above tried a moment ago)
+        self.mgr.ensure_attached(sid)                  # so the next turn tries again
+        self.assertIn(sid, self.mgr.grants)
         self.mgr.finish(sid)
         self.assertEqual(self.mgr.live_jobs(), [])
         self.assertEqual(self.mgr.reattach_all(), {})
+
+    def test_sleep_and_wake(self):
+        """Sylvia 12-31: after idle_minutes with no turn the VM is pushed, snapshotted and deleted; the next turn wakes it
+        from the snapshot (new server, same disk), which is then deleted. Finished while asleep: the snapshot goes."""
+        code, s = self.vm_session()
+        sid = s["id"]
+        self.assertEqual(self.mgr.idle_check(), [])                 # just started: not idle
+        self.mgr.last_active[sid] -= 31 * 60
+        self.assertEqual(self.mgr.idle_check(), [sid])
+        pl = self.store.session(sid)["placement"]
+        self.assertEqual((pl["vm"]["state"], pl["server_id"]), ("sleeping", None))
+        self.assertEqual([i["id"] for i in self.hz.images], [pl["image_id"]])
+        self.assertEqual(self.hz.servers, [])                      # nothing running, nothing billed but the image
+        self.assertNotIn(sid, self.mgr.grants)
+        self.assertIn(("vm_detach", True), [(n, a.get("push")) for n, a in self.worker_calls])
+        self.assertEqual(self.mgr.live_jobs(), [])
+        self.mgr.ensure_attached(sid)                              # a turn: wake it first
+        pl2 = self.store.session(sid)["placement"]
+        self.assertEqual(pl2["vm"]["state"], "running")
+        self.assertEqual(len(self.hz.servers), 1)
+        self.assertEqual(self.hz.servers[0]["image"], str(pl["image_id"]))   # made from the snapshot
+        self.assertEqual(self.hz.images, [])                       # and the snapshot deleted
+        self.assertIn(sid, self.mgr.grants)
+        self.assertNotIn("image_id", pl2)
+        self.assertGreater(pl2["cost_before_eur"], 0)
+        # asleep again, then finished: the image is deleted
+        self.mgr.last_active[sid] -= 31 * 60
+        self.mgr.idle_check()
+        self.assertEqual(len(self.hz.images), 1)
+        self.mgr.finish(sid)
+        self.assertEqual(self.hz.images, [])
+        self.assertEqual(self.store.session(sid)["placement"]["vm"]["state"], "deleted")
 
     def test_refusals(self):
         self.assertEqual(self.vm_session(hours=-1)[0], 400)

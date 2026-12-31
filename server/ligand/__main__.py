@@ -110,6 +110,8 @@ def main(argv=None):
     n = runner.jobs.resume()   # background jobs left running: keep watching (the worker re-adopts them)
     if n:
         print(f"watching {n} background job(s) from a previous process", flush=True)
+    if runner.vmjobs is not None:
+        runner.vmjobs.start_idle_watch()   # an idle job's VM sleeps (snapshot) after vm.idle_minutes
     if runner.vmjobs is not None and runner.vmjobs.live_jobs():   # their tunnels and git grants died with the last process
         def _reattach():
             out = runner.vmjobs.reattach_all()

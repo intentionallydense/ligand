@@ -176,6 +176,15 @@ def resize(api: Hetzner, server_id: int, server_type: str, sleep=_time.sleep) ->
     with upgrade_disk false (so it can go back down later; the disk keeps its size), power on. Same id, IP and disk;
     everything in memory and on /run (tmpfs) is lost, so the caller attaches again (vmjobs.resize)."""
     sid = int(server_id)
+    shutdown(api, sid, sleep)
+    _wait_action(api, api.call("POST", f"/servers/{sid}/actions/change_type",
+                               {"server_type": server_type, "upgrade_disk": False})["action"], 600, sleep)
+    _wait_action(api, api.call("POST", f"/servers/{sid}/actions/poweron", {})["action"], 120, sleep)
+
+
+def shutdown(api: Hetzner, server_id: int, sleep=_time.sleep) -> None:
+    """Off: a clean shutdown, power off after 60 s."""
+    sid = int(server_id)
     srv = api.call("GET", f"/servers/{sid}")["server"]
     if srv.get("status") != "off":
         try:
@@ -187,9 +196,22 @@ def resize(api: Hetzner, server_id: int, server_type: str, sleep=_time.sleep) ->
                 sleep(2)
         except RuntimeError:
             _wait_action(api, api.call("POST", f"/servers/{sid}/actions/poweroff", {})["action"], 60, sleep)
-    _wait_action(api, api.call("POST", f"/servers/{sid}/actions/change_type",
-                               {"server_type": server_type, "upgrade_disk": False})["action"], 600, sleep)
-    _wait_action(api, api.call("POST", f"/servers/{sid}/actions/poweron", {})["action"], 120, sleep)
+
+
+def snapshot(api: Hetzner, server_id: int, job: str, sleep=_time.sleep) -> int:
+    """A sleeping job's whole disk (Sylvia 12-31: "30 minutes inactivity reaps the session and also saves everything on
+    disk"): shut down, snapshot, return the image id. Labelled so it can be found and cleaned up."""
+    sid = int(server_id)
+    shutdown(api, sid, sleep)
+    r = api.call("POST", f"/servers/{sid}/actions/create_image",
+                 {"type": "snapshot", "description": f"ligand {job} asleep",
+                  "labels": {"ligand": "job-snapshot", "job": _job_label(job)}})
+    _wait_action(api, r["action"], 1800, sleep)
+    return int(r["image"]["id"])
+
+
+def delete_image(api: Hetzner, image_id: int) -> None:
+    api.call("DELETE", f"/images/{int(image_id)}")
 
 
 def reap(api: Hetzner, caps: dict = CAPS, now=None) -> list[int]:

@@ -23,13 +23,13 @@ from . import vmjob as VJ
 from .store import now
 from .tools import Ctx
 
-DEFAULTS = {"image": "debian-13", "server_type": "cx23", "location": "nbg1", "hours": 2.0,
+DEFAULTS = {"image": "debian-13", "server_type": "cx23", "location": "nbg1", "hours": 2.0, "idle_minutes": 30,
             "server_types": ["cx23", "cx33", "cx43", "cx53"]}   # what a job may pick (Sylvia 12-31: bigger boxes for Lean)
 ATTACH_SECONDS = 600     # wait for ssh (≤ 3 min) + package + apt git + clone
 DETACH_SECONDS = 600
 VM_KEYS = ("host", "key", "known_hosts", "control", "env_file", "python")   # what the placement keeps: no secrets
 KEYS = ("hcloud_token_file", "github_token_file", "claude_token_file", "image", "server_type", "location", "hours",
-        "proxy_port", "server_types")
+        "proxy_port", "server_types", "idle_minutes")
 AGENT_BACKENDS = ("claude-code", "agy")   # backends that run their own tools, on the VM (docs/backends.md, "On a VM")
 
 
@@ -52,6 +52,9 @@ def check_config(conf) -> dict:
     out = {**DEFAULTS, **conf}
     if not isinstance(out["hours"], (int, float)) or isinstance(out["hours"], bool) or out["hours"] <= 0:
         raise ValueError("config vm.hours must be a positive number")
+    im = out["idle_minutes"]
+    if im is not None and (not isinstance(im, (int, float)) or isinstance(im, bool) or im <= 0):
+        raise ValueError("config vm.idle_minutes must be a positive number, or null (never put a job to sleep)")
     types = out["server_types"]
     if not isinstance(types, list) or not types or any(t not in VJ.SIZES for t in types):
         raise ValueError(f"config vm.server_types must be a list of some of {', '.join(VJ.SIZES)}")
@@ -111,6 +114,8 @@ class VmJobs:
         self.finishing: set[str] = set()
         self._heal_locks: dict[str, threading.Lock] = {}
         self._heal_tried: dict[str, float] = {}   # coordinator -> when a turn last tried to connect (monotonic)
+        self.last_active: dict[str, float] = {}   # coordinator -> when a crew turn last started or ran (monotonic)
+        self._idle_thread = None
         self.key_name: str | None = None
         self.ws = VJ.WS
 
@@ -246,9 +251,12 @@ class VmJobs:
                         Ctx(cwd="/", timeout=ATTACH_SECONDS))
         with self.lock:
             gid = self.grants.pop(sid, None)
-            self.grants[sid] = grant.id
+            if rr.ok:   # Mica 12-31: a failed reattach keeps no grant, so ensure_attached tries again (after HEAL_RETRY_S)
+                self.grants[sid] = grant.id
         if gid:
             proxy.revoke(gid)
+        if not rr.ok:
+            proxy.revoke(grant.id)
         return rr
 
     def live_jobs(self) -> list[dict]:
@@ -268,6 +276,27 @@ class VmJobs:
         if not is_vm(s):
             return
         coord = (s.get("placement") or {}).get("peer_of") or sid
+        self.last_active[coord] = time.monotonic()
+        c = self.runner.store.session(coord)
+        if ((c or {}).get("placement") or {}).get("vm", {}).get("state") == "sleeping":   # asleep: wake it first
+            with self.lock:
+                lk = self._heal_locks.setdefault(coord, threading.Lock())
+            with lk:
+                try:
+                    self.wake(coord)
+                except Exception as e:  # noqa: BLE001 - the turn goes ahead and says what it can't reach
+                    try:
+                        self.runner.store.emit("vm.wake_failed", {"session": coord, "error": str(e)[:300]})
+                    except Exception:  # noqa: BLE001
+                        pass
+            return
+        vm = (((c or {}).get("placement") or {}).get("vm") or {})
+        if coord in self.grants and vm.get("host") and vm.get("control"):   # connected in this process: is the link still up? (a worker restart
+            chk = self.runner.executor("vm_check", {"vm": vm}, Ctx(cwd="/", timeout=20))   # kills the master, not the grant)
+            if not chk.ok and chk.text == "no master":
+                with self.lock:
+                    self.grants.pop(coord, None)
+                    self._heal_tried.pop(coord, None)
         with self.lock:
             if coord in self.grants or coord in self.finishing \
                     or time.monotonic() - self._heal_tried.get(coord, -1e9) < HEAL_RETRY_S:   # an unreachable VM: not every turn
@@ -290,6 +319,149 @@ class VmJobs:
                 self.runner.store.emit("vm.reattached", {"session": coord, "result": res, "before_turn": sid})
             except Exception:  # noqa: BLE001
                 pass
+
+    # ---- sleep and wake (Sylvia 12-31: "30 minutes inactivity reaps the session and also saves everything on disk") ----
+    def sleep_job(self, sid: str, by: str | None = None) -> dict:
+        """Push the branch (commits only), snapshot the whole disk, delete the VM. The placement keeps the image; the next
+        turn wakes it (ensure_attached → wake). VmError says why not."""
+        s = self.runner.store.session(sid)
+        if not is_vm(s):
+            raise VmError("this session doesn't work on a VM")
+        pl = s["placement"]
+        if pl.get("peer_of"):
+            raise VmError(f"a peer shares its coordinator's VM: sleep {pl['peer_of']}")
+        vm = pl.get("vm") or {}
+        if vm.get("state") in ("deleted", "sleeping") or not pl.get("server_id"):
+            return {"slept": False, "reason": f"the VM is {vm.get('state') or 'gone'} already"}
+        crew, r = self.crew_ids(sid), self.runner
+        with r.lock:
+            if sid in self.finishing or any(c in r.held for c in crew) or any(c in r.active for c in crew):
+                return {"slept": False, "reason": "busy"}
+            for c in crew:
+                r.held[c] = "sleeping"
+        try:
+            with self.lock:
+                self.finishing.add(sid)
+            for c in crew:
+                b = (r.store.session(c) or {}).get("backend")
+                drv = r.cc if b == "claude-code" else r.agy if b == "agy" else None
+                if drv is not None:
+                    drv.stop(c)
+            out = {}
+            if vm.get("host"):
+                d = r.executor("vm_detach", {"vm": vm, "root": pl["root"], "branch": pl["branch"], "push": True},
+                               Ctx(cwd="/", timeout=DETACH_SECONDS))
+                out = json.loads(d.text) if d.ok else {"error": d.text[:500]}
+            image = V.snapshot(self.api, pl["server_id"], sid)
+            err = self._delete(pl["server_id"])
+            with self.lock:
+                gid = self.grants.pop(sid, None)
+            if gid and self._proxy is not None:
+                self._proxy.revoke(gid)
+            t = time.time()
+            spent = float(pl.get("cost_before_eur") or 0) + VJ.cost(pl.get("server_type") or "", pl.get("started") or t, t)
+            r.store.update_session(sid, {"placement": {
+                **pl, "server_id": None, "image_id": image, "cost_before_eur": round(spent, 4),
+                "vm": {k: v for k, v in vm.items() if k in VM_KEYS and k != "host"} | {"state": "sleeping", "slept_at": now(),
+                                                                                       "pushed": out.get("pushed")}}},
+                actor=by)
+            for hook in getattr(r, "vm_resize_hooks", ()):   # the #jobs card: "asleep"
+                try:
+                    hook(sid)
+                except Exception:  # noqa: BLE001
+                    pass
+            return {"slept": True, "image_id": image, **out, **({"delete_error": err} if err else {})}
+        finally:
+            with self.lock:
+                self.finishing.discard(sid)
+            with r.lock:
+                for c in crew:
+                    r.held.pop(c, None)
+
+    def wake(self, sid: str) -> dict:
+        """A sleeping job's VM again, from its snapshot: same disk, new address. The snapshot is deleted once it's up."""
+        s = self.runner.store.session(sid)
+        pl = s["placement"]
+        if (pl.get("vm") or {}).get("state") != "sleeping" or not pl.get("image_id"):
+            return {"woken": False, "reason": "not asleep"}
+        backend = pl.get("agent") or "native"
+        stype = pl.get("server_type") or self.conf["server_type"]
+        key, proxy = self._key(), self.proxy()
+        server = V.create(self.api, sid, key, str(pl["image_id"]), float(self.conf["hours"]), server_type=stype,
+                          location=self.conf["location"])
+        grant = None
+        try:
+            if not server.get("host"):
+                raise VmError("Hetzner gave the woken VM no IPv4 address")
+            grant = proxy.grant(pl["github"], branch_prefix=f"refs/heads/{pl['branch']}",
+                                ttl_s=float(self.conf["hours"]) * 3600, rport=VJ.RPORT)
+            env = {**grant.vm_env(), **VJ.git_env(grant.git_credential_helper()), **self.agent_env(backend)}
+            rr = self.runner.executor("vm_restore", {"host": server["host"], "job": sid, "lport": proxy.port, "env": env,
+                                                     "rport": VJ.RPORT,
+                                                     **({"agents": [backend]} if backend in AGENT_BACKENDS else {})},
+                                      Ctx(cwd="/", timeout=ATTACH_SECONDS))
+            if not rr.ok:
+                raise VmError(rr.text)
+            vm = json.loads(rr.text)
+        except BaseException:
+            if grant:
+                proxy.revoke(grant.id)
+            self._delete(server["id"])
+            raise
+        with self.lock:
+            self.grants[sid] = grant.id
+        image = pl["image_id"]
+        self.runner.store.update_session(sid, {"placement": {
+            **{k: v for k, v in pl.items() if k != "image_id"}, "server_id": server["id"], "started": time.time(),
+            "vm": {k: vm[k] for k in VM_KEYS if k in vm} | {"state": "running"},
+            "woken": [*(pl.get("woken") or []), now()][-20:]}})
+        try:
+            V.delete_image(self.api, image)
+        except Exception:  # noqa: BLE001 - a leftover snapshot costs ~1 ct/month; finish deletes what it knows of
+            pass
+        for hook in getattr(self.runner, "vm_resize_hooks", ()):
+            try:
+                hook(sid)
+            except Exception:  # noqa: BLE001
+                pass
+        return {"woken": True, "server_id": server["id"]}
+
+    def idle_check(self) -> list[str]:
+        """Put every job whose crew hasn't run for idle_minutes to sleep. Returns the ids put to sleep."""
+        mins = self.conf.get("idle_minutes")
+        if not mins:
+            return []
+        out, r, t = [], self.runner, time.monotonic()
+        for s in self.live_jobs():
+            sid = s["id"]
+            if any(c in r.active for c in self.crew_ids(sid)):
+                self.last_active[sid] = t
+                continue
+            last = self.last_active.setdefault(sid, t)   # unknown (a restart): counts from now
+            if t - last >= mins * 60:
+                try:
+                    if self.sleep_job(sid, None).get("slept"):
+                        out.append(sid)
+                except Exception as e:  # noqa: BLE001 - try again next round
+                    try:
+                        r.store.emit("vm.sleep_failed", {"session": sid, "error": str(e)[:300]})
+                    except Exception:  # noqa: BLE001
+                        pass
+        return out
+
+    def start_idle_watch(self, every: float = 60.0) -> None:
+        if self._idle_thread is not None or not self.conf.get("idle_minutes"):
+            return
+
+        def loop():
+            while not getattr(self.runner.store, "closing", threading.Event()).is_set():
+                time.sleep(every)
+                try:
+                    self.idle_check()
+                except Exception:  # noqa: BLE001
+                    pass
+        self._idle_thread = threading.Thread(target=loop, name="vm-idle", daemon=True)
+        self._idle_thread.start()
 
     def reattach_all(self) -> dict:
         """After this server restarts, its jobs' VMs lost the tunnel (the ssh master died with it) and their git grants
@@ -430,6 +602,11 @@ class VmJobs:
                 err = self._delete(pl["server_id"]) if pl.get("server_id") else None
                 if err:
                     out["delete_error"] = err
+                if pl.get("image_id"):   # finished while asleep: its snapshot goes too
+                    try:
+                        V.delete_image(self.api, pl["image_id"])
+                    except Exception as e:  # noqa: BLE001
+                        out["delete_error"] = f"snapshot {pl['image_id']}: {e}"
                 gone = {"state": "deleted", "deleted_at": now(), "pushed": out.get("pushed"),
                         "cost_eur": round(float(pl.get("cost_before_eur") or 0)
                                           + VJ.cost(pl.get("server_type") or "", pl.get("started") or time.time()), 4)}

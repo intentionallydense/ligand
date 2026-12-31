@@ -1154,6 +1154,13 @@ reverse forward, with a token that can only fetch the one repo and push `ligand/
   `POST /discard` (the same, as `{discarded: true, …}`), and archiving the session (in the background, after the turn).
   Only commits are pushed; `uncommitted` counts the files that weren't. After it `placement.vm` is `{state: "deleted",
   deleted_at, pushed, cost_eur}`, `workspace_status.state` is `"discarded"` and the session takes no more input.
+- Sleep and wake (Sylvia 12-31: "30 minutes inactivity reaps the session and also saves everything on disk"): config
+  `vm.idle_minutes` (default 30; null = never). A job whose crew has had no turn for that long is put to sleep: its
+  branch is pushed (commits only), the whole disk is snapshotted (Hetzner image, labels `ligand=job-snapshot`), the VM
+  deleted; the placement keeps `image_id`, `server_id` is null and `vm.state` is `"sleeping"` (the #jobs card says so).
+  The next turn on the job (a person's message, a wake) first makes a new VM from the snapshot (same disk, new address:
+  `vm_restore`), then deletes the snapshot. Finishing a sleeping job deletes its snapshot. Sleeping costs only the
+  snapshot (~€0.01/GB/month).
 - Resize in place (Sylvia 12-31, "moving from one machine to another"): `POST /api/sessions/{id}/vm/resize`
   `{server_type}` (who may finish it, and Pewter's bridge for jobs a wake started; a coordinator, not a peer). The crew's
   turns stop and no new ones start; Claude Code / agy processes are stopped (they `--resume` on the next turn). Hetzner

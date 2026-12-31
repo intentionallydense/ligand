@@ -174,6 +174,10 @@ def _connect(vm: dict, lport: int, rport: int, run, sleep, cancelled, tries: int
     # the master: carries every later call and the reverse forward to the proxy for the job's lifetime. ControlPersist=yes:
     # with ssh_argv's 600 s an idle master (no call for 10 min) would exit and take the forward with it; a later call's
     # ControlMaster=auto would then make a new master without one. ssh keeps the first value of an option: replaced here.
+    if not new_host:   # Mica 12-31: a worker killed without `-O exit` leaves the VM's old sshd child holding the forward's
+        # port until keepalive gives up; ExitOnForwardFailure would then fail the new master. Evict it first.
+        run(first + [target, "--", f"pids=$(ss -Htlnp 'sport = :{int(rport)}' | grep -o 'pid=[0-9]*' | cut -d= -f2); "
+                     f"[ -n \"$pids\" ] && kill $pids && sleep 1; true"], capture_output=True, timeout=30)
     swap = {"ControlMaster=auto": "ControlMaster=yes", "ControlPersist=600": "ControlPersist=yes"}
     master = [swap.get(a, a) for a in V.ssh_argv(vm)[:-2]] + [
         "-o", "ExitOnForwardFailure=yes", "-f", "-N", "-R", f"127.0.0.1:{int(rport)}:127.0.0.1:{int(lport)}", target]
@@ -223,6 +227,25 @@ def attach(host: str, job: str, *, lport: int, repo_url: str, branch: str, root:
                 # a fresh VM has no git identity, so a plain `git commit` failed (VM test 3, 12-31; Mica's review)
                 "git config --global user.name ligand && git config --global user.email ligand@intentiondense.net",
                 env=env, run=run)
+    vm["env_file"] = ENV_FILE
+    if agents:
+        install_agents(vm, agents, run)
+    return vm
+
+
+def restore(host: str, job: str, *, lport: int, env: dict, key: str, base: str | None = None, rport: int = RPORT,
+            run=subprocess.run, sleep=time.sleep, cancelled=lambda: False, tries: int = SSH_TRIES,
+            agents: list | None = None) -> dict:
+    """Worker side, a sleeping job woken: a new VM made from its snapshot (new address, same disk: the checkout, its
+    commits and uncommitted work, whatever was installed). Like attach, without the clone. Returns the `vm` dict."""
+    base = base or VM_DIR
+    jd = _dir(os.path.join(base, V._job_label(job)))
+    kh = os.path.join(jd, "known_hosts")
+    if os.path.exists(kh):    # the old address's entry: the snapshot keeps the host key, but the address is new
+        os.unlink(kh)
+    vm = {"host": host, "key": key, "known_hosts": kh, "control": os.path.join(_dir(base), "c-%C"), "python": "python3"}
+    _connect(vm, lport, rport, run, sleep, cancelled, tries, new_host=True)
+    _write_env(vm, env, run)
     vm["env_file"] = ENV_FILE
     if agents:
         install_agents(vm, agents, run)
@@ -301,7 +324,33 @@ def vm_reattach(ctx: T.Ctx, vm: dict, lport: int, env: dict, rport: int = RPORT,
         return T.ToolResult(False, f"VM reconnect failed: {e}", "error")
 
 
-T.INTERNAL.update(vm_key=vm_key, vm_attach=vm_attach, vm_detach=vm_detach, vm_reattach=vm_reattach)
+def vm_restore(ctx: T.Ctx, host: str, job: str, lport: int, env: dict, rport: int = RPORT,
+               agents: list | None = None) -> T.ToolResult:
+    """restore() as the session user; the answer is the new `vm` dict."""
+    try:
+        key, _ = ensure_key()
+        vm = restore(host, job, lport=lport, env=env, key=key, rport=rport, cancelled=ctx.cancelled, agents=agents)
+    except subprocess.CalledProcessError as e:
+        err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        return T.ToolResult(False, f"VM wake failed (exit {e.returncode}): {err.strip()[-500:] or 'no output'}", "error")
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        return T.ToolResult(False, f"VM wake failed: {e}", "error")
+    return T.ToolResult(True, json.dumps(vm), "ok")
+
+
+def vm_check(ctx: T.Ctx, vm: dict) -> T.ToolResult:
+    """Is the job's ssh master (and with it the tunnel back to ligand) alive? A restart of the worker kills it while the
+    server still holds the grant (Sylvia 12-31, after a switch: "can't reach ligand's Pewter MCP bridge")."""
+    argv = V.ssh_argv(vm)
+    try:
+        r = subprocess.run(argv[:-2] + ["-O", "check", argv[-2]], capture_output=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as e:
+        return T.ToolResult(False, f"check failed: {e}", "error")
+    return T.ToolResult(r.returncode == 0, "alive" if r.returncode == 0 else "no master", "ok")
+
+
+T.INTERNAL.update(vm_key=vm_key, vm_attach=vm_attach, vm_detach=vm_detach, vm_reattach=vm_reattach, vm_restore=vm_restore,
+                  vm_check=vm_check)
 
 
 class VmJob:

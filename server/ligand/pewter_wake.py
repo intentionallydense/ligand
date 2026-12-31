@@ -151,11 +151,11 @@ def vm_card(s: dict) -> dict:
     pl = s.get("placement") or {}
     v = pl.get("vm") or {}
     from .vmjob import cost
-    done = v.get("state") == "deleted"
-    eur = v.get("cost_eur") if done else (float(pl.get("cost_before_eur") or 0)      # + before a resize
-                                          + cost(pl.get("server_type") or "", pl.get("started") or time.time()))
+    done, asleep = v.get("state") == "deleted", v.get("state") == "sleeping"
+    eur = v.get("cost_eur") if done else float(pl.get("cost_before_eur") or 0) if asleep else (
+        float(pl.get("cost_before_eur") or 0) + cost(pl.get("server_type") or "", pl.get("started") or time.time()))
     # Matrix state is canonical JSON: no floats (M_BAD_JSON dropped the whole card; Mica 12-31). Whole cents, rounded up
-    return {"state": "deleted" if done else "running", "server_type": pl.get("server_type") or "cx23",
+    return {"state": "deleted" if done else "sleeping" if asleep else "running", "server_type": pl.get("server_type") or "cx23",
             "branch": pl.get("branch"), **({"cost_cents": int(-(-eur * 100 // 1))} if isinstance(eur, (int, float)) else {})}
 
 
