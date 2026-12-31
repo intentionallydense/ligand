@@ -5228,7 +5228,7 @@ export function patchHarnessStream(container, ctx, evt) {
         modeSel.classList.toggle("mode-select-bypass", active.mode === "bypass");
       }
       const activeBackend = active.backend || "native";
-      const isSandboxed = active.placement?.kind === "sandbox";
+      const isSandboxed = active.placement?.kind === "sandbox" && active.placement?.workspace !== "vm";   // a VM job runs cc/agy on its VM (Sylvia 12-31)
       const backendSel = container.querySelector("#composer-backend-select");
       if (backendSel) {
         backendSel.innerHTML = renderBackendOptionsHtml(state, activeBackend, { sandboxed: isSandboxed });
@@ -5560,7 +5560,7 @@ export function renderHarnessView(container, ctx) {
 
     // Backend & model lists for inline composer pickers
     const activeBackend = active.backend || "native";
-    const isSandboxed = active.placement?.kind === "sandbox";
+    const isSandboxed = active.placement?.kind === "sandbox" && active.placement?.workspace !== "vm";   // a VM job runs cc/agy on its VM
     const backendOpts = renderBackendOptionsHtml(state, activeBackend, { sandboxed: isSandboxed });
     const availableModels = getModelsForBackend(state, activeBackend);
     if (active.model && !availableModels.some((m) => m.id === active.model)) {
