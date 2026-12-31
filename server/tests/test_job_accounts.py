@@ -315,7 +315,10 @@ class Accounts(TW.Crew):
         self.assertEqual((len(self.user_messages(sid)), len(self.user_messages(peer)), len(self.store.sessions())), (n, m, k))
         self.assertEqual(self.fake.sent, [])                                           # and nothing is said back
         self.assertTrue(self.runner.pewter.owns(ME))
-        for other in ("@job-x:elsewhere.test", "@jobless:pewter.test", MICA, None):
+        self.assertTrue(self.runner.pewter.owns("@job:pewter.test"))                   # the appservice's own sender
+        with self.assertRaises(ValueError):                                              # which no agent posts as
+            self.runner.pewter.call("GET", "/account/whoami", as_user="@job:pewter.test")
+        for other in ("@job-x:elsewhere.test", "@jobless:pewter.test", "@job:elsewhere.test", MICA, None):
             self.assertFalse(self.runner.pewter.owns(other), other)
 
     def test_own_posts_arent_unread(self):

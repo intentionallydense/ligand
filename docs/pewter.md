@@ -317,7 +317,7 @@ in the same key specs as `token`, read at every call; `prefix` (default `job-`) 
   `@ligand` says so in the job's thread, once per job and reason; every time is in the event log (`pewter.account_failed`). The next
   post tries the account again. A rate limit (429) or a file that is too large (413) is an error for the agent, not a reason to
   post as someone else.
-- **Loops**: every sender `@<prefix>*` on ligand's own server is ligand itself (`Pewter.owns`), whatever its power: the wake sink
+- **Loops**: every sender `@<prefix>*`, and the appservice's own `@job` (the prefix without its `-`), on ligand's own server is ligand itself (`Pewter.owns`), whatever its power: the wake sink
   refuses its messages as "ligand's own message", and the inbox doesn't show them as unread. Crew wakes stay internal.
 - **Mentions**: a follow-up or a crew post wakes a peer named by `@<peer name>` or by its account: in `m.mentions.user_ids`, by
   its id, or by its display name in the text. The coordinator is woken by every follow-up and every peer's post, as before.

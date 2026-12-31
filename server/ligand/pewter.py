@@ -150,8 +150,10 @@ class Pewter:
         return local.startswith("@" + self.appservice["prefix"]) and server == self.server_name
 
     def owns(self, uid) -> bool:
-        """Is this sender ligand itself: its account, or any job account? Their messages never wake anything from outside."""
-        return uid == self.user_id or self.is_job_user(uid)
+        """Is this sender ligand itself: its account, any job account, or the appservice's own (`@job`, the prefix without its
+        `-`)? Their messages never wake anything from outside."""
+        return uid == self.user_id or self.is_job_user(uid) \
+            or bool(self.appservice) and uid == f"@{self.appservice['prefix'][:-1]}:{self.server_name}"
 
     def register(self, local: str) -> None:
         """Make the appservice user, if it isn't there. inhibit_login: no access token is made that nobody would keep."""
