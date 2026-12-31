@@ -201,6 +201,7 @@ class Wake:
                "event_id": eid if isinstance(eid, str) else None, **({"follow_up": True} if follow else {})}
         thread = e.get("thread") if follow else None
         sender = e.get("sender") if isinstance(e.get("sender"), str) else None
+        named, c, rel = False, {}, {}
         try:
             if isinstance(project, str):
                 project = project.rstrip(".")
@@ -234,6 +235,7 @@ class Wake:
             level = power(state, sender) if isinstance(state, list) else 0
             if level < MIN_POWER:
                 raise Refused("sender isn't a moderator or admin of the room")
+            named = True   # from here on a refusal is news to whoever may wake ligand: it is said in the thread
             folder, backend, model_pick, no_start, vm = None, None, None, None, None
             if not follow and c.get(VM_KEY) is True:   # a follow-up only resumes: the session keeps its placement
                 if level < ADMIN_POWER:
@@ -273,6 +275,9 @@ class Wake:
                         elif not no_start and backend and not self.api._valid_model_for(backend, model_pick):
                             no_start = f"unknown model {model_pick} for {backend}"
         except Refused as x:
+            if named:
+                r0 = rel.get("event_id") if rel.get("rel_type") == "m.thread" and isinstance(rel.get("event_id"), str) else eid
+                self.say_not_started(pw, room, r0, str(x))
             return self.refuse(me, res, sender, str(x))
         except PW.MatrixError as x:
             if x.status in (403, 404):    # ligand can't see that room or event: as good as not there
@@ -291,7 +296,10 @@ class Wake:
         except (PW.MatrixError, PW.Unreachable) as x:
             return {**res, "result": "error", "reason": str(x)[:200]}
         except Refused as x:   # the named folder (or the backend) didn't check out
+            self.say_not_started(pw, room, root, str(x))
             return self.refuse(me, res, sender, str(x))
+        if out.get("result") == "error":   # e.g. Hetzner had no VM of that size: never silently
+            self.say_not_started(pw, room, root, out.get("reason") or "an error")
         return out
 
     @staticmethod
@@ -332,6 +340,17 @@ class Wake:
                "paused": "this swarm is paused",
                "vm_gone": "this job's VM was deleted (its deadline passed), so it can't go on; ligand keeps the chat and "
                           "whatever was pushed: start a new job to carry on"}
+
+    def say_not_started(self, pw, room, root, why):
+        """A wake that named ligand but started or resumed nothing says why in the thread (Sylvia 12-31: two job starts
+        with a VM size Hetzner couldn't give vanished without a word)."""
+        try:
+            pw.call("PUT", f"/rooms/{PW.q(room)}/send/m.room.message/{uuid.uuid4().hex}",
+                    {"msgtype": "m.notice", "body": f"(ligand) not started: {why}",
+                     "m.relates_to": {"rel_type": "m.thread", "event_id": root, "is_falling_back": True,
+                                      "m.in_reply_to": {"event_id": root}}})
+        except Exception as e:  # noqa: BLE001 - best effort: the wake result still says why
+            self.store.emit("pewter.blocked_note_failed", {"room": room, "error": str(e)[:200]})
 
     def say_blocked(self, pw, room, root, sid, why, person):
         """A wake that is held back says so in the thread, never silently (Sylvia 12-31 waited 15 minutes on one): every
@@ -418,7 +437,7 @@ class Wake:
         self.job_update(new["id"])
         if vm is not None:   # docs/job-peers.md
             text += ("\n\nThis job has its own VM and you coordinate it. If the work splits into separate parts, you can start "
-                     "peer agents on this VM with the pewter tool spawn_peer(name, task, model?); they work in their own git worktrees, "
+                     "peer agents on this VM with the pewter tool spawn_peer(name, task, model?, backend?); a peer on another backend (cc, agy, native) gives a second view; they work in their own git worktrees, "
                      "post in this thread, and you merge their branches before the job is finished. Their posts wake you; "
                      "yours wake only the peers you @name (@all for everyone).")
         code, r = self.api._input(me, new, new["id"], {"text": text, "client_id": cid, "delivery": "queue"}, person=person)
@@ -594,7 +613,9 @@ class Wake:
         return [coord] + [m["session"] for m in (job.get("content") or {}).get("members") or [] if isinstance(m, dict)
                           and isinstance(m.get("session"), str)]
 
-    def spawn_peer(self, session: dict, name: str = "", task: str = "", model: str = "") -> T.ToolResult:
+    PEER_BACKENDS = {"cc": "claude-code", "claude-code": "claude-code", "agy": "agy", "antigravity": "agy", "native": "native"}
+
+    def spawn_peer(self, session: dict, name: str = "", task: str = "", model: str = "", backend: str = "") -> T.ToolResult:
         sid = session["id"]
         s = self.store.session(sid) or session
         crew = s.get("crew")
@@ -611,18 +632,33 @@ class Wake:
         if not isinstance(task, str) or not task.strip():
             return T.ToolResult(False, "task: what this peer should do", "no task")
         peer_backend = s.get("backend") or "native"
+        if backend:   # Sylvia 12-31: a crew of more than one lineage (a cc coordinator with an agy or native peer)
+            if not isinstance(backend, str) or backend.strip().lower() not in self.PEER_BACKENDS:
+                return T.ToolResult(False, "backend: cc, agy or native (default: yours)", "bad backend")
+            peer_backend = self.PEER_BACKENDS[backend.strip().lower()]
         if model is None:
             model = ""
         if not isinstance(model, str) or len(model) > 120:
             return T.ToolResult(False, "model: optional model id string", "bad model")
-        peer_model = model.strip() or s["model"]
-        if model.strip() and not self.api._valid_model_for(peer_backend, peer_model):
-            return T.ToolResult(False, f"unknown model {peer_model!r} for {peer_backend}", "bad model")
+        same = peer_backend == (s.get("backend") or "native")
+        peer_model = model.strip() or (s["model"] if same else self.api._default_model_for(peer_backend))
+        if model.strip() or not same:   # one its backend lists (ligand 12-31: cc took gemini-4-neon, said "started", died)
+            listed = self.listed_models(peer_backend)
+            if not self.api._valid_model_for(peer_backend, peer_model) or (listed and peer_model not in listed):
+                hint = {"claude-code": "Claude models", "agy": "Gemini (and some Claude) models",
+                        "native": "DeepSeek, Qwen, GLM and the like"}[peer_backend]
+                return T.ToolResult(False, f"{peer_model!r} isn't a {peer_backend} model ({hint}): one of "
+                                           f"{', '.join(listed[:12]) if listed else '?'}; for another family pick its backend",
+                                    "bad model")
+        if not same:   # its agent on the VM, once (vmjobs.add_agent)
+            why = self.runner.vmjobs.add_agent(sid, peer_backend)
+            if why:
+                return T.ToolResult(False, f"couldn't put {peer_backend} on the VM: {why}", "no agent")
         with self._lock("crew:" + sid):
             members = list((self.store.setting(JOB.format(id=sid)) or {}).get("content", {}).get("members") or [])
-            if any(m.get("name") == name for m in members):
+            if any(m.get("name") == name and m.get("state") != "ended" for m in members):
                 return T.ToolResult(False, f"there is a peer called {name} already", "name taken")
-            if len(members) >= PEERS_MAX:
+            if len([m for m in members if m.get("state") != "ended"]) >= PEERS_MAX:
                 return T.ToolResult(False, f"this job has {PEERS_MAX} peers already (the most for now)", "too many")
             root, branch = f"{pl['root']}-{name}", f"{pl['branch']}-{name}"
             r = self.runner.executor("bash", {"command": f"git -C {shlex.quote(pl['root'])} worktree add -q -b {shlex.quote(branch)} "
@@ -639,8 +675,8 @@ class Wake:
                     "model": peer_model, "placement": placement, "mode": s.get("mode", "bypass"), "grants": [],
                     "state": "idle", "backoff_until": None, "created": t, "updated": t,
                     "crew": {"job": sid, "name": name}, "workspace_status": None,
-                    # the coordinator's backend: its agent is the one installed on this VM (Mica 12-31)
-                    **({"backend": s["backend"]} if s.get("backend") and s["backend"] != "native" else {})}
+                    # its backend: the coordinator's unless asked (then installed on the VM above)
+                    **({"backend": peer_backend} if peer_backend != "native" else {})}
             peer["workspace_status"] = merge_status(None, {**vm_status(placement), "error": None}, t)
             peer = self.store.create_session(peer, s["owner"])
             if not isinstance(crew, dict):
@@ -660,6 +696,45 @@ class Wake:
             return T.ToolResult(False, f"made peer {name} (session {peer['id']}) but couldn't start it: {res}", "not started")
         return T.ToolResult(True, f"started peer {name} (session {peer['id']}) in {root} on branch {branch}. It posts in the "
                                   f"thread; merge its work with `git merge {branch}` in your checkout.", f"started peer {name}")
+
+    def listed_models(self, backend: str) -> list:
+        r = self.runner
+        try:
+            if backend == "claude-code":
+                return [m["id"] if isinstance(m, dict) else m for m in r.cc_models]
+            if backend == "agy":
+                return [m["id"] if isinstance(m, dict) else m for m in r.agy_models]
+            return [m["id"] for m in r.model_list()]
+        except Exception:  # noqa: BLE001 - no list: the backend's own check decides
+            return []
+
+    def end_peer(self, session: dict, name: str = "") -> T.ToolResult:
+        """The coordinator ends one of its peers (ligand 12-31: a dead peer stayed registered, its process idle on the VM,
+        counting towards the limit). Its unmerged branch stays in the coordinator's repo; its process is stopped."""
+        sid = session["id"]
+        s = self.store.session(sid) or session
+        crew = s.get("crew")
+        if isinstance(crew, dict) and crew.get("job") != sid:
+            return T.ToolResult(False, "only the job's coordinator can end peers", "not the coordinator")
+        with self._lock("crew:" + sid):
+            members = list((self.store.setting(JOB.format(id=sid)) or {}).get("content", {}).get("members") or [])
+            m = next((m for m in members if m.get("name") == name and m.get("state") != "ended"), None)
+            if m is None:
+                return T.ToolResult(False, f"no running peer called {name!r}", "no such peer")
+            p = self.store.session(m["session"]) or {}
+            try:
+                self.api._stop_driver(p["id"], p.get("backend") or "native")
+            except Exception:  # noqa: BLE001 - best effort: the turn is stopped below either way
+                pass
+            vmj = getattr(self.runner, "vmjobs", None)
+            if vmj is not None and hasattr(vmj, "_end_peer") and p.get("placement"):
+                vmj._end_peer(p, None)
+            else:
+                self.runner.interrupt(p["id"])
+            members = [{**x, "state": "ended"} if x is m else x for x in members]
+            self.job_update(sid, members=members)
+        return T.ToolResult(True, f"ended peer {name}; its branch {(p.get('placement') or {}).get('branch')} is still there to merge "
+                                  f"or drop", f"ended peer {name}")
 
     def _wake_member(self, sid: str, text: str, cid: str) -> str | None:
         """A turn for a crew member, as the waker would give it (None = queued or started; else why not)."""
@@ -688,7 +763,7 @@ class Wake:
             return
         name = (s.get("crew") or {}).get("name") or s["id"]
         named = set(re.findall(r"(?<![\w@])@([a-z][a-z0-9-]{0,15})\b", text or ""))
-        peers = [m for m in (job.get("content") or {}).get("members") or [] if isinstance(m, dict) and isinstance(m.get("session"), str)]
+        peers = [m for m in (job.get("content") or {}).get("members") or [] if isinstance(m, dict) and isinstance(m.get("session"), str) and m.get("state") != "ended"]
         others = [coord] + [m["session"] for m in peers if "all" in named or m.get("name") in named]
         others = [m for m in dict.fromkeys(others) if m != s["id"]]
 
@@ -705,7 +780,7 @@ class Wake:
         job = self.store.setting(JOB.format(id=coord)) or {}
         named = set(re.findall(r"(?<![\w@])@([a-z][a-z0-9-]{0,15})\b", body or ""))
         for m in (job.get("content") or {}).get("members") or []:
-            if isinstance(m, dict) and m.get("name") in named:
+            if isinstance(m, dict) and m.get("name") in named and m.get("state") != "ended":
                 self._wake_member(m["session"], text, f"pewter:{eid}")
 
     def member_state(self, sid: str, state: str) -> None:
@@ -721,7 +796,7 @@ class Wake:
             members = list(content.get("members") or [])
             changed = False
             for m in members:
-                if isinstance(m, dict) and m.get("session") == sid and m.get("state") != state:
+                if isinstance(m, dict) and m.get("session") == sid and m.get("state") not in (state, "ended"):   # an ended peer stays ended
                     m["state"], changed = state, True
             if changed:
                 self.job_update(coord, members=members)

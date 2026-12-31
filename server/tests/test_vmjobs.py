@@ -85,7 +85,7 @@ class Base(TS.Base):
         real = self.runner.executor
 
         def executor(name, args, ctx):   # the worker, with ssh replaced: everything else is the real one
-            if name in ("vm_key", "vm_attach", "vm_detach", "vm_reattach", "vm_restore", "vm_check", "vm_load"):
+            if name in ("vm_key", "vm_attach", "vm_detach", "vm_reattach", "vm_restore", "vm_check", "vm_load", "vm_add_agents"):
                 self.worker_calls.append((name, json.loads(json.dumps(args))))
             if name == "vm_key":
                 return T.ToolResult(True, json.dumps({"public": "ssh-ed25519 AAAAC3fake ligand-vm"}), "ok")
@@ -101,6 +101,8 @@ class Base(TS.Base):
                 if self.fail_reattach:
                     return T.ToolResult(False, self.fail_reattach, "error")
                 return T.ToolResult(True, json.dumps(args["vm"]), "ok")
+            if name == "vm_add_agents":
+                return T.ToolResult(True, "installed", "ok")
             if name == "vm_load":
                 return T.ToolResult(True, self.load, "ok")
             if name == "vm_check":
@@ -344,6 +346,19 @@ class Sessions(Base):
         for p in (b, other):
             p.kill(); p.wait()
         _sh.rmtree(d)
+
+    def test_add_agent_for_a_peer(self):
+        """A peer of another backend: its agent is installed once, and every later reattach brings it again."""
+        code, s = self.vm_session()
+        sid = s["id"]
+        self.assertIsNone(self.mgr.add_agent(sid, "agy"))
+        self.assertIsNone(self.mgr.add_agent(sid, "agy"))
+        self.assertIsNone(self.mgr.add_agent(sid, "native"))
+        self.assertEqual(len([1 for n, a in self.worker_calls if n == "vm_add_agents"]), 1)
+        self.assertEqual(self.store.session(sid)["placement"]["agents_extra"], ["agy"])
+        self.mgr.grants.clear()
+        self.mgr.reattach_all()
+        self.assertIn("agy", [a for n, a in self.worker_calls if n == "vm_reattach"][-1]["agents"])
 
     def test_vm_gone(self):
         """Sylvia 12-31 wrote into a reaped job's thread and heard nothing: a VM deleted under the job is noticed and

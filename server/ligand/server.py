@@ -54,6 +54,7 @@ class Api:
             runner.vm_hooks = [*getattr(runner, "vm_hooks", []), self.wake.vm_finished]
             runner.vm_resize_hooks = [*getattr(runner, "vm_resize_hooks", []), self.wake.vm_resized]
             runner.pewter.on_post, runner.pewter.spawn = self.wake.member_posted, self.wake.spawn_peer   # #jobs crews
+            runner.pewter.end = self.wake.end_peer
         self.routes = [
             ("GET", r"/api/models", self.get_models),
             ("GET", r"/api/connections", self.get_connections),

@@ -52,7 +52,7 @@ MCP_VM_ENV = "LIGAND_MCP_VM"
 MCP_MAX_BODY_BYTES = 16 * 1024 * 1024   # fits a 10 MiB file attachment (base64 ~13.34 MiB) + caption JSON
 BRIDGE_TIMEOUT = 150.0   # `spawn_peer` runs `git worktree add` over ssh (timeout=120s); Matrix calls take <= 30s
 SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
-VM_TOOLS = ("pewter_read", "pewter_post", "pewter_fetch", "spawn_peer")
+VM_TOOLS = ("pewter_read", "pewter_post", "pewter_fetch", "spawn_peer", "end_peer")
 MCP_BACKENDS = ("claude-code", "agy")
 
 _GID_SETTING = "pewter_mcp_gid:{gid}"

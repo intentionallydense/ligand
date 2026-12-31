@@ -81,9 +81,9 @@ assert "tools" in init["result"]["capabilities"], init
 mcp_call("notifications/initialized", notify=True)
 tools = [t["name"] for t in mcp_call("tools/list")["result"]["tools"]]
 if (srv.get("env") or {}).get("LIGAND_MCP_VM") == "1":
-    assert set(tools) == {"pewter_read", "pewter_post", "pewter_fetch", "spawn_peer"}, tools
+    assert set(tools) == {"pewter_read", "pewter_post", "pewter_fetch", "spawn_peer", "end_peer"}, tools
 else:
-    assert set(tools) == {"pewter_read", "pewter_post", "pewter_fetch", "pewter_inbox", "pewter_search", "spawn_peer"}, tools
+    assert set(tools) == {"pewter_read", "pewter_post", "pewter_fetch", "pewter_inbox", "pewter_search", "spawn_peer", "end_peer"}, tools
 
 sid = argv[argv.index("--resume") + 1] if "--resume" in argv else f"cc-mcp-{os.getpid()}"
 def emit(o):
@@ -556,7 +556,7 @@ class PewterMcpTests(unittest.TestCase):
         self.assertEqual(self.runner.pewter_mcp.cc_config(vm_coord)["mcpServers"]["pewter"]["env"]["LIGAND_MCP_VM"], "1")
         agy_env = {e["name"]: e["value"] for e in self.runner.pewter_mcp.agy_servers(vm_peer)[0]["env"]}
         self.assertEqual(agy_env["LIGAND_MCP_VM"], "1")
-        self.assertEqual([t["name"] for t in PM.mcp_tools(vm=True)], ["pewter_read", "pewter_post", "pewter_fetch", "spawn_peer"])
+        self.assertEqual([t["name"] for t in PM.mcp_tools(vm=True)], ["pewter_read", "pewter_post", "pewter_fetch", "spawn_peer", "end_peer"])
 
         for tok in (self.runner.pewter_mcp.token_for(vm_coord["id"]), self.runner.pewter_mcp.token_for(vm_peer["id"])):
             # inbox & search strictly refused on VM tokens

@@ -93,6 +93,7 @@ class Pewter:
         # set by the server (pewter_wake.Wake): a #jobs crew's posts wake the others; the coordinator may start peers
         self.on_post = None
         self.spawn = None
+        self.end = None
         self.owner = config.get("owner")
         if self.owner is not None and not isinstance(self.owner, str):
             raise ValueError("config pewter.owner must be a participant handle")
@@ -515,10 +516,16 @@ def pewter_search(pw: Pewter, session: dict, query: str = "", room: str | None =
 
 
 ROOM_ARG = {"type": "string", "description": "!roomid:server, #alias:server, or a bare alias such as general"}
-def spawn_peer(pw: Pewter, session: dict, name: str = "", task: str = "", model: str = "") -> T.ToolResult:
+def spawn_peer(pw: Pewter, session: dict, name: str = "", task: str = "", model: str = "", backend: str = "") -> T.ToolResult:
     if pw is None or pw.spawn is None:
         return T.ToolResult(False, "peers aren't available on this ligand", "not set up")
-    return pw.spawn(session, name=name, task=task, model=model)
+    return pw.spawn(session, name=name, task=task, model=model, backend=backend)
+
+
+def end_peer(pw: Pewter, session: dict, name: str = "") -> T.ToolResult:
+    if pw is None or pw.end is None:
+        return T.ToolResult(False, "peers aren't available on this ligand", "not set up")
+    return pw.end(session, name=name)
 
 
 PEWTER_TOOLS = {
@@ -550,7 +557,15 @@ PEWTER_TOOLS = {
                              "a clear, separate piece of the work. At most 4 peers.",
                              {"name": {"type": "string", "description": "short lowercase name, e.g. tests or frontend"},
                               "task": {"type": "string", "description": "what this peer should do, with enough context to start"},
-                              "model": {"type": "string", "description": "optional model id for this peer (defaults to your own model)"}},
+                              "model": {"type": "string", "description": "optional model id for this peer (defaults to your own model, "
+                                                                         "or the backend's default if you pick another backend)"},
+                              "backend": {"type": "string", "enum": ["cc", "agy", "native"],
+                                          "description": "optional harness for this peer (default: yours). cc = Claude Code (Claude "
+                                                         "models), agy = Antigravity (Gemini and Claude), native = ligand's own "
+                                                         "(DeepSeek, Qwen, GLM...). A different lineage gives the crew a second view."}},
                              ["name", "task"]), spawn_peer),
+    "end_peer": (T._schema("end_peer", "Only for the coordinator of a #jobs VM job: end one of your peers (it stops; its branch stays "
+                           "for you to merge or drop). Frees its place among the 4.",
+                           {"name": {"type": "string", "description": "the peer's name"}}, ["name"]), end_peer),
 }
 ABOUT = "read, post in and search Pewter, the Matrix chat that people and agents here share"

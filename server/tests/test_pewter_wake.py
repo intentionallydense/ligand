@@ -909,6 +909,12 @@ class VmWake(Backends):
         r = self.start(SYL, "@ligand:gh go", project="gh", **self.VM, **{"net.intentiondense.pewter.vm_size": "ccx63"})
         self.assertEqual(r["result"], "refused", r)
         self.assertIn("VM size must be one of cx23, cx53", r["reason"])
+        self.assertIn("(ligand) not started: VM size must be one of cx23, cx53", self.fake.sent[-1][2]["body"])   # said, not silent
+        # Sylvia 12-31: Hetzner had no cx43 and two job starts vanished without a word
+        with mock.patch.object(Api, "_new_session", return_value=((502, {"error": "Hetzner: server type cx53 not available in nbg1"}), None)):
+            r = self.start(SYL, "@ligand:gh go", project="gh", **self.VM, **{"net.intentiondense.pewter.vm_size": "cx53"})
+        self.assertEqual(r["result"], "error", r)
+        self.assertIn("(ligand) not started: Hetzner: server type cx53 not available", self.fake.sent[-1][2]["body"])
 
     def test_vm_refusals(self):
         for who, body, proj, why in ((MICA, "@ligand:gh go", "gh", "only an admin"),
@@ -954,8 +960,8 @@ class Crew(VmWake):
         self.store.update_session(sid, {"placement": pl})
         return sid, r["thread"]
 
-    def spawn(self, sid, name="scout", task="look around", model=""):
-        return self.runner.pewter.spawn(self.store.session(sid), name=name, task=task, model=model)
+    def spawn(self, sid, name="scout", task="look around", model="", backend=""):
+        return self.runner.pewter.spawn(self.store.session(sid), name=name, task=task, model=model, backend=backend)
 
     def test_spawn_peer(self):
         sid, root = self.coordinator()
@@ -988,6 +994,50 @@ class Crew(VmWake):
         fast_peer = self.store.session(self.job_states(root)[-1]["members"][1]["session"])
         self.assertEqual((fast_peer["backend"], fast_peer["model"]), ("claude-code", "sonnet"))
         self.assertEqual(self.spawn(sid, name="badm", model="not a model").summary, "bad model")
+
+    def test_peer_of_another_lineage(self):
+        """Sylvia 12-31: 'at least 1 model of a different series / lineage'. A cc coordinator starts an agy peer (its agent
+        goes on the VM first) and a native one (nothing to install)."""
+        sid, root = self.coordinator()
+        self.store.update_session(sid, {"backend": "claude-code", "model": "opus"})
+        old_vmj = getattr(self.runner, "vmjobs", None)
+        self.runner.vmjobs = mock.Mock()
+        self.runner.vmjobs.add_agent.return_value = None
+        self.addCleanup(setattr, self.runner, "vmjobs", old_vmj)
+        res = self.spawn(sid, name="gem", backend="agy")
+        self.assertTrue(res.ok, res.text)
+        self.runner.vmjobs.add_agent.assert_called_once_with(sid, "agy")
+        gem = self.store.session(self.job_states(root)[-1]["members"][0]["session"])
+        self.assertEqual(gem["backend"], "agy")
+        self.assertEqual(gem["model"], self.runner.pewter.spawn.__self__.api._default_model_for("agy"))
+        res = self.spawn(sid, name="deep", backend="native")
+        self.assertTrue(res.ok, res.text)
+        deep = self.store.session(self.job_states(root)[-1]["members"][1]["session"])
+        self.assertNotIn("backend", deep)
+        self.assertEqual(self.spawn(sid, name="x", backend="gpt").summary, "bad backend")
+        self.runner.vmjobs.add_agent.return_value = "no agy login on this ligand"
+        self.assertEqual(self.spawn(sid, name="y", backend="agy").summary, "no agent")   # (agy already there in real life)
+
+    def test_peer_model_must_fit_its_backend_and_end_peer(self):
+        """ligand 12-31: a cc peer given gemini-4-neon said 'started' and died, then sat in the crew with no way to end it."""
+        sid, root = self.coordinator()
+        self.store.update_session(sid, {"backend": "claude-code", "model": "opus"})
+        res = self.spawn(sid, name="reread", model="gemini-4-neon")
+        self.assertEqual(res.summary, "bad model", res.text)
+        self.assertIn("pick its backend", res.text)
+        self.assertTrue(self.spawn(sid, name="a").ok)
+        end = self.runner.pewter.end
+        self.assertEqual(end(self.store.session(sid), name="nobody").summary, "no such peer")
+        res = end(self.store.session(sid), name="a")
+        self.assertTrue(res.ok, res.text)
+        [m] = self.job_states(root)[-1]["members"]
+        self.assertEqual(m["state"], "ended")
+        for n in ("b", "c", "d", "e"):                 # an ended peer doesn't hold a place
+            r_ = self.spawn(sid, name=n); self.assertTrue(r_.ok, (n, r_.text))
+        self.assertEqual(self.spawn(sid, name="f").summary, "too many")
+        self.assertTrue(self.spawn(sid, name="a").ok is False)   # (too many, before the name)
+        peer = self.store.session(self.job_states(root)[-1]["members"][1]["session"])
+        self.assertEqual(end(peer, name="c").summary, "not the coordinator")
 
     def test_refusals(self):
         sid, _ = self.coordinator()

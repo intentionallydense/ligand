@@ -167,6 +167,38 @@ class VmJobs:
         return name
 
     # ---- start ---------------------------------------------------------------------------------------------------
+    @staticmethod
+    def vm_agents(pl: dict) -> list:
+        """Every agent installed on the job's VM: the coordinator's, and any a peer of another backend brought (add_agent)."""
+        return [a for a in dict.fromkeys([pl.get("agent") or "native", *(pl.get("agents_extra") or [])]) if a in AGENT_BACKENDS]
+
+    def agents_env(self, agents: list) -> dict:
+        out = {}
+        for a in agents:
+            out.update(self.agent_env(a))
+        return out
+
+    def add_agent(self, sid: str, backend: str) -> str | None:
+        """Put another agent on a job's VM, for a peer of that backend (Sylvia 12-31: mixed-lineage crews). None, or why not.
+        Recorded in the coordinator's placement so a reattach or wake installs and logs it in again."""
+        if backend not in AGENT_BACKENDS:
+            return None
+        s = self.runner.store.session(sid) or {}
+        pl = s.get("placement") or {}
+        if backend in self.vm_agents(pl):
+            return None
+        try:
+            env = self.agent_env(backend)
+        except VmError as e:
+            return str(e)
+        rr = self.runner.executor("vm_add_agents", {"vm": pl["vm"], "agents": [backend], "env": env}, Ctx(cwd="/", timeout=ATTACH_SECONDS))
+        if not rr.ok:
+            return rr.text[:300]
+        s = self.runner.store.session(sid) or {}
+        pl = s.get("placement") or {}
+        self.runner.store.update_session(sid, {"placement": {**pl, "agents_extra": [*(pl.get("agents_extra") or []), backend]}})
+        return None
+
     def agent_env(self, backend: str) -> dict:
         """What a cc / agy session's VM needs in its env file. Claude Code: its setup-token (config vm.claude_token_file,
         read here, by the server: the worker never holds it) and IS_SANDBOX=1, without which it refuses bypass mode as root."""
@@ -246,9 +278,10 @@ class VmJobs:
         proxy = self.proxy()
         hours_left = max(0.25, float(pl.get("hours") or self.conf["hours"]) - (time.time() - (pl.get("started") or time.time())) / 3600)
         grant = proxy.grant(pl["github"], branch_prefix=f"refs/heads/{pl['branch']}", ttl_s=hours_left * 3600, rport=VJ.RPORT)
-        env = {**grant.vm_env(), **VJ.git_env(grant.git_credential_helper()), **self.agent_env(backend)}
+        agents = self.vm_agents(pl)
+        env = {**grant.vm_env(), **VJ.git_env(grant.git_credential_helper()), **self.agents_env(agents)}
         rr = r.executor("vm_reattach", {"vm": pl["vm"], "lport": proxy.port, "env": env, "rport": VJ.RPORT,
-                                        **({"agents": [backend]} if backend in AGENT_BACKENDS else {})},
+                                        **({"agents": agents} if agents else {})},
                         Ctx(cwd="/", timeout=ATTACH_SECONDS))
         with self.lock:
             gid = self.grants.pop(sid, None)
@@ -396,10 +429,10 @@ class VmJobs:
                 raise VmError("Hetzner gave the woken VM no IPv4 address")
             grant = proxy.grant(pl["github"], branch_prefix=f"refs/heads/{pl['branch']}",
                                 ttl_s=float(self.conf["hours"]) * 3600, rport=VJ.RPORT)
-            env = {**grant.vm_env(), **VJ.git_env(grant.git_credential_helper()), **self.agent_env(backend)}
+            agents = self.vm_agents(pl)
+            env = {**grant.vm_env(), **VJ.git_env(grant.git_credential_helper()), **self.agents_env(agents)}
             rr = self.runner.executor("vm_restore", {"host": server["host"], "job": sid, "lport": proxy.port, "env": env,
-                                                     "rport": VJ.RPORT,
-                                                     **({"agents": [backend]} if backend in AGENT_BACKENDS else {})},
+                                                     "rport": VJ.RPORT, **({"agents": agents} if agents else {})},
                                       Ctx(cwd="/", timeout=ATTACH_SECONDS))
             if not rr.ok:
                 raise VmError(rr.text)

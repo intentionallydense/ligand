@@ -350,6 +350,19 @@ def vm_restore(ctx: T.Ctx, host: str, job: str, lport: int, env: dict, rport: in
     return T.ToolResult(True, json.dumps(vm), "ok")
 
 
+def vm_add_agents(ctx: T.Ctx, vm: dict, agents: list, env: dict) -> T.ToolResult:
+    """Another agent on a running job's VM (a peer of another backend): installed, and its login added to the env file
+    (appended: the proxy token and the coordinator's login stay)."""
+    try:
+        install_agents(vm, agents)
+        if env:
+            ssh_run(vm, f"umask 077 && cat >> {ENV_FILE} <<'LIGAND_ENV'\n" +
+                    "".join(f"{k}={shlex.quote(str(v))}\n" for k, v in env.items()) + "LIGAND_ENV")
+        return T.ToolResult(True, "installed " + ", ".join(agents), "ok")
+    except (OSError, subprocess.SubprocessError, RuntimeError) as e:
+        return T.ToolResult(False, f"couldn't install {', '.join(agents)} on the VM: {e}", "error")
+
+
 def vm_check(ctx: T.Ctx, vm: dict) -> T.ToolResult:
     """Is the job's ssh master (and with it the tunnel back to ligand) alive? A restart of the worker kills it while the
     server still holds the grant (Sylvia 12-31, after a switch: "can't reach ligand's Pewter MCP bridge")."""
@@ -372,7 +385,7 @@ def vm_load(ctx: T.Ctx, vm: dict) -> T.ToolResult:
 
 
 T.INTERNAL.update(vm_key=vm_key, vm_attach=vm_attach, vm_detach=vm_detach, vm_reattach=vm_reattach, vm_restore=vm_restore,
-                  vm_check=vm_check, vm_load=vm_load)
+                  vm_check=vm_check, vm_load=vm_load, vm_add_agents=vm_add_agents)
 
 
 class VmJob:
