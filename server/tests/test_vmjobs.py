@@ -262,6 +262,34 @@ class Sessions(Base):
         self.mgr.finish(sid)
         self.assertGreaterEqual(self.store.session(sid)["placement"]["vm"]["cost_eur"], pl["cost_before_eur"])
 
+    def test_reattach_after_restart(self):
+        """Sylvia 12-31: a switch restarted ligand and her live cc job lost its tunnel ("can't reach ligand's Pewter MCP
+        bridge"). On startup every live coordinator VM gets a fresh grant and its tunnel again; finished ones don't."""
+        code, s = self.vm_session()
+        sid = s["id"]
+        old_tok = next(a for n, a in self.worker_calls if n == "vm_attach")["env"]["LIGAND_PROXY_TOKEN"]
+        self.mgr.grants.clear()                       # what a new process has: no grants
+        self.assertEqual([j["id"] for j in self.mgr.live_jobs()], [sid])
+        self.assertEqual(self.mgr.reattach_all(), {sid: "ok"})
+        new_tok = [a for n, a in self.worker_calls if n == "vm_reattach"][-1]["env"]["LIGAND_PROXY_TOKEN"]
+        self.assertNotEqual(new_tok, old_tok)
+        self.assertIsNotNone(self.proxy._verify_token(new_tok))
+        self.assertEqual(self.mgr.grants[sid] is not None, True)
+        n = len([1 for n, a in self.worker_calls if n == "vm_reattach"])
+        self.mgr.ensure_attached(sid)                  # attached: nothing to do
+        self.assertEqual(len([1 for n, a in self.worker_calls if n == "vm_reattach"]), n)
+        self.mgr.grants.clear()                        # the startup pass failed or never ran: the next turn heals it
+        self.mgr._heal_tried.clear()
+        self.mgr.ensure_attached(sid)
+        self.assertEqual(len([1 for n, a in self.worker_calls if n == "vm_reattach"]), n + 1)
+        self.assertIn(sid, self.mgr.grants)
+        self.mgr.grants.clear()                        # tried just now: not again before HEAL_RETRY_S
+        self.mgr.ensure_attached(sid)
+        self.assertEqual(len([1 for n, a in self.worker_calls if n == "vm_reattach"]), n + 1)
+        self.mgr.finish(sid)
+        self.assertEqual(self.mgr.live_jobs(), [])
+        self.assertEqual(self.mgr.reattach_all(), {})
+
     def test_refusals(self):
         self.assertEqual(self.vm_session(hours=-1)[0], 400)
         self.assertEqual(self.api.create_session(self.human, {"model": "m", "vm": {"repo": "../x"}}, {})[0], 400)

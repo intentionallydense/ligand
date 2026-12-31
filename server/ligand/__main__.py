@@ -110,6 +110,11 @@ def main(argv=None):
     n = runner.jobs.resume()   # background jobs left running: keep watching (the worker re-adopts them)
     if n:
         print(f"watching {n} background job(s) from a previous process", flush=True)
+    if runner.vmjobs is not None and runner.vmjobs.live_jobs():   # their tunnels and git grants died with the last process
+        def _reattach():
+            out = runner.vmjobs.reattach_all()
+            print(f"VM jobs reattached: {out}", flush=True)
+        threading.Thread(target=_reattach, name="vm-reattach", daemon=True).start()
     board = cfg["board"] if isinstance(cfg.get("board"), dict) else {}      # {import: the old board's database, door: a key file}
     if board.get("door"):
         runner.board.open_door(board["door"])

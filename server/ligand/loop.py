@@ -1031,6 +1031,9 @@ class Runner:
             self.project.turn_start(st.session(sid))   # re-read prompt files now; fixed for the rest of the turn
             last, same, seq = None, 0, max((it["seq"] for it in items), default=0)
             backend = st.session(sid).get("backend") or "native"
+            ensure = getattr(self.vmjobs, "ensure_attached", None)
+            if ensure is not None:   # a VM job this process hasn't connected to yet (restarted): connect first
+                ensure(sid)
             if backend == "claude-code":
                 # its own loop and tools (claude_code.py): one `claude -p` run is the whole turn
                 self.cc.run_turn(st.session(sid), turn, cancel)

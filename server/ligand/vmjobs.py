@@ -94,6 +94,9 @@ def is_vm(s: dict | None) -> bool:
     return pl.get("kind") == "sandbox" and pl.get("workspace") == "vm"
 
 
+HEAL_RETRY_S = 300   # a VM a turn couldn't connect to is tried again after this, not before every turn
+
+
 class VmJobs:
     """One per server (runner.vmjobs). api / proxy injectable (tests)."""
 
@@ -106,6 +109,8 @@ class VmJobs:
         self._key_lock = threading.Lock()
         self.grants: dict[str, str] = {}      # session -> grant id (in memory: a restarted server has no grants)
         self.finishing: set[str] = set()
+        self._heal_locks: dict[str, threading.Lock] = {}
+        self._heal_tried: dict[str, float] = {}   # coordinator -> when a turn last tried to connect (monotonic)
         self.key_name: str | None = None
         self.ws = VJ.WS
 
@@ -227,6 +232,86 @@ class VmJobs:
         return [sid] + [p["id"] for p in (self.runner.store.sessions() if hasattr(self.runner.store, "sessions") else ())
                         if (p.get("placement") or {}).get("peer_of") == sid]
 
+    def _attach(self, sid: str, pl: dict):
+        """Connect to a job's VM again: a fresh git grant (the old one revoked), the env file, the tunnel back to this
+        server's proxy (git, Pewter MCP). After a resize, and after a restart of this server (reattach_all)."""
+        r = self.runner
+        backend = pl.get("agent") or "native"
+        proxy = self.proxy()
+        hours_left = max(0.25, float(pl.get("hours") or self.conf["hours"]) - (time.time() - (pl.get("started") or time.time())) / 3600)
+        grant = proxy.grant(pl["github"], branch_prefix=f"refs/heads/{pl['branch']}", ttl_s=hours_left * 3600, rport=VJ.RPORT)
+        env = {**grant.vm_env(), **VJ.git_env(grant.git_credential_helper()), **self.agent_env(backend)}
+        rr = r.executor("vm_reattach", {"vm": pl["vm"], "lport": proxy.port, "env": env, "rport": VJ.RPORT,
+                                        **({"agents": [backend]} if backend in AGENT_BACKENDS else {})},
+                        Ctx(cwd="/", timeout=ATTACH_SECONDS))
+        with self.lock:
+            gid = self.grants.pop(sid, None)
+            self.grants[sid] = grant.id
+        if gid:
+            proxy.revoke(gid)
+        return rr
+
+    def live_jobs(self) -> list[dict]:
+        """Coordinator sessions whose VM is up (not peers: they share their coordinator's)."""
+        out = []
+        for s in (self.runner.store.sessions() if hasattr(self.runner.store, "sessions") else ()):
+            pl = s.get("placement") or {}
+            if is_vm(s) and not pl.get("peer_of") and pl.get("server_id") and (pl.get("vm") or {}).get("state") != "deleted" \
+                    and s.get("id") not in self.finishing:
+                out.append(s)
+        return out
+
+    def ensure_attached(self, sid: str) -> None:
+        """Before a VM session's turn (Mica 12-31): a job with no grant in this process (restarted, or the startup
+        reattach failed) is connected again first. Peers heal through their coordinator. Never raises."""
+        s = self.runner.store.session(sid)
+        if not is_vm(s):
+            return
+        coord = (s.get("placement") or {}).get("peer_of") or sid
+        with self.lock:
+            if coord in self.grants or coord in self.finishing \
+                    or time.monotonic() - self._heal_tried.get(coord, -1e9) < HEAL_RETRY_S:   # an unreachable VM: not every turn
+                return
+            lk = self._heal_locks.setdefault(coord, threading.Lock())
+        with lk:
+            if coord in self.grants or time.monotonic() - self._heal_tried.get(coord, -1e9) < HEAL_RETRY_S:
+                return
+            self._heal_tried[coord] = time.monotonic()
+            c = self.runner.store.session(coord)
+            pl = (c or {}).get("placement") or {}
+            if not pl.get("server_id") or (pl.get("vm") or {}).get("state") == "deleted":
+                return
+            try:
+                rr = self._attach(coord, pl)
+                res = "ok" if rr.ok else rr.text[:300]
+            except Exception as e:  # noqa: BLE001 - the turn goes ahead and says what it can't reach
+                res = f"{type(e).__name__}: {e}"[:300]
+            try:
+                self.runner.store.emit("vm.reattached", {"session": coord, "result": res, "before_turn": sid})
+            except Exception:  # noqa: BLE001
+                pass
+
+    def reattach_all(self) -> dict:
+        """After this server restarts, its jobs' VMs lost the tunnel (the ssh master died with it) and their git grants
+        (in memory): connect each one again, so cc/agy reach Pewter and can push (Sylvia 12-31: a switch cut a live job
+        off with "can't reach ligand's Pewter MCP bridge"). Errors are logged per job, never raised."""
+        out = {}
+        for s in self.live_jobs():
+            sid = s["id"]
+            with self.lock:
+                lk = self._heal_locks.setdefault(sid, threading.Lock())
+            try:
+                with lk:   # not beside a first turn's ensure_attached
+                    rr = self._attach(sid, s["placement"])
+                out[sid] = "ok" if rr.ok else rr.text[:300]
+            except Exception as e:  # noqa: BLE001 - one job's failure must not stop the others
+                out[sid] = f"{type(e).__name__}: {e}"[:300]
+            try:
+                self.runner.store.emit("vm.reattached", {"session": sid, "result": out[sid]})
+            except Exception:  # noqa: BLE001
+                pass
+        return out
+
     def resize(self, sid: str, server_type: str, by: str | None = None, wait_s: float = 60.0) -> dict:
         """Move a job's VM to another size in place (Sylvia 12-31, "moving from one machine to another"): stop the crew's
         turns and agents, Hetzner shutdown → change_type (disk kept, so it can go down again) → power on, then connect
@@ -273,19 +358,7 @@ class VmJobs:
                 except Exception:  # noqa: BLE001 - it may be on already
                     pass
             now_type = server_type if err is None else old
-            backend = pl.get("agent") or "native"
-            proxy = self.proxy()
-            hours_left = max(0.25, float(pl.get("hours") or self.conf["hours"]) - (time.time() - (pl.get("started") or time.time())) / 3600)
-            grant = proxy.grant(pl["github"], branch_prefix=f"refs/heads/{pl['branch']}", ttl_s=hours_left * 3600, rport=VJ.RPORT)
-            env = {**grant.vm_env(), **VJ.git_env(grant.git_credential_helper()), **self.agent_env(backend)}
-            rr = r.executor("vm_reattach", {"vm": pl["vm"], "lport": proxy.port, "env": env, "rport": VJ.RPORT,
-                                            **({"agents": [backend]} if backend in AGENT_BACKENDS else {})},
-                            Ctx(cwd="/", timeout=ATTACH_SECONDS))
-            with self.lock:
-                gid = self.grants.pop(sid, None)
-                self.grants[sid] = grant.id
-            if gid:
-                proxy.revoke(gid)
+            rr = self._attach(sid, pl)
             if not rr.ok:
                 err = (err + "; " if err else "") + rr.text[:500]
             t = time.time()
