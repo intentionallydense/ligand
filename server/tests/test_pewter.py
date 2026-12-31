@@ -40,6 +40,7 @@ class Fake:
         self.forbidden = set()
         self.sent = []
         self.uploads = []
+        self.downloads = []     # who fetched media (user_id)
         self.n = 0
 
     def add(self, room, sender, body, **content):
@@ -125,7 +126,10 @@ def serve(fake):
             u = urllib.parse.urlsplit(self.path)
             prefix = "/_matrix/client/v3"
             media_path = "/_matrix/media/v3/upload"
-            if self.headers.get("Authorization") != f"Bearer {fake.token}":
+            as_token = getattr(fake, "as_token", None)      # an appservice's (test_job_accounts)
+            is_as = bool(as_token) and self.headers.get("Authorization") == f"Bearer {as_token}"
+            who = urllib.parse.parse_qs(u.query).get("user_id", [None])[0]
+            if self.headers.get("Authorization") != f"Bearer {fake.token}" and not is_as:
                 code, out = 401, {"errcode": "M_UNKNOWN_TOKEN", "error": "Unknown access token"}
             elif method == "POST" and u.path == media_path:
                 n = int(self.headers.get("Content-Length") or 0)
@@ -139,9 +143,11 @@ def serve(fake):
                         "filename": q.get("filename", ""),
                         "content_type": self.headers.get("Content-Type", ""),
                         "data": raw,
+                        "user": who,
                     })
                 code, out = 200, {"content_uri": uri}
             elif method == "GET" and u.path.startswith("/_matrix/client/v1/media/download/"):
+                fake.downloads.append(who)
                 uri = "mxc://" + urllib.parse.unquote(u.path[len("/_matrix/client/v1/media/download/"):])
                 hit = next((x for x in fake.uploads if x["uri"] == uri), None)
                 if hit is None:
@@ -159,6 +165,8 @@ def serve(fake):
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n)) if n else None
                 q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+                if is_as:
+                    q["_as"] = True
                 code, out = fake.handle(method, urllib.parse.unquote(u.path[len(prefix):]), q, body)
             data = json.dumps(out).encode()
             self.send_response(code)

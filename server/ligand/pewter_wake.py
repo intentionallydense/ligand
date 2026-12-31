@@ -26,6 +26,7 @@ import threading
 import time
 import uuid
 
+from . import job_accounts as JA
 from . import pewter as PW
 from . import tools as T
 from .store import new_id, now
@@ -164,6 +165,7 @@ class Wake:
         self.api, self.store, self.runner = api, api.store, api.runner
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
+        self.accounts = JA.Accounts(self)   # each #jobs agent's own Pewter account, if config pewter.appservice
 
     def _lock(self, key: str) -> threading.Lock:
         with self._guard:
@@ -224,7 +226,7 @@ class Wake:
             rel = c.get("m.relates_to") if isinstance(c.get("m.relates_to"), dict) else {}
             if rel.get("rel_type") == "m.replace":    # an edit isn't a new message
                 raise Refused("an edit")
-            if sender == pw.user_id:
+            if pw.owns(sender):   # @ligand or a job account: a worker's post must never look like a person's follow-up
                 raise Refused("ligand's own message")
             if follow:   # really in that thread (as Pewter says, not the waker)
                 if rel.get("rel_type") != "m.thread" or rel.get("event_id") != thread:
@@ -292,7 +294,7 @@ class Wake:
             with self._lock(f"{project}:{room}:{root}"):
                 out = {**res, **self.deliver(pw, me, project, room, root, eid, sender, resume_only=follow, folder=folder,
                                              backend=backend, model=model_pick, no_start=no_start, vm=vm,
-                                             body=c.get("body") if isinstance(c.get("body") , str) else "")}
+                                             body=c.get("body") if isinstance(c.get("body") , str) else "", mentions=self.mentioned(c))}
         except (PW.MatrixError, PW.Unreachable) as x:
             return {**res, "result": "error", "reason": str(x)[:200]}
         except Refused as x:   # the named folder (or the backend) didn't check out
@@ -371,7 +373,7 @@ class Wake:
 
     def deliver(self, pw, me, project, room, root, eid, sender, resume_only: bool = False, folder: str | None = None,
                 backend: str | None = None, model: str | None = None, no_start: str | None = None, vm: dict | None = None,
-                body: str = "") -> dict:
+                body: str = "", mentions: tuple = ()) -> dict:
         key = SETTING.format(project=project, room=room, root=root)
         cid = "pewter:" + eid
         sid = self.store.setting(key)
@@ -402,8 +404,8 @@ class Wake:
                 self.job_update(sid, state=before.get("state") or "stopped",
                                 waiting_for_human=bool(before.get("waiting_for_human")))
                 return {"result": "blocked", "reason": r.get("reason") or r.get("error", "")[:200], "session": sid}
-            if resume_only and body:   # `@scout ...` in a person's follow-up wakes that peer too
-                self.wake_named(sid, body, eid, text)
+            if resume_only and (body or mentions):   # `@scout ...` in a person's follow-up wakes that peer too
+                self.wake_named(sid, body, eid, text, mentions)
             return {"result": "duplicate" if r.get("duplicate") else "resumed", "session": sid}
         if no_start:   # the backend picked (or the project's, with a folder) can't be had: refused, nothing started
             raise Refused(no_start)
@@ -434,7 +436,11 @@ class Wake:
             "session_id": new["id"], "project": project, "folder": shown, "model": new["model"], "sandbox": sandbox,
             "backend": backend, **({"vm": vm_card(new)} if vm is not None else {}),
             "state": "running", "started_at": t, "updated_at": t, "room": room, "thread": root}}, actor=me["id"])
-        self.job_update(new["id"])
+        uid = self.accounts.open(new["id"], room, root)
+        self.job_update(new["id"], **({"mxid": uid} if uid else {}))
+        if uid:
+            new = self.store.session(new["id"])
+            text += f" You post there as your own Pewter account, {uid}: no need to put a name in front."
         if vm is not None:   # docs/job-peers.md
             text += ("\n\nThis job has its own VM and you coordinate it. If the work splits into separate parts, you can start "
                      "peer agents on this VM with the pewter tool spawn_peer(name, task, model?, backend?); a peer on another backend (cc, agy, native) gives a second view; they work in their own git worktrees, "
@@ -443,6 +449,7 @@ class Wake:
         code, r = self.api._input(me, new, new["id"], {"text": text, "client_id": cid, "delivery": "queue"}, person=person)
         if code >= 400:
             self.job_update(new["id"], state="failed")
+            self.accounts.leave(new["id"])
             return {"result": "error", "reason": r.get("error", "")[:200], "session": new["id"]}
         return {"result": "started", "session": new["id"]}
 
@@ -540,6 +547,12 @@ class Wake:
             members = [{**m, "state": "done"} for m in (self.store.setting(JOB.format(id=sid)) or {}).get("content", {}).get("members") or []
                        if isinstance(m, dict)]
             self.job_update(sid, vm=vm_card(s), state="done", waiting_for_human=False, **({"members": members} if members else {}))
+            self.crew_leaves(sid)
+
+    def crew_leaves(self, sid: str) -> None:
+        """The job is over (its VM finished, or found deleted): its agents' accounts leave the room."""
+        for m in self.members(sid):
+            self.accounts.leave(m)
 
     def vm_resized(self, sid: str) -> None:
         """A VM job's VM has a new size (vmjobs.resize): the card shows it."""
@@ -681,13 +694,17 @@ class Wake:
             peer = self.store.create_session(peer, s["owner"])
             if not isinstance(crew, dict):
                 self.store.update_session(sid, {"crew": {"job": sid, "name": "coordinator"}})
-            members.append({"name": name, "session": peer["id"], "state": "working", "model": peer_model})
+            room, thread = job["room"], job["thread"]
+            uid = self.accounts.open(peer["id"], room, thread)
+            members.append({"name": name, "session": peer["id"], "state": "working", "model": peer_model,
+                            **({"mxid": uid} if uid else {})})
             self.job_update(sid, members=members)
-        room, thread = job["room"], job["thread"]
+        prefix = "" if uid else f"{name}: "
+        own = f" You post as your own Pewter account, {uid}: no need to put your name in front." if uid else ""
         text = (f"You are '{name}', a peer in a #jobs VM job. The coordinator (session {sid}) started you with this task:\n\n"
                 f"{task.strip()}\n\nYou work on the job's VM in {root}, on local branch {branch}: commit there and never push; the "
                 f"coordinator merges your branch. The team talks in a Pewter thread: read it with pewter_read(room=\"{room}\") "
-                f"and post with pewter_post(room=\"{room}\", thread=\"{thread}\", text=\"{name}: ...\"). A post there by anyone "
+                f"and post with pewter_post(room=\"{room}\", thread=\"{thread}\", text=\"{prefix}...\").{own} A post there by anyone "
                 f"on the team wakes the others, so post when you have something they need: progress, a question, done. When your "
                 f"part is done, commit, post a short summary there, and stop. Your posts wake the coordinator; to wake another peer "
                 f"too, write @its-name in the post (@all for everyone).")
@@ -695,7 +712,7 @@ class Wake:
         if res:
             return T.ToolResult(False, f"made peer {name} (session {peer['id']}) but couldn't start it: {res}", "not started")
         return T.ToolResult(True, f"started peer {name} (session {peer['id']}) in {root} on branch {branch}. It posts in the "
-                                  f"thread; merge its work with `git merge {branch}` in your checkout.", f"started peer {name}")
+                                  f"thread{' as ' + uid if uid else ''}; merge its work with `git merge {branch}` in your checkout.", f"started peer {name}")
 
     def listed_models(self, backend: str) -> list:
         r = self.runner
@@ -733,6 +750,7 @@ class Wake:
                 self.runner.interrupt(p["id"])
             members = [{**x, "state": "ended"} if x is m else x for x in members]
             self.job_update(sid, members=members)
+            self.accounts.leave(m["session"])
         return T.ToolResult(True, f"ended peer {name}; its branch {(p.get('placement') or {}).get('branch')} is still there to merge "
                                   f"or drop", f"ended peer {name}")
 
@@ -762,9 +780,8 @@ class Wake:
         if job.get("room") != room or job.get("thread") != thread:
             return
         name = (s.get("crew") or {}).get("name") or s["id"]
-        named = set(re.findall(r"(?<![\w@])@([a-z][a-z0-9-]{0,15})\b", text or ""))
-        peers = [m for m in (job.get("content") or {}).get("members") or [] if isinstance(m, dict) and isinstance(m.get("session"), str) and m.get("state") != "ended"]
-        others = [coord] + [m["session"] for m in peers if "all" in named or m.get("name") in named]
+        named, everyone = self.named(coord, job, text)
+        others = [coord] + [m["session"] for m in (self.peers(job) if everyone else named)]
         others = [m for m in dict.fromkeys(others) if m != s["id"]]
 
         def run():
@@ -775,13 +792,38 @@ class Wake:
                 self._wake_member(m, text, f"crew:{eid}")
         self.store.spawn(run, name=f"crew-{eid[:12]}")
 
-    def wake_named(self, coord: str, body: str, eid: str, text: str) -> None:
-        """A person's follow-up that @names peers (`@scout`) wakes those peers too."""
-        job = self.store.setting(JOB.format(id=coord)) or {}
-        named = set(re.findall(r"(?<![\w@])@([a-z][a-z0-9-]{0,15})\b", body or ""))
-        for m in (job.get("content") or {}).get("members") or []:
-            if isinstance(m, dict) and m.get("name") in named and m.get("state") != "ended":
-                self._wake_member(m["session"], text, f"pewter:{eid}")
+    def wake_named(self, coord: str, body: str, eid: str, text: str, mentions: tuple = ()) -> None:
+        """A person's follow-up that names peers (`@scout`, or their accounts) wakes those peers too."""
+        for m in self.named(coord, self.store.setting(JOB.format(id=coord)) or {}, body, mentions)[0]:
+            self._wake_member(m["session"], text, f"pewter:{eid}")
+
+    @staticmethod
+    def peers(job: dict) -> list[dict]:
+        return [m for m in (job.get("content") or {}).get("members") or [] if isinstance(m, dict)
+                and isinstance(m.get("session"), str) and m.get("state") != "ended"]
+
+    @staticmethod
+    def mentioned(content: dict) -> tuple:
+        """The user ids in a message's m.mentions."""
+        m = content.get("m.mentions")
+        ids = m.get("user_ids") if isinstance(m, dict) else None
+        return tuple(u for u in ids if isinstance(u, str)) if isinstance(ids, list) else ()
+
+    def named(self, coord: str, job: dict, body: str, mentions: tuple = ()) -> tuple[list[dict], bool]:
+        """(the peers a message names, does it say @all). By `@<peer name>`; and one with its own account also by that
+        account: in m.mentions, by its id (with or without the server), or by its display name (what a pill leaves)."""
+        body = body or ""
+        short = set(re.findall(r"(?<![\w@])@([a-z][a-z0-9-]{0,15})\b", body))
+        text = PW.clean(body)
+        ids = {*mentions, *(u.rstrip(".") for u in PW.MXID.findall(text))}
+        local = {u.rstrip(".") for u in PW.SHORT.findall(text)}
+        handle = (self.store.session(coord) or {}).get("handle") or ""
+
+        def by_account(m: dict) -> bool:
+            uid = m.get("mxid")
+            return bool(uid) and (uid in ids or uid[1:].split(":")[0] in local or bool(
+                re.search(rf"(?<![\w-]){re.escape(JA.base_name(handle, m.get('name')))}(?![\w-])", text)))
+        return [m for m in self.peers(job) if m.get("name") in short or by_account(m)], "all" in short
 
     def member_state(self, sid: str, state: str) -> None:
         s = self.store.session(sid)

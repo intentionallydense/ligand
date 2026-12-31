@@ -107,6 +107,8 @@ For each `(project, room, thread root)` the server keeps the session it started 
 `owner` defaults to the top-level `owner`; `model` to the first model; `sandbox` to false. Project names are lowercase letters,
 digits, `-` and `_`. Without `projects` the endpoint answers 503 and nothing wakes.
 
+`appservice` (optional) gives each #jobs agent its own account: see "Job accounts" at the end.
+
 ### What the endpoint answers
 
 `{"results": [...]}`, one per (entry, project), `ligand` entries then `events` (those with `"follow_up": true`): `project`,
@@ -288,3 +290,36 @@ longer be made on a folder that contains one, so `~/nix-config` itself is refuse
 `pewter_fetch` (12-31): a native session gets an image shown to its model (as `view_image`); a Claude Code / agy session
 (MCP) gets the bytes back over the bridge and the stdio side saves them to `~/pewter-media/<id>.<ext>` in its own
 environment and answers with the path. A VM session may fetch only media posted in its own job thread.
+
+## Job accounts (built; `server/ligand/job_accounts.py`, spec in docs/job-accounts.md)
+
+```json
+"pewter": {..., "appservice": {"token": "file:/run/credentials/ligand.service/pewter_as_token", "prefix": "job-"}}
+```
+
+With `pewter.appservice`, each #jobs agent posts as its own Pewter account instead of as `@ligand` with a `name:` prefix. Without
+it nothing changes. `token` is the `as_token` of a Matrix application service that owns the users `@job-.*:<server>` (exclusive),
+in the same key specs as `token`, read at every call; `prefix` (default `job-`) is lowercase letters, digits and `-`, ending in `-`.
+
+- **Names**: the session a wake starts (VM or not) is `@job-<its handle>`, shown as `honest-toad (Claude Opus 5.6)`; a peer is
+  `@job-<that handle>-<peer name>`, shown as `honest-toad · neon (Gemini Neon)`. The name follows a model change. An account is
+  one session's for good (setting `pewter_user:<localpart>`); a second claim gets `-2`.
+- **Start** (a wake's new session, `spawn_peer`): register (`M_USER_IN_USE` is fine), display name, `@ligand` invites it to the
+  job's room, it joins. `@ligand` needs the power to invite there. The session gets `pewter_user` and `pewter_room`; the job's
+  state event gets `mxid` (the coordinator's) and `mxid` in each `members` entry. Jobs that were already running when the
+  config key was added go on as `@ligand`.
+- **End**: the account leaves the room, after the session's last turn, on Finish, `end_peer`, a VM found deleted (`vm_gone`),
+  archiving, and discarding a sandbox. It isn't deactivated. Unarchiving brings it back.
+- **Posting**: `pewter_post` in the job's room and `pewter_fetch` go out as the account (`user_id=` with the appservice token);
+  a `name:` the agent still puts in front is dropped. In any other room the agent posts as `@ligand` with its name in front,
+  since the account is only in the job's room; the tool's answer says so. Reading stays `@ligand`'s.
+- **When a step fails** (setting the account up, a post, a fetch) the agent goes on as `@ligand` with its name in front, and
+  `@ligand` says so in the job's thread, once per job and reason; every time is in the event log (`pewter.account_failed`). The next
+  post tries the account again. A rate limit (429) or a file that is too large (413) is an error for the agent, not a reason to
+  post as someone else.
+- **Loops**: every sender `@<prefix>*` on ligand's own server is ligand itself (`Pewter.owns`), whatever its power: the wake sink
+  refuses its messages as "ligand's own message", and the inbox doesn't show them as unread. Crew wakes stay internal.
+- **Mentions**: a follow-up or a crew post wakes a peer named by `@<peer name>` or by its account: in `m.mentions.user_ids`, by
+  its id, or by its display name in the text. The coordinator is woken by every follow-up and every peer's post, as before.
+- **The token stays in the server process.** It can post as every job, so a VM never gets it: agents there go through the MCP
+  bridge, which takes the account from the session its own token belongs to. No tool takes a user id.

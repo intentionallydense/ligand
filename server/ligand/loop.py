@@ -255,7 +255,7 @@ def _pewter_fetch(runner, session: dict, url: str = "") -> T.ToolResult:
     if pw is None:
         return T.ToolResult(False, "Pewter isn't set up on this ligand (config `pewter`)", "not set up")
     try:
-        name, mime, data = PW.fetch_media(pw, url)
+        name, mime, data = PW.fetch_media(pw, url, session)
     except ValueError as e:
         return T.ToolResult(False, str(e), "bad url")
     except (PW.MatrixError, PW.Unreachable) as e:
