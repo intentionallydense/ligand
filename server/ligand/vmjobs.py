@@ -195,6 +195,12 @@ class VmJobs:
             vm = pl.get("vm") or {}
             if vm.get("state") == "deleted":
                 return {"finished": True, "already": True, "workspace_status": s.get("workspace_status")}
+            if pl.get("peer_of"):   # a peer (docs/job-peers.md): the VM and the push are the coordinator's
+                self._end_peer(s, by)
+                return {"finished": True, "peer": True, "workspace_status": self.runner.store.session(sid).get("workspace_status")}
+            for p in self.runner.store.sessions() if hasattr(self.runner.store, "sessions") else ():
+                if (p.get("placement") or {}).get("peer_of") == sid:
+                    self._end_peer(p, by)
             out: dict = {"pushed": False}
             try:
                 if vm.get("host"):
@@ -228,6 +234,16 @@ class VmJobs:
         finally:
             with self.lock:
                 self.finishing.discard(sid)
+
+    def _end_peer(self, p: dict, by: str | None) -> None:
+        """Stop a peer's turn and mark its share of the VM gone; its unmerged branch goes with the VM."""
+        self.runner.interrupt(p["id"])
+        pl = p["placement"]
+        if (pl.get("vm") or {}).get("state") == "deleted":
+            return
+        self.runner.store.update_session(p["id"], {"placement": {**pl, "vm": {"state": "deleted", "deleted_at": now()}}}, actor=by)
+        self.runner.store.set_workspace_status(p["id"], {**(p.get("workspace_status") or {}), **status(pl, {"by": by}),
+                                                         "updated_at": now()})
 
     def finish_later(self, sid: str, by: str | None, wait_s: float = 600.0) -> None:
         """For archive: in the background, once no turn or job holds the session (at most wait_s, then anyway)."""

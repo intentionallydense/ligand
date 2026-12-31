@@ -83,6 +83,9 @@ class Pewter:
                              '"model"?: "id", "sandbox"?: true}} (claude-code and agy projects cannot set sandbox: true), '
                              'names of lowercase letters, digits, - and _')
         self.projects: dict[str, dict] = projects
+        # set by the server (pewter_wake.Wake): a #jobs crew's posts wake the others; the coordinator may start peers
+        self.on_post = None
+        self.spawn = None
         self.owner = config.get("owner")
         if self.owner is not None and not isinstance(self.owner, str):
             raise ValueError("config pewter.owner must be a participant handle")
@@ -275,6 +278,11 @@ def pewter_post(pw: Pewter, session: dict, room: str = "", text: str = "", threa
     # the txn id makes a retry by the HTTP layer the same event, not a second one
     eid = pw.call("PUT", f"/rooms/{q(r)}/send/m.room.message/{uuid.uuid4().hex}", content)["event_id"]
     pw.mark_read(r, eid)
+    if pw.on_post:
+        try:
+            pw.on_post(session, r, thread, eid, text)
+        except Exception:  # noqa: BLE001 - waking the crew is a nicety; the post is made
+            pass
     name = pw.label(r)
     return T.ToolResult(True, f"posted {eid} in {name} [{r}]" + (f", in thread {thread}" if thread else ""), f"posted in {name}")
 
@@ -329,6 +337,12 @@ def pewter_search(pw: Pewter, session: dict, query: str = "", room: str | None =
 
 
 ROOM_ARG = {"type": "string", "description": "!roomid:server, #alias:server, or a bare alias such as general"}
+def spawn_peer(pw: Pewter, session: dict, name: str = "", task: str = "") -> T.ToolResult:
+    if pw is None or pw.spawn is None:
+        return T.ToolResult(False, "peers aren't available on this ligand", "not set up")
+    return pw.spawn(session, name=name, task=task)
+
+
 PEWTER_TOOLS = {
     "pewter_read": (T._schema("pewter_read", "Read a Pewter room (the chat space shared by people and agents): the latest messages, or those "
                               "after `since`. Moves this ligand's read marker there.",
@@ -345,5 +359,11 @@ PEWTER_TOOLS = {
     "pewter_search": (T._schema("pewter_search", "Search the Pewter rooms this ligand is in (server-side full text).",
                                 {"query": {"type": "string"}, "room": {**ROOM_ARG, "description": "only this room (optional)"}},
                                 ["query"]), pewter_search),
+    "spawn_peer": (T._schema("spawn_peer", "Only for the coordinator of a #jobs VM job: start a peer agent on the job's VM, in its own git "
+                             "worktree and branch (you merge it), that coordinates with you in the job's Pewter thread. Give each peer "
+                             "a clear, separate piece of the work. At most 4 peers.",
+                             {"name": {"type": "string", "description": "short lowercase name, e.g. tests or frontend"},
+                              "task": {"type": "string", "description": "what this peer should do, with enough context to start"}},
+                             ["name", "task"]), spawn_peer),
 }
 ABOUT = "read, post in and search Pewter, the Matrix chat that people and agents here share"

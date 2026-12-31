@@ -136,7 +136,10 @@ def attach(host: str, job: str, *, lport: int, repo_url: str, branch: str, root:
             "".join(f"{k}={shlex.quote(str(v))}\n" for k, v in env.items()) + "LIGAND_ENV", run=run)
     ssh_run(vm, "command -v git >/dev/null || (apt-get -qq update && apt-get -qq install -y git >/dev/null); "
                 f"mkdir -p {shlex.quote(os.path.dirname(root))} && git clone -q {shlex.quote(repo_url)} {shlex.quote(root)} && "
-                f"git -C {shlex.quote(root)} switch -q -c {shlex.quote(branch)}", env=env, run=run)
+                f"git -C {shlex.quote(root)} switch -q -c {shlex.quote(branch)} && "
+                # a fresh VM has no git identity, so a plain `git commit` failed (VM test 3, 12-31; Mica's review)
+                "git config --global user.name ligand && git config --global user.email ligand@intentiondense.net",
+                env=env, run=run)
     vm["env_file"] = ENV_FILE
     return vm
 

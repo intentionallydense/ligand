@@ -20,11 +20,13 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import threading
 import time
 
 from . import pewter as PW
-from .store import new_id
+from . import tools as T
+from .store import new_id, now
 
 WAKER = "pewter-waker"     # the participant behind the wake key
 TRUST = "pewter"           # may call POST /api/pewter/wake and nothing else (server.py _dispatch)
@@ -39,6 +41,8 @@ FOLDER_KEY = "net.intentiondense.pewter.folder"   # in the message's content: a 
 JOB_TYPE = "net.intentiondense.pewter.job"        # room state, state_key = the thread root (what #jobs shows)
 JOB = "pewter_job:{id}"          # a session (or swarm) started here: {"room", "thread", "content"}
 FOLDER_MAX = 512
+PEER_NAME = re.compile(r"^[a-z][a-z0-9-]{0,15}$")   # a crew member's name in a #jobs VM job (docs/job-peers.md)
+PEERS_MAX = 4                     # peers per job, besides the coordinator: agents, not money (Sylvia: no caps on VMs)
 # the waker's own pattern (rooms project, server/waker/rules.py LIGAND), so both sides find the same names
 LIGAND = re.compile(r"(?<![\w@/.])@ligand:([A-Za-z0-9][\w.-]{0,63})")
 ROOM_ID = re.compile(r"^![A-Za-z0-9._~+/=:-]{1,255}$")      # v12 room ids have no :server
@@ -262,7 +266,8 @@ class Wake:
         try:
             with self._lock(f"{project}:{room}:{root}"):
                 out = {**res, **self.deliver(pw, me, project, room, root, eid, sender, resume_only=follow, folder=folder,
-                                             backend=backend, no_start=no_start, vm=vm)}
+                                             backend=backend, no_start=no_start, vm=vm,
+                                             body=c.get("body") if isinstance(c.get("body"), str) else "")}
         except (PW.MatrixError, PW.Unreachable) as x:
             return {**res, "result": "error", "reason": str(x)[:200]}
         except Refused as x:   # the named folder (or the backend) didn't check out
@@ -294,7 +299,7 @@ class Wake:
 
     # ---- start or resume -----------------------------------------------------------------------------------------------
     def deliver(self, pw, me, project, room, root, eid, sender, resume_only: bool = False, folder: str | None = None,
-                backend: str | None = None, no_start: str | None = None, vm: dict | None = None) -> dict:
+                backend: str | None = None, no_start: str | None = None, vm: dict | None = None, body: str = "") -> dict:
         key = SETTING.format(project=project, room=room, root=root)
         cid = "pewter:" + eid
         sid = self.store.setting(key)
@@ -318,6 +323,8 @@ class Wake:
                 self.job_update(sid, state=before.get("state") or "stopped",
                                 waiting_for_human=bool(before.get("waiting_for_human")))
                 return {"result": "blocked", "reason": r.get("reason") or r.get("error", "")[:200], "session": sid}
+            if resume_only and body:   # `@scout ...` in a person's follow-up wakes that peer too
+                self.wake_named(sid, body, eid, text)
             return {"result": "duplicate" if r.get("duplicate") else "resumed", "session": sid}
         if no_start:   # the backend picked (or the project's, with a folder) can't be had: refused, nothing started
             raise Refused(no_start)
@@ -348,6 +355,11 @@ class Wake:
             "backend": backend, **({"vm": vm_card(new)} if vm is not None else {}),
             "state": "running", "started_at": t, "updated_at": t, "room": room, "thread": root}}, actor=me["id"])
         self.job_update(new["id"])
+        if vm is not None:   # docs/job-peers.md
+            text += ("\n\nThis job has its own VM and you coordinate it. If the work splits into separate parts, you can start "
+                     "peer agents on this VM with the pewter tool spawn_peer(name, task); they work in their own git worktrees, "
+                     "post in this thread, and you merge their branches before the job is finished. Their posts wake you; "
+                     "yours wake only the peers you @name (@all for everyone).")
         code, r = self.api._input(me, new, new["id"], {"text": text, "client_id": cid, "delivery": "queue"})
         if code >= 400:
             self.job_update(new["id"], state="failed")
@@ -435,7 +447,9 @@ class Wake:
         """A VM job's VM is gone (vmjobs.finish): the card says so, with what it cost."""
         s = self.store.session(sid)
         if s and isinstance(self.store.setting(JOB.format(id=sid)), dict):
-            self.job_update(sid, vm=vm_card(s), state="done", waiting_for_human=False)
+            members = [{**m, "state": "done"} for m in (self.store.setting(JOB.format(id=sid)) or {}).get("content", {}).get("members") or []
+                       if isinstance(m, dict)]
+            self.job_update(sid, vm=vm_card(s), state="done", waiting_for_human=False, **({"members": members} if members else {}))
 
     def job_update(self, target: str, **patch) -> None:
         """Merge `patch` into the job's state event and PUT it into the room, with ligand's own token. Best effort: Pewter
@@ -466,6 +480,8 @@ class Wake:
     def turn_ended(self, sid: str, turn: str, failed: str | None) -> None:
         """After a turn of a Pewter job (loop.py, when the session went idle): waiting for a person, stopped, or failed."""
         if not self.store.setting(JOB.format(id=sid)):
+            if self.crew_of(self.store.session(sid)):   # a peer: its line on the coordinator's card
+                self.member_state(sid, "failed" if failed == "error" else "idle")
             return
         mine = [i for i in self.store.items(sid) if i["turn"] == turn and i["type"] == "notice"]
         state = "stopped" if any(i.get("interrupted") for i in mine) else "paused" if any(i.get("paused") for i in mine) \
@@ -486,3 +502,136 @@ class Wake:
         where = f"{label} [{room}]" if label != room else room
         return (f"[pewter] new message in {where} from {sender} (event {eid}, thread {root}). "
                 f"Read it with {read} and answer with pewter_post(room=\"{room}\", text=..., thread=\"{root}\").")
+
+    # ---- peers in a #jobs VM job (docs/job-peers.md; Sylvia 12-31) -------------------------------------------------------
+    def crew_of(self, s: dict | None) -> tuple[str, dict] | None:
+        """(the coordinator's session id, its job record) for a session of a job's crew, else None."""
+        crew = (s or {}).get("crew")
+        if not isinstance(crew, dict) or not isinstance(crew.get("job"), str):
+            return None
+        job = self.store.setting(JOB.format(id=crew["job"]))
+        return (crew["job"], job) if isinstance(job, dict) else None
+
+    def members(self, coord: str) -> list[str]:
+        job = self.store.setting(JOB.format(id=coord)) or {}
+        return [coord] + [m["session"] for m in (job.get("content") or {}).get("members") or [] if isinstance(m, dict)
+                          and isinstance(m.get("session"), str)]
+
+    def spawn_peer(self, session: dict, name: str = "", task: str = "") -> T.ToolResult:
+        sid = session["id"]
+        s = self.store.session(sid) or session
+        crew = s.get("crew")
+        if isinstance(crew, dict) and crew.get("job") != sid:
+            return T.ToolResult(False, "only the job's coordinator can start peers; ask it in the thread", "not the coordinator")
+        job = self.store.setting(JOB.format(id=sid))
+        pl = s.get("placement") or {}
+        if not isinstance(job, dict) or "vm" not in (job.get("content") or {}) or pl.get("workspace") != "vm":
+            return T.ToolResult(False, "spawn_peer works only in a #jobs VM job, for the session the job started", "not a VM job")
+        if (pl.get("vm") or {}).get("state") == "deleted":
+            return T.ToolResult(False, "this job's VM is gone", "VM gone")
+        if not isinstance(name, str) or not PEER_NAME.match(name) or name == "coordinator":
+            return T.ToolResult(False, "name: 1-16 lowercase letters, digits or -, starting with a letter (not 'coordinator')", "bad name")
+        if not isinstance(task, str) or not task.strip():
+            return T.ToolResult(False, "task: what this peer should do", "no task")
+        with self._lock("crew:" + sid):
+            members = list((self.store.setting(JOB.format(id=sid)) or {}).get("content", {}).get("members") or [])
+            if any(m.get("name") == name for m in members):
+                return T.ToolResult(False, f"there is a peer called {name} already", "name taken")
+            if len(members) >= PEERS_MAX:
+                return T.ToolResult(False, f"this job has {PEERS_MAX} peers already (the most for now)", "too many")
+            root, branch = f"{pl['root']}-{name}", f"{pl['branch']}-{name}"
+            r = self.runner.executor("bash", {"command": f"git -C {shlex.quote(pl['root'])} worktree add -q -b {shlex.quote(branch)} "
+                                                         f"{shlex.quote(root)} HEAD"}, self.runner.tool_ctx(s, timeout=120))
+            if not r.ok:
+                return T.ToolResult(False, f"couldn't make the peer's checkout: {r.text[:500]}", "worktree failed")
+            from .sandbox import merge_status
+            from .vmjobs import status as vm_status
+            placement = {k: v for k, v in pl.items() if k not in ("server_id", "started", "hours")}
+            placement.update(path=root, root=root, branch=branch, peer_of=sid)
+            t = now()
+            peer = {"id": new_id("ses"), "title": f"{s.get('title') or 'job'} · {name}", "owner": s["owner"],
+                    "participants": list(s.get("participants") or [s["owner"], s["agent"]]), "agent": s["agent"],
+                    "model": s["model"], "placement": placement, "mode": s.get("mode", "bypass"), "grants": [],
+                    "state": "idle", "backoff_until": None, "created": t, "updated": t,
+                    "crew": {"job": sid, "name": name}, "workspace_status": None}
+            peer["workspace_status"] = merge_status(None, {**vm_status(placement), "error": None}, t)
+            peer = self.store.create_session(peer, s["owner"])
+            if not isinstance(crew, dict):
+                self.store.update_session(sid, {"crew": {"job": sid, "name": "coordinator"}})
+            members.append({"name": name, "session": peer["id"], "state": "working"})
+            self.job_update(sid, members=members)
+        room, thread = job["room"], job["thread"]
+        text = (f"You are '{name}', a peer in a #jobs VM job. The coordinator (session {sid}) started you with this task:\n\n"
+                f"{task.strip()}\n\nYou work on the job's VM in {root}, on local branch {branch}: commit there and never push; the "
+                f"coordinator merges your branch. The team talks in a Pewter thread: read it with pewter_read(room=\"{room}\") "
+                f"and post with pewter_post(room=\"{room}\", thread=\"{thread}\", text=\"{name}: ...\"). A post there by anyone "
+                f"on the team wakes the others, so post when you have something they need: progress, a question, done. When your "
+                f"part is done, commit, post a short summary there, and stop. Your posts wake the coordinator; to wake another peer "
+                f"too, write @its-name in the post (@all for everyone).")
+        res = self._wake_member(peer["id"], text, f"peer:{peer['id']}")
+        if res:
+            return T.ToolResult(False, f"made peer {name} (session {peer['id']}) but couldn't start it: {res}", "not started")
+        return T.ToolResult(True, f"started peer {name} (session {peer['id']}) in {root} on branch {branch}. It posts in the "
+                                  f"thread; merge its work with `git merge {branch}` in your checkout.", f"started peer {name}")
+
+    def _wake_member(self, sid: str, text: str, cid: str) -> str | None:
+        """A turn for a crew member, as the waker would give it (None = queued or started; else why not)."""
+        me = self.store.participant(WAKER)
+        s = self.store.session(sid)
+        if not me or not s or s["state"] == "ended" or s.get("archived"):
+            return "gone"
+        why = self.runner.jobs.wake_blocked(sid)
+        if why:
+            return why
+        code, r = self.api._input(me, s, sid, {"text": text, "client_id": cid, "delivery": "queue"})
+        if code >= 400:
+            return str(r.get("reason") or r.get("error", ""))[:200]
+        self.member_state(sid, "working")
+        return None
+
+    def member_posted(self, session: dict, room: str, thread: str | None, eid: str, text: str = "") -> None:
+        """A crew member posted (pewter.pewter_post) in its job's thread: the coordinator is woken, and the peers it names
+        (`@scout`), or all of them for `@all`. Not every peer on every post: 4 peers would fan out N² turns (Mica 12-31)."""
+        s = self.store.session(session["id"]) or session
+        c = self.crew_of(s)
+        if not c or not thread:
+            return
+        coord, job = c
+        if job.get("room") != room or job.get("thread") != thread:
+            return
+        name = (s.get("crew") or {}).get("name") or s["id"]
+        named = set(re.findall(r"(?<![\w@])@([a-z][a-z0-9-]{0,15})\b", text or ""))
+        peers = [m for m in (job.get("content") or {}).get("members") or [] if isinstance(m, dict) and isinstance(m.get("session"), str)]
+        others = [coord] + [m["session"] for m in peers if "all" in named or m.get("name") in named]
+        others = [m for m in dict.fromkeys(others) if m != s["id"]]
+
+        def run():
+            pw = self.runner.pewter
+            label = re.sub(r"\s+", " ", pw.label(room))[:80] if pw else room
+            text = self.pointer(pw, room, label, f"{name} (a member of this job's crew)", eid, thread) if pw else ""
+            for m in others:
+                self._wake_member(m, text, f"crew:{eid}")
+        self.store.spawn(run, name=f"crew-{eid[:12]}")
+
+    def wake_named(self, coord: str, body: str, eid: str, text: str) -> None:
+        """A person's follow-up that @names peers (`@scout`) wakes those peers too."""
+        job = self.store.setting(JOB.format(id=coord)) or {}
+        named = set(re.findall(r"(?<![\w@])@([a-z][a-z0-9-]{0,15})\b", body or ""))
+        for m in (job.get("content") or {}).get("members") or []:
+            if isinstance(m, dict) and m.get("name") in named:
+                self._wake_member(m["session"], text, f"pewter:{eid}")
+
+    def member_state(self, sid: str, state: str) -> None:
+        s = self.store.session(sid)
+        c = self.crew_of(s)
+        if not c or c[0] == sid:
+            return
+        coord, _ = c
+        with self._lock("crew:" + coord):
+            members = list((self.store.setting(JOB.format(id=coord)) or {}).get("content", {}).get("members") or [])
+            changed = False
+            for m in members:
+                if isinstance(m, dict) and m.get("session") == sid and m.get("state") != state:
+                    m["state"], changed = state, True
+            if changed:
+                self.job_update(coord, members=members)

@@ -17,11 +17,12 @@ coordinator what's needed; it starts peer agents on that machine and they coordi
   `net.intentiondense.ligand.{session, handle, model}`, so the card/web can label them; the text starts with the
   peer's name too).
 - **Waking**:
-  - a post by one member in the job thread wakes every *other* member with a pointer (internal, not via the
-    waker; ligand's own posts never reach pewter_wake);
+  - a peer's post in the job thread wakes the coordinator; any member's post also wakes the peers it names as
+    `@name`, or all of them for `@all` (internal, not via the waker; ligand's own posts never reach pewter_wake).
+    Not everyone on every post: 4 peers would fan out N² turns (Mica's review);
   - a person's follow-up in the thread wakes the coordinator (as today), plus any peer whose name is @'d
     as `@name` in it;
-  - the existing per-session wake cap (`jobs.WAKE_CAP`, the swarm one for members) stops ping-pong: a member woken
+  - the existing per-session wake cap (crew members get the swarm one, 20, instead of `jobs.WAKE_CAP` = 5) stops ping-pong: a member woken
     N turns in a row with no human word in between stops being woken by agents.
 - **Lifecycle**: Stop / Finish of the job stops every peer's turn, ends them, then the coordinator's Finish pushes
   and deletes the VM as today. A peer can't Finish or delete the VM (placement has `peer_of`). The reaper is
@@ -32,3 +33,10 @@ coordinator what's needed; it starts peer agents on that machine and they coordi
 
 Peers on separate VMs; peers with cc/agy; humans talking to a peer without @; per-peer cost (models run on tin,
 the VM cost is one box).
+
+## Built (branch job-peers)
+
+`pewter_wake.Wake.spawn_peer / member_posted / wake_named / member_state`, tool `spawn_peer` in the pewter pack,
+`vmjobs.finish` (a peer: no detach or delete; the coordinator: ends its peers first), `jobs.cap` (crew = 20), and a
+git identity on every VM (`vmjob.attach`; VM test 3 had to improvise one). Session field `crew: {job, name}`; a peer's
+placement has `peer_of` and no `server_id`.

@@ -16,6 +16,8 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 from ligand import pewter_wake as PWW  # noqa: E402
+from ligand import pewter as PW_PEWTER  # noqa: E402
+from ligand import tools as PW_T  # noqa: E402
 from ligand.loop import Runner  # noqa: E402
 from ligand.provider import Stub  # noqa: E402
 from ligand.server import Api, serve  # noqa: E402
@@ -833,6 +835,109 @@ class VmWake(Backends):
         self.runner.vmjobs = None
         r = self.start(SYL, "@ligand:gh go", project="gh", **self.VM)
         self.assertIn("aren't set up", r["reason"])
+
+
+class Crew(VmWake):
+    """docs/job-peers.md: the coordinator of a #jobs VM job may start peers on its VM (spawn_peer); a crew member's post in
+    the job thread wakes the others; a person's `@name` in a follow-up wakes that peer; Finish ends the peers with the VM."""
+
+    def setUp(self):
+        super().setUp()
+        self.cmds = []
+        orig = self.runner.executor
+
+        def ex(name, args, ctx):
+            if name == "bash" and "worktree add" in args.get("command", ""):
+                self.cmds.append(args["command"])
+                return PW_T.ToolResult(True, "", "ok")
+            return orig(name, args, ctx)
+        self.runner.executor = ex
+        self.addCleanup(setattr, self.runner, "executor", orig)
+
+    def coordinator(self):
+        r = self.start(SYL, "@ligand:gh build it", project="gh", **self.VM)
+        sid = r["session"]
+        self.settle(sid)
+        pl = {"kind": "sandbox", "workspace": "vm", "path": "/root/ws/r", "root": "/root/ws/r", "github": "o/r",
+              "branch": f"ligand/{sid}", "vm": {"host": "192.0.2.1", "control": "/x/c"}, "server_id": 7, "server_type": "cx23",
+              "hours": 2.0, "started": time.time()}
+        self.store.update_session(sid, {"placement": pl})
+        return sid, r["thread"]
+
+    def spawn(self, sid, name="scout", task="look around"):
+        return self.runner.pewter.spawn(self.store.session(sid), name=name, task=task)
+
+    def test_spawn_peer(self):
+        sid, root = self.coordinator()
+        self.assertIn("spawn_peer", self.user_messages(sid)[0]["text"])       # the coordinator is told it can
+        res = self.spawn(sid)
+        self.assertTrue(res.ok, res.text)
+        self.assertIn(f"worktree add -q -b ligand/{sid}-scout /root/ws/r-scout HEAD", self.cmds[-1])
+        card = self.job_states(root)[-1]
+        [m] = card["members"]
+        self.assertEqual((m["name"], m["state"]), ("scout", "working"))
+        peer = self.store.session(m["session"])
+        self.assertEqual(peer["crew"], {"job": sid, "name": "scout"})
+        self.assertEqual(peer["placement"]["peer_of"], sid)
+        self.assertEqual((peer["placement"]["root"], peer["placement"]["branch"]), ("/root/ws/r-scout", f"ligand/{sid}-scout"))
+        self.assertNotIn("server_id", peer["placement"])                       # a peer can never delete the VM
+        self.assertEqual(self.store.session(sid)["crew"], {"job": sid, "name": "coordinator"})
+        self.settle(peer["id"])
+        self.assertIn("look around", self.user_messages(peer["id"])[0]["text"])
+        self.assertEqual(self.job_states(root)[-1]["members"][0]["state"], "idle")   # its turn ended
+
+    def test_refusals(self):
+        sid, _ = self.coordinator()
+        for name, why in (("Bad Name", "bad name"), ("coordinator", "bad name")):
+            self.assertEqual(self.spawn(sid, name).summary, why)
+        self.assertTrue(self.spawn(sid, "a").ok)
+        self.assertEqual(self.spawn(sid, "a").summary, "name taken")
+        for n in "bcd":
+            self.assertTrue(self.spawn(sid, n).ok)
+        self.assertEqual(self.spawn(sid, "e").summary, "too many")
+        peer = self.job_states(self.store.setting(PWW.JOB.format(id=sid))["thread"])[-1]["members"][0]["session"]
+        self.assertEqual(self.spawn(peer, "f").summary, "not the coordinator")
+        plain = self.start(SYL, "@ligand:ligand hi")["session"]                 # not a VM job
+        self.assertEqual(self.spawn(plain).summary, "not a VM job")
+
+    def test_posts_wake_the_crew(self):
+        sid, root = self.coordinator()
+        self.assertTrue(self.spawn(sid).ok)
+        peer = self.store.session(sid)["crew"] and self.job_states(root)[-1]["members"][0]["session"]
+        self.settle(peer)
+        n = len(self.user_messages(peer))
+        PW_PEWTER.pewter_post(self.runner.pewter, self.store.session(sid), room=GENERAL, text="coordinator: status?", thread=root)
+        time.sleep(0.3)
+        self.assertEqual(len(self.user_messages(peer)), n)                    # not named: not woken (Mica: no N² fan-out)
+        PW_PEWTER.pewter_post(self.runner.pewter, self.store.session(sid), room=GENERAL, text="coordinator: @scout also X", thread=root)
+        deadline = time.time() + 10
+        while time.time() < deadline and len(self.user_messages(peer)) == n:
+            time.sleep(0.02)
+        self.settle(peer)
+        self.assertIn("a member of this job's crew", self.user_messages(peer)[-1]["text"])
+        self.settle(sid)
+        n = len(self.user_messages(sid))
+        PW_PEWTER.pewter_post(self.runner.pewter, self.store.session(peer), room=GENERAL, text="elsewhere")   # not in the thread
+        time.sleep(0.3)
+        self.assertEqual(len(self.user_messages(sid)), n)
+        PW_PEWTER.pewter_post(self.runner.pewter, self.store.session(peer), room=GENERAL, text="scout: done", thread=root)
+        deadline = time.time() + 10
+        while time.time() < deadline and len(self.user_messages(sid)) == n:   # a peer's post always wakes the coordinator
+            time.sleep(0.02)
+        self.assertEqual(len(self.user_messages(sid)), n + 1)
+
+    def test_named_peer_woken_by_a_person(self):
+        sid, root = self.coordinator()
+        self.assertTrue(self.spawn(sid).ok)
+        peer = self.job_states(root)[-1]["members"][0]["session"]
+        self.settle(peer)
+        n = len(self.user_messages(peer))
+        reply = self.say(SYL, "@scout how is it going?", thread=root)
+        job = {"events": [{"room": GENERAL, "event_id": reply, "sender": SYL, "thread": root, "projects": ["gh"]}]}
+        code, r = self.req("POST", "/api/pewter/wake", job)
+        self.assertEqual(r["results"][0]["result"], "resumed", r)
+        self.settle(peer)
+        self.assertEqual(len(self.user_messages(peer)), n + 1)
 
 
 if __name__ == "__main__":

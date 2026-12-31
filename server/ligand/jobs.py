@@ -293,6 +293,8 @@ class Jobs:
     def cap(self, s: dict | None) -> int:
         """More for a member of a swarm: they are meant to go back and forth, and the swarm has limits of its own."""
         from .swarm import WAKE_CAP as more
+        if isinstance((s or {}).get("crew"), dict):   # a #jobs crew (pewter_wake, docs/job-peers.md): also meant to go back and forth
+            return more
         return more if self.runner.swarms and self.runner.swarms.of(s) else WAKE_CAP
 
     def person_after(self, sid: str, at: str, why: str) -> bool:

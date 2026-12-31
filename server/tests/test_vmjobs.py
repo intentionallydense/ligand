@@ -143,6 +143,28 @@ class Sessions(Base):
         self.assertEqual(self.api.post_vm_finish(self.human, {}, {}, sid)[1].get("already"), True)   # idempotent
         self.assertEqual(len(self.worker_calls), n)
 
+    def test_peers_end_with_the_job(self):
+        """docs/job-peers.md: finishing a peer touches neither the VM nor the push; finishing the job ends its peers."""
+        sid = self.vm_session()[1]["id"]
+        pl = self.store.session(sid)["placement"]
+        peer = {"id": "ses_peer1", "title": "p", "owner": self.human["id"], "participants": [self.human["id"]],
+                "agent": self.store.session(sid)["agent"], "model": "m", "state": "idle", "mode": "bypass", "grants": [],
+                "backoff_until": None, "created": "x", "updated": "x", "crew": {"job": sid, "name": "scout"},
+                "placement": {**{k: v for k, v in pl.items() if k != "server_id"}, "root": pl["root"] + "-scout",
+                              "path": pl["root"] + "-scout", "branch": pl["branch"] + "-scout", "peer_of": sid}}
+        self.store.create_session(peer, self.human["id"])
+        n = len(self.worker_calls)
+        code, out = self.api.post_vm_finish(self.human, {}, {}, "ses_peer1")
+        self.assertEqual((code, out.get("peer")), (200, True), out)
+        self.assertEqual(len(self.worker_calls), n)                 # no detach: that would close the coordinator's master
+        self.assertEqual(len(self.hz.servers), 1)                   # the VM stays
+        self.store.update_session("ses_peer1", {"placement": peer["placement"]})   # up again, then the job finishes
+        code, out = self.api.post_vm_finish(self.human, {}, {}, sid)
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.hz.servers, [])
+        self.assertEqual(self.store.session("ses_peer1")["placement"]["vm"]["state"], "deleted")
+        self.assertEqual([c[1]["branch"] for c in self.worker_calls if c[0] == "vm_detach"], [f"ligand/{sid}"])
+
     def test_discard_finishes(self):
         sid = self.vm_session()[1]["id"]
         code, out = self.api.post_discard(self.human, {}, {}, sid)
