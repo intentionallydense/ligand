@@ -256,6 +256,22 @@ class Wakes(Base):
             self.settle(sid)
             results.append(self.wake(self.say(MICA, f"@ligand:ligand {n}", thread=root))[1]["results"][0]["result"])
         self.assertEqual(results, ["resumed"] * 4 + ["blocked"] * 4)     # WAKE_CAP (5) woken turns, the first one included
+        notes = [m for m in self.fake.sent if "not delivered" in json.dumps(m)]
+        self.assertEqual(len(notes), 1, self.fake.sent)                    # said once in the thread, not on every wake
+
+    def test_the_owner_is_never_capped(self):
+        """Sylvia's follow-ups are a person's word: they resume past the cap and start its count again."""
+        root = self.say(MICA, "@ligand:ligand one")
+        sid = self.wake(root)[1]["results"][0]["session"]
+        for n in range(6):
+            self.settle(sid)
+            self.wake(self.say(MICA, f"@ligand:ligand {n}", thread=root))
+        self.settle(sid)
+        self.assertEqual(self.wake(self.say(MICA, "@ligand:ligand still?", thread=root))[1]["results"][0]["result"], "blocked")
+        self.assertEqual(self.wake(self.say(SYL, "@ligand:ligand helo?", thread=root), sender=SYL)[1]["results"][0]["result"],
+                         "resumed")
+        self.settle(sid)
+        self.assertEqual(self.wake(self.say(MICA, "@ligand:ligand again", thread=root))[1]["results"][0]["result"], "resumed")
 
     def test_archived_session_starts_a_new_one(self):
         root = self.say(MICA, "@ligand:ligand one")
@@ -861,6 +877,15 @@ class VmWake(Backends):
         self.assertEqual(card["folder"], "o/r")
         self.assertIn("vm", card)
         self.assertFalse([k for k, v in card["vm"].items() if isinstance(v, float)], card["vm"])   # canonical JSON
+
+    def test_vm_size(self):
+        self.runner.vmjobs = mock.Mock(conf={"server_types": ["cx23", "cx53"]})
+        r = self.start(SYL, "@ligand:gh go", project="gh", **self.VM, **{"net.intentiondense.pewter.vm_size": "cx53"})
+        self.assertEqual(r["result"], "started", r)
+        self.assertEqual(self.bodies[-1]["vm"], {"repo": "o/r", "server_type": "cx53"})
+        r = self.start(SYL, "@ligand:gh go", project="gh", **self.VM, **{"net.intentiondense.pewter.vm_size": "ccx63"})
+        self.assertEqual(r["result"], "refused", r)
+        self.assertIn("VM size must be one of cx23, cx53", r["reason"])
 
     def test_vm_refusals(self):
         for who, body, proj, why in ((MICA, "@ligand:gh go", "gh", "only an admin"),

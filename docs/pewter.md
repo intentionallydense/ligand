@@ -250,6 +250,9 @@ When a wake starts a session, ligand puts a state event into the room with its o
 - With another backend than the project's, the session gets that backend's default model (the project's `model` is for its
   own backend), unless the admin also passes `"net.intentiondense.pewter.model": "<model_id>"` in the event content (power >= 100,
   validated against the chosen backend's valid models; ignored on a resume). The job's `backend` and `model` say which ones it got.
+- A VM job (`"net.intentiondense.pewter.vm": true`) may add `"net.intentiondense.pewter.vm_size": "cx53"` (admin only, as
+  the VM flag; one of config `vm.server_types`, else refused). `GET /api/pewter/projects` lists them as `vm_sizes`:
+  `[{id, cpus, ram_gb, disk_gb, eur_hour, default?}]`.
 - Only for a new session: a wake in a thread with a live session resumes it with the backend it has, and the word is neither
   read nor refused (so a moderator's "`@ligand:x claude` thinks..." in a running thread is fine). Follow-ups ignore it.
 

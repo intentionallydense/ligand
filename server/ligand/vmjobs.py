@@ -23,12 +23,13 @@ from . import vmjob as VJ
 from .store import now
 from .tools import Ctx
 
-DEFAULTS = {"image": "debian-13", "server_type": "cx23", "location": "nbg1", "hours": 2.0}
+DEFAULTS = {"image": "debian-13", "server_type": "cx23", "location": "nbg1", "hours": 2.0,
+            "server_types": ["cx23", "cx33", "cx43", "cx53"]}   # what a job may pick (Sylvia 12-31: bigger boxes for Lean)
 ATTACH_SECONDS = 600     # wait for ssh (≤ 3 min) + package + apt git + clone
 DETACH_SECONDS = 600
 VM_KEYS = ("host", "key", "known_hosts", "control", "env_file", "python")   # what the placement keeps: no secrets
 KEYS = ("hcloud_token_file", "github_token_file", "claude_token_file", "image", "server_type", "location", "hours",
-        "proxy_port")
+        "proxy_port", "server_types")
 AGENT_BACKENDS = ("claude-code", "agy")   # backends that run their own tools, on the VM (docs/backends.md, "On a VM")
 
 
@@ -51,7 +52,19 @@ def check_config(conf) -> dict:
     out = {**DEFAULTS, **conf}
     if not isinstance(out["hours"], (int, float)) or isinstance(out["hours"], bool) or out["hours"] <= 0:
         raise ValueError("config vm.hours must be a positive number")
+    types = out["server_types"]
+    if not isinstance(types, list) or not types or any(t not in VJ.SIZES for t in types):
+        raise ValueError(f"config vm.server_types must be a list of some of {', '.join(VJ.SIZES)}")
+    if out["server_type"] not in types:
+        out["server_types"] = [out["server_type"], *types]   # the default is always allowed
     return out
+
+
+def sizes(conf: dict) -> list[dict]:
+    """The server types a job may pick, for pickers: id, vCPUs, GB RAM, GB disk, EUR per hour."""
+    return [{"id": t, "cpus": VJ.SIZES[t][0], "ram_gb": VJ.SIZES[t][1], "disk_gb": VJ.SIZES[t][2],
+             "eur_hour": VJ.EUR_HOUR.get(t), **({"default": True} if t == conf["server_type"] else {})}
+            for t in conf["server_types"] if t in VJ.SIZES]
 
 
 def status(pl: dict, finished: dict | None = None) -> dict:
@@ -160,9 +173,14 @@ class VmJobs:
             raise VmError("vm.claude_token_file is empty")
         return {"CLAUDE_CODE_OAUTH_TOKEN": tok, "IS_SANDBOX": "1"}
 
-    def start(self, sid: str, repo: str, hours: float | None = None, backend: str = "native") -> dict:
-        """Create, grant and attach; the session's placement. VmError / ValueError (bad repo) on failure, with nothing
-        left behind (the VM is deleted, the grant revoked). backend cc / agy: that agent is installed on the VM too."""
+    def start(self, sid: str, repo: str, hours: float | None = None, backend: str = "native",
+              server_type: str | None = None) -> dict:
+        """Create, grant and attach; the session's placement. VmError / ValueError (bad repo, or a server type not in
+        config vm.server_types) on failure, with nothing left behind (the VM is deleted, the grant revoked).
+        backend cc / agy: that agent is installed on the VM too."""
+        stype = server_type or self.conf["server_type"]
+        if stype not in self.conf["server_types"]:
+            raise ValueError(f"server type {stype!r} isn't allowed here (config vm.server_types: {', '.join(self.conf['server_types'])})")
         repo = CP.normalize_repo(repo)
         hours = float(hours or self.conf["hours"])
         branch, root = VJ.branch_for(sid), VJ.root_for(repo, self.ws)
@@ -173,7 +191,7 @@ class VmJobs:
         except (OSError, urllib.error.URLError, KeyError, ValueError) as e:   # token files, Hetzner, the proxy's port
             raise VmError(f"VM jobs can't start here: {e}") from e
         try:
-            server = V.create(self.api, sid, key, self.conf["image"], hours, server_type=self.conf["server_type"],
+            server = V.create(self.api, sid, key, self.conf["image"], hours, server_type=stype,
                               location=self.conf["location"])
         except (OSError, urllib.error.URLError, KeyError, RuntimeError) as e:
             raise VmError(f"couldn't create the VM: {e}") from e
@@ -201,8 +219,92 @@ class VmJobs:
         return {"kind": "sandbox", "workspace": "vm", "path": root, "root": root, "github": repo, "branch": branch,
                 **({"agent": backend} if backend in AGENT_BACKENDS else {}),
                 "vm": {k: vm[k] for k in VM_KEYS if k in vm},
-                "server_id": server["id"], "server_type": self.conf["server_type"], "hours": hours,
+                "server_id": server["id"], "server_type": stype, "hours": hours,
                 "started": time.time()}
+
+    def crew_ids(self, sid: str) -> list[str]:
+        """The coordinator and every peer on its VM (docs/job-peers.md)."""
+        return [sid] + [p["id"] for p in (self.runner.store.sessions() if hasattr(self.runner.store, "sessions") else ())
+                        if (p.get("placement") or {}).get("peer_of") == sid]
+
+    def resize(self, sid: str, server_type: str, by: str | None = None, wait_s: float = 60.0) -> dict:
+        """Move a job's VM to another size in place (Sylvia 12-31, "moving from one machine to another"): stop the crew's
+        turns and agents, Hetzner shutdown → change_type (disk kept, so it can go down again) → power on, then connect
+        again with a fresh git grant. Same VM, IP, checkout and commits; running processes and /run are lost, background
+        jobs on the VM end. A coordinator's VM only (a peer shares it). VmError says why not."""
+        s = self.runner.store.session(sid)
+        if not is_vm(s):
+            raise VmError("this session doesn't work on a VM")
+        pl = s["placement"]
+        if pl.get("peer_of"):
+            raise VmError(f"a peer shares its coordinator's VM: resize {pl['peer_of']}")
+        if (pl.get("vm") or {}).get("state") == "deleted" or not pl.get("server_id"):
+            raise VmError("this job's VM is gone already")
+        old = pl.get("server_type") or self.conf["server_type"]
+        if server_type not in self.conf["server_types"]:
+            raise VmError(f"server type {server_type!r} isn't allowed here ({', '.join(self.conf['server_types'])})")
+        if server_type == old:
+            return {"resized": False, "server_type": old, "reason": "already that size"}
+        crew = self.crew_ids(sid)
+        r = self.runner
+        with r.lock:
+            if sid in self.finishing or any(c in r.held for c in crew):
+                raise VmError("this job is being finished or resized already")
+            for c in crew:
+                r.held[c] = "resized"          # no turn starts on the crew while the VM is down
+        try:
+            for c in crew:                     # stop what runs: a turn, Claude Code / agy (they resume on the next turn)
+                r.interrupt(c)
+            end = time.monotonic() + wait_s
+            while any(c in r.active for c in crew) and time.monotonic() < end:
+                time.sleep(0.5)
+            for c in crew:
+                b = (r.store.session(c) or {}).get("backend")
+                drv = r.cc if b == "claude-code" else r.agy if b == "agy" else None
+                if drv is not None:
+                    drv.stop(c)
+            try:
+                V.resize(self.api, pl["server_id"], server_type)
+                err = None
+            except (OSError, urllib.error.URLError, KeyError, RuntimeError) as e:
+                err = f"Hetzner resize failed: {e}"
+                try:     # whatever size it has now, get it running again
+                    V._wait_action(self.api, self.api.call("POST", f"/servers/{int(pl['server_id'])}/actions/poweron", {})["action"], 120)
+                except Exception:  # noqa: BLE001 - it may be on already
+                    pass
+            now_type = server_type if err is None else old
+            backend = pl.get("agent") or "native"
+            proxy = self.proxy()
+            hours_left = max(0.25, float(pl.get("hours") or self.conf["hours"]) - (time.time() - (pl.get("started") or time.time())) / 3600)
+            grant = proxy.grant(pl["github"], branch_prefix=f"refs/heads/{pl['branch']}", ttl_s=hours_left * 3600, rport=VJ.RPORT)
+            env = {**grant.vm_env(), **VJ.git_env(grant.git_credential_helper()), **self.agent_env(backend)}
+            rr = r.executor("vm_reattach", {"vm": pl["vm"], "lport": proxy.port, "env": env, "rport": VJ.RPORT,
+                                            **({"agents": [backend]} if backend in AGENT_BACKENDS else {})},
+                            Ctx(cwd="/", timeout=ATTACH_SECONDS))
+            with self.lock:
+                gid = self.grants.pop(sid, None)
+                self.grants[sid] = grant.id
+            if gid:
+                proxy.revoke(gid)
+            if not rr.ok:
+                err = (err + "; " if err else "") + rr.text[:500]
+            t = time.time()
+            spent = float(pl.get("cost_before_eur") or 0) + VJ.cost(old, pl.get("started") or t, t)
+            if now_type != old:
+                r.store.update_session(sid, {"placement": {**pl, "server_type": now_type, "started": t,
+                                                           "cost_before_eur": round(spent, 4),
+                                                           "resized": [*(pl.get("resized") or []),
+                                                                       {"at": now(), "from": old, "to": now_type, "by": by}]}})
+            for hook in getattr(r, "vm_resize_hooks", ()):   # Pewter's #jobs card (pewter_wake.Wake.vm_resized)
+                try:
+                    hook(sid)
+                except Exception:  # noqa: BLE001 - a card is a nicety
+                    pass
+            return {"resized": err is None, "server_type": now_type, "from": old, **({"error": err} if err else {})}
+        finally:
+            with r.lock:
+                for c in crew:
+                    r.held.pop(c, None)
 
     def _delete(self, server_id) -> str | None:
         """Delete, whatever; an error (the reaper is the backstop) as text. A VM that is gone already is deleted."""
@@ -256,7 +358,8 @@ class VmJobs:
                 if err:
                     out["delete_error"] = err
                 gone = {"state": "deleted", "deleted_at": now(), "pushed": out.get("pushed"),
-                        "cost_eur": VJ.cost(pl.get("server_type") or "", pl.get("started") or time.time())}
+                        "cost_eur": round(float(pl.get("cost_before_eur") or 0)
+                                          + VJ.cost(pl.get("server_type") or "", pl.get("started") or time.time()), 4)}
                 self.runner.store.update_session(sid, {"placement": {**pl, "vm": gone}}, actor=by)
                 st = status(pl, {**out, "by": by})
                 self.runner.store.set_workspace_status(sid, {**(s.get("workspace_status") or {}), **st,

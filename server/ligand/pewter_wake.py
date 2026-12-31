@@ -24,6 +24,7 @@ import re
 import shlex
 import threading
 import time
+import uuid
 
 from . import pewter as PW
 from . import tools as T
@@ -40,6 +41,7 @@ ADMIN_POWER = 100                # who may name a folder (room v12 creators too)
 VM_KEY = "net.intentiondense.pewter.vm"           # in the message's content: true = a throwaway VM job (vmjobs.py)
 FOLDER_KEY = "net.intentiondense.pewter.folder"   # in the message's content: a path relative to the owner's home
 MODEL_KEY = "net.intentiondense.pewter.model"     # in the message's content: admin-chosen model id for a new session
+VM_SIZE_KEY = "net.intentiondense.pewter.vm_size" # with VM_KEY: a Hetzner server type from config vm.server_types (e.g. cx53)
 JOB_TYPE = "net.intentiondense.pewter.job"        # room state, state_key = the thread root (what #jobs shows)
 JOB = "pewter_job:{id}"          # a session (or swarm) started here: {"room", "thread", "content"}
 FOLDER_MAX = 512
@@ -150,7 +152,8 @@ def vm_card(s: dict) -> dict:
     v = pl.get("vm") or {}
     from .vmjob import cost
     done = v.get("state") == "deleted"
-    eur = v.get("cost_eur") if done else cost(pl.get("server_type") or "", pl.get("started") or time.time())
+    eur = v.get("cost_eur") if done else (float(pl.get("cost_before_eur") or 0)      # + before a resize
+                                          + cost(pl.get("server_type") or "", pl.get("started") or time.time()))
     # Matrix state is canonical JSON: no floats (M_BAD_JSON dropped the whole card; Mica 12-31). Whole cents, rounded up
     return {"state": "deleted" if done else "running", "server_type": pl.get("server_type") or "cx23",
             "branch": pl.get("branch"), **({"cost_cents": int(-(-eur * 100 // 1))} if isinstance(eur, (int, float)) else {})}
@@ -243,6 +246,11 @@ class Wake:
                 if getattr(self.runner, "vmjobs", None) is None:
                     raise Refused("VM jobs aren't set up on this ligand (config vm)")
                 vm = {"repo": gh}
+                if VM_SIZE_KEY in c and c[VM_SIZE_KEY] not in (None, ""):
+                    allowed = self.runner.vmjobs.conf["server_types"]
+                    if c[VM_SIZE_KEY] not in allowed:
+                        raise Refused(f"VM size must be one of {', '.join(allowed)}")
+                    vm["server_type"] = c[VM_SIZE_KEY]
             if not follow and FOLDER_KEY in c:   # a follow-up only resumes: a folder there changes nothing
                 if level < ADMIN_POWER:
                     raise Refused("only an admin (power 100) may name a folder")
@@ -310,6 +318,36 @@ class Wake:
         return {**res, "result": "refused", "reason": why}
 
     # ---- start or resume -----------------------------------------------------------------------------------------------
+    @staticmethod
+    def is_person(pw, sender: str) -> bool:
+        """A Pewter sender who is a person, not an agent: the Pewter owner (config pewter.owner, as a Matrix
+        localpart)."""
+        if not isinstance(sender, str) or not sender.startswith("@"):
+            return False
+        return bool(pw.owner) and sender[1:].split(":", 1)[0] == pw.owner
+
+    BLOCKED = {"cap": "this job has taken {n} agent-woken turns since a person last wrote, so it waits for one "
+                       "(the owner's messages always go through)",
+               "interrupted": "this job was stopped; a person's message starts it again",
+               "paused": "this swarm is paused"}
+
+    def say_blocked(self, pw, room, root, sid, why, person):
+        """A wake that is held back says so in the thread, never silently (Sylvia 12-31 waited 15 minutes on one): every
+        time for a person, once per reason per session for agents."""
+        key = f"pewter.blocked_said:{sid}:{why}"
+        if not person and self.store.setting(key):
+            return
+        from . import jobs as J
+        note = self.BLOCKED.get(why, "this job can't take a wake now ({why})").format(n=J.WAKE_CAP, why=why)
+        try:
+            pw.call("PUT", f"/rooms/{PW.q(room)}/send/m.room.message/{uuid.uuid4().hex}",
+                    {"msgtype": "m.notice", "body": f"(ligand) not delivered: {note}",
+                     "m.relates_to": {"rel_type": "m.thread", "event_id": root, "is_falling_back": True,
+                                      "m.in_reply_to": {"event_id": root}}})
+            self.store.set_setting(key, True)
+        except Exception as e:   # best effort: the wake result still says blocked
+            self.store.emit("pewter.blocked_note_failed", {"session": sid, "error": str(e)[:200]})
+
     def deliver(self, pw, me, project, room, root, eid, sender, resume_only: bool = False, folder: str | None = None,
                 backend: str | None = None, model: str | None = None, no_start: str | None = None, vm: dict | None = None,
                 body: str = "") -> dict:
@@ -325,13 +363,17 @@ class Wake:
             return {"result": "no_session", **({"session": sid} if s else {})}
         label = re.sub(r"\s+", " ", pw.label(room))[:80]
         text = self.pointer(pw, room, label, sender, eid, root)
+        person = self.is_person(pw, sender)
         if live:
+            # a person's follow-up is a new word: only a Stop (since their last one) or a paused swarm holds it back, never
+            # the cap on agent-woken turns (Sylvia 12-31: her 6th message in a cc job thread was dropped as "cap")
             why = self.runner.jobs.wake_blocked(sid)
-            if why:   # not a second session beside one that is meant to stay still (a Stop, the cap, a paused swarm)
+            if why and not (person and why == "cap"):   # not a second session beside one that is meant to stay still
+                self.say_blocked(pw, room, root, sid, why, person)
                 return {"result": "blocked", "reason": why, "session": sid}
             before = ((self.store.setting(JOB.format(id=sid)) or {}).get("content") or {})
             self.job_update(sid, state="running", waiting_for_human=False)   # before the turn: its end comes after
-            code, r = self.api._input(me, s, sid, {"text": text, "client_id": cid, "delivery": "queue"})
+            code, r = self.api._input(me, s, sid, {"text": text, "client_id": cid, "delivery": "queue"}, person=person)
             if code >= 400:   # no turn after all: the header goes back to what it said
                 self.job_update(sid, state=before.get("state") or "stopped",
                                 waiting_for_human=bool(before.get("waiting_for_human")))
@@ -374,7 +416,7 @@ class Wake:
                      "peer agents on this VM with the pewter tool spawn_peer(name, task, model?); they work in their own git worktrees, "
                      "post in this thread, and you merge their branches before the job is finished. Their posts wake you; "
                      "yours wake only the peers you @name (@all for everyone).")
-        code, r = self.api._input(me, new, new["id"], {"text": text, "client_id": cid, "delivery": "queue"})
+        code, r = self.api._input(me, new, new["id"], {"text": text, "client_id": cid, "delivery": "queue"}, person=person)
         if code >= 400:
             self.job_update(new["id"], state="failed")
             return {"result": "error", "reason": r.get("error", "")[:200], "session": new["id"]}
@@ -474,6 +516,12 @@ class Wake:
             members = [{**m, "state": "done"} for m in (self.store.setting(JOB.format(id=sid)) or {}).get("content", {}).get("members") or []
                        if isinstance(m, dict)]
             self.job_update(sid, vm=vm_card(s), state="done", waiting_for_human=False, **({"members": members} if members else {}))
+
+    def vm_resized(self, sid: str) -> None:
+        """A VM job's VM has a new size (vmjobs.resize): the card shows it."""
+        s = self.store.session(sid)
+        if s and isinstance(self.store.setting(JOB.format(id=sid)), dict):
+            self.job_update(sid, vm=vm_card(s))
 
     def job_update(self, target: str, **patch) -> None:
         """Merge `patch` into the job's state event and PUT it into the room, with ligand's own token. Best effort: Pewter

@@ -25,6 +25,7 @@ CONF = {"hcloud_token_file": "/nonexistent/hcloud", "github_token_file": "/nonex
 class FakeHetzner:
     def __init__(self):
         self.servers, self.keys, self.calls, self.n = [], [], [], 100
+        self.fail_resize = None
 
     def __call__(self, method, path, body):
         self.calls.append((method, path, body))
@@ -33,6 +34,17 @@ class FakeHetzner:
                 return {"ssh_keys": list(self.keys)}
             self.keys.append({"id": len(self.keys) + 1, **body})
             return {"ssh_key": self.keys[-1]}
+        if "/actions/" in path:      # shutdown / poweroff / change_type / poweron: done at once
+            sid, act = int(path.split("/")[2]), path.rsplit("/", 1)[1]
+            srv = next(x for x in self.servers if x["id"] == sid)
+            if act == "change_type":
+                if self.fail_resize:
+                    return {"action": {"id": 9, "command": act, "status": "error", "error": {"message": self.fail_resize}}}
+                srv["server_type"] = body["server_type"]
+            srv["status"] = "off" if act in ("shutdown", "poweroff") else "running" if act == "poweron" else srv.get("status")
+            return {"action": {"id": 1, "command": act, "status": "success"}}
+        if method == "GET" and path.startswith("/servers/"):
+            return {"server": next(x for x in self.servers if f"/servers/{x['id']}" == path)}
         if method == "GET":
             return {"servers": list(self.servers)}
         if method == "POST":
@@ -61,7 +73,7 @@ class Base(TS.Base):
         real = self.runner.executor
 
         def executor(name, args, ctx):   # the worker, with ssh replaced: everything else is the real one
-            if name in ("vm_key", "vm_attach", "vm_detach"):
+            if name in ("vm_key", "vm_attach", "vm_detach", "vm_reattach"):
                 self.worker_calls.append((name, json.loads(json.dumps(args))))
             if name == "vm_key":
                 return T.ToolResult(True, json.dumps({"public": "ssh-ed25519 AAAAC3fake ligand-vm"}), "ok")
@@ -73,6 +85,8 @@ class Base(TS.Base):
                                                       "pkg": SB.PKG_ROOT, "key": "/k"}), "ok")
             if name == "vm_detach":
                 return T.ToolResult(True, json.dumps({"pushed": True, "uncommitted": 0}), "ok")
+            if name == "vm_reattach":
+                return T.ToolResult(True, json.dumps(args["vm"]), "ok")
             return real(name, args, ctx)
         self.runner.executor = executor
         old = VJS.VM_KEYS
@@ -196,6 +210,58 @@ class Sessions(Base):
         self.assertEqual(self.proxy.revoke_all(), 0)
         self.assertEqual(len(self.store.sessions()), n)
 
+    def test_server_type_pick(self):
+        """Sylvia 12-31: a job may ask for a bigger box, from config vm.server_types only."""
+        code, s = self.vm_session(server_type="cx53")
+        self.assertEqual(code, 201, s)
+        self.assertEqual((self.hz.servers[-1]["server_type"], s["placement"]["server_type"]), ("cx53", "cx53"))
+        n = len(self.hz.servers)
+        for bad in ("ccx63", "cx22", 5, ""):
+            code, out = self.vm_session(server_type=bad)
+            self.assertEqual(code, 400, (bad, out))
+        self.assertEqual(len(self.hz.servers), n)        # refused before anything was made
+        self.assertEqual([t["id"] for t in VJS.sizes(self.runner.vmjobs.conf)], ["cx23", "cx33", "cx43", "cx53"])
+        self.assertTrue(VJS.sizes(self.runner.vmjobs.conf)[0].get("default"))
+
+    def test_resize_in_place(self):
+        """Sylvia 12-31: move a job to a bigger box. Same server (id, disk), new type; a fresh grant is written again
+        (the old one revoked); the placement keeps what it cost so far; refusals before anything happens."""
+        code, s = self.vm_session()
+        sid = s["id"]
+        old_tok = next(a for n, a in self.worker_calls if n == "vm_attach")["env"]["LIGAND_PROXY_TOKEN"]
+        code, out = self.api.post_vm_resize(self.human, {"server_type": "cx53"}, {}, sid)
+        self.assertEqual(code, 200, out)
+        self.assertEqual((out["from"], out["server_type"]), ("cx23", "cx53"))
+        acts = [p.rsplit("/", 1)[1] for m, p, b in self.hz.calls if "/actions/" in p]
+        self.assertEqual(acts, ["shutdown", "change_type", "poweron"])
+        ct = next(b for m, p, b in self.hz.calls if p.endswith("/change_type"))
+        self.assertEqual(ct, {"server_type": "cx53", "upgrade_disk": False})     # disk kept: it can go back down
+        self.assertEqual((len(self.hz.servers), self.hz.servers[0]["server_type"]), (1, "cx53"))
+        pl = self.store.session(sid)["placement"]
+        self.assertEqual((pl["server_type"], pl["resized"][0]["from"], pl["resized"][0]["to"]), ("cx53", "cx23", "cx53"))
+        self.assertGreater(pl["cost_before_eur"], 0)
+        new_tok = next(a for n, a in self.worker_calls if n == "vm_reattach")["env"]["LIGAND_PROXY_TOKEN"]
+        self.assertNotEqual(new_tok, old_tok)
+        self.assertIsNone(self.proxy._verify_token(old_tok))      # the old grant is revoked
+        self.assertIsNotNone(self.proxy._verify_token(new_tok))
+        self.assertNotIn(new_tok, json.dumps(self.store.session(sid)))
+        # refusals
+        self.assertEqual(self.api.post_vm_resize(self.human, {"server_type": "ccx63"}, {}, sid)[0], 400)
+        self.assertEqual(self.api.post_vm_resize(self.human, {}, {}, sid)[0], 400)
+        self.assertEqual(self.api.post_vm_resize(self.other, {"server_type": "cx33"}, {}, sid)[0], 403)
+        same = self.api.post_vm_resize(self.human, {"server_type": "cx53"}, {}, sid)
+        self.assertEqual((same[0], same[1]["resized"]), (200, False))
+        # Hetzner refusing: still running at the old size, reconnected, the error said
+        self.hz.fail_resize = "server type not available"
+        code, out = self.api.post_vm_resize(self.human, {"server_type": "cx33"}, {}, sid)
+        self.assertEqual(code, 502, out)
+        self.assertIn("not available", out["error"])
+        self.assertEqual((self.hz.servers[0]["server_type"], self.hz.servers[0]["status"]), ("cx53", "running"))
+        self.assertEqual(self.store.session(sid)["placement"]["server_type"], "cx53")
+        self.assertNotIn(sid, self.runner.held)
+        self.mgr.finish(sid)
+        self.assertGreaterEqual(self.store.session(sid)["placement"]["vm"]["cost_eur"], pl["cost_before_eur"])
+
     def test_refusals(self):
         self.assertEqual(self.vm_session(hours=-1)[0], 400)
         self.assertEqual(self.api.create_session(self.human, {"model": "m", "vm": {"repo": "../x"}}, {})[0], 400)
@@ -267,6 +333,10 @@ class Sessions(Base):
 
     def test_config(self):
         self.assertEqual(VJS.check_config(CONF)["server_type"], "cx23")
+        self.assertEqual(VJS.check_config({**CONF, "server_type": "ccx33"})["server_types"][0], "ccx33")   # default always allowed
+        for bad_types in ([], ["cx99"], "cx53"):
+            with self.assertRaises(ValueError):
+                VJS.check_config({**CONF, "server_types": bad_types})
         for bad in ({}, {**CONF, "hcloud_token_file": "rel"}, {**CONF, "hours": 0}, {**CONF, "max": 3}, "x"):
             with self.assertRaises(ValueError):
                 VJS.check_config(bad)
@@ -317,6 +387,16 @@ class WorkerSide(unittest.TestCase):
         self.assertIn("ControlPersist=yes", master)
         self.assertNotIn("ControlPersist=600", master)
         self.assertIn("StrictHostKeyChecking=accept-new", calls[0][0])
+        # after a resize (reboot): the old master closed, the same host key required, the master and env again
+        n = len(calls)
+        env2 = {**env, "LIGAND_PROXY_TOKEN": "vmtok_new_secret"}
+        self.assertEqual(VJ.reattach(vm, lport=5555, env=env2, run=run, sleep=lambda s: None), vm)
+        again = calls[n:]
+        self.assertEqual(again[0][0][-3:-1], ["-O", "exit"])
+        self.assertNotIn("StrictHostKeyChecking=accept-new", again[1][0])
+        self.assertIn("127.0.0.1:18080:127.0.0.1:5555", next(argv for argv, _ in again if "-R" in argv))
+        self.assertTrue(any("vmtok_new_secret" in (i or "") for _, i in again))
+        self.assertFalse(any("vmtok_new_secret" in a for argv, _ in again for a in argv))
         out = VJ.detach(vm, "/root/ws/r", "ligand/ses_X", run=run)
         self.assertEqual(out, {"pushed": True, "uncommitted": 2})
         self.assertIn("git push -q origin HEAD:refs/heads/ligand/ses_X", calls[-2][1])

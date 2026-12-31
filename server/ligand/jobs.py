@@ -308,7 +308,8 @@ class Jobs:
     @staticmethod
     def _from_person(i: dict, humans: set[str]) -> bool:
         """Something a person wrote, here or on the board: the count of wakes starts again."""
-        return i["type"] == "message" and i.get("role") == "user" and i.get("actor") in humans and not i.get("hook_feedback") \
+        return i["type"] == "message" and i.get("role") == "user" and (i.get("actor") in humans or i.get("person") is True) \
+            and not i.get("hook_feedback") \
             or i["type"] == "notice" and i.get("kind") in ("board", "late") and bool(i.get("person"))
 
     def note_not_woken(self, sid: str, turn: str, why: str) -> None:

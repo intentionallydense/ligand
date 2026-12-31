@@ -1128,12 +1128,14 @@ reverse forward, with a token that can only fetch the one repo and push `ligand/
   "vm": { "hcloud_token_file": "/run/secrets/hetzner_api_key",   // the server's user reads it; the session user must not
           "github_token_file": "/run/secrets/ligand_github",     // the proxy's upstream auth (x-access-token)
           "image": "debian-13", "server_type": "cx23", "location": "nbg1",   // defaults; image needs Python >= 3.12
+          "server_types": ["cx23", "cx33", "cx43", "cx53"],      // what a job may pick (default; vmjob.SIZES lists the known ones)
           "hours": 2,                                            // default deadline when the request names none
           "proxy_port": 0 }                                      // 0 = any free loopback port
   ```
   No caps for now (Sylvia 12-30). Every VM carries the labels `ligand=job`, `job=<session id>`, `deadline=<unix s>`;
   `HCLOUD_TOKEN_FILE=… python ligand/vm.py reap` (its own timer, as the server's user) deletes any past its deadline.
-- `POST /api/sessions` `{..., "vm": {"repo": "owner/repo", "hours"?: 1.5}}`: makes the VM and sets it up before it
+- `POST /api/sessions` `{..., "vm": {"repo": "owner/repo", "hours"?: 1.5, "server_type"?: "cx53"}}` (server_type from
+  `server_types`, else 400; default `server_type`; Sylvia 12-31, for Lean/Mathlib swarms): makes the VM and sets it up before it
   answers (about 1-3 min): the worker's ssh key on Hetzner (once) → create → grant → the worker waits for ssh
   (host key accepted once, into the job's own known_hosts), opens the job's ssh master with the reverse forward, puts
   ligand at /opt/ligand, writes the token to `/run/ligand.env` (0600, over stdin), clones and switches to `ligand/<sid>`.
@@ -1152,6 +1154,16 @@ reverse forward, with a token that can only fetch the one repo and push `ligand/
   `POST /discard` (the same, as `{discarded: true, …}`), and archiving the session (in the background, after the turn).
   Only commits are pushed; `uncommitted` counts the files that weren't. After it `placement.vm` is `{state: "deleted",
   deleted_at, pushed, cost_eur}`, `workspace_status.state` is `"discarded"` and the session takes no more input.
+- Resize in place (Sylvia 12-31, "moving from one machine to another"): `POST /api/sessions/{id}/vm/resize`
+  `{server_type}` (who may finish it, and Pewter's bridge for jobs a wake started; a coordinator, not a peer). The crew's
+  turns stop and no new ones start; Claude Code / agy processes are stopped (they `--resume` on the next turn). Hetzner
+  shutdown (power off after 60 s) → `change_type` with `upgrade_disk: false` (the disk keeps its size, so the job can go
+  back down) → power on; then the worker connects again (`vm_reattach`: same host key, new master and forward) and writes
+  the env again with a fresh grant (the old one revoked), agents' logins put back. Same server id, IP, checkout and
+  commits; memory, `/run` and running background jobs are lost. ~1-3 min. 200 `{resized, server_type, from}` (or
+  `{resized: false, reason}` for the same size), 400 not allowed / not a VM job, 409 being finished or resized, 502 with
+  `error` if Hetzner refused (the VM runs on at its old size, reconnected). The placement gets `server_type`, a new
+  `started`, `cost_before_eur` (what it cost until then; the card and Finish add it) and `resized: [{at, from, to, by}]`.
 - Worker side (the session user): the ssh key `~/.cache/ligand/vm/id_ed25519` (0600, made once), per-job known_hosts
   and the master sockets, all in `~/.cache/ligand/vm`, which no sandbox mounts (and is a hidden place, so no
   `sandbox_ro_paths` entry may contain it). The Hetzner token and the GitHub auth never reach the worker.

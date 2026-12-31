@@ -37,7 +37,11 @@ WS = "/root/ws"
 ENV_FILE = "/run/ligand.env"   # tmpfs: gone with the VM's memory
 VM_DIR = "~/.cache/ligand/vm"  # the worker user's: key, per-job known_hosts, master sockets
 KEY_NAME = "id_ed25519"
-EUR_HOUR = {"cx23": 0.0105, "cpx11": 0.0105, "cax11": 0.0115}   # gross, Germany/Finland, 12-30
+EUR_HOUR = {"cx23": 0.0105, "cx33": 0.0163, "cx43": 0.0307, "cx53": 0.0568, "cpx11": 0.0105, "cax11": 0.0115,
+            "ccx13": 0.0827, "ccx23": 0.1654, "ccx33": 0.2663, "ccx43": 0.5308}   # gross, Germany/Finland, Hetzner API 12-31
+# what a job can ask for (config vm.server_types picks from these): vCPUs, GB RAM, GB disk
+SIZES = {"cx23": (2, 4, 40), "cx33": (4, 8, 80), "cx43": (8, 16, 160), "cx53": (16, 32, 320),
+         "ccx13": (2, 8, 80), "ccx23": (4, 16, 160), "ccx33": (8, 32, 240), "ccx43": (16, 64, 360)}
 SSH_TRIES, SSH_WAIT = 60, 3.0   # a new VM answers ssh in ~20-60 s
 
 
@@ -153,23 +157,13 @@ def install_agents(vm: dict, agents: list, run=subprocess.run, agy: tuple[str, s
             run(argv, input=buf.getvalue(), capture_output=True, check=True, timeout=600)
 
 
-def attach(host: str, job: str, *, lport: int, repo_url: str, branch: str, root: str, env: dict, key: str,
-           base: str | None = None, rport: int = RPORT, run=subprocess.run, sleep=time.sleep, cancelled=lambda: False,
-           tries: int = SSH_TRIES, agents: list | None = None) -> dict:
-    """Worker side, after the server made the VM and the grant: everything up to a VM that tool calls can use. Returns
-    the `vm` dict for the sandbox spec (vm.VmRunner): paths only, no secrets. Raises on failure (the server deletes the VM).
-    env: the grant's vm_env + git_env, written to the VM's env file and used for the clone; never put in an argv."""
-    base = base or VM_DIR
-    jd = _dir(os.path.join(base, V._job_label(job)))
-    kh = os.path.join(jd, "known_hosts")
-    if os.path.exists(kh):    # a job id is used once; a stale file would hold another VM's key for this address
-        os.unlink(kh)
-    # the socket path: short (sun_path is 108 bytes, ssh adds ~17 while making it), one per VM address
-    vm = {"host": host, "key": key, "known_hosts": kh, "control": os.path.join(_dir(base), "c-%C"), "python": "python3"}
+def _connect(vm: dict, lport: int, rport: int, run, sleep, cancelled, tries: int, new_host: bool) -> None:
+    """Wait for the VM's ssh, open the job's master with the reverse forward to the proxy, put ligand on it."""
     bare = V.ssh_argv({k: v for k, v in vm.items() if k != "control"})   # no master yet
     target = bare[-2]
-    first = [("StrictHostKeyChecking=accept-new" if a == "StrictHostKeyChecking=yes" else a) for a in bare[:-2]]
-    for _ in range(tries):     # a new VM: its host key is new, and is kept for every later call
+    first = ([("StrictHostKeyChecking=accept-new" if a == "StrictHostKeyChecking=yes" else a) for a in bare[:-2]]
+             if new_host else bare[:-2])   # a new VM: its host key is new, and is kept for every later call
+    for _ in range(tries):
         if cancelled():
             raise RuntimeError("cancelled while waiting for the VM's ssh")
         if run(first + ["-o", "ConnectTimeout=5", target, "--", "true"], capture_output=True, timeout=30).returncode == 0:
@@ -185,9 +179,43 @@ def attach(host: str, job: str, *, lport: int, repo_url: str, branch: str, root:
         "-o", "ExitOnForwardFailure=yes", "-f", "-N", "-R", f"127.0.0.1:{int(rport)}:127.0.0.1:{int(lport)}", target]
     run(master, check=True, capture_output=True, timeout=60)
     push_package(vm, run)
-    # for tool calls: the env in a 0600 file on the VM's tmpfs (vm.remote_command sources it), not in any argv
+
+
+def _write_env(vm: dict, env: dict, run) -> None:
+    """For tool calls: the env in a 0600 file on the VM's tmpfs (vm.remote_command sources it), not in any argv."""
     ssh_run(vm, f"umask 077 && cat > {ENV_FILE} <<'LIGAND_ENV'\n" +
             "".join(f"{k}={shlex.quote(str(v))}\n" for k, v in env.items()) + "LIGAND_ENV", run=run)
+
+
+def reattach(vm: dict, *, lport: int, env: dict, rport: int = RPORT, run=subprocess.run, sleep=time.sleep,
+             tries: int = SSH_TRIES, agents: list | None = None) -> dict:
+    """Worker side, after the VM rebooted (vm.resize): the old master is dead and /run was emptied. Close the old
+    master, connect again (same host key: same VM), write the env again, put the agents' logins back. Disk survives:
+    the checkout, its branch and commits, installed agents and Claude Code's own session files."""
+    argv = V.ssh_argv(vm)
+    run(argv[:-2] + ["-O", "exit", argv[-2]], capture_output=True, timeout=15)   # gone already is fine
+    _connect(vm, lport, rport, run, sleep, lambda: False, tries, new_host=False)
+    _write_env(vm, env, run)
+    if agents:
+        install_agents(vm, agents, run)
+    return vm
+
+
+def attach(host: str, job: str, *, lport: int, repo_url: str, branch: str, root: str, env: dict, key: str,
+           base: str | None = None, rport: int = RPORT, run=subprocess.run, sleep=time.sleep, cancelled=lambda: False,
+           tries: int = SSH_TRIES, agents: list | None = None) -> dict:
+    """Worker side, after the server made the VM and the grant: everything up to a VM that tool calls can use. Returns
+    the `vm` dict for the sandbox spec (vm.VmRunner): paths only, no secrets. Raises on failure (the server deletes the VM).
+    env: the grant's vm_env + git_env, written to the VM's env file and used for the clone; never put in an argv."""
+    base = base or VM_DIR
+    jd = _dir(os.path.join(base, V._job_label(job)))
+    kh = os.path.join(jd, "known_hosts")
+    if os.path.exists(kh):    # a job id is used once; a stale file would hold another VM's key for this address
+        os.unlink(kh)
+    # the socket path: short (sun_path is 108 bytes, ssh adds ~17 while making it), one per VM address
+    vm = {"host": host, "key": key, "known_hosts": kh, "control": os.path.join(_dir(base), "c-%C"), "python": "python3"}
+    _connect(vm, lport, rport, run, sleep, cancelled, tries, new_host=True)
+    _write_env(vm, env, run)
     ssh_run(vm, "command -v git >/dev/null || (apt-get -qq update && apt-get -qq install -y git >/dev/null); "
                 f"mkdir -p {shlex.quote(os.path.dirname(root))} && git clone -q {shlex.quote(repo_url)} {shlex.quote(root)} && "
                 f"git -C {shlex.quote(root)} switch -q -c {shlex.quote(branch)} && "
@@ -261,7 +289,18 @@ def vm_detach(ctx: T.Ctx, vm: dict, root: str, branch: str, push: bool = True) -
         return T.ToolResult(False, f"VM detach failed: {e}", "error")
 
 
-T.INTERNAL.update(vm_key=vm_key, vm_attach=vm_attach, vm_detach=vm_detach)
+def vm_reattach(ctx: T.Ctx, vm: dict, lport: int, env: dict, rport: int = RPORT, agents: list | None = None) -> T.ToolResult:
+    """reattach() as the session user, after a resize; the answer is the same `vm` dict."""
+    try:
+        return T.ToolResult(True, json.dumps(reattach(vm, lport=lport, env=env, rport=rport, agents=agents)), "ok")
+    except subprocess.CalledProcessError as e:
+        err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        return T.ToolResult(False, f"VM reconnect failed (exit {e.returncode}): {err.strip()[-500:] or 'no output'}", "error")
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        return T.ToolResult(False, f"VM reconnect failed: {e}", "error")
+
+
+T.INTERNAL.update(vm_key=vm_key, vm_attach=vm_attach, vm_detach=vm_detach, vm_reattach=vm_reattach)
 
 
 class VmJob:

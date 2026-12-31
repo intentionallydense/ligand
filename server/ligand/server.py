@@ -52,6 +52,7 @@ class Api:
         if runner.pewter:
             runner.idle_hooks.append(self.wake.turn_ended)
             runner.vm_hooks = [*getattr(runner, "vm_hooks", []), self.wake.vm_finished]
+            runner.vm_resize_hooks = [*getattr(runner, "vm_resize_hooks", []), self.wake.vm_resized]
             runner.pewter.on_post, runner.pewter.spawn = self.wake.member_posted, self.wake.spawn_peer   # #jobs crews
         self.routes = [
             ("GET", r"/api/models", self.get_models),
@@ -81,6 +82,7 @@ class Api:
             ("POST", r"/api/sessions/(ses_\w+)/discard", self.post_discard),
             ("POST", r"/api/sessions/(ses_\w+)/sandbox", self.post_sandbox),
             ("POST", r"/api/sessions/(ses_\w+)/vm/finish", self.post_vm_finish),
+            ("POST", r"/api/sessions/(ses_\w+)/vm/resize", self.post_vm_resize),
             ("POST", r"/api/sessions/(ses_\w+)/previews/(\d{1,5})/ticket", self.preview_ticket),
             ("GET", r"/api/pending-merges", self.pending_merges),
             ("POST", r"/api/sessions/(ses_\w+)/jobs/(job_\w+)/kill", self.kill_job),
@@ -146,7 +148,10 @@ class Api:
         if no:
             return no
         _, m = self.get_models(me, body, q)
-        return 200, {"projects": self.wake.projects(), "backends": m["backends"]}
+        from .vmjobs import sizes as vm_sizes
+        conf = getattr(getattr(self.runner, "vmjobs", None), "conf", None)
+        return 200, {"projects": self.wake.projects(), "backends": m["backends"],
+                     **({"vm_sizes": vm_sizes(conf)} if isinstance(conf, dict) else {})}
 
     def pewter_dirs(self, me, body, q):
         from .pewter_wake import Refused
@@ -685,7 +690,10 @@ class Api:
         from .vmjobs import VmError, status as vm_status
         v = body["vm"]
         if not isinstance(v, dict) or not isinstance(v.get("repo"), str) or not v["repo"].strip():
-            return (400, {"error": "vm must be {repo: \"owner/repo\", hours?}"}), None
+            return (400, {"error": "vm must be {repo: \"owner/repo\", hours?, server_type?}"}), None
+        stype = v.get("server_type")
+        if stype is not None and (not isinstance(stype, str) or not stype):
+            return (400, {"error": "vm.server_type must be a Hetzner server type, e.g. cx53"}), None
         hours = v.get("hours")
         if hours is not None and (isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 < hours <= 24 * 30):
             return (400, {"error": "vm.hours must be a number of hours above 0"}), None
@@ -694,7 +702,7 @@ class Api:
         sid, t = new_id("ses"), now()
         handle = self.store.reserve_session_handle()
         try:
-            placement = self.runner.vmjobs.start(sid, v["repo"].strip(), hours, backend=backend)
+            placement = self.runner.vmjobs.start(sid, v["repo"].strip(), hours, backend=backend, server_type=stype)
         except ValueError as e:      # the repo's name
             return (400, {"error": str(e)}), None
         except VmError as e:
@@ -730,6 +738,29 @@ class Api:
             except VmError as e:
                 return 400, {"error": str(e)}
         return (200 if out.get("finished") else 409), out
+
+    def post_vm_resize(self, me, body, q, sid):
+        """{server_type}: move a VM job's VM to another size in place (vmjobs.resize; ~1-3 min, the crew's turns and agents
+        stop and resume after). Who may finish it may resize it; Pewter's bridge for jobs a wake started."""
+        from .vmjobs import VmError, is_vm
+        control = self.wake.may_control(me, sid)
+        s = self.store.session(sid)
+        if not s or not (self._visible(me, s) or control):
+            return 404, {"error": "no such session"}
+        if not is_vm(s):
+            return 400, {"error": "this session doesn't work on a VM"}
+        if not control and (me["kind"] != "human" or not (me["id"] == s.get("owner") or self._is_owner(me))):
+            return 403, {"error": "only the session's owner or this ligand's owner can resize its VM"}
+        if not self.runner.vmjobs:
+            return 503, {"error": "VM jobs aren't set up on this server (config \"vm\")", "reason": "vm_disabled"}
+        st = body.get("server_type")
+        if not isinstance(st, str) or not st:
+            return 400, {"error": "server_type: e.g. cx53"}
+        try:
+            out = self.runner.vmjobs.resize(sid, st, me["id"])
+        except VmError as e:
+            return 409 if "already" in str(e) else 400, {"error": str(e)}
+        return (200 if out.get("resized") or out.get("reason") else 502), out
 
     def get_session(self, me, body, q, sid):
         s = self.store.session(sid)
@@ -914,7 +945,7 @@ class Api:
             return 404, {"error": "no such session"}
         return self._input(me, s, sid, body)
 
-    def _input(self, me, s, sid, body):
+    def _input(self, me, s, sid, body, person: bool = False):
         """A message into session `s`, which `me` may write to (checked by the caller: post_input, or a Pewter wake)."""
         if (s.get("workspace_status") or {}).get("state") == "discarded":
             return 409, self._discarded(sid)
@@ -931,7 +962,9 @@ class Api:
         delivery = body.get("delivery") or "queue"
         if delivery not in ("queue", "steer"):
             return 400, {"error": "delivery must be queue or steer"}
-        msg = {"role": "user", "text": text, "attachments": atts, "context_view": body.get("context_view")}
+        msg = {"role": "user", "text": text, "attachments": atts, "context_view": body.get("context_view"),
+               # a person's word relayed by Pewter's waker (pewter_wake.deliver): restarts the job-wake count (jobs._from_person)
+               **({"person": True} if person else {})}
         with self.runner.lock:   # decide atomically against the loop finishing a turn, a merge or a discard
             if sid in self.runner.held:
                 return 409, self.runner.in_use(sid)
@@ -1291,7 +1324,7 @@ def make_handler(api: Api):
             if me.get("trust") == "pewter" and (method, u.path) != ("POST", "/api/pewter/wake"):
                 return self._send(403, {"error": "this key is only for Pewter wakes"})  # the waker's (pewter_wake.py)
             if me.get("trust") == "pewter-control":   # Pewter's #jobs bridge: stop/pause/resume what a Pewter wake started
-                ctl = re.fullmatch(r"/api/sessions/(ses_\w+)/(?:interrupt|vm/finish)|/api/swarms/(swm_\w+)/(?:pause|resume|end)", u.path)
+                ctl = re.fullmatch(r"/api/sessions/(ses_\w+)/(?:interrupt|vm/finish|vm/resize)|/api/swarms/(swm_\w+)/(?:pause|resume|end)", u.path)
                 picker = method == "GET" and u.path in ("/api/pewter/projects", "/api/pewter/dirs")
                 if not picker and (method != "POST" or not ctl or not api.wake.may_control(me, ctl.group(1) or ctl.group(2))):
                     return self._send(403, {"error": "this key only stops jobs that Pewter started"})

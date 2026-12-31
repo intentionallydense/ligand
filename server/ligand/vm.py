@@ -156,6 +156,42 @@ def delete(api: Hetzner, server_id: int) -> None:
     api.call("DELETE", f"/servers/{int(server_id)}")
 
 
+def _wait_action(api: Hetzner, action: dict, timeout: float, sleep=_time.sleep) -> None:
+    """Until a Hetzner action is done; RuntimeError on error or timeout."""
+    end = _time.monotonic() + timeout
+    while True:
+        a = api.call("GET", f"/actions/{int(action['id'])}")["action"] if action.get("status") == "running" else action
+        if a.get("status") == "success":
+            return
+        if a.get("status") == "error":
+            raise RuntimeError(f"Hetzner {a.get('command')}: {(a.get('error') or {}).get('message', 'failed')}")
+        if _time.monotonic() > end:
+            raise RuntimeError(f"Hetzner {a.get('command')} didn't finish in {timeout:g} s")
+        action = a
+        sleep(2)
+
+
+def resize(api: Hetzner, server_id: int, server_type: str, sleep=_time.sleep) -> None:
+    """Move a job's VM to another server type in place (Sylvia 12-31): shut down (power off after 60 s), change type
+    with upgrade_disk false (so it can go back down later; the disk keeps its size), power on. Same id, IP and disk;
+    everything in memory and on /run (tmpfs) is lost, so the caller attaches again (vmjobs.resize)."""
+    sid = int(server_id)
+    srv = api.call("GET", f"/servers/{sid}")["server"]
+    if srv.get("status") != "off":
+        try:
+            _wait_action(api, api.call("POST", f"/servers/{sid}/actions/shutdown", {})["action"], 60, sleep)
+            end = _time.monotonic() + 60
+            while api.call("GET", f"/servers/{sid}")["server"].get("status") != "off":
+                if _time.monotonic() > end:
+                    raise RuntimeError("still running after a shutdown")
+                sleep(2)
+        except RuntimeError:
+            _wait_action(api, api.call("POST", f"/servers/{sid}/actions/poweroff", {})["action"], 60, sleep)
+    _wait_action(api, api.call("POST", f"/servers/{sid}/actions/change_type",
+                               {"server_type": server_type, "upgrade_disk": False})["action"], 600, sleep)
+    _wait_action(api, api.call("POST", f"/servers/{sid}/actions/poweron", {})["action"], 120, sleep)
+
+
 def reap(api: Hetzner, caps: dict = CAPS, now=None) -> list[int]:
     """Delete every ligand job VM past its deadline or older than max_hours. Returns the ids deleted."""
     now, gone = now or _time.time(), []
