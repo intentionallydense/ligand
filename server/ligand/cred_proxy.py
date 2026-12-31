@@ -458,6 +458,7 @@ class CredProxy:
         allow_non_loopback: bool = False,
         git_suffix: bool = True,
         on_event: Callable[[str, dict], None] | None = None,
+        mcp_handler: Callable[[object, bytes], tuple[int, dict]] | None = None,
     ):
         if not allow_non_loopback and host not in _LOOPBACK_HOSTS:
             raise ValueError(f"CredProxy must bind to loopback (got {host!r})")
@@ -473,6 +474,7 @@ class CredProxy:
         self.max_body_bytes = int(max_body_bytes)
         self.git_suffix = bool(git_suffix)
         self.on_event = on_event
+        self.mcp_handler = mcp_handler
 
         self._lock = threading.Lock()
         self._grants: dict[str, Grant] = {}
@@ -647,6 +649,20 @@ class CredProxy:
         if handler.command != "HEAD":
             handler.wfile.write(payload)
 
+    @staticmethod
+    def _reply_json(handler: BaseHTTPRequestHandler, status: int, data: dict) -> None:
+        import json as _json
+        handler.close_connection = True
+        payload = (_json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
+        handler.send_response(status)
+        handler.send_header("Content-Type", "application/json; charset=utf-8")
+        handler.send_header("Content-Length", str(len(payload)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        if handler.command != "HEAD":
+            handler.wfile.write(payload)
+
     def _parse_route(self, raw_target: str) -> tuple[str, str, str | None]:
         """Validate `/git/<owner>/<repo>[.git]/<endpoint>` without URL-decoding tricks.
 
@@ -683,6 +699,14 @@ class CredProxy:
         endpoint = ""
         grant: Grant | None = None
         try:
+            if self.mcp_handler is not None and handler.path == "/mcp/pewter":
+                if method != "POST":
+                    raise _HttpError(405, "/mcp/pewter only accepts POST")
+                mcp_body = _read_http_body(handler.headers, handler.rfile, min(self.max_body_bytes, 256 * 1024))
+                st_code, payload = self.mcp_handler(handler.headers, mcp_body)
+                self._reply_json(handler, st_code, payload)
+                return
+
             repo, endpoint, service = self._parse_route(handler.path)
 
             if endpoint == "info/refs" and method not in ("GET", "HEAD"):

@@ -87,6 +87,8 @@ class VmJobs:
     def __init__(self, runner, conf: dict, api: V.Hetzner | None = None, proxy: CP.CredProxy | None = None):
         self.runner, self.conf = runner, check_config(conf)
         self._api, self._proxy = api, proxy
+        if self._proxy is not None and self._proxy.mcp_handler is None:
+            self._proxy.mcp_handler = self._mcp_call
         self.lock = threading.Lock()
         self._key_lock = threading.Lock()
         self.grants: dict[str, str] = {}      # session -> grant id (in memory: a restarted server has no grants)
@@ -102,11 +104,20 @@ class VmJobs:
                 self._api = V.Hetzner(f.read().strip())
         return self._api
 
+    def _mcp_call(self, headers, body: bytes) -> tuple[int, dict]:
+        mcp = getattr(self.runner, "pewter_mcp", None)
+        if mcp is None:
+            return 404, {"ok": False, "error": "Pewter isn't set up on this ligand"}
+        return mcp.handle_call(headers, body)
+
     def proxy(self) -> CP.CredProxy:
         with self.lock:
             if self._proxy is None:
                 self._proxy = CP.CredProxy(key_spec="file:" + self.conf["github_token_file"],
-                                           port=int(self.conf.get("proxy_port") or 0))
+                                           port=int(self.conf.get("proxy_port") or 0),
+                                           mcp_handler=self._mcp_call)
+            elif self._proxy.mcp_handler is None:
+                self._proxy.mcp_handler = self._mcp_call
             return self._proxy.start()
 
     def _key(self) -> str:
@@ -239,6 +250,8 @@ class VmJobs:
                     gid = self.grants.pop(sid, None)
                 if gid and self._proxy is not None:
                     self._proxy.revoke(gid)
+                if getattr(self.runner, "pewter_mcp", None) is not None:
+                    self.runner.pewter_mcp.revoke_session(sid)
                 err = self._delete(pl["server_id"]) if pl.get("server_id") else None
                 if err:
                     out["delete_error"] = err
@@ -262,6 +275,8 @@ class VmJobs:
     def _end_peer(self, p: dict, by: str | None) -> None:
         """Stop a peer's turn and mark its share of the VM gone; its unmerged branch goes with the VM."""
         self.runner.interrupt(p["id"])
+        if getattr(self.runner, "pewter_mcp", None) is not None:
+            self.runner.pewter_mcp.revoke_session(p["id"])
         pl = p["placement"]
         if (pl.get("vm") or {}).get("state") == "deleted":
             return

@@ -110,7 +110,7 @@ class Driver:
             (i["type"] == "message" and i.get("role") == "user")
             or (i["type"] == "notice" and i.get("kind") in ("job", "board")))]
 
-    def command(self, session: dict) -> str:
+    def command(self, session: dict, mcp_config: str | None = None) -> str:
         """The long-lived process: stream-json in and out, like the Agent SDK / T3 (Sylvia 12-30 01:06: one
         process per thread, not `claude -p` per turn). Messages go in through the job's stdin pipe."""
         cc = session.get("cc") or {}
@@ -118,6 +118,8 @@ class Driver:
         from .vmjob import CLAUDE_BIN
         argv = [CLAUDE_BIN if on_vm else self.bin, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                 "--model", session["model"], "--permission-mode", "bypassPermissions", *self.extra]
+        if mcp_config:
+            argv += ["--mcp-config", mcp_config]
         if cc.get("session_id"):
             argv += ["--resume", cc["session_id"]]
         return " ".join(shlex.quote(a) for a in argv)
@@ -156,9 +158,20 @@ class Driver:
         if self._alive(sid) and cc.get("model") == session["model"]:
             return cc["job"], None
         self.stop(sid)
+        jdir, ctx = r.jobs.job_dir(sid), r.tool_ctx(session)
+        mcp_path = None
+        mcp = getattr(r, "pewter_mcp", None)
+        cfg = mcp.cc_config(session) if mcp is not None else None
+        if cfg is not None:
+            safe_sid = re.sub(r"[^A-Za-z0-9_.-]", "_", sid)[:80] or "s"
+            staged = r.executor("mcp_stage", {"dir": jdir, "name": f"mcp-{safe_sid}.json",
+                                              "content": json.dumps(cfg)}, ctx)
+            if not staged.ok:
+                return None, staged.text
+            mcp_path = staged.text
         jid = new_id("job")
-        res = r.executor("job_start", {"dir": r.jobs.job_dir(sid), "job": jid, "command": self.command(session),
-                                       "stdin_fifo": True}, r.tool_ctx(session))
+        res = r.executor("job_start", {"dir": jdir, "job": jid, "command": self.command(session, mcp_config=mcp_path),
+                                       "stdin_fifo": True}, ctx)
         if not res.ok:
             return None, res.text
         self._cc(sid, job=jid, offset=0, model=session["model"])

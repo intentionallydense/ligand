@@ -27,6 +27,7 @@ from . import transcript as TR
 from . import packs as PK
 from . import board as B
 from . import pewter as PW
+from . import pewter_mcp as PM
 from . import swarm as SWM
 from .delivery import Delivery
 from . import tools as T
@@ -326,6 +327,7 @@ class Runner:
             self.board.on_post = self._posted
         self.swarms = SWM.Swarms(self, self.board) if board else None
         self.pewter = PW.Pewter(pewter) if pewter else None   # config `pewter`: its tools run here, in the server (pewter.py says why)
+        self.pewter_mcp = PM.PewterMcpBridge(self)            # stdio MCP bridge for cc / agy sessions (tin + VM)
         self.packs = {**({"wiki": WIKI_PACK} if wiki else {}), **({"board": BOARD_PACK} if board else {}),
                       **({"pewter": PEWTER_PACK} if self.pewter else {})} \
             if tool_packs else {}   # config `tool_packs`: false = every tool in full

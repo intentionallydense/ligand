@@ -172,6 +172,11 @@ The driver's long-lived process is a background job whose FIFO stays here: `tool
 Tried on a real VM first (agy: init, session, a tool call; cc: installer 10 s, 2.1.358).
 Trust (Mica's audit 12-31): the agent runs as root in bypass mode on the VM, so it can read `/run/ligand.env` (the
 proxy token, Claude Code's setup-token) and `/run/agy`: a VM job on an untrusted repo exposes those to whatever the
-repo makes the agent run. Known gap: cc / agy don't have ligand's Pewter tools yet (no MCP server), so in a #jobs
-thread they can't read or post; their work shows in ligand's session view (Mica is writing a stdio MCP shim that goes
-back through the job's reverse tunnel, so Pewter's token stays off the VM).
+repo makes the agent run.
+Pewter MCP (`server/ligand/pewter_mcp.py`, Mica 12-31): when `config.pewter` is set, both local `tin` and VM
+`claude-code` / `agy` sessions (plus same-VM `spawn_peer` crew members) receive a stdio MCP server `"pewter"` exposing
+`pewter_read`, `pewter_post`, `pewter_inbox`, `pewter_search`, and `spawn_peer`. Each session gets its own in-memory
+capability token (`mcptok_<id>_<secret>`, passed via `0600` `--mcp-config` outside the git checkout for Claude Code and
+via `session/new` / `session/resume` `mcpServers` over the `0600` stdin FIFO for Antigravity) routed over loopback on
+`tin` or `http://127.0.0.1:18080/mcp/pewter` (`CredProxy` reverse SSH tunnel) on a VM, so Pewter's Matrix token never
+leaves the `ligand` server process and is revoked as soon as the session archives or its VM finishes.

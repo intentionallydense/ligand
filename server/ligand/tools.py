@@ -681,6 +681,7 @@ def _write_new(path: str, data: bytes, mode: int = 0o600) -> None:
     """Create `path` exclusively (O_EXCL | O_NOFOLLOW): never overwrites, never follows a symlink."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
     with os.fdopen(fd, "wb") as f:
+        os.fchmod(fd, mode)
         f.write(data)
 
 
@@ -946,7 +947,44 @@ def spill_exists(ctx: Ctx, path: str) -> ToolResult:
         return ToolResult(False, str(e), "error")
 
 
-INTERNAL = {"spill_write": spill_write, "spill_exists": spill_exists, "check_dir": check_dir, "list_dirs": list_dirs, "find_projects": find_projects, "read_image": read_image,
+def mcp_stage(ctx: Ctx, dir: str, name: str, content: str) -> ToolResult:
+    """Internal: stage a 0600 MCP config JSON for Claude Code, either in the session's private job dir on tin
+    or on /run (tmpfs, outside the git checkout) on a throwaway VM, over stdin so secrets never appear in argv."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", name or "") or name.startswith("."):
+        return ToolResult(False, f"bad mcp config name {name!r}", "bad arguments")
+    sp = ctx.sandbox or {}
+    if "vm" in sp or sp.get("workspace") == "vm":
+        from . import vmjob as VJ
+        vm = sp.get("vm") if isinstance(sp.get("vm"), dict) else {}
+        if not vm.get("host") and not vm.get("ssh"):
+            return ToolResult(False, "this VM session has no VM yet", "no sandbox")
+        if vm.get("ssh"):   # local fake-ssh transport in tests: next to the VM workspace root, outside the repo
+            parent = os.path.dirname((sp.get("root") or "/tmp/ws").rstrip("/")) or "/tmp"
+            dest = os.path.join(parent, "." + name)
+        else:
+            dest = f"/run/ligand-{name}"
+        tag = f"LIGAND_MCP_{secrets.token_hex(8)}"
+        body = content if content.endswith("\n") else content + "\n"
+        try:
+            VJ.ssh_run(vm, f"mkdir -p {shlex.quote(os.path.dirname(dest))} && umask 077 && "
+                           f"cat > {shlex.quote(dest)} <<'{tag}'\n{body}{tag}\n"
+                           f"chmod 600 {shlex.quote(dest)}")
+        except (OSError, subprocess.SubprocessError) as e:
+            return ToolResult(False, f"couldn't stage MCP config on VM: {e}", "error")
+        return ToolResult(True, dest, "staged")
+    from .sandbox import private_dir
+    try:
+        d = private_dir(os.path.expanduser(dir))
+        fp = os.path.join(d, name)
+        tmp = f"{fp}.{os.getpid()}.{threading.get_ident()}.tmp"
+        _write_new(tmp, content.encode("utf-8"), 0o600)
+        os.replace(tmp, fp)
+        return ToolResult(True, fp, "staged")
+    except OSError as e:
+        return ToolResult(False, f"couldn't stage MCP config: {e}", "error")
+
+
+INTERNAL = {"spill_write": spill_write, "spill_exists": spill_exists, "mcp_stage": mcp_stage, "check_dir": check_dir, "list_dirs": list_dirs, "find_projects": find_projects, "read_image": read_image,
             "session_processes": session_processes, "run_hook": run_hook, "hook_settings": hook_settings,
             "job_start": job_start, "job_poll": job_poll, "job_tail": job_tail, "job_kill": job_kill, "job_read": job_read, "job_write": job_write}
 

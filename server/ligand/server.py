@@ -754,7 +754,10 @@ class Api:
         backend = patch.get("backend", old_backend)
         if backend not in CC.BACKENDS:
             return 400, {"error": f"backend must be one of {', '.join(CC.BACKENDS)}"}
-        if (s.get("placement") or {}).get("kind") == "sandbox" and (refusal := self._sandbox_refusal(backend)):
+        if VJS.is_vm(s):
+            if backend != "native" and backend != old_backend and (s.get("placement") or {}).get("agent") != backend:
+                return 400, {"error": f"the {backend} backend wasn't installed when this VM started"}
+        elif (s.get("placement") or {}).get("kind") == "sandbox" and (refusal := self._sandbox_refusal(backend)):
             return 400, {"error": refusal}
         if "backend" in patch and backend != old_backend and "model" not in patch:
             patch["model"] = self._default_model_for(backend)
@@ -766,6 +769,8 @@ class Api:
             return 400, {"error": "unknown model"}
         if backend != old_backend or (patch.get("archived") and not self.runner.busy(sid)):
             self._stop_driver(sid, old_backend)
+        if patch.get("archived") and getattr(self.runner, "pewter_mcp", None) is not None:
+            self.runner.pewter_mcp.revoke_session(sid)
         if patch.get("archived") and self.runner.vmjobs and VJS.is_vm(s) and \
                 ((s["placement"].get("vm") or {}).get("state") != "deleted"):
             self.runner.vmjobs.finish_later(sid, me["id"])   # an archived VM job is over: push, delete

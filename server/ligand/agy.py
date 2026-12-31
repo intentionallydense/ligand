@@ -346,19 +346,20 @@ class Driver:
                 self.stop(sid)
                 return None, None, err
             prev_sid = acp_sid
+            mcp_servers = r.pewter_mcp.agy_servers(session) if getattr(r, "pewter_mcp", None) is not None else []
             res = None
             if prev_sid:
                 res, err = self._rpc_setup(sid, jdir, jid, ctx, "session/resume", {
-                    "sessionId": prev_sid, "cwd": cwd, "mcpServers": []}, stray, cancel)
+                    "sessionId": prev_sid, "cwd": cwd, "mcpServers": mcp_servers}, stray, cancel)
                 if err and "(-32601)" in err:
                     res, err = self._rpc_setup(sid, jdir, jid, ctx, "session/load", {
-                        "sessionId": prev_sid, "cwd": cwd, "mcpServers": []}, stray, cancel)
+                        "sessionId": prev_sid, "cwd": cwd, "mcpServers": mcp_servers}, stray, cancel)
                 if err and (err == "cancelled" or not self._alive(sid)):
                     self.stop(sid)
                     return None, None, err
             if res is None:
                 res, err = self._rpc_setup(sid, jdir, jid, ctx, "session/new", {
-                    "cwd": cwd, "mcpServers": []}, stray, cancel)
+                    "cwd": cwd, "mcpServers": mcp_servers}, stray, cancel)
                 if err:
                     self.stop(sid)
                     return None, None, err
