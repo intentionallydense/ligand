@@ -97,6 +97,7 @@ def is_vm(s: dict | None) -> bool:
     return pl.get("kind") == "sandbox" and pl.get("workspace") == "vm"
 
 
+BUSY_LOAD = 0.5   # 1-min load: a VM above it isn't idle, whatever its turns say
 HEAL_RETRY_S = 300   # a VM a turn couldn't connect to is tried again after this, not before every turn
 
 
@@ -361,7 +362,7 @@ class VmJobs:
             t = time.time()
             spent = float(pl.get("cost_before_eur") or 0) + VJ.cost(pl.get("server_type") or "", pl.get("started") or t, t)
             r.store.update_session(sid, {"placement": {
-                **pl, "server_id": None, "image_id": image, "cost_before_eur": round(spent, 4),
+                **pl, "server_id": None, "image_id": image, "cost_before_eur": round(spent, 4), "started": None,   # (Mica: finish while asleep counted the sleep)
                 "vm": {k: v for k, v in vm.items() if k in VM_KEYS and k != "host"} | {"state": "sleeping", "slept_at": now(),
                                                                                        "pushed": out.get("pushed")}}},
                 actor=by)
@@ -438,6 +439,9 @@ class VmJobs:
                 self.last_active[sid] = t
                 continue
             last = self.last_active.setdefault(sid, t)   # unknown (a restart): counts from now
+            if t - last >= mins * 60 and self._vm_busy(s):   # something still runs on it in the background
+                self.last_active[sid] = t
+                continue
             if t - last >= mins * 60:
                 try:
                     if self.sleep_job(sid, None).get("slept"):
@@ -448,6 +452,18 @@ class VmJobs:
                     except Exception:  # noqa: BLE001
                         pass
         return out
+
+    def _vm_busy(self, s: dict) -> bool:
+        """1-min load above BUSY_LOAD: a background job (a render, a training run) the agent left going after its turn.
+        Unreadable counts as not busy, so a broken VM still sleeps."""
+        vm = ((s.get("placement") or {}).get("vm") or {})
+        if not vm.get("host"):
+            return False
+        try:
+            rr = self.runner.executor("vm_load", {"vm": vm}, Ctx(cwd="/", timeout=40))
+            return bool(rr.ok) and float(rr.text.split()[0]) >= BUSY_LOAD
+        except Exception:  # noqa: BLE001
+            return False
 
     def start_idle_watch(self, every: float = 60.0) -> None:
         if self._idle_thread is not None or not self.conf.get("idle_minutes"):
@@ -551,6 +567,39 @@ class VmJobs:
                 for c in crew:
                     r.held.pop(c, None)
 
+    def vm_gone(self, sid: str) -> bool:
+        """The job's VM was deleted under it (the reaper at its deadline, or by hand): marked so, and True. Sylvia 12-31
+        wrote into a reaped job's thread and heard nothing. Asleep isn't gone; a failed lookup isn't either."""
+        s = self.runner.store.session(sid) or {}
+        pl = s.get("placement") or {}
+        if pl.get("peer_of"):
+            return self.vm_gone(pl["peer_of"])
+        if pl.get("workspace") != "vm":
+            return False
+        vm = pl.get("vm") or {}
+        if vm.get("state") == "deleted":
+            return True
+        if vm.get("state") == "sleeping" or not pl.get("server_id") or self.api is None:
+            return False
+        try:
+            self.api.call("GET", f"/servers/{int(pl['server_id'])}")
+            return False
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                return False
+        except Exception:  # noqa: BLE001 - can't tell: let the turn try
+            return False
+        self.runner.store.update_session(sid, {"placement": {**pl, "vm": {**vm, "state": "deleted", "deleted_at": now(),
+                                                                          "reaped": True}}})
+        with self.lock:
+            gid = self.grants.pop(sid, None)
+        if gid:
+            try:
+                self.proxy().revoke(gid)
+            except Exception:  # noqa: BLE001
+                pass
+        return True
+
     def _delete(self, server_id) -> str | None:
         """Delete, whatever; an error (the reaper is the backstop) as text. A VM that is gone already is deleted."""
         try:
@@ -609,7 +658,7 @@ class VmJobs:
                         out["delete_error"] = f"snapshot {pl['image_id']}: {e}"
                 gone = {"state": "deleted", "deleted_at": now(), "pushed": out.get("pushed"),
                         "cost_eur": round(float(pl.get("cost_before_eur") or 0)
-                                          + VJ.cost(pl.get("server_type") or "", pl.get("started") or time.time()), 4)}
+                                          + (VJ.cost(pl.get("server_type") or "", pl["started"]) if pl.get("started") else 0), 4)}
                 self.runner.store.update_session(sid, {"placement": {**pl, "vm": gone}}, actor=by)
                 st = status(pl, {**out, "by": by})
                 self.runner.store.set_workspace_status(sid, {**(s.get("workspace_status") or {}), **st,

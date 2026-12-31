@@ -158,6 +158,9 @@ class Driver:
             argv += ["--append-system-prompt", pre]
         if cc.get("session_id"):
             argv += ["--resume", cc["session_id"]]
+        if on_vm:
+            from .vmjob import one_agent
+            return one_agent(session["id"], "claude") + "exec " + " ".join(shlex.quote(a) for a in argv)
         return " ".join(shlex.quote(a) for a in argv)
 
     @staticmethod

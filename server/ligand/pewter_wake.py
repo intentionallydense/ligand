@@ -329,7 +329,9 @@ class Wake:
     BLOCKED = {"cap": "this job has taken {n} agent-woken turns since a person last wrote, so it waits for one "
                        "(the owner's messages always go through)",
                "interrupted": "this job was stopped; the owner's message (or one in ligand) starts it again",
-               "paused": "this swarm is paused"}
+               "paused": "this swarm is paused",
+               "vm_gone": "this job's VM was deleted (its deadline passed), so it can't go on; ligand keeps the chat and "
+                          "whatever was pushed: start a new job to carry on"}
 
     def say_blocked(self, pw, room, root, sid, why, person):
         """A wake that is held back says so in the thread, never silently (Sylvia 12-31 waited 15 minutes on one): every
@@ -368,7 +370,10 @@ class Wake:
             # a person's follow-up is a new word: only a Stop (since their last one) or a paused swarm holds it back, never
             # the cap on agent-woken turns (Sylvia 12-31: her 6th message in a cc job thread was dropped as "cap")
             why = self.runner.jobs.wake_blocked(sid)
-            if why and not (person and why in ("cap", "interrupted")):   # a person's message restarts a Stopped job, as in ligand   # not a second session beside one that is meant to stay still
+            vmj = getattr(self.runner, "vmjobs", None)
+            if not why and vmj is not None and hasattr(vmj, "vm_gone") and vmj.vm_gone(sid):
+                why = "vm_gone"
+            if why == "vm_gone" or (why and not (person and why in ("cap", "interrupted"))):   # a person's message restarts a Stopped job, as in ligand   # not a second session beside one that is meant to stay still
                 self.say_blocked(pw, room, root, sid, why, person)
                 return {"result": "blocked", "reason": why, "session": sid}
             before = ((self.store.setting(JOB.format(id=sid)) or {}).get("content") or {})

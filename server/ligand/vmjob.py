@@ -23,6 +23,7 @@ import glob
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -106,6 +107,17 @@ def push_package(vm: dict, run=subprocess.run) -> None:
 
 AGENTS_DIR = "/opt/agents"           # agy's binary on the VM (Claude Code installs itself to /root/.local/bin)
 CLAUDE_BIN = "/root/.local/bin/claude"
+
+
+def one_agent(sid: str, name: str, run_dir: str = "/run") -> str:
+    """Shell lines before a VM agent's `exec`: end the session's previous agent process, then record this one (exec keeps
+    the pid). Mica 12-31: a dropped ssh master ends the job's ssh here, but the remote process has no tty and runs on;
+    the next turn's `--resume` then ran a second copy beside it."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", sid)[:80] or "s"
+    p = f"{run_dir}/ligand-agent-{safe}.pid"
+    return (f"o=$(cat {p} 2>/dev/null); if [ -n \"$o\" ] && grep -qa {shlex.quote(name)} /proc/$o/cmdline 2>/dev/null; "
+            f"then kill $o; for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 $o 2>/dev/null || break; sleep 0.5; done; "
+            f"kill -9 $o 2>/dev/null; fi; echo $$ > {p}\n")
 AGY_BIN = AGENTS_DIR + "/antigravity"
 AGY_HOME = "/run/agy"                # tmpfs, 0700: agy's login (three files), gone with the VM
 AGY_AUTH = ("antigravity-oauth-token", "acp_token.json", "installation_id")   # what agy needs to log in (tried on a VM 12-31)
@@ -349,8 +361,18 @@ def vm_check(ctx: T.Ctx, vm: dict) -> T.ToolResult:
     return T.ToolResult(r.returncode == 0, "alive" if r.returncode == 0 else "no master", "ok")
 
 
+def vm_load(ctx: T.Ctx, vm: dict) -> T.ToolResult:
+    """The VM's 1-minute load average: before an idle VM is put to sleep (Sylvia 12-31: a render left running in the
+    background after the turn must not be cut)."""
+    try:
+        r = ssh_run(vm, "cut -d' ' -f1 /proc/loadavg", check=False, timeout=30)
+        return T.ToolResult(r.returncode == 0, (r.stdout or r.stderr or "").strip()[:200], "ok")
+    except (OSError, subprocess.SubprocessError) as e:
+        return T.ToolResult(False, f"load failed: {e}", "error")
+
+
 T.INTERNAL.update(vm_key=vm_key, vm_attach=vm_attach, vm_detach=vm_detach, vm_reattach=vm_reattach, vm_restore=vm_restore,
-                  vm_check=vm_check)
+                  vm_check=vm_check, vm_load=vm_load)
 
 
 class VmJob:

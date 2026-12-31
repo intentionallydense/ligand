@@ -2,6 +2,7 @@
 Hetzner and a real CredProxy on loopback, and the worker half's tools with a fake ssh. The "VM" that tool calls reach
 is this machine (vm["ssh"] = sh -c), as in test_vm.py."""
 import json
+import urllib.error
 import os
 import shutil
 import subprocess
@@ -49,7 +50,10 @@ class FakeHetzner:
             srv["status"] = "off" if act in ("shutdown", "poweroff") else "running" if act == "poweron" else srv.get("status")
             return {"action": {"id": 1, "command": act, "status": "success"}}
         if method == "GET" and path.startswith("/servers/"):
-            return {"server": next(x for x in self.servers if f"/servers/{x['id']}" == path)}
+            srv = next((x for x in self.servers if f"/servers/{x['id']}" == path), None)
+            if srv is None:
+                raise urllib.error.HTTPError(path, 404, "not found", None, None)
+            return {"server": srv}
         if method == "GET":
             return {"servers": list(self.servers)}
         if method == "POST":
@@ -77,11 +81,11 @@ class Base(TS.Base):
         self.mgr = VJS.VmJobs(self.runner, CONF, api=V.Hetzner(call=self.hz), proxy=self.proxy)
         self.mgr.ws = self.ws
         self.runner.vmjobs = self.mgr
-        self.worker_calls, self.fail_attach, self.master_dead, self.fail_reattach = [], None, False, None
+        self.worker_calls, self.fail_attach, self.master_dead, self.fail_reattach, self.load = [], None, False, None, "0.02"
         real = self.runner.executor
 
         def executor(name, args, ctx):   # the worker, with ssh replaced: everything else is the real one
-            if name in ("vm_key", "vm_attach", "vm_detach", "vm_reattach", "vm_restore", "vm_check"):
+            if name in ("vm_key", "vm_attach", "vm_detach", "vm_reattach", "vm_restore", "vm_check", "vm_load"):
                 self.worker_calls.append((name, json.loads(json.dumps(args))))
             if name == "vm_key":
                 return T.ToolResult(True, json.dumps({"public": "ssh-ed25519 AAAAC3fake ligand-vm"}), "ok")
@@ -97,6 +101,8 @@ class Base(TS.Base):
                 if self.fail_reattach:
                     return T.ToolResult(False, self.fail_reattach, "error")
                 return T.ToolResult(True, json.dumps(args["vm"]), "ok")
+            if name == "vm_load":
+                return T.ToolResult(True, self.load, "ok")
             if name == "vm_check":
                 return T.ToolResult(not self.master_dead, "no master" if self.master_dead else "alive", "ok")
             if name == "vm_restore":
@@ -318,12 +324,50 @@ class Sessions(Base):
         self.assertEqual(self.mgr.live_jobs(), [])
         self.assertEqual(self.mgr.reattach_all(), {})
 
+    def test_one_agent_per_session(self):
+        """Mica 12-31: after a dropped master the old agent ran on and a second `--resume` started beside it. A new
+        start ends the session's previous process first; another session's is left alone."""
+        import subprocess, tempfile, shutil as _sh
+        d = tempfile.mkdtemp()
+        fake = os.path.join(d, "claude")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\nsleep 60\n")
+        os.chmod(fake, 0o755)
+        start = lambda sid: subprocess.Popen(["sh", "-c", VJ.one_agent(sid, "claude", d) + f"exec {fake}"])
+        a, other = start("ses_A"), start("ses_B")
+        time.sleep(0.5)
+        b = start("ses_A")
+        self.assertIsNotNone(a.wait(timeout=10))         # the first one was ended
+        time.sleep(0.3)
+        self.assertIsNone(b.poll())
+        self.assertIsNone(other.poll())
+        for p in (b, other):
+            p.kill(); p.wait()
+        _sh.rmtree(d)
+
+    def test_vm_gone(self):
+        """Sylvia 12-31 wrote into a reaped job's thread and heard nothing: a VM deleted under the job is noticed and
+        marked, its grant goes; a sleeping one isn't gone."""
+        code, s = self.vm_session()
+        sid = s["id"]
+        self.assertFalse(self.mgr.vm_gone(sid))
+        self.hz.servers.clear()                        # the reaper, at the deadline
+        self.assertTrue(self.mgr.vm_gone(sid))
+        self.assertEqual(self.store.session(sid)["placement"]["vm"]["state"], "deleted")
+        self.assertNotIn(sid, self.mgr.grants)
+        self.assertEqual(self.mgr.live_jobs(), [])
+        self.assertTrue(self.mgr.vm_gone(sid))
+
     def test_sleep_and_wake(self):
         """Sylvia 12-31: after idle_minutes with no turn the VM is pushed, snapshotted and deleted; the next turn wakes it
         from the snapshot (new server, same disk), which is then deleted. Finished while asleep: the snapshot goes."""
         code, s = self.vm_session()
         sid = s["id"]
         self.assertEqual(self.mgr.idle_check(), [])                 # just started: not idle
+        self.mgr.last_active[sid] -= 31 * 60
+        self.load = "1.97"                                           # a render left running after the turn: not idle
+        self.assertEqual(self.mgr.idle_check(), [])
+        self.load = "0.03"
         self.mgr.last_active[sid] -= 31 * 60
         self.assertEqual(self.mgr.idle_check(), [sid])
         pl = self.store.session(sid)["placement"]
@@ -346,9 +390,13 @@ class Sessions(Base):
         self.mgr.last_active[sid] -= 31 * 60
         self.mgr.idle_check()
         self.assertEqual(len(self.hz.images), 1)
+        asleep = self.store.session(sid)["placement"]
+        self.assertIsNone(asleep["started"])
         self.mgr.finish(sid)
         self.assertEqual(self.hz.images, [])
         self.assertEqual(self.store.session(sid)["placement"]["vm"]["state"], "deleted")
+        self.assertEqual(self.store.session(sid)["placement"]["vm"].get("cost_eur", asleep["cost_before_eur"]),
+                         asleep["cost_before_eur"])   # Mica 12-31: the time asleep isn't billed as running
 
     def test_refusals(self):
         self.assertEqual(self.vm_session(hours=-1)[0], 400)
@@ -381,7 +429,9 @@ class Sessions(Base):
         self.assertNotIn("sk-ant-oat01-fake", json.dumps(self.store.session(s["id"])))
         self.assertNotIn("sk-ant-oat01-fake", json.dumps(list(self.store.events_after(0, limit=100000)), default=str))
         from ligand import claude_code as CCM
-        self.assertTrue(CCM.Driver(self.runner).command(self.store.session(s["id"])).startswith("/root/.local/bin/claude "))
+        cmd = CCM.Driver(self.runner).command(self.store.session(s["id"]))
+        self.assertIn("\nexec /root/.local/bin/claude ", cmd)
+        self.assertIn("/run/ligand-agent-", cmd)
         code, s = self.api.create_session(self.human, {"vm": {"repo": "o/r"}, "backend": "agy"}, {})
         self.assertEqual(code, 201, s)
         _, att = [c for c in self.worker_calls if c[0] == "vm_attach"][-1]
