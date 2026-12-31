@@ -187,4 +187,6 @@ via `session/new` / `session/resume` `mcpServers` over the `0600` stdin FIFO for
 persisted in `store` settings) routed over `ligand`'s fixed loopback `/mcp/pewter` listener on `tin` or
 `http://127.0.0.1:18080/mcp/pewter` (`CredProxy` reverse SSH tunnel) on a VM, so live `claude` / `agy` processes survive
 `ligand` restarts and archive/unarchive while busy, Pewter's Matrix token never leaves the `ligand` server process, and
-grants are revoked as soon as the driver stops (idle archive, backend switch to `native`, or `vm/finish`).
+grants are revoked as soon as the driver stops (idle archive, backend switch to `native`, or `vm/finish`). On `tin`
+itself, all unsandboxed `claude-code` / `agy` sessions share the single worker UNIX user (just as they share
+`~/.claude` and `~/.t3` above), so a `tin` session could read another `tin` session's `<job_dir>/mcp-*.json`.

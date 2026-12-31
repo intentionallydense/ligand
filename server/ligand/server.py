@@ -1252,22 +1252,29 @@ def make_handler(api: Api):
             self.end_headers()
             self.wfile.write(data)
 
+        def _handle_mcp(self, method: str):
+            from . import cred_proxy as CP
+            from . import pewter_mcp as PM
+            self.close_connection = True
+            self.unread = 0
+            mcp = getattr(api.runner, "pewter_mcp", None)
+            peer = self.client_address[0] if self.client_address else ""
+            if (mcp is None
+                    or peer not in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+                    or "X-Forwarded-For" in self.headers
+                    or "X-Real-IP" in self.headers):
+                return PM.PewterMcpBridge._reply_json(self, 404, {"error": "not found"})
+            if method != "POST":
+                return PM.PewterMcpBridge._reply_json(self, 405, {"ok": False, "error": "POST only"})
+            try:
+                raw = CP._read_http_body(self.headers, self.rfile, mcp.max_body_bytes)
+            except CP._HttpError as err:
+                return PM.PewterMcpBridge._reply_json(self, err.status, {"ok": False, "error": err.message})
+            code, obj = mcp.handle_call(self.headers, raw)
+            return PM.PewterMcpBridge._reply_json(self, code, obj)
+
         def _dispatch(self, method: str):
             u = urlparse(self.path)
-            if u.path == "/mcp/pewter":
-                mcp = getattr(api.runner, "pewter_mcp", None)
-                if mcp is None or "X-Forwarded-For" in self.headers or "X-Real-IP" in self.headers:
-                    return self._send(404, {"error": "not found"})
-                if method != "POST":
-                    return self._send(405, {"ok": False, "error": "POST only"})
-                n = int(self.headers.get("Content-Length") or 0)
-                if n > mcp.max_body_bytes:
-                    self.close_connection = True
-                    return self._send(413, {"ok": False, "error": "request body too large"})
-                self.unread = 0
-                raw = self.rfile.read(n) if n > 0 else b""
-                code, obj = mcp.handle_call(self.headers, raw)
-                return self._send(code, obj)
             if method == "GET" and not u.path.startswith("/api/"):
                 return self._static(u.path)
             if u.path == "/api/auth/session" and method in ("POST", "DELETE"):
@@ -1363,6 +1370,8 @@ def make_handler(api: Api):
 
         def _handle(self, method):
             """_dispatch, and nothing of this request is left for the next one on the same connection to be read as a request."""
+            if urlparse(self.path).path == "/mcp/pewter":
+                return self._handle_mcp(method)
             n = self.headers.get("Content-Length") or "0"
             if "Transfer-Encoding" in self.headers or not (n.isascii() and n.isdigit()) or len(self.headers.get_all("Content-Length") or []) > 1:
                 self.close_connection = True
@@ -1462,9 +1471,10 @@ def serve(store: Store, runner: Runner, models: list[dict], host: str, port: int
         store.spawn(api.previews.watch, name="previews")
     httpd = ThreadingHTTPServer((host, port), make_handler(api))
     httpd.daemon_threads = True
-    if getattr(runner, "pewter_mcp", None) is not None:
-        addr_host, addr_port = httpd.server_address[0], int(httpd.server_address[1])
-        loop_h = "[::1]" if ":" in str(addr_host) else "127.0.0.1"
+    norm_host = (host or "").strip().lower()
+    if getattr(runner, "pewter_mcp", None) is not None and norm_host in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "::", ""):
+        addr_port = int(httpd.server_address[1])
+        loop_h = "[::1]" if norm_host in ("::1", "::") else "127.0.0.1"
         runner.pewter_mcp.set_server_url(f"http://{loop_h}:{addr_port}/mcp/pewter")
         store.spawn(lambda: (store.closing.wait(), runner.pewter_mcp.set_server_url(None)), name="pewter-mcp-url")
     threading.Thread(target=httpd.serve_forever, daemon=True, name="http").start()

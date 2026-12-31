@@ -629,7 +629,7 @@ class PewterMcpTests(unittest.TestCase):
         tok = r1.pewter_mcp.token_for(ses["id"])
         self.assertTrue(PM.call_bridge(url, tok, "pewter_inbox", {})[0])
 
-        # Reverse-proxy headers (X-Forwarded-For / X-Real-IP) must get 404 on /mcp/pewter.
+        # Reverse-proxy headers (X-Forwarded-For / X-Real-IP) must get 404 with Connection: close (no smuggling).
         fwd_req = urllib.request.Request(url, data=b'{"tool":"pewter_inbox"}', method="POST",
                                          headers={"Authorization": f"Bearer {tok}",
                                                   "Content-Type": "application/json",
@@ -637,6 +637,32 @@ class PewterMcpTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as cm404:
             urllib.request.urlopen(fwd_req, timeout=5)
         self.assertEqual(cm404.exception.code, 404)
+        self.assertEqual(cm404.exception.headers.get("Connection"), "close")
+
+        # Chunked POST + malformed Content-Length handled via cred_proxy._read_http_body with Connection: close.
+        import http.client as _hc
+        conn = _hc.HTTPConnection("127.0.0.1", port, timeout=5)
+        chunk_body = b'{"tool":"pewter_inbox","arguments":{}}'
+        conn.putrequest("POST", "/mcp/pewter")
+        conn.putheader("Authorization", f"Bearer {tok}")
+        conn.putheader("Transfer-Encoding", "chunked")
+        conn.endheaders()
+        conn.send(f"{len(chunk_body):x}\r\n".encode("ascii") + chunk_body + b"\r\n0\r\n\r\n")
+        resp_ch = conn.getresponse()
+        self.assertEqual(resp_ch.status, 200)
+        self.assertEqual(resp_ch.getheader("Connection"), "close")
+        self.assertTrue(json.loads(resp_ch.read().decode("utf-8"))["ok"])
+        conn.close()
+
+        conn_bad = _hc.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn_bad.putrequest("POST", "/mcp/pewter")
+        conn_bad.putheader("Authorization", f"Bearer {tok}")
+        conn_bad.putheader("Content-Length", "not-an-int")
+        conn_bad.endheaders()
+        resp_bad = conn_bad.getresponse()
+        self.assertEqual(resp_bad.status, 400)
+        self.assertEqual(resp_bad.getheader("Connection"), "close")
+        conn_bad.close()
 
         # Verify plaintext token is NEVER written anywhere in ligand.db or event chain.
         self.assertNotIn(tok, json.dumps(list(st1.events_after(0, limit=10000)), default=str))
