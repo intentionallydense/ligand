@@ -370,6 +370,22 @@ class Accounts(TW.Crew):
         acc.rejoin(peer)
         self.assertIs(self.store.session(peer)["pewter_left"], True)
 
+    def test_ended_while_it_was_let_in(self):
+        sid, root = self.coordinator()
+        acc = self.httpd_wake().accounts
+        real = acc._enter
+
+        def gone(pw, uid, room):       # as vmjobs.vm_gone, while Pewter is slow
+            real(pw, uid, room)
+            pl = self.store.session(sid)["placement"]
+            self.store.update_session(sid, {"placement": {**pl, "vm": {"state": "deleted"}}})
+            self.httpd_wake().crew_leaves(sid)
+        with mock.patch.object(acc, "_enter", side_effect=gone):
+            res = self.spawn(sid, name="neon")
+        self.assertEqual(res.summary, "not started", res.text)
+        self.until(lambda: not self.members())
+        self.assertEqual(self.user_messages(self.job_states(root)[-1]["members"][0]["session"]), [])
+
     # ---- loops and mentions ------------------------------------------------------------------------------------------------
     def follow(self, eid, root, sender):
         job = {"events": [{"room": GENERAL, "event_id": eid, "sender": sender, "thread": root, "projects": ["gh"]}]}

@@ -122,7 +122,7 @@ class Accounts:
 
     # `pewter_left` on the session: "leaving" (to do, or it failed: tried again at the next occasion and at a restart), True (it
     # left), "joining" (to come back), absent or False (in the room). Set under _state; the network calls are under "account:".
-    def _over(self, s: dict) -> bool:
+    def over(self, s: dict) -> bool:
         """No more turns for this session: its sandbox or VM (a peer's is its coordinator's) is gone."""
         def gone(x):
             return x.get("state") == "ended" or (x.get("workspace_status") or {}).get("state") == "discarded" \
@@ -175,7 +175,7 @@ class Accounts:
         """A job is taken up again (unarchived, or resumed after a failed start): its account comes back."""
         with self._state:
             s = self.store.session(sid)
-            if self.pw is None or not s or not s.get("pewter_left") or self._over(s):
+            if self.pw is None or not s or not s.get("pewter_left") or self.over(s):
                 return
             self._set(sid, "joining")
         self.store.spawn(self._rejoin, (sid,), name=f"pewter-rejoin-{sid}")

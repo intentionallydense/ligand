@@ -703,8 +703,11 @@ class Wake:
             with self._lock("crew:" + sid):
                 members = list((self.store.setting(JOB.format(id=sid)) or {}).get("content", {}).get("members") or [])
                 self.job_update(sid, members=[{**m, "mxid": uid} if m.get("session") == peer["id"] else m for m in members])
-                if any(m.get("session") == peer["id"] and m.get("state") in ("ended", "done") for m in members):
-                    self.accounts.leave(peer["id"])       # ended while it was being let in
+                over = self.accounts.over(self.store.session(peer["id"])) or any(
+                    m.get("session") == peer["id"] and m.get("state") in ("ended", "done") for m in members)
+            if over:       # ended, or the VM went, while it was being let in
+                self.accounts.leave(peer["id"])
+                return T.ToolResult(False, f"peer {name} was ended, or the job's VM went, before it started", "not started")
         prefix = "" if uid else f"{name}: "
         own = f" You post as your own Pewter account, {uid}: no need to put your name in front." if uid else ""
         text = (f"You are '{name}', a peer in a #jobs VM job. The coordinator (session {sid}) started you with this task:\n\n"
