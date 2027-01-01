@@ -334,6 +334,24 @@ class FollowUps(Base):
             with self.runner.lock:
                 self.runner.active_turn.pop(sid, None)
 
+    def test_a_message_for_someone_else_stays_out(self):
+        """Sylvia 01-01: `@weft can you check this` in a job's thread was steered into the job's turn."""
+        root = self.say(MICA, "@ligand:ligand start here")
+        sid = self.wake(root)[1]["results"][0]["session"]
+        self.settle(sid)
+        n = len(self.user_messages(sid))
+        pill = self.fake.add(GENERAL, SYL, "weft can you check this", **{"m.relates_to": {"rel_type": "m.thread", "event_id": root},
+                                                                          "m.mentions": {"user_ids": [WEFT]}})
+        self.assertEqual(self.follow(pill, root)[1]["results"][0]["result"], "not_addressed")
+        typed = self.say(SYL, f"{WEFT} and @mica:pewter.test, look", thread=root)
+        self.assertEqual(self.follow(typed, root)[1]["results"][0]["result"], "not_addressed")
+        self.assertEqual(len(self.user_messages(sid)), n)
+        both = self.say(SYL, f"{WEFT} see this, and @ligand:pewter.test too", thread=root)
+        self.assertEqual(self.follow(both, root)[1]["results"][0]["result"], "resumed")
+        self.settle(sid)
+        plain = self.say(SYL, "how was this trained?", thread=root)
+        self.assertEqual(self.follow(plain, root)[1]["results"][0]["result"], "resumed")
+
     def test_never_starts_a_session(self):
         root = self.say(MICA, "a thread ligand isn't in")
         reply = self.say(SYL, "reply", thread=root)

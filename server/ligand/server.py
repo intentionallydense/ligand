@@ -89,6 +89,7 @@ class Api:
             ("POST", r"/api/sessions/(ses_\w+)/sandbox", self.post_sandbox),
             ("POST", r"/api/sessions/(ses_\w+)/vm/finish", self.post_vm_finish),
             ("POST", r"/api/sessions/(ses_\w+)/vm/resize", self.post_vm_resize),
+            ("GET", r"/api/vm/hosts-key", self.get_vm_hosts_key),
             ("POST", r"/api/sessions/(ses_\w+)/previews/(\d{1,5})/ticket", self.preview_ticket),
             ("GET", r"/api/pending-merges", self.pending_merges),
             ("POST", r"/api/sessions/(ses_\w+)/jobs/(job_\w+)/kill", self.kill_job),
@@ -744,6 +745,21 @@ class Api:
             except VmError as e:
                 return 400, {"error": str(e)}
         return (200 if out.get("finished") else 409), out
+
+    def get_vm_hosts_key(self, me, body, q):
+        """{"public", "hosts"}: the key job VMs use for config vm.ssh_hosts, for the hosts' owners to put in
+        authorized_keys. A public key, but this ligand's owner and its agents only (it says which hosts exist)."""
+        from .vmjobs import VmError
+        if not (self._is_owner(me) or me["kind"] == "agent"):
+            return 403, {"error": "this ligand's owner only"}
+        if not self.runner.vmjobs:
+            return 503, {"error": "VM jobs aren't set up on this server (config \"vm\")", "reason": "vm_disabled"}
+        try:
+            pub = self.runner.vmjobs.hosts_key()
+        except VmError as e:
+            return 502, {"error": str(e)}
+        return 200, {"public": pub, "hosts": [{k: h[k] for k in ("name", "host", "user")}
+                                              for h in self.runner.vmjobs.conf.get("ssh_hosts") or []]}
 
     def post_vm_resize(self, me, body, q, sid):
         """{server_type}: move a VM job's VM to another size in place (vmjobs.resize; ~1-3 min, the crew's turns and agents

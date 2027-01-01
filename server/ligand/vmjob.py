@@ -71,12 +71,12 @@ def _dir(path: str) -> str:
     return path
 
 
-def ensure_key(base: str | None = None, run=subprocess.run) -> tuple[str, str]:
+def ensure_key(base: str | None = None, run=subprocess.run, name: str = KEY_NAME, comment: str = "ligand-vm") -> tuple[str, str]:
     """(private key path, public key line): made once, without a passphrase, 0600."""
     d = _dir(base or VM_DIR)
-    key = os.path.join(d, KEY_NAME)
+    key = os.path.join(d, name)
     if not os.path.exists(key):
-        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "ligand-vm", "-f", key], check=True,
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", key], check=True,
             capture_output=True, timeout=30)
     os.chmod(key, 0o600)
     with open(key + ".pub") as f:
@@ -118,6 +118,63 @@ def join_tailnet(vm: dict, tailnet: dict, run=subprocess.run, reauth: bool = Fal
         err = (r.stderr if isinstance(r.stderr, str) else "") or ""
         return f"tailscale up failed (exit {r.returncode}): {err.strip()[-300:]}".replace(key, "[key]")
     return None
+
+
+HOSTS_KEY = "id_hosts"   # the key job VMs log in to tailnet hosts with (vm.ssh_hosts): not the worker's own VM key
+HOSTS_KEY_COMMENT = "ligand-job"
+VM_HOSTS_KEY = "/root/.ssh/ligand_hosts"
+HOSTS_BEGIN, HOSTS_END = "# ligand ssh_hosts begin", "# ligand ssh_hosts end"
+
+
+def hosts_key(base: str | None = None, run=subprocess.run) -> tuple[str, str]:
+    """(private key path, public line) of the one key every job VM uses for vm.ssh_hosts (01-01: the Spark's `jobs`
+    user). Made once by the worker; its owner pastes the public line into that user's authorized_keys."""
+    return ensure_key(base, run, name=HOSTS_KEY, comment=HOSTS_KEY_COMMENT)
+
+
+def give_hosts(vm: dict, hosts: list, key_path: str, run=subprocess.run) -> str | None:
+    """The VM gets the hosts key (over stdin, 0600) and a ~/.ssh/config block per host, so `ssh spark` works on it; with
+    a pinned host_key, a known_hosts line too (else accept-new). Best effort: returns why not, or None."""
+    try:
+        with open(key_path) as f:
+            priv = f.read()
+    except OSError as e:
+        return f"hosts key: {e}"
+    conf, known = [HOSTS_BEGIN], []
+    for h in hosts:
+        conf += [f"Host {h['name']}", f"  HostName {h['host']}", f"  User {h['user']}", f"  IdentityFile {VM_HOSTS_KEY}",
+                 "  IdentitiesOnly yes", "  UserKnownHostsFile /root/.ssh/known_hosts_ligand",
+                 f"  StrictHostKeyChecking {'yes' if h.get('host_key') else 'accept-new'}"]
+        if h.get("host_key"):
+            known.append(f"{h['host']} {h['host_key']}")
+    conf.append(HOSTS_END)
+    block = "\n".join(conf)
+    script = ("umask 077; mkdir -p /root/.ssh; "
+              f"cat > {VM_HOSTS_KEY} <<'LIGAND_HOSTS_KEY'\n{priv.strip()}\nLIGAND_HOSTS_KEY\n"
+              f"chmod 600 {VM_HOSTS_KEY}; touch /root/.ssh/config; "
+              f"sed -i '/^{HOSTS_BEGIN}$/,/^{HOSTS_END}$/d' /root/.ssh/config; "
+              f"cat >> /root/.ssh/config <<'LIGAND_HOSTS_CONF'\n{block}\nLIGAND_HOSTS_CONF\n"
+              f"printf '%s\\n' {' '.join(shlex.quote(k) for k in known)} > /root/.ssh/known_hosts_ligand\n")
+    try:
+        r = ssh_run(vm, script, run=run, check=False, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"ssh hosts: {e}"
+    if r.returncode:
+        err = (r.stderr if isinstance(r.stderr, str) else "") or ""
+        return f"ssh hosts failed (exit {r.returncode}): {err.strip()[-300:]}"
+    return None
+
+
+def _join(vm: dict, tailnet: dict, run, reauth: bool = False) -> None:
+    """join_tailnet, then (joined, with vm.ssh_hosts) the hosts key and ssh config: vm["tailnet"], vm["ssh_hosts"]."""
+    vm["tailnet"] = join_tailnet(vm, tailnet, run, reauth=reauth) or "joined"
+    if vm["tailnet"] == "joined" and tailnet.get("hosts"):
+        try:
+            key, _ = hosts_key(run=run)
+        except (OSError, subprocess.SubprocessError) as e:
+            vm["ssh_hosts"] = f"hosts key: {e}"
+            return
+        vm["ssh_hosts"] = give_hosts(vm, tailnet["hosts"], key, run) or "ok: " + ", ".join(h["name"] for h in tailnet["hosts"])
 
 
 def tailnet_host(job: str) -> str:
@@ -275,7 +332,7 @@ def attach(host: str, job: str, *, lport: int, repo_url: str, branch: str, root:
     if agents:
         install_agents(vm, agents, run)
     if tailnet:
-        vm["tailnet"] = join_tailnet(vm, tailnet, run) or "joined"
+        _join(vm, tailnet, run)
     return vm
 
 
@@ -296,7 +353,7 @@ def restore(host: str, job: str, *, lport: int, env: dict, key: str, base: str |
     if agents:
         install_agents(vm, agents, run)
     if tailnet:   # the snapshot's node was ephemeral and is gone: a new login
-        vm["tailnet"] = join_tailnet(vm, tailnet, run, reauth=True) or "joined"
+        _join(vm, tailnet, run, reauth=True)
     return vm
 
 
@@ -335,12 +392,13 @@ def detach(vm: dict, root: str, branch: str, push: bool = True, run=subprocess.r
 
 
 # ---- the worker's internal tools (tools.INTERNAL: the server calls them, the model never sees them) ------------------
-def vm_key(ctx: T.Ctx) -> T.ToolResult:
-    """{"public": "ssh-ed25519 AAAA… ligand-vm"}: the worker user's VM key, made on first use."""
+def vm_key(ctx: T.Ctx, hosts: bool = False) -> T.ToolResult:
+    """{"public": "ssh-ed25519 AAAA… ligand-vm"}: the worker user's VM key, made on first use. hosts=True: the job VMs'
+    key for vm.ssh_hosts instead."""
     try:
-        _, pub = ensure_key()
+        _, pub = hosts_key() if hosts else ensure_key()
     except (OSError, subprocess.SubprocessError) as e:
-        return T.ToolResult(False, f"couldn't make the VM ssh key: {e}", "error")
+        return T.ToolResult(False, f"couldn't make the ssh key: {e}", "error")
     return T.ToolResult(True, json.dumps({"public": pub}), "ok")
 
 

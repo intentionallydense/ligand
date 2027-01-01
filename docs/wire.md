@@ -1128,6 +1128,13 @@ to the job's grant (`Grant.extra_repos`, kept in `placement.repos` so a new gran
 In such a repo any `refs/heads/*` may be pushed, main included; tags and deletes are refused there too, the project repo
 keeps its `ligand/<session id>` prefix, and no other repo opens. At most 5 per job; a notice in the job's thread names it.
 
+Tailnet hosts (01-01): with `vm.tailscale_key_file` the VM joins the tailnet as a `tag:job` node (ephemeral; `tailscale up
+--auth-key=file:`, the key over stdin, removed after). `vm.ssh_hosts: [{name, host, user, host_key?}]` then gives each joined
+VM one ligand-made key (the worker's `~/.cache/ligand/vm/id_hosts`, not its VM key) at `/root/.ssh/ligand_hosts` and a
+`~/.ssh/config` block per host, so `ssh <name>` works; a `host_key` ("ssh-ed25519 AAAA…") is pinned, else accept-new.
+`GET /api/vm/hosts-key` (owner or agents) answers `{public, hosts}`: the line a host's owner puts in that user's
+authorized_keys. What tag:job may reach is the tailnet ACL's business; placement `vm.ssh_hosts` says "ok: …" or why not.
+
 - Config `"vm"` (read at server start; no `vm` = no VM jobs, `POST /api/sessions` with `vm` answers 503 `vm_disabled`):
   ```json
   "vm": { "hcloud_token_file": "/run/secrets/hetzner_api_key",   // the server's user reads it; the session user must not

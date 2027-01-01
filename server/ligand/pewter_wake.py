@@ -390,6 +390,8 @@ class Wake:
         label = re.sub(r"\s+", " ", pw.label(room))[:80]
         text = self.pointer(pw, room, label, sender, eid, root)
         person = self.is_person(pw, sender)
+        if live and resume_only and person and self.addressed_elsewhere(pw, sid, body, mentions):
+            return {"result": "not_addressed", "session": sid}
         if live:
             # a person's follow-up is a new word: only a Stop (since their last one) or a paused swarm holds it back, never
             # the cap on agent-woken turns (Sylvia 12-31: her 6th message in a cc job thread was dropped as "cap")
@@ -846,6 +848,16 @@ class Wake:
             for m in others:
                 self._wake_member(m, text, f"crew:{eid}")
         self.store.spawn(run, name=f"crew-{eid[:12]}")
+
+    def addressed_elsewhere(self, pw, coord: str, body: str, mentions: tuple = ()) -> bool:
+        """A person's message in a job's thread that @mentions someone (a pill, or a full @user:server) but none of the job:
+        not ligand or any job account, no peer by name, no @all. Sylvia 01-01: `@weft can you check this` in gecko's thread
+        was steered into gecko's turn. Unmentioned messages still go to the job, as they always did."""
+        ids = {*mentions, *(u.rstrip(".") for u in PW.MXID.findall(PW.clean(body or "")))}
+        if not ids or any(pw.owns(u) for u in ids):
+            return False
+        peers, everyone = self.named(coord, self.store.setting(JOB.format(id=coord)) or {}, body, mentions)
+        return not peers and not everyone
 
     def wake_named(self, coord: str, body: str, eid: str, text: str, mentions: tuple = ()) -> None:
         """A person's follow-up that names peers (`@scout`, or their accounts) wakes those peers too."""

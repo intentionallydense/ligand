@@ -29,14 +29,42 @@ DEFAULTS = {"image": "debian-13", "server_type": "cx23", "location": "nbg1", "ho
             "server_types": ["cx23", "cx33", "cx43", "cx53"]}   # what a job may pick (Sylvia 12-31: bigger boxes for Lean)
 ATTACH_SECONDS = 600     # wait for ssh (≤ 3 min) + package + apt git + clone
 DETACH_SECONDS = 600
-VM_KEYS = ("host", "key", "known_hosts", "control", "env_file", "python", "tailnet")   # tailnet: "joined" or why not   # what the placement keeps: no secrets
+VM_KEYS = ("host", "key", "known_hosts", "control", "env_file", "python", "tailnet", "ssh_hosts")   # tailnet: "joined" or why not   # what the placement keeps: no secrets
 KEYS = ("hcloud_token_file", "github_token_file", "claude_token_file", "image", "server_type", "location", "hours",
-        "proxy_port", "server_types", "idle_minutes", "repo_owner", "tailscale_key_file")
+        "proxy_port", "server_types", "idle_minutes", "repo_owner", "tailscale_key_file",
+        "ssh_hosts")
 AGENT_BACKENDS = ("claude-code", "agy")   # backends that run their own tools, on the VM (docs/backends.md, "On a VM")
 
 
 REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 REPOS_MAX = 5   # new repos per job (create_repo)
+
+
+SSH_HOST_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
+SSH_HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
+SSH_USER = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+SSH_HOST_KEY = re.compile(r"(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/=]{20,1000}")
+
+
+def check_ssh_hosts(hosts, tailnet: bool) -> None:
+    """vm.ssh_hosts: [{name, host, user, host_key?}]: tailnet hosts a job VM may ssh to (`ssh <name>`), with the one
+    ligand-made key (GET /api/vm/hosts-key). Needs vm.tailscale_key_file: the hosts are reached over the tailnet."""
+    if not tailnet:
+        raise ValueError("config vm.ssh_hosts needs vm.tailscale_key_file (the hosts are on the tailnet)")
+    if not isinstance(hosts, list) or not 1 <= len(hosts) <= 8:
+        raise ValueError("config vm.ssh_hosts must be a list of 1-8 {name, host, user, host_key?}")
+    names = set()
+    for h in hosts:
+        if not isinstance(h, dict) or set(h) - {"name", "host", "user", "host_key"}:
+            raise ValueError("config vm.ssh_hosts: each is {name, host, user, host_key?}")
+        for k, rx in (("name", SSH_HOST_NAME), ("host", SSH_HOST), ("user", SSH_USER)):
+            if not isinstance(h.get(k), str) or not rx.fullmatch(h[k]):
+                raise ValueError(f"config vm.ssh_hosts: bad {k} {h.get(k)!r}")
+        if "host_key" in h and not (isinstance(h["host_key"], str) and SSH_HOST_KEY.fullmatch(h["host_key"])):
+            raise ValueError("config vm.ssh_hosts: host_key is 'ssh-ed25519 AAAA…' (type and key, no host)")
+        if h["name"] in names:
+            raise ValueError(f"config vm.ssh_hosts: {h['name']} twice")
+        names.add(h["name"])
 
 
 class VmError(Exception):
@@ -55,6 +83,8 @@ def check_config(conf) -> dict:
             raise ValueError(f"config vm.{k} must be an absolute path")
     if "tailscale_key_file" in conf and not (isinstance(conf["tailscale_key_file"], str) and conf["tailscale_key_file"].startswith("/")):
         raise ValueError("config vm.tailscale_key_file must be an absolute path (a tag:job auth key: reusable, ephemeral, pre-approved)")
+    if "ssh_hosts" in conf:
+        check_ssh_hosts(conf["ssh_hosts"], "tailscale_key_file" in conf)
     if "repo_owner" in conf and not (isinstance(conf["repo_owner"], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", conf["repo_owner"])):
         raise ValueError("config vm.repo_owner must be a GitHub org name (where create_repo makes repos; default: the token's own account)")
     if "claude_token_file" in conf and not (isinstance(conf["claude_token_file"], str) and conf["claude_token_file"].startswith("/")):
@@ -624,7 +654,17 @@ class VmJobs:
                 key = f.read().strip()
         except OSError:
             return {}
-        return {"tailnet": {"key": key, "hostname": VJ.tailnet_host(sid)}} if key else {}
+        if not key:
+            return {}
+        hosts = self.conf.get("ssh_hosts")
+        return {"tailnet": {"key": key, "hostname": VJ.tailnet_host(sid), **({"hosts": hosts} if hosts else {})}}
+
+    def hosts_key(self) -> str:
+        """The public line of the job VMs' key for vm.ssh_hosts (made by the worker on first ask)."""
+        r = self.runner.executor("vm_key", {"hosts": True}, Ctx(cwd="/", timeout=60))
+        if not r.ok:
+            raise VmError(r.text)
+        return json.loads(r.text)["public"]
 
     def create_repo(self, sid: str, name: str, description: str = "") -> tuple[bool, str]:
         """A new private GitHub repo for job `sid` (its coordinator), pushable from its VM through the proxy with the grant it

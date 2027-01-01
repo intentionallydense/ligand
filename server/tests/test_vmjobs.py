@@ -584,6 +584,81 @@ class Tailnet(Base):
             VJS.check_config({**CONF, "tailscale_key_file": "relative/path"})
 
 
+class SshHosts(Base):
+    """vm.ssh_hosts (01-01): job VMs get one ligand-made key and `ssh spark`; only the public side ever leaves the worker."""
+    HOSTS = [{"name": "spark", "host": "spark-5bb2", "user": "jobs", "host_key": "ssh-ed25519 " + "A" * 68}]
+
+    def test_hosts_ride_with_the_tailnet_key(self):
+        kf = os.path.join(self.tmp, "ts.key")
+        with open(kf, "w") as f:
+            f.write("tskey-auth-SECRETxyz\n")
+        self.mgr.conf = {**self.mgr.conf, "tailscale_key_file": kf, "ssh_hosts": self.HOSTS}
+        code, s = self.vm_session()
+        self.assertEqual(code, 201, s)
+        _, att = next(c for c in self.worker_calls if c[0] == "vm_attach")
+        self.assertEqual(att["tailnet"]["hosts"], self.HOSTS)
+
+    def test_config(self):
+        ok = {**CONF, "tailscale_key_file": "/k"}
+        VJS.check_config({**ok, "ssh_hosts": self.HOSTS})
+        VJS.check_config({**ok, "ssh_hosts": [{"name": "spark", "host": "100.107.196.38", "user": "jobs"}]})
+        for bad in ([], [{"name": "spark", "host": "h", "user": "jobs; rm"}], [{"name": "Spark!", "host": "h", "user": "u"}],
+                    [{"name": "s", "host": "h", "user": "u", "host_key": "spark-5bb2 ssh-ed25519 AAAA"}],
+                    [{"name": "s", "host": "h", "user": "u", "extra": 1}], self.HOSTS * 2):
+            with self.assertRaises(ValueError, msg=bad):
+                VJS.check_config({**ok, "ssh_hosts": bad})
+        with self.assertRaises(ValueError):
+            VJS.check_config({**CONF, "ssh_hosts": self.HOSTS})   # no tailnet
+
+
+class SshHostsWorker(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(__import__("tempfile").mkdtemp(prefix="ligand-vmh-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_key_on_stdin_config_and_pinned_host(self):
+        key = os.path.join(self.tmp, "id_hosts")
+        with open(key, "w") as f:
+            f.write("-----BEGIN OPENSSH PRIVATE KEY-----\nPRIVATEbits\n-----END OPENSSH PRIVATE KEY-----\n")
+        calls = []
+
+        def run(argv, input=None, **kw):
+            calls.append((argv, input))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        vm = {"host": "192.0.2.7", "key": "/k", "known_hosts": "/kh", "control": "/c", "python": "python3"}
+        self.assertIsNone(VJ.give_hosts(vm, SshHosts.HOSTS, key, run))
+        argv, script = calls[0]
+        self.assertNotIn("PRIVATEbits", " ".join(argv))
+        self.assertIn("PRIVATEbits", script)
+        self.assertIn("Host spark\n  HostName spark-5bb2\n  User jobs\n", script)
+        self.assertIn("StrictHostKeyChecking yes", script)
+        self.assertIn("spark-5bb2 ssh-ed25519 AAAA", script)
+        # the script itself runs: a real bash, with /root/.ssh swapped for a temp dir
+        home = os.path.join(self.tmp, "root")
+        local = script.replace("/root/.ssh", home + "/.ssh")
+        for _ in range(2):   # twice: the block is replaced, not doubled
+            r = subprocess.run(["bash", "-c", local], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        with open(home + "/.ssh/config") as f:
+            conf = f.read()
+        self.assertEqual(conf.count("Host spark"), 1)
+        self.assertEqual(oct(os.stat(home + "/.ssh/ligand_hosts").st_mode & 0o777), "0o600")
+        with open(home + "/.ssh/known_hosts_ligand") as f:
+            self.assertEqual(f.read(), "spark-5bb2 ssh-ed25519 " + "A" * 68 + "\n")
+
+    def test_not_joined_no_hosts(self):
+        calls = []
+
+        def run(argv, input=None, **kw):
+            calls.append((argv, input))
+            return subprocess.CompletedProcess(argv, 1, "", "nope")
+        vm = {"host": "192.0.2.7", "key": "/k", "known_hosts": "/kh", "control": "/c", "python": "python3"}
+        VJ._join(vm, {"key": "k", "hostname": "job-1", "hosts": SshHosts.HOSTS}, run)
+        self.assertIn("exit 1", vm["tailnet"])
+        self.assertNotIn("ssh_hosts", vm)
+        self.assertEqual(len(calls), 1)
+
+
 class TailnetWorker(unittest.TestCase):
     def run_fake(self, rc=0, err=""):
         calls = []
