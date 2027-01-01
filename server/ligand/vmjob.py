@@ -93,6 +93,38 @@ def ssh_run(vm: dict, command: str, env: dict | None = None, run=subprocess.run,
     return run(argv, input=script, capture_output=True, text=True, check=check, timeout=timeout)
 
 
+TS_KEY = "/run/ligand-ts.key"
+
+
+def join_tailnet(vm: dict, tailnet: dict, run=subprocess.run, reauth: bool = False) -> str | None:
+    """The VM joins Sylvia's tailnet as a tag:job node (01-01; the key is reusable, ephemeral, pre-approved and tagged, so
+    the node gets only what tag:job may reach and leaves the tailnet when the VM is gone). The key goes in on stdin to a
+    root-only file that `tailscale up` reads (`--auth-key=file:`), never an argv, and is removed right after. Best effort:
+    a job without the tailnet still works, so this returns an error text instead of raising."""
+    key, host = tailnet.get("key") or "", tailnet.get("hostname") or ""
+    if not key or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", host):
+        return "no key or a bad hostname"
+    script = (f"umask 077; cat > {TS_KEY} <<'LIGAND_TS_KEY'\n{key}\nLIGAND_TS_KEY\n"
+              "command -v tailscale >/dev/null || (command -v curl >/dev/null || (apt-get -qq update && apt-get -qq install -y curl >/dev/null); "
+              "curl -fsSL https://tailscale.com/install.sh | sh >/tmp/tailscale-install.log 2>&1); "
+              "systemctl enable --now tailscaled >/dev/null 2>&1; "
+              f"tailscale up --auth-key=file:{TS_KEY} --hostname={host}{' --force-reauth' if reauth else ''} --timeout=90s; e=$?; "
+              f"rm -f {TS_KEY}; exit $e")
+    try:
+        r = ssh_run(vm, script, run=run, check=False, timeout=400)
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"tailscale: {e}"
+    if r.returncode:
+        err = (r.stderr if isinstance(r.stderr, str) else "") or ""
+        return f"tailscale up failed (exit {r.returncode}): {err.strip()[-300:]}".replace(key, "[key]")
+    return None
+
+
+def tailnet_host(job: str) -> str:
+    """job-<...>: the VM's name on the tailnet (lowercase, [a-z0-9-], at most 63)."""
+    return ("job-" + re.sub(r"[^a-z0-9-]", "-", job.lower().removeprefix("ses_")))[:63].rstrip("-")
+
+
 def push_package(vm: dict, run=subprocess.run) -> None:
     """The worker's own ligand package to /opt/ligand on the VM (what VmRunner runs there), as a tar over the master."""
     from .sandbox import PKG_ROOT
@@ -220,7 +252,7 @@ def reattach(vm: dict, *, lport: int, env: dict, rport: int = RPORT, run=subproc
 
 def attach(host: str, job: str, *, lport: int, repo_url: str, branch: str, root: str, env: dict, key: str,
            base: str | None = None, rport: int = RPORT, run=subprocess.run, sleep=time.sleep, cancelled=lambda: False,
-           tries: int = SSH_TRIES, agents: list | None = None) -> dict:
+           tries: int = SSH_TRIES, agents: list | None = None, tailnet: dict | None = None) -> dict:
     """Worker side, after the server made the VM and the grant: everything up to a VM that tool calls can use. Returns
     the `vm` dict for the sandbox spec (vm.VmRunner): paths only, no secrets. Raises on failure (the server deletes the VM).
     env: the grant's vm_env + git_env, written to the VM's env file and used for the clone; never put in an argv."""
@@ -242,12 +274,14 @@ def attach(host: str, job: str, *, lport: int, repo_url: str, branch: str, root:
     vm["env_file"] = ENV_FILE
     if agents:
         install_agents(vm, agents, run)
+    if tailnet:
+        vm["tailnet"] = join_tailnet(vm, tailnet, run) or "joined"
     return vm
 
 
 def restore(host: str, job: str, *, lport: int, env: dict, key: str, base: str | None = None, rport: int = RPORT,
             run=subprocess.run, sleep=time.sleep, cancelled=lambda: False, tries: int = SSH_TRIES,
-            agents: list | None = None) -> dict:
+            agents: list | None = None, tailnet: dict | None = None) -> dict:
     """Worker side, a sleeping job woken: a new VM made from its snapshot (new address, same disk: the checkout, its
     commits and uncommitted work, whatever was installed). Like attach, without the clone. Returns the `vm` dict."""
     base = base or VM_DIR
@@ -261,6 +295,8 @@ def restore(host: str, job: str, *, lport: int, env: dict, key: str, base: str |
     vm["env_file"] = ENV_FILE
     if agents:
         install_agents(vm, agents, run)
+    if tailnet:   # the snapshot's node was ephemeral and is gone: a new login
+        vm["tailnet"] = join_tailnet(vm, tailnet, run, reauth=True) or "joined"
     return vm
 
 
@@ -284,6 +320,11 @@ def detach(vm: dict, root: str, branch: str, push: bool = True, run=subprocess.r
                 out["error"] = ((r.stderr or "") if isinstance(r.stderr, str) else "").strip()[-500:] or \
                     f"git push failed (exit {r.returncode})"
     finally:
+        if vm.get("host") and vm.get("tailnet") == "joined":   # off the tailnet now, not when the ephemeral node times out
+            try:
+                ssh_run(vm, "tailscale logout >/dev/null 2>&1; true", run=run, check=False, timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                pass
         if vm.get("control"):
             a = V.ssh_argv(vm)
             run(a[:-2] + ["-O", "exit", a[-2]], capture_output=True, timeout=30)
@@ -304,12 +345,12 @@ def vm_key(ctx: T.Ctx) -> T.ToolResult:
 
 
 def vm_attach(ctx: T.Ctx, host: str, job: str, lport: int, repo_url: str, branch: str, root: str, env: dict,
-              rport: int = RPORT, agents: list | None = None) -> T.ToolResult:
+              rport: int = RPORT, agents: list | None = None, tailnet: dict | None = None) -> T.ToolResult:
     """attach() as the session user; the answer is the `vm` dict for the placement (no secrets)."""
     try:
         key, _ = ensure_key()
         vm = attach(host, job, lport=lport, repo_url=repo_url, branch=branch, root=root, env=env, key=key, rport=rport,
-                    cancelled=ctx.cancelled, agents=agents)
+                    cancelled=ctx.cancelled, agents=agents, tailnet=tailnet)
     except subprocess.CalledProcessError as e:
         err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
         return T.ToolResult(False, f"VM setup failed (exit {e.returncode}): {err.strip()[-500:] or 'no output'}", "error")
@@ -337,11 +378,12 @@ def vm_reattach(ctx: T.Ctx, vm: dict, lport: int, env: dict, rport: int = RPORT,
 
 
 def vm_restore(ctx: T.Ctx, host: str, job: str, lport: int, env: dict, rport: int = RPORT,
-               agents: list | None = None) -> T.ToolResult:
+               agents: list | None = None, tailnet: dict | None = None) -> T.ToolResult:
     """restore() as the session user; the answer is the new `vm` dict."""
     try:
         key, _ = ensure_key()
-        vm = restore(host, job, lport=lport, env=env, key=key, rport=rport, cancelled=ctx.cancelled, agents=agents)
+        vm = restore(host, job, lport=lport, env=env, key=key, rport=rport, cancelled=ctx.cancelled, agents=agents,
+                     tailnet=tailnet)
     except subprocess.CalledProcessError as e:
         err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
         return T.ToolResult(False, f"VM wake failed (exit {e.returncode}): {err.strip()[-500:] or 'no output'}", "error")

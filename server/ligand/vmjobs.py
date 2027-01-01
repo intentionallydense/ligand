@@ -29,9 +29,9 @@ DEFAULTS = {"image": "debian-13", "server_type": "cx23", "location": "nbg1", "ho
             "server_types": ["cx23", "cx33", "cx43", "cx53"]}   # what a job may pick (Sylvia 12-31: bigger boxes for Lean)
 ATTACH_SECONDS = 600     # wait for ssh (≤ 3 min) + package + apt git + clone
 DETACH_SECONDS = 600
-VM_KEYS = ("host", "key", "known_hosts", "control", "env_file", "python")   # what the placement keeps: no secrets
+VM_KEYS = ("host", "key", "known_hosts", "control", "env_file", "python", "tailnet")   # tailnet: "joined" or why not   # what the placement keeps: no secrets
 KEYS = ("hcloud_token_file", "github_token_file", "claude_token_file", "image", "server_type", "location", "hours",
-        "proxy_port", "server_types", "idle_minutes", "repo_owner")
+        "proxy_port", "server_types", "idle_minutes", "repo_owner", "tailscale_key_file")
 AGENT_BACKENDS = ("claude-code", "agy")   # backends that run their own tools, on the VM (docs/backends.md, "On a VM")
 
 
@@ -53,6 +53,8 @@ def check_config(conf) -> dict:
     for k in ("hcloud_token_file", "github_token_file"):
         if not isinstance(conf.get(k), str) or not conf[k].startswith("/"):
             raise ValueError(f"config vm.{k} must be an absolute path")
+    if "tailscale_key_file" in conf and not (isinstance(conf["tailscale_key_file"], str) and conf["tailscale_key_file"].startswith("/")):
+        raise ValueError("config vm.tailscale_key_file must be an absolute path (a tag:job auth key: reusable, ephemeral, pre-approved)")
     if "repo_owner" in conf and not (isinstance(conf["repo_owner"], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", conf["repo_owner"])):
         raise ValueError("config vm.repo_owner must be a GitHub org name (where create_repo makes repos; default: the token's own account)")
     if "claude_token_file" in conf and not (isinstance(conf["claude_token_file"], str) and conf["claude_token_file"].startswith("/")):
@@ -255,7 +257,7 @@ class VmJobs:
             env = {**grant.vm_env(), **VJ.git_env(grant.git_credential_helper()), **extra}
             r = self.runner.executor("vm_attach", {"host": server["host"], "job": sid, "lport": proxy.port,
                                                    "repo_url": grant.remote_url(), "branch": branch, "root": root,
-                                                   "env": env, "rport": VJ.RPORT,
+                                                   "env": env, "rport": VJ.RPORT, **self._tailnet(sid),
                                                    **({"agents": [backend]} if backend in AGENT_BACKENDS else {})},
                                      Ctx(cwd="/", timeout=ATTACH_SECONDS))
             if not r.ok:
@@ -441,7 +443,7 @@ class VmJobs:
                                 ttl_s=float(self.conf["hours"]) * 3600, rport=VJ.RPORT, extra_repos=pl.get("repos") or ())
             agents = self.vm_agents(pl)
             env = {**grant.vm_env(), **VJ.git_env(grant.git_credential_helper()), **self.agents_env(agents)}
-            rr = self.runner.executor("vm_restore", {"host": server["host"], "job": sid, "lport": proxy.port, "env": env,
+            rr = self.runner.executor("vm_restore", {"host": server["host"], "job": sid, "lport": proxy.port, "env": env, **self._tailnet(sid),
                                                      "rport": VJ.RPORT, **({"agents": agents} if agents else {})},
                                       Ctx(cwd="/", timeout=ATTACH_SECONDS))
             if not rr.ok:
@@ -610,6 +612,20 @@ class VmJobs:
                 for c in crew:
                     r.held.pop(c, None)
 
+    def _tailnet(self, sid: str) -> dict:
+        """{"tailnet": {key, hostname}} for vm_attach / vm_restore when config vm.tailscale_key_file is set, else {}.
+        Read per VM, so a new key in sops works after the next switch without more. The key crosses to the worker in
+        the request, like the git grant, and is never stored or logged."""
+        path = self.conf.get("tailscale_key_file")
+        if not path:
+            return {}
+        try:
+            with open(path) as f:
+                key = f.read().strip()
+        except OSError:
+            return {}
+        return {"tailnet": {"key": key, "hostname": VJ.tailnet_host(sid)}} if key else {}
+
     def create_repo(self, sid: str, name: str, description: str = "") -> tuple[bool, str]:
         """A new private GitHub repo for job `sid` (its coordinator), pushable from its VM through the proxy with the grant it
         already has: any branch, no tags, no deletes (Sylvia 01-01). At most REPOS_MAX per job. (ok, text for the agent)."""
@@ -659,7 +675,9 @@ class VmJobs:
             cur = self.runner.store.session(sid) or {}
             cpl = cur.get("placement") or {}
             self.runner.store.update_session(sid, {"placement": {**cpl, "repos": list(cpl.get("repos") or []) + [full]}})
-            added = self.proxy().add_repo(gid, full)
+            with self.lock:   # _attach may have rotated the grant while GitHub answered (Mica 01-01): widen the live one
+                gid = self.grants.get(sid)
+            added = bool(gid) and self.proxy().add_repo(gid, full)
         self.runner.store.emit("vm.repo_created", {"session": sid, "repo": full})
         remote = f"http://127.0.0.1:{VJ.RPORT}/git/{full}.git"
         return True, (f"Created the private repo {full} (https://github.com/{full}). Push from this VM with:\n"
@@ -673,7 +691,8 @@ class VmJobs:
         req = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body is not None else None, headers={
             "Authorization": f"Bearer {key}", "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ligand", "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=30) as r:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), CP._NoRedirect)   # no env proxy, no redirect
+        with opener.open(req, timeout=30) as r:                                                  # carries the token
             return json.loads(r.read().decode("utf-8"))
 
     def vm_gone(self, sid: str) -> bool:

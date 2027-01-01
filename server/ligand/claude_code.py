@@ -247,6 +247,7 @@ class Driver:
                     return False
                 state["sent"] += 1
             self._cc(sid, seen=items[-1]["seq"])
+            r.saw[sid] = items[-1]["seq"]   # loop.py's turn end: a steer after this and not given to it starts a turn (Mica 01-01)
             return True
 
         if not send(new):

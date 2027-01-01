@@ -562,6 +562,63 @@ class CreateRepo(Base):
             VJS.check_config({**CONF, "repo_owner": "bad/owner"})
 
 
+class Tailnet(Base):
+    """tag:job join (01-01): the key crosses in the request only, never into the session, events or an argv."""
+    def test_attach_passes_the_key_and_keeps_nothing_of_it(self):
+        kf = os.path.join(self.tmp, "ts.key")
+        with open(kf, "w") as f:
+            f.write("tskey-auth-SECRETxyz\n")
+        self.mgr.conf = {**self.mgr.conf, "tailscale_key_file": kf}
+        code, s = self.vm_session()
+        self.assertEqual(code, 201, s)
+        _, att = next(c for c in self.worker_calls if c[0] == "vm_attach")
+        self.assertEqual(att["tailnet"], {"key": "tskey-auth-SECRETxyz", "hostname": VJ.tailnet_host(s["id"])})
+        self.assertNotIn("SECRETxyz", json.dumps(self.store.session(s["id"])))
+        self.assertNotIn("SECRETxyz", json.dumps(list(self.store.events_after(0, limit=100000)), default=str))
+
+    def test_no_key_file_no_join(self):
+        code, s = self.vm_session()
+        _, att = next(c for c in self.worker_calls if c[0] == "vm_attach")
+        self.assertNotIn("tailnet", att)
+        with self.assertRaises(ValueError):
+            VJS.check_config({**CONF, "tailscale_key_file": "relative/path"})
+
+
+class TailnetWorker(unittest.TestCase):
+    def run_fake(self, rc=0, err=""):
+        calls = []
+
+        def run(argv, input=None, **kw):
+            calls.append((argv, input))
+            return subprocess.CompletedProcess(argv, rc, "", err)
+        return calls, run
+
+    def test_key_on_stdin_only_and_removed(self):
+        calls, run = self.run_fake()
+        vm = {"host": "192.0.2.7", "key": "/k", "known_hosts": "/kh", "control": "/c", "python": "python3"}
+        self.assertIsNone(VJ.join_tailnet(vm, {"key": "tskey-auth-SECRET", "hostname": "job-01abc"}, run))
+        argv, script = calls[0]
+        self.assertNotIn("SECRET", " ".join(argv))
+        self.assertIn("tskey-auth-SECRET", script)
+        self.assertIn("--auth-key=file:/run/ligand-ts.key", script)
+        self.assertIn("rm -f /run/ligand-ts.key", script)
+        self.assertNotIn("--force-reauth", script)
+        VJ.join_tailnet(vm, {"key": "k", "hostname": "job-01abc"}, run, reauth=True)
+        self.assertIn("--force-reauth", calls[-1][1])
+
+    def test_failure_is_reported_without_the_key(self):
+        calls, run = self.run_fake(rc=1, err="backend error: invalid key tskey-auth-SECRET")
+        vm = {"host": "192.0.2.7", "key": "/k", "known_hosts": "/kh", "control": "/c", "python": "python3"}
+        why = VJ.join_tailnet(vm, {"key": "tskey-auth-SECRET", "hostname": "job-01abc"}, run)
+        self.assertIn("exit 1", why)
+        self.assertNotIn("SECRET", why)
+        self.assertEqual(VJ.join_tailnet(vm, {"key": "k", "hostname": "Bad_Host"}, run), "no key or a bad hostname")
+
+    def test_hostname(self):
+        self.assertEqual(VJ.tailnet_host("ses_01MB7ABC"), "job-01mb7abc")
+        self.assertLessEqual(len(VJ.tailnet_host("ses_" + "x" * 100)), 63)
+
+
 class WorkerSide(unittest.TestCase):
     def setUp(self):
         self.tmp = os.path.realpath(__import__("tempfile").mkdtemp(prefix="ligand-vmw-"))

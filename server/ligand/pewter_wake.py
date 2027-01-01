@@ -657,8 +657,10 @@ class Wake:
         vmj = getattr(self.runner, "vmjobs", None)
         if vmj is None:
             return T.ToolResult(False, "VM jobs aren't set up on this ligand", "not set up")
+        job = self.store.setting(JOB.format(id=coord))
+        if not isinstance(job, dict) or not job.get("room") or not job.get("thread"):   # (Mica 01-01) only #jobs jobs: the
+            return T.ToolResult(False, "create_repo works only in a #jobs VM job", "not a #jobs job")   # thread sees it
         ok, text = vmj.create_repo(coord, name, description or "")
-        job = self.store.setting(JOB.format(id=coord)) or {}
         pw = getattr(self.runner, "pewter", None)
         if ok and pw is not None and job.get("room") and job.get("thread"):   # the people in the thread see it, whatever the agent says
             repo = ((self.store.session(coord) or {}).get("placement") or {}).get("repos", [""])[-1]

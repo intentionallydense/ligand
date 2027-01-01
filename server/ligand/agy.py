@@ -427,6 +427,7 @@ class Driver:
         text = "\n\n".join(t for t in (_input_text(i) for i in items) if t.strip())
         if not text:
             self._agy(sid, seen=items[-1]["seq"])
+            r.saw[sid] = items[-1]["seq"]
             return True
         if not (session.get("agy") or {}).get("seen"):   # config agent_preamble, once, before the first prompt
             pre = r.agent_preamble()
@@ -442,6 +443,7 @@ class Driver:
             r.failed[sid] = "error"
             return False
         self._agy(sid, seen=items[-1]["seq"])
+        r.saw[sid] = items[-1]["seq"]   # see claude_code.send: a later steer isn't stranded
         state = {"calls": {}, "done_calls": set(), "messages": {}, "msg_lead": {}, "thoughts": {}, "stray": [],
                  "model": session["model"], "turn_usage": None, "done": None, "error": None, "write_failed": False}
         interrupted_at, got = None, {}

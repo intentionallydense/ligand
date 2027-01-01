@@ -253,10 +253,12 @@ class Grant:
 
     def for_repo(self, repo: str) -> Grant | None:
         """This grant as it applies to `repo`: itself, a copy for one of its own new repos, or None."""
-        if repo == self.repo:
+        low = repo.lower()   # GitHub names are case-insensitive (Mica 01-01): the grant's own repo is checked first, so a
+        if low == self.repo.lower():   # case variant of it can never pick up the wide new-repo prefix
             return self
-        if repo in self.extra_repos:
-            return replace(self, repo=repo, branch_prefix=NEW_REPO_PREFIX, allow_delete=False, extra_repos=())
+        for x in self.extra_repos:
+            if x.lower() == low:   # upstream gets the name as GitHub gave it
+                return replace(self, repo=x, branch_prefix=NEW_REPO_PREFIX, allow_delete=False, extra_repos=())
         return None
 
     def expired(self, now: float | None = None) -> bool:
@@ -564,7 +566,11 @@ class CredProxy:
         extra_repos: tuple[str, ...] | list[str] = (),
     ) -> Grant:
         norm_repo = normalize_repo(repo)
-        extras = tuple(dict.fromkeys(normalize_repo(r) for r in extra_repos if normalize_repo(r) != norm_repo))
+        extras: tuple[str, ...] = ()
+        for r in extra_repos:
+            n = normalize_repo(r)
+            if n.lower() != norm_repo.lower() and n.lower() not in {x.lower() for x in extras}:
+                extras += (n,)
         if ttl_s <= 0:
             raise ValueError("ttl_s must be positive")
         prefix = "" if branch_prefix is None else str(branch_prefix)
@@ -594,7 +600,7 @@ class CredProxy:
             g = self._grants.get(gid)
             if g is None or g.expired():
                 return False
-            if norm != g.repo and norm not in g.extra_repos:
+            if norm.lower() != g.repo.lower() and norm.lower() not in {x.lower() for x in g.extra_repos}:
                 self._grants[gid] = replace(g, extra_repos=g.extra_repos + (norm,))
             return True
 

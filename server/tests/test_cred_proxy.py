@@ -253,6 +253,23 @@ class RefGuardUnitTests(unittest.TestCase):
             CP.check_receive_pack_refs(b"00010000")
 
 
+class GrantScopeTests(unittest.TestCase):
+    def test_repo_names_match_without_case_and_the_own_repo_never_widens(self):   # Mica 01-01
+        g = CP.Grant(id="a" * 12, token="t", repo="Owner/Widget", branch_prefix="refs/heads/ligand/x", expires_at=1e18,
+                     extra_repos=("owner/Fresh",))
+        self.assertIs(g.for_repo("owner/widget"), g)
+        self.assertEqual(g.for_repo("OWNER/WIDGET").branch_prefix, "refs/heads/ligand/x")
+        f = g.for_repo("owner/fresh")
+        self.assertEqual((f.repo, f.branch_prefix, f.allow_delete), ("owner/Fresh", "refs/heads/", False))
+        self.assertIsNone(g.for_repo("owner/other"))
+        with CP.CredProxy(upstream_auth="") as p:
+            gr = p.grant("Owner/Widget", extra_repos=["owner/widget", "owner/FRESH", "owner/fresh"])
+            self.assertEqual(gr.extra_repos, ("owner/FRESH",))          # its own repo in any case is never an extra
+            self.assertTrue(p.add_repo(gr.id, "OWNER/WIDGET"))
+            self.assertEqual(p._grants[gr.id].extra_repos, ("owner/FRESH",))
+            self.assertEqual(p._grants[gr.id].for_repo("owner/widget").branch_prefix, "refs/heads/ligand/")
+
+
 class ProtocolHardeningTests(unittest.TestCase):
     def test_non_loopback_bind_refused_by_default(self):
         with self.assertRaises(ValueError):
