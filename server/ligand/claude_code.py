@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import sys
 import threading
 import time
 
@@ -169,9 +170,17 @@ class Driver:
 
     def _cc(self, sid: str, **patch) -> dict:
         st = self.runner.store
-        cc = {**(st.session(sid).get("cc") or {}), **patch}
-        st.update_session(sid, {"cc": cc})
+        with st.lock:   # read and write in one step: stop() (another thread) and the turn's poll both patch it
+            old = st.session(sid).get("cc") or {}
+            cc = {**old, **patch}
+            if cc != old:   # the poll gives the same offset 4 times a second while Claude Code thinks: no event for that
+                st.update_session(sid, {"cc": cc})
         return cc
+
+    def _pending_now(self, sid: str) -> list[dict]:
+        """pending() of the session as it is now, reading only the items after the last one given (not the whole history)."""
+        s = self.runner.store.session(sid)
+        return self.pending(s, self.runner.store.items(sid, after=(s.get("cc") or {}).get("seen", 0)))
 
     def _alive(self, sid: str) -> bool:
         cc = self.runner.store.session(sid).get("cc") or {}
@@ -227,7 +236,7 @@ class Driver:
                         "the Claude Code backend doesn't run in sandboxed sessions yet"})
             r.failed[sid] = "error"
             return
-        new = self.pending(session, st.items(sid))
+        new = self._pending_now(sid)
         if not new:
             return
         jid, err = self._ensure(session)
@@ -290,7 +299,7 @@ class Driver:
             if got["state"] != "running" and not got.get("more"):
                 break
             if not cancel.is_set() and state["result"] is None:   # people wrote while it worked: give it to Claude Code now, it reads them in order
-                late = self.pending(st.session(sid), st.items(sid))
+                late = self._pending_now(sid)
                 if late and not send(late):
                     st.add_item(sid, turn["id"], agent, "notice", {"kind": "info", "text":
                                 "could not pass a new message to Claude Code; it was stopped and resumes next turn"})
@@ -328,8 +337,8 @@ class Driver:
                 "session": sid, "turn": turn["id"], "kind": "turn", "model": state["model"], "connection": "claude-code",
                 "started": started, "ended": now(), "finish": res.get("subtype"), **U.normalize(_cc_usage(res.get("usage"))),
                 "cost_usd": res.get("total_cost_usd"), "num_turns": res.get("num_turns")})
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            print(f"ligand: usage of a Claude Code turn not recorded ({sid}): {type(e).__name__}: {e}", file=sys.stderr, flush=True)
 
     def _line(self, session: dict, turn: dict, line: str, state: dict) -> None:
         st, sid, agent = self.runner.store, session["id"], session["agent"]

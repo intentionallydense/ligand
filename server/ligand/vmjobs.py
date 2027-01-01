@@ -155,6 +155,7 @@ class VmJobs:
         self.grants: dict[str, str] = {}      # session -> grant id (in memory: a restarted server has no grants)
         self.finishing: set[str] = set()
         self._heal_locks: dict[str, threading.Lock] = {}
+        self._agent_locks: dict[str, threading.Lock] = {}   # coordinator -> add_agent: one install on its VM at a time
         self._heal_tried: dict[str, float] = {}   # coordinator -> when a turn last tried to connect (monotonic)
         self.last_active: dict[str, float] = {}   # coordinator -> when a crew turn last started or ran (monotonic)
         self._idle_thread = None
@@ -224,21 +225,31 @@ class VmJobs:
         Recorded in the coordinator's placement so a reattach or wake installs and logs it in again."""
         if backend not in AGENT_BACKENDS:
             return None
-        s = self.runner.store.session(sid) or {}
-        pl = s.get("placement") or {}
-        if backend in self.vm_agents(pl):
+        with self.lock:
+            lk = self._agent_locks.setdefault(sid, threading.Lock())
+        with lk:   # two spawn_peer calls of one reply must not both install it (two installers on one VM), nor both record it
+            s = self.runner.store.session(sid) or {}
+            pl = s.get("placement") or {}
+            if backend in self.vm_agents(pl):
+                return None
+            try:
+                env = self.agent_env(backend)
+            except VmError as e:
+                return str(e)
+            rr = self.runner.executor("vm_add_agents", {"vm": pl["vm"], "agents": [backend], "env": env}, Ctx(cwd="/", timeout=ATTACH_SECONDS))
+            if not rr.ok:
+                return rr.text[:300]
+            self._placement(sid, lambda cur: {**cur, "agents_extra": list(dict.fromkeys([*(cur.get("agents_extra") or []), backend]))})
             return None
-        try:
-            env = self.agent_env(backend)
-        except VmError as e:
-            return str(e)
-        rr = self.runner.executor("vm_add_agents", {"vm": pl["vm"], "agents": [backend], "env": env}, Ctx(cwd="/", timeout=ATTACH_SECONDS))
-        if not rr.ok:
-            return rr.text[:300]
-        s = self.runner.store.session(sid) or {}
-        pl = s.get("placement") or {}
-        self.runner.store.update_session(sid, {"placement": {**pl, "agents_extra": [*(pl.get("agents_extra") or []), backend]}})
-        return None
+
+    def _placement(self, sid: str, change, actor: str | None = None) -> dict:
+        """Store change(the session's placement as it is now), read and written in one step. What a slow step (an install,
+        a snapshot, a resize: minutes) read before it began may be stale by its end: writing that back would drop what
+        another thread put there meanwhile (create_repo's `repos`, add_agent's `agents_extra`)."""
+        st = self.runner.store
+        with st.lock:
+            cur = (st.session(sid) or {}).get("placement") or {}
+            return st.update_session(sid, {"placement": change(cur)}, actor=actor)
 
     def agent_env(self, backend: str) -> dict:
         """What a cc / agy session's VM needs in its env file. Claude Code: its setup-token (config vm.claude_token_file,
@@ -436,10 +447,10 @@ class VmJobs:
                 self._proxy.revoke(gid)
             t = time.time()
             spent = float(pl.get("cost_before_eur") or 0) + VJ.cost(pl.get("server_type") or "", pl.get("started") or t, t)
-            r.store.update_session(sid, {"placement": {
-                **pl, "server_id": None, "image_id": image, "cost_before_eur": round(spent, 4), "started": None,   # (Mica: finish while asleep counted the sleep)
+            self._placement(sid, lambda cur: {
+                **cur, "server_id": None, "image_id": image, "cost_before_eur": round(spent, 4), "started": None,   # (Mica: finish while asleep counted the sleep)
                 "vm": {k: v for k, v in vm.items() if k in VM_KEYS and k != "host"} | {"state": "sleeping", "slept_at": now(),
-                                                                                       "pushed": out.get("pushed")}}},
+                                                                                       "pushed": out.get("pushed")}},
                 actor=by)
             for hook in getattr(r, "vm_resize_hooks", ()):   # the #jobs card: "asleep"
                 try:
@@ -487,10 +498,10 @@ class VmJobs:
         with self.lock:
             self.grants[sid] = grant.id
         image = pl["image_id"]
-        self.runner.store.update_session(sid, {"placement": {
-            **{k: v for k, v in pl.items() if k != "image_id"}, "server_id": server["id"], "started": time.time(),
+        self._placement(sid, lambda cur: {
+            **{k: v for k, v in cur.items() if k != "image_id"}, "server_id": server["id"], "started": time.time(),
             "vm": {k: vm[k] for k in VM_KEYS if k in vm} | {"state": "running"},
-            "woken": [*(pl.get("woken") or []), now()][-20:]}})
+            "woken": [*(cur.get("woken") or []), now()][-20:]})
         try:
             V.delete_image(self.api, image)
         except Exception:  # noqa: BLE001 - a leftover snapshot costs ~1 ct/month; finish deletes what it knows of
@@ -545,12 +556,20 @@ class VmJobs:
             return
 
         def loop():
+            said = None
             while not getattr(self.runner.store, "closing", threading.Event()).is_set():
                 time.sleep(every)
                 try:
                     self.idle_check()
-                except Exception:  # noqa: BLE001
-                    pass
+                    said = None
+                except Exception as e:  # noqa: BLE001 - the next round tries again; on the record, once for each
+                    why = f"{type(e).__name__}: {e}"[:300]   # kind of trouble: while this fails no idle VM sleeps, and each costs
+                    if why != said:
+                        said = why
+                        try:
+                            self.runner.store.emit("vm.idle_check_failed", {"error": why})
+                        except Exception:  # noqa: BLE001 - what broke the check (the database) can break this, too
+                            pass
         self._idle_thread = threading.Thread(target=loop, name="vm-idle", daemon=True)
         self._idle_thread.start()
 
@@ -627,10 +646,10 @@ class VmJobs:
             t = time.time()
             spent = float(pl.get("cost_before_eur") or 0) + VJ.cost(old, pl.get("started") or t, t)
             if now_type != old:
-                r.store.update_session(sid, {"placement": {**pl, "server_type": now_type, "started": t,
-                                                           "cost_before_eur": round(spent, 4),
-                                                           "resized": [*(pl.get("resized") or []),
-                                                                       {"at": now(), "from": old, "to": now_type, "by": by}]}})
+                self._placement(sid, lambda cur: {**cur, "server_type": now_type, "started": t,
+                                                  "cost_before_eur": round(spent, 4),
+                                                  "resized": [*(cur.get("resized") or []),
+                                                              {"at": now(), "from": old, "to": now_type, "by": by}]})
             for hook in getattr(r, "vm_resize_hooks", ()):   # Pewter's #jobs card (pewter_wake.Wake.vm_resized)
                 try:
                     hook(sid)
@@ -712,9 +731,7 @@ class VmJobs:
                 full = CP.normalize_repo(full)
             except ValueError:
                 return False, f"GitHub answered without a usable repo name ({full!r})"
-            cur = self.runner.store.session(sid) or {}
-            cpl = cur.get("placement") or {}
-            self.runner.store.update_session(sid, {"placement": {**cpl, "repos": list(cpl.get("repos") or []) + [full]}})
+            self._placement(sid, lambda cur: {**cur, "repos": list(cur.get("repos") or []) + [full]})
             with self.lock:   # _attach may have rotated the grant while GitHub answered (Mica 01-01): widen the live one
                 gid = self.grants.get(sid)
             added = bool(gid) and self.proxy().add_repo(gid, full)
@@ -757,8 +774,7 @@ class VmJobs:
                 return False
         except Exception:  # noqa: BLE001 - can't tell: let the turn try
             return False
-        self.runner.store.update_session(sid, {"placement": {**pl, "vm": {**vm, "state": "deleted", "deleted_at": now(),
-                                                                          "reaped": True}}})
+        self._placement(sid, lambda cur: {**cur, "vm": {**vm, "state": "deleted", "deleted_at": now(), "reaped": True}})
         with self.lock:
             gid = self.grants.pop(sid, None)
         if gid:
@@ -791,6 +807,7 @@ class VmJobs:
             if sid in self.finishing:
                 return {"finished": False, "error": "this VM job is being finished already", "reason": "busy"}
             self.finishing.add(sid)
+        gone_now = False
         try:
             s = self.runner.store.session(sid)
             if not is_vm(s):
@@ -832,7 +849,8 @@ class VmJobs:
                 gone = {"state": "deleted", "deleted_at": now(), "pushed": out.get("pushed"),
                         "cost_eur": round(float(pl.get("cost_before_eur") or 0)
                                           + (VJ.cost(pl.get("server_type") or "", pl["started"]) if pl.get("started") else 0), 4)}
-                self.runner.store.update_session(sid, {"placement": {**pl, "vm": gone}}, actor=by)
+                self._placement(sid, lambda cur: {**cur, "vm": gone}, actor=by)
+                gone_now = True
                 st = status(pl, {**out, "by": by})
                 self.runner.store.set_workspace_status(sid, {**(s.get("workspace_status") or {}), **st,
                                                             "updated_at": now()})
@@ -846,6 +864,9 @@ class VmJobs:
         finally:
             with self.lock:
                 self.finishing.discard(sid)
+                if gone_now:
+                    for d in (self._heal_tried, self.last_active, self._agent_locks):   # else one entry for each job ever run
+                        d.pop(sid, None)
 
     def _end_peer(self, p: dict, by: str | None) -> None:
         """Stop a peer's turn and mark its share of the VM gone; its unmerged branch goes with the VM."""
