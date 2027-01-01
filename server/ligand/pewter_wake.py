@@ -310,7 +310,7 @@ class Wake:
         """(the backend a new session gets, why it can't be started or None). The project's own backend is anyone's; another
         only an admin's. Claude Code and agy run their own tools and can't be sandboxed: a sandboxed project or a folder
         (always sandboxed) refuses them rather than run them unsandboxed."""
-        default = p.get("backend") or "native"
+        default = (vm and p.get("vm_backend")) or p.get("backend") or "native"   # Sylvia 01-01: VM jobs default to an agy (Neon) orchestrator
         backend = pick or default
         if backend != default and level < ADMIN_POWER:
             return backend, f"only an admin (power 100) may pick a backend other than @ligand:{project}'s ({default})"
@@ -422,14 +422,14 @@ class Wake:
         if not owner or owner["kind"] != "human":
             return {"result": "error", "reason": "no owner for Pewter sessions (config pewter.owner)"}
         p = pw.projects[project]
-        default = p.get("backend") or "native"
+        default = (vm is not None and p.get("vm_backend")) or p.get("backend") or "native"
         backend = backend or default
         path, shown, sandbox = p["path"], p["path"], p.get("sandbox") is True
         if folder is not None:   # an admin's choice: anywhere in the owner's home that sandboxes don't hide, always sandboxed
             path, shown, sandbox = self.folder(folder), "~/" + folder, True
         if vm is not None:   # the session's tools run on a new VM with a clone of the project's repo; not a folder on tin
             sandbox, shown = False, vm["repo"]
-        chosen_model = model or (p["model"] if p.get("model") and backend == default else None)
+        chosen_model = model or (p["model"] if p.get("model") and backend == (p.get("backend") or "native") else None)
         body = {"title": f"Pewter: {label}", "placement": {"kind": "tin", "path": path}, "sandbox": sandbox,
                 **({"vm": vm} if vm is not None else {}),
                 **({"backend": backend} if backend != "native" else {}),

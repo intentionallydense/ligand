@@ -87,9 +87,10 @@ class Pewter:
                 and isinstance(p.get("model", ""), str) and isinstance(p.get("sandbox", False), bool)
                 and p.get("backend", "native") in ("native", "claude-code", "agy")
                 and not (p.get("sandbox") is True and p.get("backend", "native") != "native")
+                and p.get("vm_backend", "native") in ("native", "claude-code", "agy")
                 for n, p in projects.items()):
             raise ValueError('config pewter.projects must be {"name": {"path": "~/src/x", "backend"?: "native"|"claude-code"|"agy", '
-                             '"model"?: "id", "sandbox"?: true}} (claude-code and agy projects cannot set sandbox: true), '
+                             '"model"?: "id", "sandbox"?: true, "vm_backend"?: backend for --vm starts}} (claude-code and agy projects cannot set sandbox: true), '
                              'names of lowercase letters, digits, - and _')
         self.projects: dict[str, dict] = projects
         # set by the server (pewter_wake.Wake): a #jobs crew's posts wake the others; the coordinator may start peers

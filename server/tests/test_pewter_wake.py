@@ -1157,3 +1157,16 @@ class Crew(VmWake):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VmBackendDefault(unittest.TestCase):
+    """Sylvia 01-01: a --vm #jobs start with no backend picked gets the project's vm_backend (agy: Neon by default),
+    while a plain wake of a sandboxed project stays native."""
+
+    def test_vm_start_takes_vm_backend(self):
+        from ligand.pewter_wake import Wake
+        p = {"path": "~/src/x", "sandbox": True, "vm_backend": "agy"}
+        self.assertEqual(Wake.backend_for(p, "x", 50, None, None, vm=True), ("agy", None))
+        self.assertEqual(Wake.backend_for(p, "x", 50, None, None, vm=False), ("native", None))
+        b, why = Wake.backend_for(p, "x", 50, None, "cc", vm=True)   # a non-admin can't pick another
+        self.assertIsNotNone(why)
