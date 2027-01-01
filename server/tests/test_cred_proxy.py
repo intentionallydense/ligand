@@ -468,6 +468,60 @@ class RealGitEndToEndTests(unittest.TestCase):
         }
         return subprocess.run(["git", "-C", cwd, *args], env=env, capture_output=True, text=True, check=check, timeout=30)
 
+    def test_a_repo_the_job_made_takes_any_branch_but_nothing_else_widens(self):
+        """create_repo (Sylvia 01-01): the job's own grant may push main to a repo it made; its project repo stays
+        ligand/-only, other repos stay shut, and tags and deletes are refused in the new one too."""
+        fresh = os.path.join(self.up_root, "owner", "fresh.git")
+        subprocess.run(["git", "init", "--bare", "--initial-branch=main", fresh], check=True, capture_output=True)
+        subprocess.run(["git", "-C", fresh, "config", "http.receivepack", "true"], check=True)
+        grant = self.proxy.grant("owner/widget", branch_prefix="refs/heads/ligand/job-5")
+        env = grant.vm_env()
+        work = os.path.join(self.tmp, "new-project")
+        os.makedirs(work)
+        self._git(work, "init", "-q", "-b", "main")
+        self._git(work, "config", "credential.helper", grant.git_credential_helper())
+        self._git(work, "config", "user.name", "VM")
+        self._git(work, "config", "user.email", "vm@ligand.local")
+        with open(os.path.join(work, "a.txt"), "w") as f:
+            f.write("a\n")
+        self._git(work, "add", "a.txt")
+        self._git(work, "commit", "-qm", "first")
+        url = f"{grant.proxy_url}/git/owner/fresh.git"
+        before = self._git(work, "push", url, "HEAD:refs/heads/main", env_extra=env, check=False)
+        self.assertNotEqual(before.returncode, 0)                    # not until it's made for this job
+        self.assertIn("403", before.stderr)
+
+        self.assertTrue(self.proxy.add_repo(grant.id, "owner/fresh"))
+        ok = self._git(work, "push", url, "HEAD:refs/heads/main", env_extra=env)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        head = self._git(work, "rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(self._git(fresh, "rev-parse", "refs/heads/main").stdout.strip(), head)
+        self.assertEqual(self._git(work, "push", url, "HEAD:refs/heads/dev", env_extra=env).returncode, 0)
+
+        self._git(work, "tag", "v1")
+        tag = self._git(work, "push", url, "refs/tags/v1", env_extra=env, check=False)
+        self.assertNotEqual(tag.returncode, 0)
+        self.assertIn("403", tag.stderr)
+        gone = self._git(work, "push", url, ":refs/heads/dev", env_extra=env, check=False)
+        self.assertNotEqual(gone.returncode, 0)
+        self.assertEqual(self._git(fresh, "rev-parse", "--verify", "refs/heads/dev", check=False).returncode, 0)
+
+        widget = self._git(work, "push", "--force", f"{grant.proxy_url}/git/owner/widget.git", "HEAD:refs/heads/main", env_extra=env, check=False)
+        self.assertNotEqual(widget.returncode, 0)                    # the project repo keeps its narrow prefix
+        self.assertIn("403", widget.stderr)
+        self.assertEqual(self._git(self.bare_repo, "rev-parse", "refs/heads/main").stdout.strip(), self.initial_main_sha)
+        other = self._git(work, "push", "--force", f"{grant.proxy_url}/git/owner/secret.git", "HEAD:refs/heads/main", env_extra=env, check=False)
+        self.assertNotEqual(other.returncode, 0)
+        self.assertIn("403", other.stderr)
+
+        # a grant made again (reattach, resize) carries it; a revoked one doesn't
+        again = self.proxy.grant("owner/widget", branch_prefix="refs/heads/ligand/job-5", extra_repos=["owner/fresh"])
+        self.proxy.revoke(grant.id)
+        self.assertFalse(self.proxy.add_repo(grant.id, "owner/other"))
+        self.assertEqual(self._git(work, "push", url, "HEAD:refs/heads/again", env_extra=again.vm_env()).returncode, 0)
+        dead = self._git(work, "push", url, "HEAD:refs/heads/late", env_extra=env, check=False)
+        self.assertNotEqual(dead.returncode, 0)
+
     def test_real_git_clone_push_ligand_branch_and_block_main_tags_deletes_and_other_repo(self):
         grant = self.proxy.grant("owner/widget", branch_prefix="refs/heads/ligand/job-77")
         self.assertTrue(grant.proxy_url.startswith("http://127.0.0.1:"))

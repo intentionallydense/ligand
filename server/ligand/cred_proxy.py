@@ -19,7 +19,7 @@ On every smart-HTTP request (`/git/<owner>/<repo>.git/{info/refs,git-upload-pack
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -36,6 +36,7 @@ import zlib
 from . import provider
 
 DEFAULT_BRANCH_PREFIX = "refs/heads/ligand/"
+NEW_REPO_PREFIX = "refs/heads/"   # in a repo the job created: any branch (main too), no tags, no deletes
 DEFAULT_TTL_S = 7200.0
 DEFAULT_MAX_BODY_BYTES = 128 * 1024 * 1024
 PROXY_URL_ENV = "LIGAND_PROXY_URL"
@@ -246,6 +247,17 @@ class Grant:
     proxy_url: str = ""
     repo_url: str = ""
     allow_delete: bool = False
+    # repos this job made itself (create_repo): any branch under refs/heads/ may be pushed there, never a delete or a tag;
+    # the grant's own `repo` keeps its narrow prefix
+    extra_repos: tuple[str, ...] = ()
+
+    def for_repo(self, repo: str) -> Grant | None:
+        """This grant as it applies to `repo`: itself, a copy for one of its own new repos, or None."""
+        if repo == self.repo:
+            return self
+        if repo in self.extra_repos:
+            return replace(self, repo=repo, branch_prefix=NEW_REPO_PREFIX, allow_delete=False, extra_repos=())
+        return None
 
     def expired(self, now: float | None = None) -> bool:
         t = time.monotonic() if now is None else now
@@ -265,6 +277,7 @@ class Grant:
             proxy_url=p_url,
             repo_url=r_url,
             allow_delete=self.allow_delete,
+            extra_repos=self.extra_repos,
         )
 
     def remote_url(self, port: int | None = None, host: str = "127.0.0.1", *, embed_token: bool = False) -> str:
@@ -548,8 +561,10 @@ class CredProxy:
         rport: int | None = None,
         rhost: str = "127.0.0.1",
         allow_delete: bool = False,
+        extra_repos: tuple[str, ...] | list[str] = (),
     ) -> Grant:
         norm_repo = normalize_repo(repo)
+        extras = tuple(dict.fromkeys(normalize_repo(r) for r in extra_repos if normalize_repo(r) != norm_repo))
         if ttl_s <= 0:
             raise ValueError("ttl_s must be positive")
         prefix = "" if branch_prefix is None else str(branch_prefix)
@@ -565,11 +580,23 @@ class CredProxy:
             branch_prefix=prefix,
             expires_at=time.monotonic() + float(ttl_s),
             allow_delete=bool(allow_delete),
+            extra_repos=extras,
         ).for_port(eff_port, host=rhost)
         with self._lock:
             self._prune_expired_locked()
             self._grants[gid] = g
         return g
+
+    def add_repo(self, gid: str, repo: str) -> bool:
+        """Let a live grant push to one more repo (one its job just created). False if the grant is gone."""
+        norm = normalize_repo(repo)
+        with self._lock:
+            g = self._grants.get(gid)
+            if g is None or g.expired():
+                return False
+            if norm != g.repo and norm not in g.extra_repos:
+                self._grants[gid] = replace(g, extra_repos=g.extra_repos + (norm,))
+            return True
 
     def revoke(self, token_or_id: str) -> bool:
         if not isinstance(token_or_id, str):
@@ -727,13 +754,15 @@ class CredProxy:
                 self._emit("cred_proxy.refused", {"reason": "invalid_or_expired_token", "repo": repo, "endpoint": endpoint})
                 raise _HttpError(403, "invalid, expired, or revoked capability token")
 
-            if repo != grant.repo:
+            scoped = grant.for_repo(repo)
+            if scoped is None:
                 _read_http_body(handler.headers, handler.rfile, self.max_body_bytes)
                 self._emit(
                     "cred_proxy.refused",
                     {"reason": "repo_mismatch", "repo": repo, "grant_repo": grant.repo, "grant_id": grant.id, "endpoint": endpoint},
                 )
                 raise _HttpError(403, f"token is not authorized for repository {repo}")
+            grant = scoped   # from here on: the repo asked for, with its own prefix (upstream URL included)
 
             is_receive = endpoint == "git-receive-pack" or service == "git-receive-pack"
             if is_receive and not grant.branch_prefix:

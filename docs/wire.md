@@ -1122,6 +1122,11 @@ A session whose tool calls run on a throwaway Hetzner Cloud VM instead of in bwr
 model keys stay on this machine; only tool execution moves (vm.py `VmRunner`: the same `python -m ligand.sandbox` over ssh).
 Native backend only. The VM holds no credential of ours: git goes through the credential proxy (cred_proxy.py) over an ssh
 reverse forward, with a token that can only fetch the one repo and push `ligand/<session id>`.
+`create_repo` (Pewter tool, any crew member of a #jobs VM job; 01-01): ligand makes a private repo with its own GitHub token
+(`POST /user/repos`, or `/orgs/<vm.repo_owner>/repos` when `"repo_owner"` is set; needs Administration write) and adds it
+to the job's grant (`Grant.extra_repos`, kept in `placement.repos` so a new grant after a restart or resize carries it).
+In such a repo any `refs/heads/*` may be pushed, main included; tags and deletes are refused there too, the project repo
+keeps its `ligand/<session id>` prefix, and no other repo opens. At most 5 per job; a notice in the job's thread names it.
 
 - Config `"vm"` (read at server start; no `vm` = no VM jobs, `POST /api/sessions` with `vm` answers 503 `vm_disabled`):
   ```json

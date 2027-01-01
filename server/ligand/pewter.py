@@ -95,6 +95,7 @@ class Pewter:
         self.on_post = None
         self.spawn = None
         self.end = None
+        self.create_repo = None   # pewter_wake.Wake.create_repo (#jobs VM jobs), wired by the server
         # job accounts (job_accounts.py, docs/job-accounts.md): an appservice whose users @<prefix>* the #jobs agents post as
         self.on_account_failed = None
         self.on_account_use = None
@@ -652,6 +653,12 @@ def end_peer(pw: Pewter, session: dict, name: str = "") -> T.ToolResult:
     return pw.end(session, name=name)
 
 
+def create_repo(pw: Pewter, session: dict, name: str = "", description: str = "") -> T.ToolResult:
+    if pw is None or pw.create_repo is None:
+        return T.ToolResult(False, "making repos isn't available on this ligand", "not set up")
+    return pw.create_repo(session, name=name, description=description)
+
+
 PEWTER_TOOLS = {
     "pewter_read": (T._schema("pewter_read", "Read a Pewter room (the chat space shared by people and agents): the latest messages, or those "
                               "after `since`. Moves this ligand's read marker there.",
@@ -691,5 +698,11 @@ PEWTER_TOOLS = {
     "end_peer": (T._schema("end_peer", "Only for the coordinator of a #jobs VM job: end one of your peers (it stops; its branch stays "
                            "for you to merge or drop). Frees its place among the 4.",
                            {"name": {"type": "string", "description": "the peer's name"}}, ["name"]), end_peer),
+    "create_repo": (T._schema("create_repo", "Only in a #jobs VM job: make a new private GitHub repo for work that deserves its own home "
+                              "(a new project, not a change to this one). You can push any branch to it from this VM, main "
+                              "included; tags and deletes are refused. Say in the thread what you made. At most 5 per job.",
+                              {"name": {"type": "string", "description": "repo name: letters, digits, '.', '-', '_'"},
+                               "description": {"type": "string", "description": "optional one-line description shown on GitHub"}},
+                              ["name"]), create_repo),
 }
 ABOUT = "read, post in and search Pewter, the Matrix chat that people and agents here share"

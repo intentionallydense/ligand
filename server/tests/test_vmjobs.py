@@ -2,6 +2,7 @@
 Hetzner and a real CredProxy on loopback, and the worker half's tools with a fake ssh. The "VM" that tool calls reach
 is this machine (vm["ssh"] = sh -c), as in test_vm.py."""
 import json
+import io
 import urllib.error
 import os
 import shutil
@@ -493,6 +494,72 @@ class Sessions(Base):
         for bad in ({}, {**CONF, "hcloud_token_file": "rel"}, {**CONF, "hours": 0}, {**CONF, "max": 3}, "x"):
             with self.assertRaises(ValueError):
                 VJS.check_config(bad)
+
+
+class CreateRepo(Base):
+    """create_repo (Sylvia 01-01): a private repo, the job's grant widened to it, the count and the reattach kept."""
+    def setUp(self):
+        super().setUp()
+        self.gh = []
+
+        def github(method, url, body=None):
+            self.gh.append((method, url, body))
+            if body and body.get("name") == "taken":
+                raise urllib.error.HTTPError(url, 422, "x", {}, io.BytesIO(b'{"message":"Repository creation failed.","errors":[{"message":"name already exists on this account"}]}'))
+            return {"full_name": f"sylvestris/{body['name']}"}
+        self.mgr._github = github
+
+    def test_makes_a_private_repo_the_grant_can_push_to(self):
+        code, s = self.vm_session()
+        sid = s["id"]
+        ok, text = self.mgr.create_repo(sid, "balatro-lab", "a new thing")
+        self.assertTrue(ok, text)
+        self.assertEqual(self.gh[-1], ("POST", "https://api.github.com/user/repos",
+                                       {"name": "balatro-lab", "private": True, "auto_init": False, "has_wiki": False,
+                                        "description": "a new thing"}))
+        self.assertIn("git remote add origin http://127.0.0.1:18080/git/sylvestris/balatro-lab.git", text)
+        g = self.proxy._grants[self.mgr.grants[sid]]
+        self.assertEqual(g.extra_repos, ("sylvestris/balatro-lab",))
+        self.assertEqual(g.for_repo("sylvestris/balatro-lab").branch_prefix, "refs/heads/")
+        self.assertEqual(g.for_repo("o/r").branch_prefix, f"refs/heads/ligand/{sid}")     # its project repo: unchanged
+        self.assertIsNone(g.for_repo("sylvestris/other"))
+        self.assertEqual(self.store.session(sid)["placement"]["repos"], ["sylvestris/balatro-lab"])
+        self.assertNotIn(g.token, text)
+        # a new grant for the job (restart, resize) keeps it
+        self.mgr._attach(sid, self.store.session(sid)["placement"])
+        g2 = self.proxy._grants[self.mgr.grants[sid]]
+        self.assertNotEqual(g2.id, g.id)
+        self.assertEqual(g2.extra_repos, ("sylvestris/balatro-lab",))
+
+    def test_refusals(self):
+        code, s = self.vm_session()
+        sid = s["id"]
+        for bad in ("", "-x", "a/b", "x" * 101, "ok.git", "../up"):
+            ok, text = self.mgr.create_repo(sid, bad)
+            self.assertFalse(ok, bad)
+        self.assertEqual(self.gh, [])
+        ok, text = self.mgr.create_repo(sid, "taken")
+        self.assertFalse(ok)
+        self.assertIn("name already exists", text)
+        self.assertNotIn("repos", self.store.session(sid)["placement"])
+        for i in range(VJS.REPOS_MAX):
+            self.assertTrue(self.mgr.create_repo(sid, f"r{i}")[0])
+        ok, text = self.mgr.create_repo(sid, "one-more")
+        self.assertFalse(ok)
+        self.assertIn("already", text)
+        # not a VM job: nothing asked of GitHub
+        n = len(self.gh)
+        self.assertFalse(self.mgr.create_repo("ses_not_a_vm_job", "x")[0])
+        self.assertEqual(len(self.gh), n)
+
+    def test_org_from_config(self):
+        self.mgr.conf = {**self.mgr.conf, "repo_owner": "weft-jobs"}
+        code, s = self.vm_session()
+        self.mgr._github = lambda m, u, b=None: (self.gh.append((m, u, b)), {"full_name": f"weft-jobs/{b['name']}"})[1]
+        self.assertTrue(self.mgr.create_repo(s["id"], "lab")[0])
+        self.assertEqual(self.gh[-1][1], "https://api.github.com/orgs/weft-jobs/repos")
+        with self.assertRaises(ValueError):
+            VJS.check_config({**CONF, "repo_owner": "bad/owner"})
 
 
 class WorkerSide(unittest.TestCase):

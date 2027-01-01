@@ -55,6 +55,7 @@ class Api:
             runner.vm_resize_hooks = [*getattr(runner, "vm_resize_hooks", []), self.wake.vm_resized]
             runner.pewter.on_post, runner.pewter.spawn = self.wake.member_posted, self.wake.spawn_peer   # #jobs crews
             runner.pewter.end = self.wake.end_peer
+            runner.pewter.create_repo = self.wake.create_repo
             runner.vm_gone_hooks = [*getattr(runner, "vm_gone_hooks", []), self.wake.crew_leaves]      # job accounts
             runner.vm_peer_hooks = [*getattr(runner, "vm_peer_hooks", []), self.wake.accounts.leave]
             runner.pewter.on_account_failed, runner.pewter.on_account_use = self.wake.accounts.failed, self.wake.accounts.ready

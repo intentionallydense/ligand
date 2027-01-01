@@ -15,7 +15,9 @@ import hashlib
 import json
 import threading
 import time
+import re
 import urllib.error
+import urllib.request
 
 from . import cred_proxy as CP
 from . import vm as V
@@ -29,8 +31,12 @@ ATTACH_SECONDS = 600     # wait for ssh (≤ 3 min) + package + apt git + clone
 DETACH_SECONDS = 600
 VM_KEYS = ("host", "key", "known_hosts", "control", "env_file", "python")   # what the placement keeps: no secrets
 KEYS = ("hcloud_token_file", "github_token_file", "claude_token_file", "image", "server_type", "location", "hours",
-        "proxy_port", "server_types", "idle_minutes")
+        "proxy_port", "server_types", "idle_minutes", "repo_owner")
 AGENT_BACKENDS = ("claude-code", "agy")   # backends that run their own tools, on the VM (docs/backends.md, "On a VM")
+
+
+REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+REPOS_MAX = 5   # new repos per job (create_repo)
 
 
 class VmError(Exception):
@@ -47,6 +53,8 @@ def check_config(conf) -> dict:
     for k in ("hcloud_token_file", "github_token_file"):
         if not isinstance(conf.get(k), str) or not conf[k].startswith("/"):
             raise ValueError(f"config vm.{k} must be an absolute path")
+    if "repo_owner" in conf and not (isinstance(conf["repo_owner"], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", conf["repo_owner"])):
+        raise ValueError("config vm.repo_owner must be a GitHub org name (where create_repo makes repos; default: the token's own account)")
     if "claude_token_file" in conf and not (isinstance(conf["claude_token_file"], str) and conf["claude_token_file"].startswith("/")):
         raise ValueError("config vm.claude_token_file must be an absolute path")
     out = {**DEFAULTS, **conf}
@@ -111,6 +119,7 @@ class VmJobs:
             self._proxy.mcp_handler = self._mcp_call
         self.lock = threading.Lock()
         self._key_lock = threading.Lock()
+        self._repo_lock = threading.Lock()   # create_repo: one at a time, so the per-job count holds
         self.grants: dict[str, str] = {}      # session -> grant id (in memory: a restarted server has no grants)
         self.finishing: set[str] = set()
         self._heal_locks: dict[str, threading.Lock] = {}
@@ -277,7 +286,8 @@ class VmJobs:
         backend = pl.get("agent") or "native"
         proxy = self.proxy()
         hours_left = max(0.25, float(pl.get("hours") or self.conf["hours"]) - (time.time() - (pl.get("started") or time.time())) / 3600)
-        grant = proxy.grant(pl["github"], branch_prefix=f"refs/heads/{pl['branch']}", ttl_s=hours_left * 3600, rport=VJ.RPORT)
+        grant = proxy.grant(pl["github"], branch_prefix=f"refs/heads/{pl['branch']}", ttl_s=hours_left * 3600, rport=VJ.RPORT,
+                            extra_repos=pl.get("repos") or ())   # repos it made (create_repo) stay pushable
         agents = self.vm_agents(pl)
         env = {**grant.vm_env(), **VJ.git_env(grant.git_credential_helper()), **self.agents_env(agents)}
         rr = r.executor("vm_reattach", {"vm": pl["vm"], "lport": proxy.port, "env": env, "rport": VJ.RPORT,
@@ -428,7 +438,7 @@ class VmJobs:
             if not server.get("host"):
                 raise VmError("Hetzner gave the woken VM no IPv4 address")
             grant = proxy.grant(pl["github"], branch_prefix=f"refs/heads/{pl['branch']}",
-                                ttl_s=float(self.conf["hours"]) * 3600, rport=VJ.RPORT)
+                                ttl_s=float(self.conf["hours"]) * 3600, rport=VJ.RPORT, extra_repos=pl.get("repos") or ())
             agents = self.vm_agents(pl)
             env = {**grant.vm_env(), **VJ.git_env(grant.git_credential_helper()), **self.agents_env(agents)}
             rr = self.runner.executor("vm_restore", {"host": server["host"], "job": sid, "lport": proxy.port, "env": env,
@@ -599,6 +609,72 @@ class VmJobs:
             with r.lock:
                 for c in crew:
                     r.held.pop(c, None)
+
+    def create_repo(self, sid: str, name: str, description: str = "") -> tuple[bool, str]:
+        """A new private GitHub repo for job `sid` (its coordinator), pushable from its VM through the proxy with the grant it
+        already has: any branch, no tags, no deletes (Sylvia 01-01). At most REPOS_MAX per job. (ok, text for the agent)."""
+        s = self.runner.store.session(sid) or {}
+        pl = s.get("placement") or {}
+        if pl.get("workspace") != "vm" or (pl.get("vm") or {}).get("state") == "deleted":
+            return False, "create_repo works only in a live #jobs VM job"
+        if not isinstance(name, str) or not REPO_NAME.fullmatch(name) or name.endswith(".git"):
+            return False, "name: 1-100 letters, digits, '.', '-' or '_', starting with a letter or digit"
+        if description is not None and (not isinstance(description, str) or len(description) > 300):
+            return False, "description: at most 300 characters"
+        with self.lock:
+            gid = self.grants.get(sid)
+        if not gid:
+            return False, "this job's VM isn't attached right now (asleep, or reconnecting); try again in a minute"
+        with self._repo_lock:
+            pl = ((self.runner.store.session(sid) or {}).get("placement") or {})
+            have = list(pl.get("repos") or [])
+            if len(have) >= REPOS_MAX:
+                return False, f"this job has made {REPOS_MAX} repos already (the most for one job): {', '.join(have)}"
+            owner = self.conf.get("repo_owner")
+            url = f"https://api.github.com/orgs/{owner}/repos" if owner else "https://api.github.com/user/repos"
+            body = {"name": name, "private": True, "auto_init": False, "has_wiki": False,
+                    **({"description": description.strip()} if description and description.strip() else {})}
+            try:
+                made = self._github("POST", url, body)
+            except urllib.error.HTTPError as e:
+                detail = ""
+                try:
+                    j = json.loads(e.read().decode("utf-8", "replace"))
+                    detail = "; ".join([j.get("message") or ""] + [str(x.get("message") or x.get("code") or "")
+                                                                   for x in j.get("errors") or [] if isinstance(x, dict)]).strip("; ")
+                except Exception:  # noqa: BLE001
+                    pass
+                if e.code == 422:
+                    return False, f"GitHub refused the name {name!r}: {detail or 'it may exist already'}"
+                if e.code in (401, 403, 404):
+                    return False, f"ligand's GitHub token can't create repos there (HTTP {e.code}{': ' + detail if detail else ''})"
+                return False, f"GitHub: HTTP {e.code}{': ' + detail if detail else ''}"
+            except Exception as e:  # noqa: BLE001
+                return False, f"couldn't reach GitHub: {e}"
+            full = made.get("full_name") if isinstance(made, dict) else None
+            try:
+                full = CP.normalize_repo(full)
+            except ValueError:
+                return False, f"GitHub answered without a usable repo name ({full!r})"
+            cur = self.runner.store.session(sid) or {}
+            cpl = cur.get("placement") or {}
+            self.runner.store.update_session(sid, {"placement": {**cpl, "repos": list(cpl.get("repos") or []) + [full]}})
+            added = self.proxy().add_repo(gid, full)
+        self.runner.store.emit("vm.repo_created", {"session": sid, "repo": full})
+        remote = f"http://127.0.0.1:{VJ.RPORT}/git/{full}.git"
+        return True, (f"Created the private repo {full} (https://github.com/{full}). Push from this VM with:\n"
+                      f"  git remote add origin {remote}\n  git push -u origin main\n"
+                      "Any branch may be pushed there; tags and deletes are refused. Git's credentials are already set up."
+                      + ("" if added else "\n(Pushing starts working once the VM is attached again.)"))
+
+    def _github(self, method: str, url: str, body: dict | None = None) -> dict:
+        from . import provider
+        key = provider._read_key("file:" + self.conf["github_token_file"])
+        req = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body is not None else None, headers={
+            "Authorization": f"Bearer {key}", "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ligand", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8"))
 
     def vm_gone(self, sid: str) -> bool:
         """The job's VM was deleted under it (the reaper at its deadline, or by hand): marked so, and True. Sylvia 12-31

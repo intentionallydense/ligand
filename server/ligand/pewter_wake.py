@@ -403,7 +403,10 @@ class Wake:
             before = ((self.store.setting(JOB.format(id=sid)) or {}).get("content") or {})
             self.accounts.rejoin(sid)     # (if it left: the start of this job failed, and this is the waker's retry)
             self.job_update(sid, state="running", waiting_for_human=False)   # before the turn: its end comes after
-            code, r = self.api._input(me, s, sid, {"text": text, "client_id": cid, "delivery": "queue"}, person=person)
+            # steer: into a running turn at its next step, not after it (Sylvia 01-01: agents mustn't be locked into the work
+            # without feedback). cc reads it mid-turn; agy, which can't, gets it when the turn ends (loop.py's late steers);
+            # with no turn running, steer starts one just as queue does
+            code, r = self.api._input(me, s, sid, {"text": text, "client_id": cid, "delivery": "steer"}, person=person)
             if code >= 400:   # no turn after all: the header goes back to what it said
                 self.job_update(sid, state=before.get("state") or "stopped",
                                 waiting_for_human=bool(before.get("waiting_for_human")))
@@ -646,6 +649,28 @@ class Wake:
         return [coord] + [m["session"] for m in (job.get("content") or {}).get("members") or [] if isinstance(m, dict)
                           and isinstance(m.get("session"), str)]
 
+    def create_repo(self, session: dict, name: str = "", description: str = "") -> T.ToolResult:
+        """create_repo for any member of a VM job's crew: the repo goes with the job (its coordinator's grant and placement)."""
+        s = self.store.session(session["id"]) or session
+        crew = s.get("crew")
+        coord = crew["job"] if isinstance(crew, dict) and isinstance(crew.get("job"), str) else s["id"]
+        vmj = getattr(self.runner, "vmjobs", None)
+        if vmj is None:
+            return T.ToolResult(False, "VM jobs aren't set up on this ligand", "not set up")
+        ok, text = vmj.create_repo(coord, name, description or "")
+        job = self.store.setting(JOB.format(id=coord)) or {}
+        pw = getattr(self.runner, "pewter", None)
+        if ok and pw is not None and job.get("room") and job.get("thread"):   # the people in the thread see it, whatever the agent says
+            repo = ((self.store.session(coord) or {}).get("placement") or {}).get("repos", [""])[-1]
+            try:
+                pw.call("PUT", f"/rooms/{PW.q(job['room'])}/send/m.room.message/{uuid.uuid4().hex}",
+                        {"msgtype": "m.notice", "body": f"(ligand) made the private repo {repo} for this job: https://github.com/{repo}",
+                         "m.relates_to": {"rel_type": "m.thread", "event_id": job["thread"], "is_falling_back": True,
+                                          "m.in_reply_to": {"event_id": job["thread"]}}})
+            except Exception:  # noqa: BLE001 - the repo exists either way
+                pass
+        return T.ToolResult(ok, text, "repo made" if ok else "no repo")
+
     PEER_BACKENDS = {"cc": "claude-code", "claude-code": "claude-code", "agy": "agy", "antigravity": "agy", "native": "native"}
 
     def spawn_peer(self, session: dict, name: str = "", task: str = "", model: str = "", backend: str = "") -> T.ToolResult:
@@ -791,7 +816,7 @@ class Wake:
         why = self.runner.jobs.wake_blocked(sid)
         if why:
             return why
-        code, r = self.api._input(me, s, sid, {"text": text, "client_id": cid, "delivery": "queue"})
+        code, r = self.api._input(me, s, sid, {"text": text, "client_id": cid, "delivery": "steer"})   # a person naming a busy peer: it hears at its next step too
         if code >= 400:
             return str(r.get("reason") or r.get("error", ""))[:200]
         self.member_state(sid, "working")

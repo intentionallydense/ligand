@@ -313,6 +313,27 @@ class FollowUps(Base):
         self.assertEqual(self.follow(reply, root)[1]["results"][0]["result"], "duplicate")
         self.assertEqual(len(self.user_messages(sid)), 2)
 
+    def test_a_follow_up_joins_the_running_turn(self):
+        root = self.say(MICA, "@ligand:ligand start here")
+        sid = self.wake(root)[1]["results"][0]["session"]
+        self.settle(sid)
+        running = self.store.create_turn({"id": "trn_running", "session": sid, "actor": "agent", "client_id": None,
+                                          "started": "2027-01-01T00:00:00Z", "ended": None})
+        with self.runner.lock:
+            self.runner.active_turn[sid] = running["id"]
+        try:
+            reply = self.say(SYL, "stop, try the other deck first", thread=root)
+            code, r = self.follow(reply, root)
+            self.assertEqual((code, r["results"][0]["result"]), (200, "resumed"))
+            mine = [i for i in self.store.items(sid) if i["type"] == "message" and i.get("role") == "user"][-1]
+            self.assertEqual(mine["turn"], running["id"])           # into the turn that's running, at its next step
+            self.assertTrue(mine.get("steered"))
+            self.assertFalse(mine.get("queued"))
+            self.assertEqual(self.runner.queue.get(sid, []), [])    # not held back until the turn ends
+        finally:
+            with self.runner.lock:
+                self.runner.active_turn.pop(sid, None)
+
     def test_never_starts_a_session(self):
         root = self.say(MICA, "a thread ligand isn't in")
         reply = self.say(SYL, "reply", thread=root)
