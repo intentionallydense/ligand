@@ -404,6 +404,23 @@ class Sessions(Base):
         self.assertEqual(self.mgr.live_jobs(), [])
         self.assertTrue(self.mgr.vm_gone(sid))
 
+    def test_a_wake_that_fails_says_why(self):
+        """01-01: gecko's sleeping VM failed to wake in 1 s on every turn, and only the owner's event log said why.
+        ensure_attached now returns the reason, for the turn to put in the session."""
+        code, s = self.vm_session()
+        sid = s["id"]
+        self.assertEqual(self.mgr.idle_check(), [])
+        self.load = "0.03"
+        self.mgr.last_active[sid] -= 31 * 60
+        self.assertEqual(self.mgr.idle_check(), [sid])
+        def refuse(*a, **k):
+            raise RuntimeError("412 resource_unavailable: server type cx43 not available")
+        self.mgr.wake = refuse
+        why = self.mgr.ensure_attached(sid)
+        self.assertIn("didn't wake", why)
+        self.assertIn("resource_unavailable", why)
+        self.assertEqual(self.store.session(sid)["placement"]["vm"]["state"], "sleeping")
+
     def test_sleep_and_wake(self):
         """Sylvia 12-31: after idle_minutes with no turn the VM is pushed, snapshotted and deleted; the next turn wakes it
         from the snapshot (new server, same disk), which is then deleted. Finished while asleep: the snapshot goes."""

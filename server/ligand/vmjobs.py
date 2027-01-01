@@ -356,12 +356,13 @@ class VmJobs:
                 out.append(s)
         return out
 
-    def ensure_attached(self, sid: str) -> None:
+    def ensure_attached(self, sid: str) -> str | None:
         """Before a VM session's turn (Mica 12-31): a job with no grant in this process (restarted, or the startup
-        reattach failed) is connected again first. Peers heal through their coordinator. Never raises."""
+        reattach failed) is connected again first. Peers heal through their coordinator. Never raises; returns why a
+        sleeping VM didn't wake (01-01: gecko's wakes failed in 1 s and only the owner's event log said why), else None."""
         s = self.runner.store.session(sid)
         if not is_vm(s):
-            return
+            return None
         coord = (s.get("placement") or {}).get("peer_of") or sid
         self.last_active[coord] = time.monotonic()
         c = self.runner.store.session(coord)
@@ -372,11 +373,13 @@ class VmJobs:
                 try:
                     self.wake(coord)
                 except Exception as e:  # noqa: BLE001 - the turn goes ahead and says what it can't reach
+                    why = f"{type(e).__name__}: {e}"[:300]
                     try:
-                        self.runner.store.emit("vm.wake_failed", {"session": coord, "error": str(e)[:300]})
+                        self.runner.store.emit("vm.wake_failed", {"session": coord, "error": why})
                     except Exception:  # noqa: BLE001
                         pass
-            return
+                    return f"the job's VM didn't wake: {why}"
+            return None
         vm = (((c or {}).get("placement") or {}).get("vm") or {})
         if coord in self.grants and vm.get("host") and vm.get("control"):   # connected in this process: is the link still up? (a worker restart
             chk = self.runner.executor("vm_check", {"vm": vm}, Ctx(cwd="/", timeout=20))   # kills the master, not the grant)

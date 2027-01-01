@@ -1065,7 +1065,9 @@ class Runner:
             backend = st.session(sid).get("backend") or "native"
             ensure = getattr(self.vmjobs, "ensure_attached", None)
             if ensure is not None:   # a VM job this process hasn't connected to yet (restarted): connect first
-                ensure(sid)
+                why = ensure(sid)
+                if why:   # in the session, where the job and everyone it's visible to can read it (not only the owner's events)
+                    st.add_item(sid, turn["id"], st.session(sid)["agent"], "notice", {"kind": "info", "text": why})
             if backend == "claude-code":
                 # its own loop and tools (claude_code.py): one `claude -p` run is the whole turn
                 self.cc.run_turn(st.session(sid), turn, cancel)
