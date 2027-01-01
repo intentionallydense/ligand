@@ -243,6 +243,21 @@ export function applyTextAppend(currentText, appendChunk, offset, offsetUnit = "
   return cur + chunk;
 }
 
+// A malformed SSE frame is skipped quietly; a handler that throws is a UI bug (the view is now stale), so it is reported.
+function dispatchSseEvent(handlers, type, raw, id) {
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch (_) {
+    return;
+  }
+  try {
+    handlers.onEvent?.(type, data, id);
+  } catch (err) {
+    if (typeof console !== "undefined") console.error(`ligand: SSE handler failed on ${type}`, err);
+  }
+}
+
 /**
  * Mutate/merge an item record with an `item.updated` payload `{id, offset?, append?, patch?}`.
  */
@@ -2703,9 +2718,7 @@ export class LigandApi {
             if (Number.isFinite(n)) this.noteEventSeq(n);
             else this.lastEventId = evt.lastEventId;
           }
-          try {
-            handlers.onEvent?.(type, JSON.parse(evt.data), evt.lastEventId);
-          } catch (_) {}
+          dispatchSseEvent(handlers, type, evt.data, evt.lastEventId);
         });
       }
       return;
@@ -2744,7 +2757,7 @@ export class LigandApi {
                   if (Number.isFinite(n)) this.noteEventSeq(n);
                   else this.lastEventId = evId;
                 }
-                try { handlers.onEvent?.(evType, JSON.parse(dataLines.join("\n")), evId); } catch (_) {}
+                dispatchSseEvent(handlers, evType, dataLines.join("\n"), evId);
               }
               evId = ""; evType = "message"; dataLines = [];
             } else if (line.startsWith("id:")) evId = line.slice(3).trim();
