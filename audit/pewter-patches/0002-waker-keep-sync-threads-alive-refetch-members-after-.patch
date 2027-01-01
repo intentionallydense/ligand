@@ -1,0 +1,269 @@
+From 64c38e0a19362ba1ae9e30f1468ab56c83db7344 Mon Sep 17 00:00:00 2001
+From: ligand <ligand@intentiondense.net>
+Date: Fri, 1 Jan 2027 10:39:25 +0000
+Subject: [PATCH 2/3] waker: keep sync threads alive, refetch members after
+ gappy syncs, bound thread state
+
+- matrix: map http.client.HTTPException (response cut off mid-body, bad status line)
+  to OSError; it escaped every caller's handler and ended the agent's sync thread
+- service: sync_loop logs and retries on any unexpected error instead of dying;
+  observers refetch joined_members when a room's timeline is limited (lazy-loaded
+  state does not carry the skipped m.room.member events); a sink error that is not
+  a SinkError goes to the retry queue instead of losing the wake
+- rules: ingest sets the engine clock first (job state arriving before any timeline
+  event after a restart was stamped 0 and pruned); per-agent threads/roots age out
+  after THREAD_S instead of growing forever in a state file rewritten every sync;
+  m.fully_read without content no longer raises
+- sinks: webhook maps HTTPException / malformed URL to SinkError (retry path)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ server/tests/test_rules.py | 94 ++++++++++++++++++++++++++++++++++++++
+ server/waker/matrix.py     |  5 ++
+ server/waker/rules.py      |  9 +++-
+ server/waker/service.py    | 20 ++++++--
+ server/waker/sinks.py      |  8 ++--
+ 5 files changed, 128 insertions(+), 8 deletions(-)
+
+diff --git a/server/tests/test_rules.py b/server/tests/test_rules.py
+index 9d3d7e9..41b29ca 100644
+--- a/server/tests/test_rules.py
++++ b/server/tests/test_rules.py
+@@ -894,3 +894,97 @@ class LigandAndJobThreads(Sim):
+         [jm] = self.jobs(WEFT, settle=10)
+         self.assertIn("mention", jm["reasons"])
+         self.assertEqual(jm["events"][-1]["event_id"], done["event_id"])
++
++
++class StateBounds(Sim):
++    def test_threads_and_roots_age_out_of_state(self):
++        from waker.rules import THREAD_S
++        self.post(GEN, BEE, "a top-level post of mine")
++        A = self.e.s["agents"][BEE]
++        self.assertEqual((len(A["threads"]), len(A["roots"])), (1, 1))
++        self.now += THREAD_S + 1
++        self.sync(BEE, {})
++        self.assertEqual((A["threads"], A["roots"]), ({}, {}))
++
++    def test_job_state_is_stamped_with_the_ingest_clock_even_before_any_timeline_event(self):
++        self.cfg["agents"][f"@ligand{S}"] = {}
++        e = Engine(self.cfg)            # a fresh process: no timeline event has set the clock yet
++        job = {"type": JOB_TYPE, "state_key": "$root", "content": {"state": "running", "project": "p"}}
++        msg = self.ev(ADM, "hello")
++        e.ingest(f"@ligand{S}", {"next_batch": "s1", "rooms": {"join": {GEN: {"state": {"events": [job]}}}}}, self.now)
++        e.ingest(f"@ligand{S}", {"next_batch": "s2", "rooms": {"join": {GEN: {"timeline": {"events": [msg]}}}}}, self.now)
++        self.assertEqual(e.s["ligand_threads"][GEN + "|$root"]["at"], self.now)
++
++
++class ServiceLoop(unittest.TestCase):
++    def waker(self, agent_cfg, client):
++        import os, tempfile
++        from waker.service import Waker
++        os.environ["PEWTER_TEST_TOKEN"] = "t"
++        d = tempfile.TemporaryDirectory()
++        self.addCleanup(d.cleanup)
++        w = Waker({"homeserver": "http://127.0.0.1:1", "state_file": d.name + "/s.json",
++                   "agents": {BEE: {"token_env": "PEWTER_TEST_TOKEN", **agent_cfg}}}, out=None)
++        client.w = w
++        w.clients[BEE] = client
++        return w
++
++    def test_observer_refetches_members_after_a_limited_timeline(self):
++        class Client:
++            n, asked = 0, []
++
++            def sync(self, since, timeout_ms, filter_):
++                self.n += 1
++                if self.n == 3:
++                    self.w.stop()
++                return {"next_batch": f"s{self.n}",
++                        "rooms": {"join": {GEN: {"timeline": {"events": [], "limited": self.n == 2}}}}}
++
++            def joined_members(self, room):
++                self.asked.append(room)
++                return {ADM: {}} if len(self.asked) > 1 else {ADM: {}, BEE: {}}
++
++        c = Client()
++        w = self.waker({"observer": True}, c)
++        w.sync_loop(BEE)
++        self.assertEqual(c.asked, [GEN, GEN])       # first sight, then the gappy sync; not the plain one
++        self.assertEqual(w.engine.s["room_members"][GEN], [ADM])
++
++    def test_sync_thread_survives_an_unexpected_error(self):
++        import contextlib, io
++
++        class Client:
++            n = 0
++
++            def sync(self, since, timeout_ms, filter_):
++                self.n += 1
++                if self.n == 1:
++                    raise RuntimeError("boom")
++                self.w.stop()
++                return {"next_batch": "s1"}
++
++        c = Client()
++        w = self.waker({}, c)
++        w.stopping.wait = lambda s: None
++        err = io.StringIO()
++        with contextlib.redirect_stderr(err):
++            w.sync_loop(BEE)
++        self.assertEqual(c.n, 2)
++        self.assertIn("unexpected RuntimeError: boom", err.getvalue())
++
++    def test_unmapped_sink_error_is_retried_not_lost(self):
++        import contextlib, io
++        w = self.waker({"sink": {"type": "command", "argv": ["true"]}}, type("C", (), {})())
++        with contextlib.redirect_stderr(io.StringIO()):
++            w._deliver_one({"agent": BEE}, 0)       # no "text": KeyError inside the sink
++        self.assertEqual([(n, j["agent"]) for _, n, j in w.retry], [(1, BEE)])
++
++
++class MatrixClient(unittest.TestCase):
++    def test_cut_off_response_surfaces_as_oserror(self):
++        import http.client
++        from unittest import mock
++        from waker.matrix import Matrix
++        with mock.patch("urllib.request.urlopen", side_effect=http.client.IncompleteRead(b"{")):
++            with self.assertRaises(OSError):
++                Matrix("http://127.0.0.1:1", "t").sync("s1")
+diff --git a/server/waker/matrix.py b/server/waker/matrix.py
+index 109a7a6..4c2e44b 100644
+--- a/server/waker/matrix.py
++++ b/server/waker/matrix.py
+@@ -6,6 +6,7 @@
+ appservices only). Both are in the CS API spec; check that the homeserver honours `ts`."""
+ from __future__ import annotations
+ 
++import http.client
+ import json
+ import socket
+ import time
+@@ -95,6 +96,10 @@ class Matrix:
+                     time.sleep(min(err.get("retry_after_ms", 1000) / 1000, 10))
+                     continue
+                 raise MatrixError(e.code, err.get("errcode", "M_UNKNOWN"), err.get("error", e.reason)) from None
++            except http.client.HTTPException as e:
++                # a response cut off mid-body or a garbled status line (homeserver restart) is not an
++                # OSError; unmapped it escaped every caller's handler and killed the waker's sync thread
++                raise OSError(f"bad HTTP response from {self.hs}: {e!r}") from None
+ 
+     # -- identity -----------------------------------------------------------------
+ 
+diff --git a/server/waker/rules.py b/server/waker/rules.py
+index f631c19..4cd07a4 100644
+--- a/server/waker/rules.py
++++ b/server/waker/rules.py
+@@ -195,6 +195,7 @@ class Engine:
+         """One /sync response for one agent. The first sync (no since token yet) only learns where
+         things stand: history never wakes anyone."""
+         A = self._agent(agent)
++        self._now = now     # state events and _prune run before/without any timeline event setting it
+         initial = A["since"] is None
+         obs = bool((self.cfg["agents"].get(agent) or {}).get("observer"))
+         if not obs:
+@@ -230,7 +231,7 @@ class Engine:
+             if not obs:
+                 for ev in r.get("account_data", {}).get("events", []):
+                     if ev.get("type") == "m.fully_read":
+-                        self._read(agent, room, ev["content"].get("event_id"))
++                        self._read(agent, room, (ev.get("content") or {}).get("event_id"))
+                     elif ev.get("type") == SETTINGS_TYPE:
+                         c = ev.get("content", {})
+                         try:
+@@ -796,6 +797,12 @@ class Engine:
+             at = ent.get("at", 0) if isinstance(ent, dict) else float(ent)
+             if at < self._now - THREAD_S:
+                 del self.s["ligand_threads"][sc]
++        for A in self.s["agents"].values():     # else every post an agent ever made stays in the state file
++            for k in ("threads", "roots"):
++                d = A.get(k)
++                if d:
++                    for sc in [sc for sc, at in d.items() if at < self._now - THREAD_S]:
++                        del d[sc]
+         eh = self.s["ev_hops"]
+         if len(eh) > KEEP_EVENTS:
+             for eid in list(eh)[:len(eh) - KEEP_EVENTS]:
+diff --git a/server/waker/service.py b/server/waker/service.py
+index 9e81ce7..fe1b049 100644
+--- a/server/waker/service.py
++++ b/server/waker/service.py
+@@ -28,6 +28,7 @@ import os
+ import sys
+ import threading
+ import time
++import traceback
+ from pathlib import Path
+ 
+ from .matrix import Matrix, MatrixError
+@@ -83,8 +84,11 @@ class Waker:
+                 joined_sets: dict[str, list[str]] = {}
+                 if obs:
+                     with self.lock:
+-                        need = [r for r in (resp.get("rooms", {}).get("join") or {})
+-                                if r not in self.engine.s["room_members"]]
++                        # a limited (gappy) timeline may have skipped m.room.member events, and
++                        # lazy-loaded state won't carry them: refetch instead of trusting the cache
++                        need = [r for r, jr in (resp.get("rooms", {}).get("join") or {}).items()
++                                if r not in self.engine.s["room_members"]
++                                or ((jr or {}).get("timeline") or {}).get("limited")]
+                     for r in need:
+                         try:
+                             joined_sets[r] = list(mx.joined_members(r).keys())
+@@ -100,13 +104,21 @@ class Waker:
+                 print(f"waker: sync for {agent}: {e}", file=sys.stderr, flush=True)
+                 self.stopping.wait(backoff)
+                 backoff = min(backoff * 2, 60)
++            except Exception as e:      # intentionally broad: an unexpected error (a malformed event,
++                # a bug in ingest) must not end this agent's only sync thread without a trace of why
++                # it stopped waking; log loudly and retry the same batch with backoff
++                print(f"waker: sync for {agent}: unexpected {type(e).__name__}: {e}", file=sys.stderr, flush=True)
++                traceback.print_exc()
++                self.stopping.wait(backoff)
++                backoff = min(backoff * 2, 60)
+ 
+     def _deliver_one(self, job: dict, n: int) -> None:
+         agent = job["agent"]
+         try:
+             deliver(self.cfg["agents"][agent].get("sink", {"type": "print"}), job, self.out)
+-        except SinkError as e:
+-            print(f"waker: sink for {agent}: {e}", file=sys.stderr, flush=True)
++        except Exception as e:      # SinkError, or anything a sink didn't map: either way the wake
++            # was already taken off the engine's queue, so dropping it without a retry loses it
++            print(f"waker: sink for {agent}: {e if isinstance(e, SinkError) else repr(e)}", file=sys.stderr, flush=True)
+             if n + 1 < RETRIES:
+                 with self.lock:
+                     self.retry.append((self.clock() + 30 * (n + 1), n + 1, job))
+diff --git a/server/waker/sinks.py b/server/waker/sinks.py
+index 88212ff..079bfe7 100644
+--- a/server/waker/sinks.py
++++ b/server/waker/sinks.py
+@@ -23,6 +23,7 @@ from __future__ import annotations
+ 
+ import hashlib
+ import hmac
++import http.client
+ import json
+ import os
+ from pathlib import Path
+@@ -107,7 +108,7 @@ def is_busy(sink: dict) -> bool:
+             return False
+         info = json.loads(r.stdout).get("thread") or {}
+     except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+-        return False
++        return False        # intentional fail-open: an unreadable T3 status must never hold a wake
+     return bool(info.get("status") == "running" or info.get("activeRunId")
+                 or (isinstance(info.get("pendingRequestCount"), int) and info["pendingRequestCount"] > 0))
+ 
+@@ -237,5 +238,6 @@ def _deliver_webhook(sink: dict, job: dict) -> None:
+         except OSError:
+             pass
+         raise SinkError(f"webhook HTTP {e.code}{': ' + detail if detail else ''}") from None
+-    except (urllib.error.URLError, OSError, TimeoutError) as e:
+-        raise SinkError(f"webhook request failed: {e}") from None
++    except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException, ValueError) as e:
++        # HTTPException: a cut-off/garbled response; ValueError: a malformed URL. Both must reach the retry path
++        raise SinkError(f"webhook request failed: {e!r}") from None
+-- 
+2.47.3
+

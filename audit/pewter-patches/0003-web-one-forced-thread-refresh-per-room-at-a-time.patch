@@ -1,0 +1,62 @@
+From 353654f0f528a8bca692dd8d1e1f140eb2893907 Mon Sep 17 00:00:00 2001
+From: ligand <ligand@intentiondense.net>
+Date: Fri, 1 Jan 2027 10:39:23 +0000
+Subject: [PATCH 3/3] web: one forced thread refresh per room at a time
+
+A busy thread dirties its room on every sync tick; each tick started a fresh
+/threads + pinned_events refetch and a forced re-render, and overlapping
+refetches could finish out of order so an older answer replaced a newer one.
+Now a refresh asked for mid-flight runs once, after the current one ends.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ web/pewter-init.js | 25 +++++++++++++++++++------
+ 1 file changed, 19 insertions(+), 6 deletions(-)
+
+diff --git a/web/pewter-init.js b/web/pewter-init.js
+index d99a09f..abcefc5 100644
+--- a/web/pewter-init.js
++++ b/web/pewter-init.js
+@@ -1820,6 +1820,7 @@
+   var eventByIdCache = new Map(); // roomId + '|' + eventId -> raw event JSON
+   var roomThreadsCache = new Map(); // roomId -> { items, pinnedSet, pinnedIds, replyToRoot, fetchedAt }
+   var roomThreadsInflight = new Map();
++  var roomThreadsRefreshing = new Map(); // roomId -> true when another forced refresh was asked for mid-flight
+   var roomJobsCache = new Map(); // roomId -> Map<rootId, jobContent>
+   var roomJobsOptimistic = new Map(); // roomId + '|' + rootId -> { patch, expiresAt }
+   var roomJobsInflight = new Set();
+@@ -3250,13 +3251,25 @@
+     if (!roomId) return;
+     var existing = roomThreadsCache.get(roomId);
+     if (existing) existing.fetchedAt = 0;
+-    roomThreadsInflight.delete(roomId);
+-    if (refreshNow) {
+-      fetchRoomThreads(roomId, true).then(function () {
+-        renderMountedThreadSlots(true);
+-        scheduleThreadsUiSync();
+-      });
++    if (!refreshNow) {
++      roomThreadsInflight.delete(roomId);
++      return;
++    }
++    // One forced refresh per room at a time: a busy thread dirties its room on every sync tick, and overlapping
++    // refetches could finish out of order (an older answer overwriting a newer one). Run one more when this ends.
++    if (roomThreadsRefreshing.has(roomId)) {
++      roomThreadsRefreshing.set(roomId, true);
++      return;
+     }
++    roomThreadsInflight.delete(roomId);
++    roomThreadsRefreshing.set(roomId, false);
++    fetchRoomThreads(roomId, true).then(function () {
++      var again = roomThreadsRefreshing.get(roomId);
++      roomThreadsRefreshing.delete(roomId);
++      renderMountedThreadSlots(true);
++      scheduleThreadsUiSync();
++      if (again) invalidateRoomThreads(roomId, true);
++    });
+   }
+ 
+   function ingestSyncForThreads(data) {
+-- 
+2.47.3
+
