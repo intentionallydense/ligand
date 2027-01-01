@@ -1,0 +1,1585 @@
+[
+  {
+    "id": "ng2005",
+    "title": "Physics-motivated features for distinguishing photographic images and computer graphics",
+    "authors": [
+      "Tian-Tsong Ng",
+      "Shih-Fu Chang",
+      "Jessie Hsu",
+      "Lexing Xie",
+      "Mao-Pei Tsui"
+    ],
+    "year": 2005,
+    "venue": "ACM Multimedia 2005",
+    "arxiv_id": null,
+    "doi": "10.1145/1101149.1101192",
+    "url": "https://doi.org/10.1145/1101149.1101192",
+    "verified_via": "Crossref API (10.1145/1101149.1101192)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Foundational Columbia PRCG benchmark (800 camera photos, 800 web CGI, 800 recaptured photos, 800 recaptured CGI; Canon 10D / Nikon D70) and physics/motivated statistical features (wavelet statistics, geometry/perspective, illumination consistency); established statistical moments + ML for photo vs CGI and released the widely used Columbia dataset."
+  },
+  {
+    "id": "lyu2005",
+    "title": "How realistic is photorealistic?",
+    "authors": [
+      "S. Lyu",
+      "H. Farid"
+    ],
+    "year": 2005,
+    "venue": "IEEE Transactions on Signal Processing",
+    "arxiv_id": null,
+    "doi": "10.1109/tsp.2004.839896",
+    "url": "https://doi.org/10.1109/tsp.2004.839896",
+    "verified_via": "Crossref API (10.1109/tsp.2004.839896)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Showed first-order and higher-order statistics (Gaussian-mixture wavelet marginal models and organic/noise statistics) can separate natural photographs from synthetic computer graphics; classic baseline for hand-crafted statistical forensics."
+  },
+  {
+    "id": "popescu2005cfa",
+    "title": "Exposing digital forgeries in color filter array interpolated images",
+    "authors": [
+      "A.C. Popescu",
+      "H. Farid"
+    ],
+    "year": 2005,
+    "venue": "IEEE Transactions on Signal Processing",
+    "arxiv_id": null,
+    "doi": "10.1109/tsp.2005.855406",
+    "url": "https://doi.org/10.1109/tsp.2005.855406",
+    "verified_via": "Crossref API (10.1109/tsp.2005.855406)",
+    "category": "area1_prcg_isp",
+    "key_finding": "CFA demosaicing leaves periodic inter-pixel correlation and specific spectral peaks; non-camera or spliced content lacks the camera's CFA interpolation lattice. Directly implies simulated Bayer mosaic + demosaicing must be modeled or matched for Boundary 1."
+  },
+  {
+    "id": "popescu2005resamp",
+    "title": "Exposing digital forgeries by detecting traces of resampling",
+    "authors": [
+      "A.C. Popescu",
+      "H. Farid"
+    ],
+    "year": 2005,
+    "venue": "IEEE Transactions on Signal Processing",
+    "arxiv_id": null,
+    "doi": "10.1109/tsp.2004.839932",
+    "url": "https://doi.org/10.1109/tsp.2004.839932",
+    "verified_via": "Crossref API (10.1109/tsp.2004.839932)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Re-sampling (scaling/rotation) creates periodic correlations detectable via covariance/EM; warns that naive resize augmentation introduces synthetic periodic correlation cues that can differ between classes if resize filters/steps differ."
+  },
+  {
+    "id": "lukas2006spie",
+    "title": "Detecting digital image forgeries using sensor pattern noise",
+    "authors": [
+      "Jan Lukáš",
+      "Jessica Fridrich",
+      "Miroslav Goljan"
+    ],
+    "year": 2006,
+    "venue": "SPIE Electronic Imaging (Security, Steganography, and Watermarking of Multimedia Contents)",
+    "arxiv_id": null,
+    "doi": "10.1117/12.640109",
+    "url": "https://doi.org/10.1117/12.640109",
+    "verified_via": "Crossref API (10.1117/12.640109)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Early sensor pattern noise (PRNU) forgery localization: camera-specific noise fingerprint extracted via wavelet denoising correlates with authentic regions and drops in CG/spliced regions."
+  },
+  {
+    "id": "lukas2006tifs",
+    "title": "Digital Camera Identification From Sensor Pattern Noise",
+    "authors": [
+      "Jan Lukáš",
+      "Jessica Fridrich",
+      "Miroslav Goljan"
+    ],
+    "year": 2006,
+    "venue": "IEEE Transactions on Information Forensics and Security",
+    "arxiv_id": null,
+    "doi": "10.1109/tifs.2006.873602",
+    "url": "https://doi.org/10.1109/tifs.2006.873602",
+    "verified_via": "Crossref API (10.1109/tifs.2006.873602)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Canonical PRNU reference work: separates sensor photo-response non-uniformity from readout noise and proves sensor pattern noise enables reliable source-camera attribution under various degradations."
+  },
+  {
+    "id": "chen2008tifs",
+    "title": "Determining Image Origin and Integrity Using Sensor Noise",
+    "authors": [
+      "Mo Chen",
+      "Jessica Fridrich",
+      "Miroslav Goljan",
+      "Jan Lukas"
+    ],
+    "year": 2008,
+    "venue": "IEEE Transactions on Information Forensics and Security",
+    "arxiv_id": null,
+    "doi": "10.1109/tifs.2007.916285",
+    "url": "https://doi.org/10.1109/tifs.2007.916285",
+    "verified_via": "Crossref API (10.1109/tifs.2007.916285)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Uses reference pattern noise from specific cameras to determine image origin and integrity, noting that computer-generated or processed images lack matching sensor fingerprint correlation (and CG images rendered from synthetic scenes have near-zero PRNU correlation)."
+  },
+  {
+    "id": "ng2013chapter",
+    "title": "Discrimination of Computer Synthesized or Recaptured Images from Real Images",
+    "authors": [
+      "Tian-Tsong Ng",
+      "Shih-Fu Chang"
+    ],
+    "year": 2013,
+    "venue": "Digital Image Forensics (Springer)",
+    "arxiv_id": null,
+    "doi": "10.1007/978-1-4614-0757-7_10",
+    "url": "https://doi.org/10.1007/978-1-4614-0757-7_10",
+    "verified_via": "Crossref API (10.1007/978-1-4614-0757-7_10)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Consolidates Columbia PIM/PCG benchmark and physical/acquisition pipeline cues (sensor noise, CFA, lighting) for discriminating computer-synthesized or recaptured images from real photos, emphasizing practical post-processing and cross-domain challenges."
+  },
+  {
+    "id": "dehnie2006",
+    "title": "Digital Image Forensics for Identifying Computer Generated and Digital Camera Images",
+    "authors": [
+      "Sintayehu Dehnie",
+      "Taha Sencar",
+      "Nasir Memon"
+    ],
+    "year": 2006,
+    "venue": "IEEE International Conference on Image Processing (ICIP)",
+    "arxiv_id": null,
+    "doi": "10.1109/icip.2006.312849",
+    "url": "https://doi.org/10.1109/icip.2006.312849",
+    "verified_via": "Crossref API (10.1109/icip.2006.312849)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Early acquisition-forensics classification of CGI vs digital-camera photos using higher-order statistics of wavelet coefficients, highlighting capture-pipeline noise versus rendering differences."
+  },
+  {
+    "id": "tokuda2013",
+    "title": "Computer generated images vs. digital photographs: A synergetic feature and classifier combination approach",
+    "authors": [
+      "Eric Tokuda",
+      "Helio Pedrini",
+      "Anderson Rocha"
+    ],
+    "year": 2013,
+    "venue": "Journal of Visual Communication and Image Representation",
+    "arxiv_id": null,
+    "doi": "10.1016/j.jvcir.2013.08.009",
+    "url": "https://doi.org/10.1016/j.jvcir.2013.08.009",
+    "verified_via": "Crossref API (10.1016/j.jvcir.2013.08.009)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Built the heterogeneous DSTok benchmark (~4,850 CG / 4,850 photos from web sources) and systematically compared/combined literature features and classifiers; showed fusion beats single feature families and cross-dataset generalization is harder than in-distribution."
+  },
+  {
+    "id": "rahmouni2017",
+    "title": "Distinguishing computer graphics from natural images using convolution neural networks",
+    "authors": [
+      "Nicolas Rahmouni",
+      "Vincent Nozick",
+      "Junichi Yamagishi",
+      "Isao Echizen"
+    ],
+    "year": 2017,
+    "venue": "IEEE Workshop on Information Forensics and Security (WIFS)",
+    "arxiv_id": null,
+    "doi": "10.1109/wifs.2017.8267647",
+    "url": "https://doi.org/10.1109/wifs.2017.8267647",
+    "verified_via": "Crossref API (10.1109/wifs.2017.8267647)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Early CNN patch-local classification with custom pooling and local-probability aggregation beating handcrafted baselines on photorealistic CGI vs RAISE photos; the resulting 1,800 CG (Uncharted 4, Witcher 3, BF4, GTA5, etc.) vs 1,800 RAISE photo benchmark ('Rahmouni dataset') is still used to measure game-engine cross-dataset drop-off."
+  },
+  {
+    "id": "quan2018tifs",
+    "title": "Distinguishing Between Natural and Computer-Generated Images Using Convolutional Neural Networks",
+    "authors": [
+      "Weize Quan",
+      "Kai Wang",
+      "Dong-Ming Yan",
+      "Xiaopeng Zhang"
+    ],
+    "year": 2018,
+    "venue": "IEEE Transactions on Information Forensics and Security",
+    "arxiv_id": null,
+    "doi": "10.1109/tifs.2018.2834147",
+    "url": "https://doi.org/10.1109/tifs.2018.2834147",
+    "verified_via": "Crossref API (10.1109/tifs.2018.2834147)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Cascaded low-level convolutions + local-to-global patch voting CNN; robust to resizing and JPEG quality degradation and heterogeneous image origins, outperforming both from-scratch and fine-tuned standard CNNs on CG vs NI."
+  },
+  {
+    "id": "he2018spl",
+    "title": "Computer Graphics Identification Combining Convolutional and Recurrent Neural Networks",
+    "authors": [
+      "Peisong He",
+      "Xinghao Jiang",
+      "Tanfeng Sun",
+      "Haoliang Li"
+    ],
+    "year": 2018,
+    "venue": "IEEE Signal Processing Letters",
+    "arxiv_id": null,
+    "doi": "10.1109/lsp.2018.2855566",
+    "url": "https://doi.org/10.1109/lsp.2018.2855566",
+    "verified_via": "Crossref API (10.1109/lsp.2018.2855566)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Separates chrominance/luminance via color-space transforms and Schmid filter bank, learns local patch features with a dual-path CNN, and models global spatial dependencies with a DAG-RNN; strong on low-resolution images."
+  },
+  {
+    "id": "rezende2018",
+    "title": "Exposing computer generated images by using deep convolutional neural networks",
+    "authors": [
+      "Edmar R.S. de Rezende",
+      "Guilherme C.S. Ruppert",
+      "Antônio Theóphilo",
+      "Eric K. Tokuda",
+      "Tiago Carvalho"
+    ],
+    "year": 2018,
+    "venue": "Signal Processing: Image Communication",
+    "arxiv_id": "1711.10394",
+    "doi": "10.1016/j.image.2018.04.006",
+    "url": "https://arxiv.org/abs/1711.10394",
+    "verified_via": "Crossref API (10.1016/j.image.2018.04.006) + arXiv API (id=1711.10394)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Transfer learning with ResNet models directly on RGB pixels (no handcrafted forensics features) achieves ~0.97 AUC/accuracy in-distribution with lower variance; later analyses (CoStNet, Ni et al.) show sensitivity to additive noise perturbations."
+  },
+  {
+    "id": "yao2018sensors",
+    "title": "Distinguishing Computer-Generated Graphics from Natural Images Based on Sensor Pattern Noise and Deep Learning",
+    "authors": [
+      "Ye Yao",
+      "Weitong Hu",
+      "Wei Zhang",
+      "Ting Wu",
+      "Yun-Qing Shi"
+    ],
+    "year": 2018,
+    "venue": "Sensors",
+    "arxiv_id": null,
+    "doi": "10.3390/s18041296",
+    "url": "https://doi.org/10.3390/s18041296",
+    "verified_via": "Crossref API (10.3390/s18041296)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Combines three high-pass filter (HPF) streams targeting sensor pattern noise with deep learning; reports very high accuracy (100% in specific tests even under QF=75 JPEG), highlighting the dominant signal of sensor noise residuals when photos retain camera noise."
+  },
+  {
+    "id": "nguyen2018ares",
+    "title": "Modular Convolutional Neural Network for Discriminating between Computer-Generated Images and Photographic Images",
+    "authors": [
+      "Huy H. Nguyen",
+      "T. Ngoc-Dung Tieu",
+      "Hoang-Quoc Nguyen-Son",
+      "Vincent Nozick",
+      "Junichi Yamagishi",
+      "Isao Echizen"
+    ],
+    "year": 2018,
+    "venue": "ACM International Conference on Availability, Reliability and Security (ARES)",
+    "arxiv_id": null,
+    "doi": "10.1145/3230833.3230863",
+    "url": "https://doi.org/10.1145/3230833.3230863",
+    "verified_via": "Crossref API (10.1145/3230833.3230863)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Modular VGG-19 + statistical CNN feature transformer + probabilistic patch aggregation for high-resolution CGI vs photo discrimination."
+  },
+  {
+    "id": "meena2019",
+    "title": "A Novel Method to Distinguish Photorealistic Computer Generated Images from Photographic Images",
+    "authors": [
+      "Kunj Bihari Meena",
+      "Vipin Tyagi"
+    ],
+    "year": 2019,
+    "venue": "IEEE Fifth International Conference on Image Information Processing (ICIIP)",
+    "arxiv_id": null,
+    "doi": "10.1109/iciip47207.2019.8985711",
+    "url": "https://doi.org/10.1109/iciip47207.2019.8985711",
+    "verified_via": "Crossref API (10.1109/iciip47207.2019.8985711)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Uses Tetrolet transform coefficients with a neuro-fuzzy classifier to distinguish photorealistic CGI from photos, extending multiscale transform-domain feature families."
+  },
+  {
+    "id": "meena2021",
+    "title": "Distinguishing computer-generated images from photographic images using two-stream convolutional neural network",
+    "authors": [
+      "Kunj Bihari Meena",
+      "Vipin Tyagi"
+    ],
+    "year": 2021,
+    "venue": "Applied Soft Computing",
+    "arxiv_id": null,
+    "doi": "10.1016/j.asoc.2020.107025",
+    "url": "https://doi.org/10.1016/j.asoc.2020.107025",
+    "verified_via": "Crossref API (10.1016/j.asoc.2020.107025)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Two-stream CNN ensemble pairing pretrained VGG-19 semantic/RGB features with a high-pass-filtered noise stream, outperforming single-stream and handcrafted approaches; design precedent for dual semantic + noise-residual branches."
+  },
+  {
+    "id": "ni2019access",
+    "title": "An Evaluation of Deep Learning-Based Computer Generated Image Detection Approaches",
+    "authors": [
+      "Xuan Ni",
+      "Linqiang Chen",
+      "Lifeng Yuan",
+      "Guohua Wu",
+      "Ye Yao"
+    ],
+    "year": 2019,
+    "venue": "IEEE Access",
+    "arxiv_id": null,
+    "doi": "10.1109/access.2019.2940383",
+    "url": "https://doi.org/10.1109/access.2019.2940383",
+    "verified_via": "Crossref API (10.1109/access.2019.2940383)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Benchmarked 11 deep-learning CG-vs-PG architectures across 4 network families: most separate clean CGI from photos, but none remained reliable once images were tampered with noise (forensic noise sensitivity warning for Boundary 1)."
+  },
+  {
+    "id": "brooks2019",
+    "title": "Unprocessing Images for Learned Raw Denoising",
+    "authors": [
+      "Tim Brooks",
+      "Ben Mildenhall",
+      "Tianfan Xue",
+      "Jiawen Chen",
+      "Dillon Sharlet",
+      "Jonathan T. Barron"
+    ],
+    "year": 2019,
+    "venue": "IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)",
+    "arxiv_id": "1811.11127",
+    "doi": "10.1109/cvpr.2019.01129",
+    "url": "https://arxiv.org/abs/1811.11127",
+    "verified_via": "Crossref API (10.1109/cvpr.2019.01129) + arXiv API (id=1811.11127)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Inverts sRGB rendering (tone curve, gamma, digital gain, color correction matrix, demosaicing, Bayer mosaic) to recover synthetic RAW from internet photos, then re-applies camera ISP stages with realistic Poisson-Gaussian sensor noise and random camera parameters; foundational recipe for ISP-matched training/augmentation."
+  },
+  {
+    "id": "julliand2016noise",
+    "title": "Image Noise and Digital Image Forensics",
+    "authors": [
+      "Thibaut Julliand",
+      "Vincent Nozick",
+      "Hugues Talbot"
+    ],
+    "year": 2016,
+    "venue": "Digital Forensics and Watermarking (Springer LNCS)",
+    "arxiv_id": null,
+    "doi": "10.1007/978-3-319-31960-5_1",
+    "url": "https://doi.org/10.1007/978-3-319-31960-5_1",
+    "verified_via": "Crossref API (10.1007/978-3-319-31960-5_1)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Reviews imaging noise from sensor physics through the ISP and shows how tone curves, gamma, demosaicing and JPEG transform noise statistics away from simple Gaussian/Poisson models (explaining why naive white Gaussian noise added to sRGB does not match camera noise)."
+  },
+  {
+    "id": "julliand2016cfarebook",
+    "title": "Countering Noise-based Splicing Detection Using Noise Density Transfer",
+    "authors": [
+      "Thibault Julliand",
+      "Vincent Nozick",
+      "Hugues Talbot"
+    ],
+    "year": 2016,
+    "venue": "Journal of Digital Forensics, Security and Law",
+    "arxiv_id": null,
+    "doi": "10.15394/jdfsl.2016.1382",
+    "url": "https://doi.org/10.15394/jdfsl.2016.1382",
+    "verified_via": "Crossref API (10.15394/jdfsl.2016.1382)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Noise density transfer counter-forensics: demonstrates that matching local noise statistics can erase noise-based forensic differences between regions; motivates not relying on noise variance alone."
+  },
+  {
+    "id": "lukas2005early",
+    "title": "Determining digital image origin using sensor imperfections",
+    "authors": [
+      "Jan Lukas",
+      "Jessica Fridrich",
+      "Miroslav Goljan"
+    ],
+    "year": 2005,
+    "venue": "SPIE Electronic Imaging (Security, Steganography, and Watermarking of Multimedia Contents)",
+    "arxiv_id": null,
+    "doi": "10.1117/12.587105",
+    "url": "https://doi.org/10.1117/12.587105",
+    "verified_via": "Crossref API (10.1117/12.587105)",
+    "category": "area1_prcg_isp",
+    "key_finding": "Early demonstration that camera sensor imperfections/noise patterns distinguish camera-captured images from synthetic/non-camera sources."
+  },
+  {
+    "id": "wang2020",
+    "title": "CNN-Generated Images Are Surprisingly Easy to Spot… for Now",
+    "authors": [
+      "Sheng-Yu Wang",
+      "Oliver Wang",
+      "Richard Zhang",
+      "Andrew Owens",
+      "Alexei A. Efros"
+    ],
+    "year": 2020,
+    "venue": "IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)",
+    "arxiv_id": "1912.11035",
+    "doi": "10.1109/cvpr42600.2020.00872",
+    "url": "https://arxiv.org/abs/1912.11035",
+    "verified_via": "Crossref API (10.1109/cvpr42600.2020.00872) + arXiv API (id=1912.11035)",
+    "category": "area2_modern_probes",
+    "key_finding": "CNNDetection: ResNet-50 trained on ProGAN with heavy blur/JPEG augmentation generalizes across CNN generators; established that augmentation (blur/JPEG) is critical and that patch-level artifacts generalize better than global semantics, though later diffusion models bypass CNN-specific cues."
+  },
+  {
+    "id": "ojha2023",
+    "title": "Towards Universal Fake Image Detectors that Generalize Across Generative Models",
+    "authors": [
+      "Utkarsh Ojha",
+      "Yuheng Li",
+      "Yong Jae Lee"
+    ],
+    "year": 2023,
+    "venue": "IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)",
+    "arxiv_id": "2302.10174",
+    "doi": "10.1109/cvpr52729.2023.02345",
+    "url": "https://arxiv.org/abs/2302.10174",
+    "verified_via": "Crossref API (10.1109/cvpr52729.2023.02345) + arXiv API (id=2302.10174)",
+    "category": "area2_modern_probes",
+    "key_finding": "UnivFD: frozen CLIP:ViT-L/14 visual encoder + linear classifier outperforms trained-from-scratch and fine-tuned CNN detectors on unseen generators (including diffusion); shows pretrained visual representations encode general 'real vs fake' directions while avoiding overfitting to generator fingerprints."
+  },
+  {
+    "id": "cozzolino2024",
+    "title": "Raising the Bar of AI-generated Image Detection with CLIP",
+    "authors": [
+      "Davide Cozzolino",
+      "Giovanni Poggi",
+      "Riccardo Corvi",
+      "Matthias Nießner",
+      "Luisa Verdoliva"
+    ],
+    "year": 2024,
+    "venue": "IEEE/CVF Conference on Computer Vision and Pattern Recognition Workshops (CVPRW)",
+    "arxiv_id": "2312.00195",
+    "doi": "10.1109/cvprw63382.2024.00439",
+    "url": "https://arxiv.org/abs/2312.00195",
+    "verified_via": "Crossref API (10.1109/cvprw63382.2024.00439) + arXiv API (id=2312.00195)",
+    "category": "area2_modern_probes",
+    "key_finding": "Raising the Bar: linear classifier on frozen CLIP embeddings trained on very few examples from a single generator generalizes strongly (+6% AUC OOD, +13% robustness to laundering/blur/JPEG) to DALL-E 3, Midjourney v5, Firefly; small, clean training sets on frozen CLIP beat large domain-specific training."
+  },
+  {
+    "id": "rine2024",
+    "title": "Leveraging Representations from Intermediate Encoder-Blocks for Synthetic Image Detection",
+    "authors": [
+      "Christos Koutlis",
+      "Symeon Papadopoulos"
+    ],
+    "year": 2024,
+    "venue": "European Conference on Computer Vision (ECCV)",
+    "arxiv_id": "2402.19091",
+    "doi": "10.1007/978-3-031-73220-1_23",
+    "url": "https://arxiv.org/abs/2402.19091",
+    "verified_via": "Crossref API (10.1007/978-3-031-73220-1_23) + arXiv API (id=2402.19091)",
+    "category": "area2_modern_probes",
+    "key_finding": "RINE: learns a trainable importance-weighted combination of CLS tokens from intermediate (shallower/middle) CLIP ViT blocks rather than only the final block; achieves +10.6% avg improvement across 20 test datasets with ~1 epoch of training, proving shallow/mid blocks carry richer fine-grained artifact features than semantic final layers."
+  },
+  {
+    "id": "patchcraft",
+    "title": "PatchCraft: Exploring Texture Patch for Efficient AI-generated Image Detection",
+    "authors": [
+      "Nan Zhong",
+      "Yiran Xu",
+      "Sheng Li",
+      "Zhenxing Qian",
+      "Xinpeng Zhang"
+    ],
+    "year": 2023,
+    "venue": "arXiv preprint",
+    "arxiv_id": "2311.12397",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2311.12397",
+    "verified_via": "arXiv API (id=2311.12397)",
+    "category": "area2_modern_probes",
+    "key_finding": "Uses Smash & Reconstruction to break global semantics and contrast inter-pixel correlations between rich-texture and poor-texture patches (later replicated as rich/poor texture contrast); rich-texture regions are hardest for generators to synthesize. Directly motivates comparing rich vs poor/background texture statistics for Boundary 2. (Note: arXiv v1 title is PatchCraft; official benchmark repo README states it was renamed 'Rich and Poor Texture Contrast' in Mar 2024 and test code was distributed via AIGCDetectBenchmark/ModelScope rather than a confirmed peer-reviewed proceedings DOI found in Crossref.)"
+  },
+  {
+    "id": "npr2024",
+    "title": "Rethinking the Up-Sampling Operations in CNN-Based Generative Network for Generalizable Deepfake Detection",
+    "authors": [
+      "Chuangchuang Tan",
+      "Huan Liu",
+      "Yao Zhao",
+      "Shikui Wei",
+      "Guanghua Gu",
+      "Ping Liu",
+      "Yunchao Wei"
+    ],
+    "year": 2024,
+    "venue": "IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)",
+    "arxiv_id": "2312.10461",
+    "doi": "10.1109/cvpr52733.2024.02657",
+    "url": "https://arxiv.org/abs/2312.10461",
+    "verified_via": "Crossref API (10.1109/cvpr52733.2024.02657) + arXiv API (id=2312.10461)",
+    "category": "area2_modern_probes",
+    "key_finding": "Neighboring Pixel Relationships (NPR): captures local pixel inter-dependence induced by neural upsampling operators, separating diffusion/GAN images from real images across 28 generators (+11.6% over prior baselines). Cue is specific to learned upsampling, NOT ray-traced rendering."
+  },
+  {
+    "id": "fatformer2024",
+    "title": "Forgery-aware Adaptive Transformer for Generalizable Synthetic Image Detection",
+    "authors": [
+      "Huan Liu",
+      "Zichang Tan",
+      "Chuangchuang Tan",
+      "Yunchao Wei",
+      "Jingdong Wang",
+      "Yao Zhao"
+    ],
+    "year": 2024,
+    "venue": "IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)",
+    "arxiv_id": "2312.16649",
+    "doi": "10.1109/cvpr52733.2024.01024",
+    "url": "https://arxiv.org/abs/2312.16649",
+    "verified_via": "Crossref API (10.1109/cvpr52733.2024.01024) + arXiv API (id=2312.16649)",
+    "category": "area2_modern_probes",
+    "key_finding": "FatFormer: adapts frozen CLIP ViT with a forgery-aware adapter combining local spatial and frequency-domain traces and language-guided contrastive alignment; tuned on only 4-class ProGAN reaches 98% avg on unseen GANs and 95% on unseen diffusion models (per official repo/paper)."
+  },
+  {
+    "id": "aide2025",
+    "title": "A Sanity Check for AI-generated Image Detection",
+    "authors": [
+      "Shilin Yan",
+      "Ouxiang Li",
+      "Jiayin Cai",
+      "Yanbin Hao",
+      "Xiaolong Jiang",
+      "Yao Hu",
+      "Weidi Xie"
+    ],
+    "year": 2025,
+    "venue": "International Conference on Learning Representations (ICLR)",
+    "arxiv_id": "2406.19435",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2406.19435",
+    "verified_via": "arXiv API (id=2406.19435); ICLR 2025 acceptance verified live via official repo https://github.com/shilinyan99/AIDE README",
+    "category": "area2_modern_probes",
+    "key_finding": "AIDE: hybrid experts combining frozen CLIP global semantic embeddings with patch-level low-frequency and highest-frequency patch features (SRM/filter-based noise, anti-aliasing cues); achieves +3.5%/+4.6% on AIGCDetect/GenImage and introduces Chameleon benchmark where prior off-the-shelf detectors largely fail."
+  },
+  {
+    "id": "dire2023",
+    "title": "DIRE for Diffusion-Generated Image Detection",
+    "authors": [
+      "Zhendong Wang",
+      "Jianmin Bao",
+      "Wengang Zhou",
+      "Weilun Wang",
+      "Hezhen Hu",
+      "Hong Chen",
+      "Houqiang Li"
+    ],
+    "year": 2023,
+    "venue": "IEEE/CVF International Conference on Computer Vision (ICCV)",
+    "arxiv_id": "2303.09295",
+    "doi": "10.1109/iccv51070.2023.02051",
+    "url": "https://arxiv.org/abs/2303.09295",
+    "verified_via": "Crossref API (10.1109/iccv51070.2023.02051) + arXiv API (id=2303.09295)",
+    "category": "area2_modern_probes",
+    "key_finding": "DIRE: Diffusion Reconstruction Error measures pixel difference between an input image and its reconstruction by a pre-trained DDIM/diffusion model; diffusion images reconstruct more faithfully than real images, but compute-heavy and generator-family-specific (not applicable to deterministic raytracers)."
+  },
+  {
+    "id": "c2pclip2025",
+    "title": "C2P-CLIP: Injecting Category Common Prompt in CLIP to Enhance Generalization in Deepfake Detection",
+    "authors": [
+      "Chuangchuang Tan",
+      "Renshuai Tao",
+      "Huan Liu",
+      "Guanghua Gu",
+      "Baoyuan Wu",
+      "Yao Zhao",
+      "Yunchao Wei"
+    ],
+    "year": 2025,
+    "venue": "Proceedings of the AAAI Conference on Artificial Intelligence",
+    "arxiv_id": "2408.09647",
+    "doi": "10.1609/aaai.v39i7.32772",
+    "url": "https://arxiv.org/abs/2408.09647",
+    "verified_via": "Crossref API (10.1609/aaai.v39i7.32772) + arXiv API (id=2408.09647)",
+    "category": "area2_modern_probes",
+    "key_finding": "C2P-CLIP: shows CLIP detectors latch onto category-semantic shortcuts rather than pure forgery cues and injects category-common text prompts to decorrelate semantics from forgery detection — key warning for Boundary 2 content/hero-object confounding."
+  },
+  {
+    "id": "fakeinversion2024",
+    "title": "FakeInversion: Learning to Detect Images from Unseen Text-to-Image Models by Inverting Stable Diffusion",
+    "authors": [
+      "George Cazenavette",
+      "Avneesh Sud",
+      "Thomas Leung",
+      "Ben Usman"
+    ],
+    "year": 2024,
+    "venue": "IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)",
+    "arxiv_id": "2406.08603",
+    "doi": "10.1109/cvpr52733.2024.01023",
+    "url": "https://arxiv.org/abs/2406.08603",
+    "verified_via": "Crossref API (10.1109/cvpr52733.2024.01023) + arXiv API (id=2406.08603)",
+    "category": "area2_modern_probes",
+    "key_finding": "FakeInversion trains on diffusion inversion residuals from one model to detect unseen text-to-image generators; another example of generator-process residuals (diffusion-specific, absent in pure code-rendered rays)."
+  },
+  {
+    "id": "rigid2024",
+    "title": "RIGID: A Training-free and Model-Agnostic Framework for Robust AI-Generated Image Detection",
+    "authors": [
+      "Zhiyuan He",
+      "Pin-Yu Chen",
+      "Tsung-Yi Ho"
+    ],
+    "year": 2024,
+    "venue": "arXiv preprint",
+    "arxiv_id": "2405.20112",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2405.20112",
+    "verified_via": "arXiv API (id=2405.20112)",
+    "category": "area2_modern_probes",
+    "key_finding": "RIGID: training-free detection via DINOv2 feature sensitivity to small image perturbations (noise/blur): real images yield embeddings more robust/stable under perturbation than generated images; motivates self-supervised perturbation-consistency probes."
+  },
+  {
+    "id": "tsai2024minded",
+    "title": "Understanding and Improving Training-Free AI-Generated Image Detections with Vision Foundation Models",
+    "authors": [
+      "Chung-Ting Tsai",
+      "Ching-Yun Ko",
+      "I-Hsin Chung",
+      "Yu-Chiang Frank Wang",
+      "Pin-Yu Chen"
+    ],
+    "year": 2024,
+    "venue": "arXiv preprint",
+    "arxiv_id": "2411.19117",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2411.19117",
+    "verified_via": "arXiv API (id=2411.19117)",
+    "category": "area2_modern_probes",
+    "key_finding": "Systematic study of DINOv2/self-supervised training-free perturbation sensitivity: SSL backbones provide more reliable real-vs-fake representations than supervised/contrastive VLMs; proposes Contrastive Blur and MINDER to reduce noise-type and face/domain bias."
+  },
+  {
+    "id": "warpad2025",
+    "title": "Training-free Detection of AI-generated images via Cropping Robustness",
+    "authors": [
+      "Sungik Choi",
+      "Hankook Lee",
+      "Moontae Lee"
+    ],
+    "year": 2025,
+    "venue": "Advances in Neural Information Processing Systems (NeurIPS)",
+    "arxiv_id": "2511.14030",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2511.14030",
+    "verified_via": "arXiv API (id=2511.14030)",
+    "category": "area2_modern_probes",
+    "key_finding": "WaRPAD: training-free detector scoring sensitivity of self-supervised (DINO-family) embeddings to Haar-wavelet high-frequency perturbations across rescaled multi-crop patches; explicitly exploits invariance learned via RandomResizedCrop and remains robust to test-time corruptions across 23 generators."
+  },
+  {
+    "id": "mold2025",
+    "title": "Rethinking the Use of Vision Transformers for AI-Generated Image Detection",
+    "authors": [
+      "NaHyeon Park",
+      "Kunhee Kim",
+      "Junsuk Choe",
+      "Hyunjung Shim"
+    ],
+    "year": 2025,
+    "venue": "arXiv preprint",
+    "arxiv_id": "2512.04969",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2512.04969",
+    "verified_via": "arXiv API (id=2512.04969)",
+    "category": "area2_modern_probes",
+    "key_finding": "MoLD: analyzes layer-wise ViT features (CLIP and DINOv2) and shows earlier layers encode more localized, generalizable forensic features than final layers; gated multi-layer fusion outperforms last-layer-only probes."
+  },
+  {
+    "id": "stal2026",
+    "title": "Spectral Tail Auxiliary Learning for AI-Generated Image Detection",
+    "authors": [
+      "Xingyi Li",
+      "Jiahui Zhang",
+      "Yiheng Li",
+      "Yun Cao",
+      "Wenhao Wang"
+    ],
+    "year": 2026,
+    "venue": "arXiv preprint",
+    "arxiv_id": "2605.22751",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2605.22751",
+    "verified_via": "arXiv API (id=2605.22751)",
+    "category": "area2_modern_probes",
+    "key_finding": "Spectral Tail Auxiliary Learning (STAL): generated images often show spectral 'tail uplift' (anomalous ultra-high-frequency deviation from 1/f power-law decay) rather than uniform high-frequency excess; transfers tail-aware spectral supervision to a spatial detector at zero inference cost."
+  },
+  {
+    "id": "willi2026cues",
+    "title": "Synthetic image detection with CLIP: Understanding and assessing predictive cues",
+    "authors": [
+      "Marco Willi",
+      "Melanie Mathys",
+      "Michael Graber"
+    ],
+    "year": 2026,
+    "venue": "Array (Elsevier)",
+    "arxiv_id": "2602.12381",
+    "doi": "10.1016/j.array.2026.101222",
+    "url": "https://arxiv.org/abs/2602.12381",
+    "verified_via": "Crossref API (10.1016/j.array.2026.101222) + arXiv API (id=2602.12381)",
+    "category": "area2_modern_probes",
+    "key_finding": "Empirical interpretability study of CLIP synthetic-image detectors (SynthCLIC caption-matched pairs): high synthetic scores correlate with 'cleaner, more compositionally controlled, technically polished' images while lower scores correlate with 'messier capture conditions and provenance cues' — directly describes Boundary 2's LLM-vs-human CGI polarity and warns that it is content/style-mediated."
+  },
+  {
+    "id": "zhong2026sdaie",
+    "title": "Self-Supervised AI-Generated Image Detection: A Camera Metadata Perspective",
+    "authors": [
+      "Nan Zhong",
+      "Mian Zou",
+      "Yiran Xu",
+      "Zhenxing Qian",
+      "Xinpeng Zhang",
+      "Baoyuan Wu",
+      "Kede Ma"
+    ],
+    "year": 2026,
+    "venue": "IEEE Transactions on Pattern Analysis and Machine Intelligence",
+    "arxiv_id": "2512.05651",
+    "doi": "10.1109/tpami.2026.3654274",
+    "url": "https://arxiv.org/abs/2512.05651",
+    "verified_via": "Crossref API (10.1109/tpami.2026.3654274) + arXiv API (id=2512.05651)",
+    "category": "area2_modern_probes",
+    "key_finding": "SDAIE: self-supervised pretext training solely on camera photos to predict EXIF tags (camera model, focal length, aperture, scene type), then one-class GMM modeling of photographic features (plus high-frequency residual classifier on scrambled patches); learns photography-specific regularities without synthetic negative labels, robust to common perturbations."
+  },
+  {
+    "id": "ntire2026",
+    "title": "NTIRE 2026 Challenge on Robust AI-Generated Image Detection in the Wild",
+    "authors": [
+      "Aleksandr Gushchin",
+      "Khaled Abud",
+      "Ekaterina Shumitskaya",
+      "Artem Filippov",
+      "Georgii Bychkov",
+      "Sergey Lavrushkin",
+      "Mikhail Erofeev",
+      "Anastasia Antsiferova",
+      "Changsheng Chen",
+      "Shunquan Tan",
+      "Radu Timofte",
+      "Dmitry Vatolin",
+      "Chuanbiao Song",
+      "Zijian Yu",
+      "Hao Tan",
+      "Jun Lan",
+      "Zhiqiang Yang",
+      "Yongwei Tang",
+      "Zhiqiang Wu",
+      "Jia Wen Seow",
+      "Hong Vin Koay",
+      "Haodong Ren",
+      "Feng Xu",
+      "Shuai Chen",
+      "Ruiyang Xia",
+      "Qi Zhang",
+      "Yaowen Xu",
+      "Zhaofan Zou",
+      "Hao Sun",
+      "Dagong Lu",
+      "Mufeng Yao",
+      "Xinlei Xu",
+      "Fei Wu",
+      "Fengjun Guo",
+      "Cong Luo",
+      "Hardik Sharma",
+      "Aashish Negi",
+      "Prateek Shaily",
+      "Jayant Kumar",
+      "Sachin Chaudhary",
+      "Akshay Dudhane",
+      "Praful Hambarde",
+      "Amit Shukla",
+      "Zhilin Tu",
+      "Fengpeng Li",
+      "Jiamin Zhang",
+      "Jianwei Fei",
+      "Kemou Li",
+      "Haiwei Wu",
+      "Bilel Benjdira",
+      "Anas M. Ali",
+      "Wadii Boulila",
+      "Chenfan Qu",
+      "Junchi Li"
+    ],
+    "year": 2026,
+    "venue": "CVPR 2026 Workshops (NTIRE Challenge Technical Report)",
+    "arxiv_id": "2604.11487",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2604.11487",
+    "verified_via": "arXiv API (id=2604.11487)",
+    "category": "area2_modern_probes",
+    "key_finding": "NTIRE 2026 Robust AI-Generated Image Detection in the Wild: 108,750 real + 185,750 AI images from 42 generators with 36 real-world transformations (crop, resize, compression, blur); demonstrates leading teams rely on large ViT ensembles, extensive laundering-style augmentation, and multi-backbone feature distillation for robustness."
+  },
+  {
+    "id": "featdistill2026",
+    "title": "FeatDistill: A Feature Distillation Enhanced Multi-Expert Ensemble Framework for Robust AI-generated Image Detection",
+    "authors": [
+      "Zhilin Tu",
+      "Kemou Li",
+      "Fengpeng Li",
+      "Jianwei Fei",
+      "Jiamin Zhang",
+      "Haiwei Wu"
+    ],
+    "year": 2026,
+    "venue": "arXiv preprint (NTIRE 2026 Challenge technical report, 6th/507)",
+    "arxiv_id": "2603.21939",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2603.21939",
+    "verified_via": "arXiv API (id=2603.21939)",
+    "category": "area2_modern_probes",
+    "key_finding": "Competition report combining four-backbone ViT ensemble feature distillation with multi-expert fusion to survive heavy real-world degradation (compression, resize, blur) in the NTIRE 2026 wild challenge."
+  },
+  {
+    "id": "dinov2",
+    "title": "DINOv2: Learning Robust Visual Features without Supervision",
+    "authors": [
+      "Maxime Oquab",
+      "Timothée Darcet",
+      "Théo Moutakanni",
+      "Huy Vo",
+      "Marc Szafraniec",
+      "Vasil Khalidov",
+      "Pierre Fernandez",
+      "Daniel Haziza",
+      "Francisco Massa",
+      "Alaaeldin El-Nouby",
+      "Mahmoud Assran",
+      "Nicolas Ballas",
+      "Wojciech Galuba",
+      "Russell Howes",
+      "Po-Yao Huang",
+      "Shang-Wen Li",
+      "Ishan Misra",
+      "Michael Rabbat",
+      "Vasu Sharma",
+      "Gabriel Synnaeve",
+      "Hu Xu",
+      "Hervé Jegou",
+      "Julien Mairal",
+      "Patrick Labatut",
+      "Armand Joulin",
+      "Piotr Bojanowski"
+    ],
+    "year": 2023,
+    "venue": "arXiv preprint",
+    "arxiv_id": "2304.07193",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2304.07193",
+    "verified_via": "arXiv API (id=2304.07193)",
+    "category": "area2_modern_probes",
+    "key_finding": "DINOv2 self-supervised ViT backbones produce patch features with strong local/spatial correspondence and high sensitivity to low-level texture perturbations; widely used as frozen local-forensics backbone (RIGID, WaRPAD, MINDER)."
+  },
+  {
+    "id": "siglip",
+    "title": "Sigmoid Loss for Language Image Pre-Training",
+    "authors": [
+      "Xiaohua Zhai",
+      "Basil Mustafa",
+      "Alexander Kolesnikov",
+      "Lucas Beyer"
+    ],
+    "year": 2023,
+    "venue": "IEEE/CVF International Conference on Computer Vision (ICCV)",
+    "arxiv_id": "2303.15343",
+    "doi": "10.1109/iccv51070.2023.01100",
+    "url": "https://arxiv.org/abs/2303.15343",
+    "verified_via": "Crossref API (10.1109/iccv51070.2023.01100) + arXiv API (id=2303.15343)",
+    "category": "area2_modern_probes",
+    "key_finding": "SigLIP sigmoid-loss vision-language pretraining provides CLIP-alternative vision encoders (e.g., SigLIP-L) frequently used in 2024-2026 multi-encoder AI-image detection ensembles and distillation frameworks (e.g., FeatDistill)."
+  },
+  {
+    "id": "hfi2024",
+    "title": "HFI: A unified framework for training-free detection and implicit watermarking of latent diffusion model generated images",
+    "authors": [
+      "Sungik Choi",
+      "Hankook Lee",
+      "Jaehoon Lee",
+      "Seunghyun Kim",
+      "Stanley Jungkyu Choi",
+      "Moontae Lee"
+    ],
+    "year": 2024,
+    "venue": "arXiv preprint",
+    "arxiv_id": "2412.20704",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2412.20704",
+    "verified_via": "arXiv API (id=2412.20704)",
+    "category": "area2_modern_probes",
+    "key_finding": "HFI: training-free detection via high-frequency aliasing measured by LDM autoencoder reconstruction (treating the LDM VAE as a down/up-sampling kernel). Observes LDM VAE reconstruction error overfits to background simplicity (failing on simple backgrounds), so HFI instead measures aliasing distortion; targets latent-diffusion VAE decoding and does not apply to deterministic Blender/Cycles/Three.js renders without a VAE stage."
+  },
+  {
+    "id": "quan2020fsidi",
+    "title": "Learn with diversity and from harder samples: Improving the generalization of CNN-Based detection of computer-generated images",
+    "authors": [
+      "Weize Quan",
+      "Kai Wang",
+      "Dong-Ming Yan",
+      "Xiaopeng Zhang",
+      "Denis Pellerin"
+    ],
+    "year": 2020,
+    "venue": "Forensic Science International: Digital Investigation",
+    "arxiv_id": null,
+    "doi": "10.1016/j.fsidi.2020.301023",
+    "url": "https://doi.org/10.1016/j.fsidi.2020.301023",
+    "verified_via": "Crossref API (10.1016/j.fsidi.2020.301023)",
+    "category": "area3_cgi_engines",
+    "key_finding": "Directly studies blind generalization to unseen CG rendering tools: accuracy drops drastically when test CGI comes from an unknown renderer. Builds four high-quality renderer-specific datasets (Artlantis, Autodesk/3ds Max, Corona, V-Ray, paired against RAISE/VISION photos) and proposes two-branch diverse-init CNNs trained on hard synthetic negatives to improve cross-renderer transfer."
+  },
+  {
+    "id": "bai2021lscgb",
+    "title": "Robust Texture-Aware Computer-Generated Image Forensic: Benchmark and Algorithm",
+    "authors": [
+      "Weiming Bai",
+      "Zhipeng Zhang",
+      "Bing Li",
+      "Pei Wang",
+      "Yangxi Li",
+      "Congxuan Zhang",
+      "Weiming Hu"
+    ],
+    "year": 2021,
+    "venue": "IEEE Transactions on Image Processing",
+    "arxiv_id": null,
+    "doi": "10.1109/tip.2021.3114989",
+    "url": "https://doi.org/10.1109/tip.2021.3114989",
+    "verified_via": "Crossref API (10.1109/tip.2021.3114989)",
+    "category": "area3_cgi_engines",
+    "key_finding": "Introduces NLPR-LSCGB (71,168 CG and 71,168 PG images across 4 scene categories from varied rendering techniques, explicitly filtered for color/brightness/tone/saturation bias) and a texture-aware network using Gram matrices of multilevel feature channels to capture fine texture correlation differences. Cross-dataset LSCGB->DSTok evaluation (reported in Karantaidis & Kotropoulos 2024) reaches 83.95% for Bai's baseline vs 93.03% for CoStNet."
+  },
+  {
+    "id": "mehta2025procedia",
+    "title": "Enhancing Image Authenticity Detection: Swin Transformers and Color Frame Analysis for CGI vs. Real Images",
+    "authors": [
+      "Preeti Mehta",
+      "Aman Sagar",
+      "Suchi Kumari"
+    ],
+    "year": 2025,
+    "venue": "Procedia Computer Science",
+    "arxiv_id": "2409.04742",
+    "doi": "10.1016/j.procs.2025.04.530",
+    "url": "https://arxiv.org/abs/2409.04742",
+    "verified_via": "Crossref API (10.1016/j.procs.2025.04.530) + arXiv API (id=2409.04742)",
+    "category": "area3_cgi_engines",
+    "key_finding": "Swin Transformer over RGB and chrominance/color frame channels for CGI vs authentic digital images; reports improved robustness to joint noise addition, blur, and JPEG compression over handcrafted baselines."
+  },
+  {
+    "id": "gangan2022jisa",
+    "title": "Distinguishing natural and computer generated images using Multi-Colorspace fused EfficientNet",
+    "authors": [
+      "Manjary P. Gangan",
+      "Anoop K.",
+      "Lajish V. L."
+    ],
+    "year": 2022,
+    "venue": "Journal of Information Security and Applications",
+    "arxiv_id": "2110.09428",
+    "doi": "10.1016/j.jisa.2022.103261",
+    "url": "https://arxiv.org/abs/2110.09428",
+    "verified_via": "Crossref API (10.1016/j.jisa.2022.103261) + arXiv API (id=2110.09428)",
+    "category": "area3_cgi_engines",
+    "key_finding": "Formulates real-world forensics as three-class (photographic NI vs raytraced/engine CGI vs GAN-generated) rather than binary, using multi-colorspace (RGB, LCH, HSV) fused EfficientNet backbones; addresses feature confusion between ray-traced CGI and diffusion/GAN images."
+  },
+  {
+    "id": "gangan2023vit",
+    "title": "A Robust Image Forensic Framework Utilizing Multi-Colorspace Enriched Vision Transformer for Distinguishing Natural and Computer-Generated Images",
+    "authors": [
+      "Manjary P. Gangan",
+      "Anoop Kadan",
+      "Lajish V L"
+    ],
+    "year": 2023,
+    "venue": "arXiv preprint",
+    "arxiv_id": "2308.07279",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2308.07279",
+    "verified_via": "arXiv API (id=2308.07279)",
+    "category": "area3_cgi_engines",
+    "key_finding": "Multi-colorspace (RGB + YCbCr) ViT fusion classifier for distinguishing natural photos from both CGI and GAN-generated images; explicitly reports performance drops under JPEG compression and additive Gaussian noise and uses multi-colorspace fusion to restore robustness (~94.25% test accuracy)."
+  },
+  {
+    "id": "mdtl2024eswa",
+    "title": "MDTL-NET: Computer-generated image detection based on multi-scale deep texture learning",
+    "authors": [
+      "Qiang Xu",
+      "Shan Jia",
+      "Xinghao Jiang",
+      "Tanfeng Sun",
+      "Zhe Wang",
+      "Hong Yan"
+    ],
+    "year": 2024,
+    "venue": "Expert Systems with Applications",
+    "arxiv_id": null,
+    "doi": "10.1016/j.eswa.2024.123368",
+    "url": "https://doi.org/10.1016/j.eswa.2024.123368",
+    "verified_via": "Crossref API (10.1016/j.eswa.2024.123368)",
+    "category": "area3_cgi_engines",
+    "key_finding": "MDTL-Net: multi-scale deep texture learning for CG image detection (texture-gradient features guided by semantic segmentation to enhance deep texture rendering differences and high-frequency residuals), reporting robustness to post-processing and cross-domain CGI."
+  },
+  {
+    "id": "karantaidis2024style",
+    "title": "Detect with Style: A Contrastive Learning Framework for Detecting Computer-Generated Images",
+    "authors": [
+      "Georgios Karantaidis",
+      "Constantine Kotropoulos"
+    ],
+    "year": 2024,
+    "venue": "Information (MDPI)",
+    "arxiv_id": null,
+    "doi": "10.3390/info15030158",
+    "url": "https://doi.org/10.3390/info15030158",
+    "verified_via": "Crossref API (10.3390/info15030158)",
+    "category": "area3_cgi_engines",
+    "key_finding": "CoStNet: supervised contrastive + style-transfer feature framework tested on DSTok, Rahmouni, and LSCGB. Intra-dataset accuracies: 97.11% (DSTok), 100.00% (Rahmouni), 89.91% (LSCGB). Quantifies cross-dataset cliffs: trained on DSTok and tested on Rahmouni video-game screenshots, CoStNet drops to 73.67%; trained on LSCGB and tested on DSTok, CoStNet gets 93.03% vs 83.95% for Bai et al.'s baseline (baseline mean ~78.63%). Additive Gaussian noise degrades CoStNet to ~61-66% and salt-and-pepper noise collapses Quan et al.'s CNN from 95.30% to 55.58%."
+  },
+  {
+    "id": "quan2024cgformer",
+    "title": "CGFormer: ViT-Based Network for Identifying Computer-Generated Images With Token Labeling",
+    "authors": [
+      "Weize Quan",
+      "Pengfei Deng",
+      "Kai Wang",
+      "Dong-Ming Yan"
+    ],
+    "year": 2024,
+    "venue": "IEEE Transactions on Information Forensics and Security",
+    "arxiv_id": null,
+    "doi": "10.1109/tifs.2023.3322083",
+    "url": "https://doi.org/10.1109/tifs.2023.3322083",
+    "verified_via": "Crossref API (10.1109/tifs.2023.3322083)",
+    "category": "area3_cgi_engines",
+    "key_finding": "CGFormer: ViT with token labeling applying soft cross-entropy supervision on patch tokens as well as the CLS token to capture near- and far-patch-wise correlation distributions that differ between CG and natural images; evaluated on six public datasets for accuracy, generalization, and robustness."
+  },
+  {
+    "id": "wang2023ssl",
+    "title": "Self-Supervised Learning for the Distinction between Computer-Graphics Images and Natural Images",
+    "authors": [
+      "Kai Wang"
+    ],
+    "year": 2023,
+    "venue": "Applied Sciences (MDPI)",
+    "arxiv_id": null,
+    "doi": "10.3390/app13031887",
+    "url": "https://doi.org/10.3390/app13031887",
+    "verified_via": "Crossref API (10.3390/app13031887)",
+    "category": "area3_cgi_engines",
+    "key_finding": "Self-supervised pretraining on a forensics-oriented pretext task (distinguishing authentic images from synthetically manipulated versions with automatic pseudo-labels) improves CG vs NI classification under data scarcity and cross-dataset shift (tested on V-Ray, Corona, Artlantis, Autodesk datasets vs RAISE/VISION)."
+  },
+  {
+    "id": "bouhamidi2024simple",
+    "title": "Simple Methods for Improving the Forensic Classification between Computer-Graphics Images and Natural Images",
+    "authors": [
+      "Yacine Bouhamidi",
+      "Kai Wang"
+    ],
+    "year": 2024,
+    "venue": "Forensic Sciences (MDPI)",
+    "arxiv_id": null,
+    "doi": "10.3390/forensicsci4010010",
+    "url": "https://doi.org/10.3390/forensicsci4010010",
+    "verified_via": "Crossref API (10.3390/forensicsci4010010)",
+    "category": "area3_cgi_engines",
+    "key_finding": "Evaluates unseen-renderer generalization and label scarcity on four commercial rendering engines (Artlantis, Autodesk, Corona, V-Ray). Shows random noise addition (masking pre-existing forensic traces) plus local/global prediction combination improves cross-renderer generalization without expensive hard-sample generation."
+  },
+  {
+    "id": "yao2022cgnet",
+    "title": "CGNet: Detecting computer-generated images based on transfer learning with attention module",
+    "authors": [
+      "Ye Yao",
+      "Zhuxi Zhang",
+      "Xuan Ni",
+      "Zhangyi Shen",
+      "Linqiang Chen",
+      "Dawen Xu"
+    ],
+    "year": 2022,
+    "venue": "Signal Processing: Image Communication",
+    "arxiv_id": null,
+    "doi": "10.1016/j.image.2022.116692",
+    "url": "https://doi.org/10.1016/j.image.2022.116692",
+    "verified_via": "Crossref API (10.1016/j.image.2022.116692)",
+    "category": "area3_cgi_engines",
+    "key_finding": "CGNet: transfer learning with an attention module for CGI detection, improving focus on texture/discriminative regions over vanilla fine-tuned backbones."
+  },
+  {
+    "id": "birajdar2023survey",
+    "title": "A Systematic Survey on Photorealistic Computer Graphic and Photographic Image Discrimination",
+    "authors": [
+      "Gajanan K. Birajdar",
+      "Mukesh D. Patil"
+    ],
+    "year": 2023,
+    "venue": "International Journal of Image and Graphics",
+    "arxiv_id": null,
+    "doi": "10.1142/s0219467823500377",
+    "url": "https://doi.org/10.1142/s0219467823500377",
+    "verified_via": "Crossref API (10.1142/s0219467823500377)",
+    "category": "area3_cgi_engines",
+    "key_finding": "Systematic survey of photorealistic computer graphic vs photographic image discrimination grouping classical/handcrafted approaches into five categories (image statistics, acquisition-device properties, wavelet/multiresolution, geometric/optical, and deep features), useful taxonomy of pre-deep PRCG cues."
+  },
+  {
+    "id": "korkmaz2026survey",
+    "title": "Deep learning for CGI and visual forgery detection: a comprehensive survey",
+    "authors": [
+      "Ahmet Korkmaz",
+      "Mustafa Özden"
+    ],
+    "year": 2026,
+    "venue": "International Journal of Data Science and Analytics",
+    "arxiv_id": null,
+    "doi": "10.1007/s41060-026-01192-9",
+    "url": "https://doi.org/10.1007/s41060-026-01192-9",
+    "verified_via": "Crossref API (10.1007/s41060-026-01192-9)",
+    "category": "area3_cgi_engines",
+    "key_finding": "June 2026 review of deep-learning CGI and visual forgery detection: synthesizes that SOTA models reach >95% accuracy in isolated intra-dataset tests but suffer severe accuracy drops under cross-generator/renderer testing and real-world compression; highlights hybrid multi-color-space, multi-task, and explainable architectures as open needs."
+  },
+  {
+    "id": "hypersim2021",
+    "title": "Hypersim: A Photorealistic Synthetic Dataset for Holistic Indoor Scene Understanding",
+    "authors": [
+      "Mike Roberts",
+      "Jason Ramapuram",
+      "Anurag Ranjan",
+      "Atulit Kumar",
+      "Miguel Angel Bautista",
+      "Nathan Paczan",
+      "Russ Webb",
+      "Joshua M. Susskind"
+    ],
+    "year": 2021,
+    "venue": "IEEE/CVF International Conference on Computer Vision (ICCV)",
+    "arxiv_id": "2011.02523",
+    "doi": "10.1109/iccv48922.2021.01073",
+    "url": "https://arxiv.org/abs/2011.02523",
+    "verified_via": "Crossref API (10.1109/iccv48922.2021.01073) + arXiv API (id=2011.02523)",
+    "category": "area3_cgi_engines",
+    "key_finding": "Hypersim: 77,400 photorealistic indoor images from 461 artist-authored scenes rendered in V-Ray with physically based materials, global illumination, depth-of-field and lens parameters — crucial reminder that artist-authored offline raytracing (Hypersim/V-Ray/Corona) is high-end human/professional CGI, not primitive-only code CGI."
+  },
+  {
+    "id": "infinigen2023",
+    "title": "Infinite Photorealistic Worlds Using Procedural Generation",
+    "authors": [
+      "Alexander Raistrick",
+      "Lahav Lipson",
+      "Zeyu Ma",
+      "Lingjie Mei",
+      "Mingzhe Wang",
+      "Yiming Zuo",
+      "Karhan Kayan",
+      "Hongyu Wen",
+      "Beining Han",
+      "Yihan Wang",
+      "Alejandro Newell",
+      "Hei Law",
+      "Ankit Goyal",
+      "Kaiyu Yang",
+      "Jia Deng"
+    ],
+    "year": 2023,
+    "venue": "IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)",
+    "arxiv_id": "2306.09310",
+    "doi": "10.1109/cvpr52729.2023.01215",
+    "url": "https://arxiv.org/abs/2306.09310",
+    "verified_via": "Crossref API (10.1109/cvpr52729.2023.01215) + arXiv API (id=2306.09310)",
+    "category": "area3_cgi_engines",
+    "key_finding": "Infinigen: fully procedural Blender generator of natural worlds where every geometry and texture comes from randomized mathematical rules (no external assets), using Cycles path-tracing; represents the 'procedural generator' branch of non-LLM CGI."
+  },
+  {
+    "id": "infinigenindoors2024",
+    "title": "Infinigen Indoors: Photorealistic Indoor Scenes using Procedural Generation",
+    "authors": [
+      "Alexander Raistrick",
+      "Lingjie Mei",
+      "Karhan Kayan",
+      "David Yan",
+      "Yiming Zuo",
+      "Beining Han",
+      "Hongyu Wen",
+      "Meenal Parakh",
+      "Stamatis Alexandropoulos",
+      "Lahav Lipson",
+      "Zeyu Ma",
+      "Jia Deng"
+    ],
+    "year": 2024,
+    "venue": "IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)",
+    "arxiv_id": "2406.11824",
+    "doi": "10.1109/cvpr52733.2024.02058",
+    "url": "https://arxiv.org/abs/2406.11824",
+    "verified_via": "Crossref API (10.1109/cvpr52733.2024.02058) + arXiv API (id=2406.11824)",
+    "category": "area3_cgi_engines",
+    "key_finding": "Infinigen Indoors: procedural Blender indoor scenes with a domain-specific constraint DSL and solver for physical room layout arrangements; provides a strong 'procedural human-authored rule + solver' contrast to free-form LLM-written placement scripts for Boundary 2."
+  },
+  {
+    "id": "zouyang2026",
+    "title": "The Evidence Is Not in the Pixels: Code-Rendered AI Video and the Limits of Artifact-Based Detection and Labeling",
+    "authors": [
+      "Bo Zou",
+      "Shuwen Yang"
+    ],
+    "year": 2026,
+    "venue": "arXiv preprint (cs.CV / cs.AI)",
+    "arxiv_id": "2612.32296",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2612.32296",
+    "verified_via": "arXiv API (id=2612.32296)",
+    "category": "area4_code_rendered",
+    "key_finding": "Central late-2026 paper: shows LLM->code->deterministic renderer is many-to-one and pixel-only detection of mechanism is bounded at chance (TV=0 for equivalent programs; constructs imperative vs declarative scripts with char similarity 0.094 giving bit-identical 75-frame sequences and MP4 SHA-256). Static-background shimmer is 0.0 (AUROC 0.50) for both After Effects human work and LLM code vs AUROC 1.00 vs diffusion (Jimeng 2.0); 7/8 comparisons across 4 public detectors (Ateeqq, Organika, UnivFD, D3) score code-rendered <= human. Explicitly notes (Sec 3.4) population-level stylistic priors (default easing, layouts, palettes, parameters) CAN yield TV>0 but are content/style preferences, not mechanism traces, and can be erased by prompting; mixed pipelines with diffusion textures re-introduce pixel artifacts."
+  },
+  {
+    "id": "rendermark2026",
+    "title": "RenderMark: Watermarking Provenance from LLM-Generated Code to Video",
+    "authors": [
+      "Zhenyu Liu",
+      "Zheng Gao",
+      "Xiaoyu Li",
+      "Feng Xu",
+      "Xun Li",
+      "Jiaojiao Jiang",
+      "Yulei Sui",
+      "Zhenchang Xing"
+    ],
+    "year": 2026,
+    "venue": "arXiv preprint",
+    "arxiv_id": "2612.44411",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2612.44411",
+    "verified_via": "arXiv API (id=2612.44411)",
+    "category": "area4_code_rendered",
+    "key_finding": "Proactive provenance for LLM-coded video (Manim, HTML/Remotion, plus Blender and Three.js tests): embeds a 32-bit identifier during rendering via keyed opposed color/clock shifts on object groups. Verifies 291/330 attacked clips vs 226 for best post-hoc baseline under 11 attacks (including Real-ESRGAN super-resolution, which erases nearly all post-hoc pixel watermarks). Demonstrates that provenance for code-rendered media belongs in the rendering loop (source/escrow or render-time embedding), not passive pixel forensics."
+  },
+  {
+    "id": "frontieranimation2026",
+    "title": "FrontierAnimation: Benchmarking the Limits of Coding Agents on Complex 2D and 3D Animation Tasks",
+    "authors": [
+      "Qihang Peng",
+      "Jiawen Qian",
+      "Chunjiang Ge",
+      "Yuchong Sun",
+      "Chenye Yang",
+      "Dian Zheng",
+      "Xuhong Huang",
+      "Hang Zhang",
+      "Shuai Bai",
+      "Que Shen",
+      "Dayiheng Liu",
+      "Hongsheng Li"
+    ],
+    "year": 2026,
+    "venue": "arXiv preprint",
+    "arxiv_id": "2612.33372",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2612.33372",
+    "verified_via": "arXiv API (id=2612.33372)",
+    "category": "area4_code_rendered",
+    "key_finding": "Benchmarks coding agents on 115 event/fact-grounded 2D and 3D animation tasks across four rendering stacks (Blender, Three.js, Remotion, HyperFrames), 1,437 binary criteria and 9 diagnostic categories (structural kinematics, causal interaction, scene presentation). Best agent (Claude Opus 5.5, 70.1/100 overall) passes only 47.3% of Physical Dynamics criteria (max across models 50.2%); shows LLM-coded 3D often has visually polished frames masking broken physical/contact/causal relations and non-penetration failures."
+  },
+  {
+    "id": "codingvbench2026",
+    "title": "CodingVBench: Rethinking Video Quality Evaluation Beyond Generative Models",
+    "authors": [
+      "Yuxia Zhu",
+      "Junhan Zhu",
+      "Shiying Zhang",
+      "Xinglong Xu",
+      "Linzhuang Sun",
+      "Hao Liang",
+      "Caijun Jia",
+      "Qifeng Cai",
+      "Jincen Luo",
+      "Alden Cai",
+      "Asher Qin",
+      "Wentao Zhang",
+      "Cheng Tan"
+    ],
+    "year": 2026,
+    "venue": "arXiv preprint",
+    "arxiv_id": "2611.36927",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2611.36927",
+    "verified_via": "arXiv API (id=2611.36927)",
+    "category": "area4_code_rendered",
+    "key_finding": "Compares 360 matched code-rendered (Three.js / Blender agents) vs MiniMax-H3 diffusion videos: native VBench modules score task completion backwards vs human judgment (71.6% agreement vs 92.7%-93.9% for 8-frame VLM judges). Minimal geometric primitives account for 82.5% of code videos rejected by native metrics (vs 33.3% and 25.0% in other groups); code agents often fail staticness (only 48% of primary Three.js and 51% of Blender outputs from Claude Opus 4.8 agents obey 'still frame' prompts, causing unintended motion/flicker)."
+  },
+  {
+    "id": "scenecraft_hu2024",
+    "title": "SceneCraft: An LLM Agent for Synthesizing 3D Scene as Blender Code",
+    "authors": [
+      "Ziniu Hu",
+      "Ahmet Iscen",
+      "Aashi Jain",
+      "Thomas Kipf",
+      "Yisong Yue",
+      "David A. Ross",
+      "Cordelia Schmid",
+      "Alireza Fathi"
+    ],
+    "year": 2024,
+    "venue": "International Conference on Machine Learning (ICML), PMLR 235:19252-19282",
+    "arxiv_id": "2403.01248",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2403.01248",
+    "verified_via": "arXiv API (id=2403.01248); ICML 2024 PMLR 235 hu24g verified live at https://proceedings.mlr.press/v235/hu24g.html",
+    "category": "area4_code_rendered",
+    "key_finding": "SceneCraft (Hu et al., Google/Caltech): LLM agent converts text to Blender Python (bpy) scripts for scenes with up to ~100 assets; builds scene-graph blueprints, translates spatial relations to numerical constraints, uses GPT-V to inspect rendered images and refine scripts iteratively, and compiles reusable Python functions into a learned code library (asset retrieval/composition over procedural primitives). Verified ICML 2024 on PMLR (hu24g)."
+  },
+  {
+    "id": "scenecraft_yang2024",
+    "title": "SceneCraft: Layout-Guided 3D Scene Generation",
+    "authors": [
+      "Xiuyu Yang",
+      "Yunze Man",
+      "Jun-Kun Chen",
+      "Yu-Xiong Wang"
+    ],
+    "year": 2024,
+    "venue": "Advances in Neural Information Processing Systems 37 (NeurIPS 2024)",
+    "arxiv_id": "2410.09049",
+    "doi": "10.52202/079017-2608",
+    "url": "https://arxiv.org/abs/2410.09049",
+    "verified_via": "Crossref API (10.52202/079017-2608) + arXiv API (id=2410.09049)",
+    "category": "area4_code_rendered",
+    "key_finding": "CRITICAL DISAMBIGUATION: SceneCraft (Yang et al., UIUC) is NOT LLM->Blender-code rendering. It converts 3D semantic layouts into multi-view 2D proxy maps, generates multi-view images with a semantic+depth-conditioned diffusion model, and learns a NeRF for final novel-view synthesis. Its pixels carry diffusion+NeRF synthesis traces, unlike Hu et al. or direct LLM->bpy raytracing."
+  },
+  {
+    "id": "3dgpt2023",
+    "title": "3D-GPT: Procedural 3D Modeling with Large Language Models",
+    "authors": [
+      "Chunyi Sun",
+      "Junlin Han",
+      "Weijian Deng",
+      "Xinlong Wang",
+      "Zishan Qin",
+      "Stephen Gould"
+    ],
+    "year": 2025,
+    "venue": "International Conference on 3D Vision (3DV)",
+    "arxiv_id": "2310.12945",
+    "doi": "10.1109/3dv66043.2025.00119",
+    "url": "https://arxiv.org/abs/2310.12945",
+    "verified_via": "Crossref API (10.1109/3dv66043.2025.00119) + arXiv API (id=2310.12945)",
+    "category": "area4_code_rendered",
+    "key_finding": "3D-GPT (Sun et al.; preprint 2023, published at IEEE 3DV 2025): multi-agent LLM framework (task dispatch, conceptualization, modeling agents) that expands text instructions and infers parameter values for Blender procedural generation/modifier nodes; a hybrid of LLM parameter specification and human-written procedural Blender node templates."
+  },
+  {
+    "id": "holodeck2024",
+    "title": "Holodeck: Language Guided Generation of 3D Embodied AI Environments",
+    "authors": [
+      "Yue Yang",
+      "Fan-Yun Sun",
+      "Luca Weihs",
+      "Eli Vanderbilt",
+      "Alvaro Herrasti",
+      "Winson Han",
+      "Jiajun Wu",
+      "Nick Haber",
+      "Ranjay Krishna",
+      "Lingjie Liu",
+      "Chris Callison-Burch",
+      "Mark Yatskar",
+      "Aniruddha Kembhavi",
+      "Christopher Clark"
+    ],
+    "year": 2024,
+    "venue": "IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)",
+    "arxiv_id": "2312.09067",
+    "doi": "10.1109/cvpr52733.2024.01536",
+    "url": "https://arxiv.org/abs/2312.09067",
+    "verified_via": "Crossref API (10.1109/cvpr52733.2024.01536) + arXiv API (id=2312.09067)",
+    "category": "area4_code_rendered",
+    "key_finding": "Holodeck (Yang et al., AI2/Stanford etc.): GPT-4 generates object-selection lists and spatial relational constraints, solved via constraint optimization to place existing Objaverse 3D assets in AI2-THOR. Represents 'LLM selects & places human/scanned assets' — boundary between asset-library CGI and from-scratch primitive scripting."
+  },
+  {
+    "id": "layoutgpt2023",
+    "title": "LayoutGPT: Compositional Visual Planning and Generation with Large Language Models",
+    "authors": [
+      "Weixi Feng",
+      "Wanrong Zhu",
+      "Tsu-Jui Fu",
+      "Varun Jampani",
+      "Arjun Akula",
+      "Xuehai He",
+      "S Basu",
+      "Xin Eric Wang",
+      "William Yang Wang"
+    ],
+    "year": 2023,
+    "venue": "Advances in Neural Information Processing Systems 36 (NeurIPS 2023)",
+    "arxiv_id": "2305.15393",
+    "doi": "10.52202/075280-0802",
+    "url": "https://arxiv.org/abs/2305.15393",
+    "verified_via": "Crossref API (10.52202/075280-0802) + arXiv API (id=2305.15393)",
+    "category": "area4_code_rendered",
+    "key_finding": "LayoutGPT: prompts LLMs with in-context CSS-like style-sheet examples to output structured 2D/3D bounding-box layouts (numerical positions, scales, rotations) for indoor scene synthesis; reveals LLM layout outputs cluster around learned exemplar coordinate templates and simple relational rules rather than human scene-grammar variety."
+  },
+  {
+    "id": "blenderllm2024",
+    "title": "BlenderLLM: Training Large Language Models for Computer-Aided Design with Self-improvement",
+    "authors": [
+      "Yuhao Du",
+      "Shunian Chen",
+      "Wenbo Zan",
+      "Peizhao Li",
+      "Mingxuan Wang",
+      "Dingjie Song",
+      "Bo Li",
+      "Yan Hu",
+      "Benyou Wang"
+    ],
+    "year": 2024,
+    "venue": "arXiv preprint",
+    "arxiv_id": "2412.14203",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2412.14203",
+    "verified_via": "arXiv API (id=2412.14203)",
+    "category": "area4_code_rendered",
+    "key_finding": "BlenderLLM (Du et al.): fine-tunes LLMs (Qwen2.5-Coder family) on BlendNet CAD/Blender scripts with iterative self-improvement and releases CADBench; documents that base LLMs produce geometrically inaccurate/incomplete CAD scripts without fine-tuning, concentrating on parametric primitives and standard modifier calls."
+  },
+  {
+    "id": "blendergym2025",
+    "title": "BlenderGym: Benchmarking Foundational Model Systems for Graphics Editing",
+    "authors": [
+      "Yunqi Gu",
+      "Ian Huang",
+      "Jihyeon Je",
+      "Guandao Yang",
+      "Leonidas Guibas"
+    ],
+    "year": 2025,
+    "venue": "IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)",
+    "arxiv_id": "2504.01786",
+    "doi": "10.1109/cvpr52734.2025.01731",
+    "url": "https://arxiv.org/abs/2504.01786",
+    "verified_via": "Crossref API (10.1109/cvpr52734.2025.01731) + arXiv API (id=2504.01786)",
+    "category": "area4_code_rendered",
+    "key_finding": "BlenderGym (Gu, Huang, Je, Yang, Guibas): benchmarks VLM systems on code-based 3D reconstruction/editing (geometry, materials, lighting, camera) in Blender; shows even SOTA VLMs struggle with edits easy for human Blender users, and iterative visual feedback improves geometry more than material/lighting fidelity."
+  },
+  {
+    "id": "layoutvlm2024",
+    "title": "LayoutVLM: Differentiable Optimization of 3D Layout via Vision-Language Models",
+    "authors": [
+      "Fan-Yun Sun",
+      "Weiyu Liu",
+      "Siyi Gu",
+      "Dylan Lim",
+      "Goutam Bhat",
+      "Federico Tombari",
+      "Manling Li",
+      "Nick Haber",
+      "Jiajun Wu"
+    ],
+    "year": 2025,
+    "venue": "IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)",
+    "arxiv_id": "2412.02193",
+    "doi": "10.1109/cvpr52734.2025.02744",
+    "url": "https://arxiv.org/abs/2412.02193",
+    "verified_via": "Crossref API (10.1109/cvpr52734.2025.02744) + arXiv API (id=2412.02193)",
+    "category": "area4_code_rendered",
+    "key_finding": "LayoutVLM (Sun et al.): VLMs propose scene layout representations from visually marked images, refined by differentiable optimization for collision-free physical plausibility; illustrates LLM spatial proposals need explicit physical/optimization regularization to avoid floating/intersecting objects."
+  },
+  {
+    "id": "scenex2024",
+    "title": "SceneX: Procedural Controllable Large-Scale Scene Generation",
+    "authors": [
+      "Mengqi Zhou",
+      "Yuxi Wang",
+      "Jun Hou",
+      "Shougao Zhang",
+      "Yiwei Li",
+      "Chuanchen Luo",
+      "Junran Peng",
+      "Zhaoxiang Zhang"
+    ],
+    "year": 2025,
+    "venue": "Proceedings of the AAAI Conference on Artificial Intelligence",
+    "arxiv_id": "2403.15698",
+    "doi": "10.1609/aaai.v39i10.33174",
+    "url": "https://arxiv.org/abs/2403.15698",
+    "verified_via": "Crossref API (10.1609/aaai.v39i10.33174) + arXiv API (id=2403.15698)",
+    "category": "area4_code_rendered",
+    "key_finding": "SceneX (Zhou et al.; preprint 2024, AAAI 2025): pairs PCGHub (large library of pre-authored procedural assets and thousands of hand-crafted API docs) with PCGPlanner (LLM planner emitting structured Blender API actions). Shows modern 'LLM scene generation' often orchestrates existing high-quality procedural APIs, making its outputs closer to human procedural CGI than pure primitive scripts."
+  },
+  {
+    "id": "blenderalchemy2024",
+    "title": "BlenderAlchemy: Editing 3D Graphics with Vision-Language Models",
+    "authors": [
+      "Ian Huang",
+      "Guandao Yang",
+      "Leonidas Guibas"
+    ],
+    "year": 2024,
+    "venue": "European Conference on Computer Vision (ECCV)",
+    "arxiv_id": "2404.17672",
+    "doi": "10.1007/978-3-031-73024-5_18",
+    "url": "https://arxiv.org/abs/2404.17672",
+    "verified_via": "Crossref API (10.1007/978-3-031-73024-5_18) + arXiv API (id=2404.17672)",
+    "category": "area4_code_rendered",
+    "key_finding": "BlenderAlchemy (Huang, Yang, Guibas): VLM iteratively edits Blender material node graphs and scene parameters via a visual edit-generator + state-evaluator loop (SDF/programmatic search over Blender node-graph edits); demonstrates LLMs struggle with free-form complex shader node graphs and often converge to simple/default node configurations unless given templates."
+  },
+  {
+    "id": "blender_rag2026",
+    "title": "BlenderRAG: High-Fidelity 3D Object Generation via Retrieval-Augmented Code Synthesis",
+    "authors": [
+      "Massimo Rondelli",
+      "Francesco Pivi",
+      "Maurizio Gabbrielli"
+    ],
+    "year": 2026,
+    "venue": "arXiv preprint",
+    "arxiv_id": "2605.00632",
+    "doi": null,
+    "url": "https://arxiv.org/abs/2605.00632",
+    "verified_via": "arXiv API (id=2605.00632)",
+    "category": "area4_code_rendered",
+    "key_finding": "BlenderRAG (Rondelli et al., cited in Zou & Yang 2026): retrieval-augmented generation over 500 expert-validated Blender Python examples (50 categories); raises compile success from 40.8% to 70.0% and CLIP alignment from 0.41 to 0.77 across four frontier LLMs — concrete evidence that unassisted LLM code generation fails compilation ~60% of the time and that RAG moves LLM code toward retrieved human templates."
+  },
+  {
+    "id": "gpt4motion2023",
+    "title": "GPT4Motion: Scripting Physical Motions in Text-to-Video Generation via Blender-Oriented GPT Planning",
+    "authors": [
+      "Jiaxi Lv",
+      "Yi Huang",
+      "Mingfu Yan",
+      "Jiancheng Huang",
+      "Jianzhuang Liu",
+      "Yifan Liu",
+      "Yafei Wen",
+      "Xiaoxin Chen",
+      "Shifeng Chen"
+    ],
+    "year": 2024,
+    "venue": "IEEE/CVF Conference on Computer Vision and Pattern Recognition Workshops (CVPRW)",
+    "arxiv_id": "2311.12631",
+    "doi": "10.1109/cvprw63382.2024.00150",
+    "url": "https://arxiv.org/abs/2311.12631",
+    "verified_via": "Crossref API (10.1109/cvprw63382.2024.00150) + arXiv API (id=2311.12631)",
+    "category": "area4_code_rendered",
+    "key_finding": "GPT4Motion (Lv et al., CVPRW 2024): GPT-4 writes Blender Python scripts to build 3D scene physics/geometry motion, renders motion guidance, and drives a text-to-image/video diffusion model for final pixels — an example of hybrid pipelines where ray-traced geometry controls diffusion pixels (so final pixels carry diffusion artifacts, unlike pure Blender raytracing)."
+  },
+  {
+    "id": "d32025zheng",
+    "title": "D3: Training-Free AI-Generated Video Detection Using Second-Order Features",
+    "authors": [
+      "Chende Zheng",
+      "Ruiqi Suo",
+      "Chenhao Lin",
+      "Zhengyu Zhao",
+      "Le Yang",
+      "Shuai Liu",
+      "Minghui Yang",
+      "Cong Wang",
+      "Chao Shen"
+    ],
+    "year": 2025,
+    "venue": "IEEE/CVF International Conference on Computer Vision (ICCV)",
+    "arxiv_id": "2508.00701",
+    "doi": "10.1109/ICCV51701.2025.01194",
+    "url": "https://arxiv.org/abs/2508.00701",
+    "verified_via": "Crossref API (10.1109/iccv51701.2025.01194) + arXiv API (id=2508.00701)",
+    "category": "area2_modern_probes",
+    "key_finding": "Detection by Difference of Differences (D3): training-free AI-generated video detector grounded in second-order dynamical analysis using second-order central difference features of frame representations, exploiting temporal discrepancies between real videos and diffusion-generated videos. Outperforms prior best method on GenVideo by +10.39% absolute mAP across 40 benchmark subsets. Zou & Yang [zouyang2026] re-implemented D3 and found it scores LLM code-rendered deterministic video at or below human After Effects work because deterministic rendering lacks neural temporal noise."
+  }
+]
