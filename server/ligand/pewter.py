@@ -16,6 +16,7 @@ import json
 import mimetypes
 import os
 import re
+import sys
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -583,8 +584,8 @@ def pewter_post(
         try:
             note = f"{mline}\n{text}" if (mline and text.strip()) else (mline or text)
             pw.on_post(session, r, thread, eid, note)
-        except Exception:  # noqa: BLE001 - waking the crew is a nicety; the post is made
-            pass
+        except Exception as x:  # noqa: BLE001 - the post is made; but a crew nobody woke stands still, so say it
+            print(f"ligand: pewter_post {eid}: the job's crew wasn't woken: {type(x).__name__}: {x}", file=sys.stderr, flush=True)
     name = pw.label(r)
     extra = f" {mline}" if mline else ""
     return T.ToolResult(True, f"posted {eid}{extra} in {name} [{r}]" + (f", in thread {thread}" if thread else "")

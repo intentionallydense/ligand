@@ -361,6 +361,36 @@ class Sessions(Base):
         self.mgr.reattach_all()
         self.assertIn("agy", [a for n, a in self.worker_calls if n == "vm_reattach"][-1]["agents"])
 
+    def test_add_agent_twice_at_once_installs_once(self):
+        """Two spawn_peer calls of one reply: one install on the VM, recorded once; and what another thread put in the
+        placement while a slow step ran (create_repo's repos) is still there after it."""
+        import threading
+        code, s = self.vm_session()
+        sid = s["id"]
+        real, inside, go = self.runner.executor, threading.Event(), threading.Event()
+
+        def slow(name, args, ctx):
+            if name == "vm_add_agents":
+                inside.set()
+                go.wait(10)
+            return real(name, args, ctx)
+        self.runner.executor = slow
+        out = []
+        ts = [threading.Thread(target=lambda: out.append(self.mgr.add_agent(sid, "agy"))) for _ in range(2)]
+        for t in ts:
+            t.start()
+        self.assertTrue(inside.wait(10))
+        pl = self.store.session(sid)["placement"]
+        self.store.update_session(sid, {"placement": {**pl, "repos": ["o/made-meanwhile"]}})
+        go.set()
+        for t in ts:
+            t.join(10)
+        self.assertEqual(out, [None, None])
+        self.assertEqual(len([1 for n, a in self.worker_calls if n == "vm_add_agents"]), 1)
+        pl = self.store.session(sid)["placement"]
+        self.assertEqual(pl["agents_extra"], ["agy"])
+        self.assertEqual(pl["repos"], ["o/made-meanwhile"])
+
     def test_vm_gone(self):
         """Sylvia 12-31 wrote into a reaped job's thread and heard nothing: a VM deleted under the job is noticed and
         marked, its grant goes; a sleeping one isn't gone."""

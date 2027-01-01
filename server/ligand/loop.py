@@ -466,8 +466,8 @@ class Runner:
                         self.swarms.spent(sid)
                     if kind == "turn":
                         M.changed(self.store, sid)
-                except Exception:  # noqa: BLE001 - accounting must never break a turn
-                    pass
+                except Exception as e:  # noqa: BLE001 - accounting must never break a turn; but a swarm's budget counts on it
+                    print(f"ligand: usage of a {kind} call not recorded ({sid}): {type(e).__name__}: {e}", file=sys.stderr, flush=True)
 
     preamble_path: str | None = None   # config agent_preamble: a file put before the first message of every cc/agy session
 

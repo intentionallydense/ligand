@@ -517,6 +517,12 @@ class Store:
             return [json.loads(r[0]) for r in self.db.execute(
                 "SELECT data FROM items WHERE session=? AND seq>? ORDER BY seq LIMIT ?", (sid, after, limit))]
 
+    def last_items(self, sid: str, n: int) -> list[dict]:
+        """The session's last `n` items, in order, without reading the ones before them."""
+        with self.lock:
+            rows = self.db.execute("SELECT data FROM items WHERE session=? ORDER BY seq DESC LIMIT ?", (sid, n)).fetchall()
+        return [json.loads(r[0]) for r in reversed(rows)]
+
     def item(self, sid: str, iid: str) -> dict | None:
         with self.lock:
             r = self.db.execute("SELECT data FROM items WHERE id=? AND session=?", (iid, sid)).fetchone()

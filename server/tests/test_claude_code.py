@@ -157,6 +157,18 @@ class ClaudeCodeBackend(unittest.TestCase):
         self.runner.preamble_path = os.path.join(self.tmp, "missing.md")
         self.assertNotIn("--append-system-prompt", self.runner.cc.command(self.store.session(s["id"])))
 
+    def test_state_patch_without_change_writes_nothing(self):
+        """The turn's poll patches the same output offset 4 times a second while Claude Code thinks: no event for those."""
+        s = self.session()
+        cc = self.runner.cc
+        cc._cc(s["id"], offset=7)
+        seq = self.store.last_seq
+        self.assertEqual(cc._cc(s["id"], offset=7)["offset"], 7)
+        self.assertEqual(self.store.last_seq, seq)
+        cc._cc(s["id"], offset=8)
+        self.assertEqual(self.store.last_seq, seq + 1)
+        self.assertEqual(self.store.session(s["id"])["cc"]["offset"], 8)
+
     def test_failure_is_shown(self):
         s = self.session()
         self.say(s["id"], "die now")

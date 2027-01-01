@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import sys
 import threading
 import time
 
@@ -222,9 +223,17 @@ class Driver:
 
     def _agy(self, sid: str, **patch) -> dict:
         st = self.runner.store
-        agy = {**(st.session(sid).get("agy") or {}), **patch}
-        st.update_session(sid, {"agy": agy})
+        with st.lock:   # read and write in one step: stop() (another thread) and the turn's poll both patch it
+            old = st.session(sid).get("agy") or {}
+            agy = {**old, **patch}
+            if agy != old:   # the poll gives the same offset 5 times a second while it thinks: no event for that
+                st.update_session(sid, {"agy": agy})
         return agy
+
+    def _pending_now(self, sid: str) -> list[dict]:
+        """pending() of the session as it is now, reading only the items after the last one given (not the whole history)."""
+        s = self.runner.store.session(sid)
+        return self.pending(s, self.runner.store.items(sid, after=(s.get("agy") or {}).get("seen", 0)))
 
     def _next_id(self, sid: str) -> int:
         agy = self.runner.store.session(sid).get("agy") or {}
@@ -398,7 +407,7 @@ class Driver:
                         "the Antigravity backend doesn't run in sandboxed sessions yet"})
             r.failed[sid] = "error"
             return
-        batch = self.pending(session, st.items(sid))
+        batch = self._pending_now(sid)
         if not batch:
             return
         jid, acp_sid, err = self._ensure(session, turn, cancel)
@@ -412,7 +421,7 @@ class Driver:
         while batch and not cancel.is_set():
             if not self._prompt_once(st.session(sid), turn, jdir, jid, acp_sid, ctx, batch, cancel):
                 break
-            batch = self.pending(st.session(sid), st.items(sid)) if not cancel.is_set() else []
+            batch = self._pending_now(sid) if not cancel.is_set() else []
         cur = st.session(sid) or {}
         if (cur.get("agy") or {}).get("job"):
             if cur.get("archived"):
@@ -505,8 +514,8 @@ class Driver:
             self.runner.store.record_usage({
                 "session": sid, "turn": turn["id"], "kind": "turn", "model": state["model"], "connection": "agy",
                 "started": started, "ended": now(), "finish": finish, **_normalize_usage(raw)})
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            print(f"ligand: usage of an Antigravity turn not recorded ({sid}): {type(e).__name__}: {e}", file=sys.stderr, flush=True)
 
     def _line(self, session: dict, turn: dict, jdir: str, jid: str, ctx, req_id: int,
               line: str, state: dict) -> None:
