@@ -1,0 +1,390 @@
+{
+  "verified_at": "2027-01-01T03:32:00Z",
+  "sources": {
+    "llm_pricing": "https://openrouter.ai/api/v1/models (live queried 2027-01-01)",
+    "runpod_gpu_pricing": "https://api.runpod.io/graphql (live queried 2027-01-01)",
+    "modal_gpu_pricing": "https://modal.com/pricing (L4 $0.000206-$0.000222/s -> ~$0.78/hr)",
+    "blender_open_data": "https://opendata.blender.org/snapshots/opendata-latest.zip (CC0-1.0, 2027-01-01T00:01:25Z)",
+    "compile_success_rates": "BlenderRAG arXiv:2605.00632 (40.8% unassisted, 70.0% RAG)"
+  },
+  "weighted_tokens_per_successful_scene": {
+    "input_tokens": 9250.0,
+    "output_tokens": 8000.0
+  },
+  "v0_pilot": {
+    "spec": {
+      "total_images": 4500,
+      "bucket_a_real": 1500,
+      "bucket_b_human_proc": 1500,
+      "bucket_b_rerender_cycles": 500,
+      "bucket_b_rerender_eevee": 0,
+      "bucket_c_llm_scenes": 500,
+      "views_per_llm_scene": 3,
+      "llm_cycles_frames": 900,
+      "llm_eevee_frames": 300,
+      "llm_threejs_frames": 300,
+      "critique_preview_frames": 375,
+      "cycles_spp": 128,
+      "probe_sweep_hours_4090": 0.15,
+      "lora_epochs": 10,
+      "lora_folds": 3,
+      "storage_gb": 40,
+      "isp_sec_per_img_cpu": 0.25
+    },
+    "pillar1_llm_generation": {
+      "balanced_batch": {
+        "blended_in_usd_per_m": 0.8875,
+        "blended_out_usd_per_m": 4.4125,
+        "cost_weighted_mix_usd": 21.75,
+        "cost_pure_single_pass_usd": 15.23,
+        "cost_pure_3turn_vlm_usd": 38.88
+      },
+      "frontier_batch": {
+        "blended_in_usd_per_m": 2.2313,
+        "blended_out_usd_per_m": 10.4437,
+        "cost_weighted_mix_usd": 52.09,
+        "cost_pure_single_pass_usd": 36.35,
+        "cost_pure_3turn_vlm_usd": 93.19
+      },
+      "jobs_subscription_workers": {
+        "marginal_usd": 0.0,
+        "workers": 4,
+        "scenes_per_hr_total": 14.0,
+        "wall_clock_hours": 35.7
+      }
+    },
+    "pillar2_rendering_and_isp": {
+      "frames": {
+        "cycles": 1400,
+        "eevee_plus_previews": 675,
+        "threejs": 300
+      },
+      "dgx_spark_gb10_local": {
+        "gpu_hours_cycles128_mix": 5.06,
+        "cost_usd_cycles128_mix": 0.0,
+        "elec_usd_cycles128_mix": 0.15,
+        "gpu_hours_cycles256_mix": 8.29,
+        "cost_usd_cycles256_mix": 0.0,
+        "gpu_hours_all_eevee": 1.65,
+        "cost_usd_all_eevee": 0.0
+      },
+      "rtx4090_runpod_comm": {
+        "gpu_hours_cycles128_mix": 2.34,
+        "cost_usd_cycles128_mix": 0.79,
+        "elec_usd_cycles128_mix": 0.0,
+        "gpu_hours_cycles256_mix": 3.3,
+        "cost_usd_cycles256_mix": 1.12,
+        "gpu_hours_all_eevee": 0.78,
+        "cost_usd_all_eevee": 0.26
+      },
+      "rtx4090_runpod_sec": {
+        "gpu_hours_cycles128_mix": 2.34,
+        "cost_usd_cycles128_mix": 2.08,
+        "elec_usd_cycles128_mix": 0.0,
+        "gpu_hours_cycles256_mix": 3.3,
+        "cost_usd_cycles256_mix": 2.94,
+        "gpu_hours_all_eevee": 0.78,
+        "cost_usd_all_eevee": 0.69
+      },
+      "l4_runpod_comm": {
+        "gpu_hours_cycles128_mix": 7.2,
+        "cost_usd_cycles128_mix": 3.17,
+        "elec_usd_cycles128_mix": 0.0,
+        "gpu_hours_cycles256_mix": 11.19,
+        "cost_usd_cycles256_mix": 4.92,
+        "gpu_hours_all_eevee": 1.87,
+        "cost_usd_all_eevee": 0.82
+      },
+      "l4_runpod_sec": {
+        "gpu_hours_cycles128_mix": 7.2,
+        "cost_usd_cycles128_mix": 4.97,
+        "elec_usd_cycles128_mix": 0.0,
+        "gpu_hours_cycles256_mix": 11.19,
+        "cost_usd_cycles256_mix": 7.72,
+        "gpu_hours_all_eevee": 1.87,
+        "cost_usd_all_eevee": 1.29
+      },
+      "l4_modal": {
+        "gpu_hours_cycles128_mix": 7.2,
+        "cost_usd_cycles128_mix": 5.61,
+        "elec_usd_cycles128_mix": 0.0,
+        "gpu_hours_cycles256_mix": 11.19,
+        "cost_usd_cycles256_mix": 8.73,
+        "gpu_hours_all_eevee": 1.87,
+        "cost_usd_all_eevee": 1.46
+      },
+      "isp_laundering_cpu_hours": 0.31,
+      "storage_gb": 40,
+      "storage_s3_or_r2_monthly_usd": 0.6
+    },
+    "pillar3_embedding_and_training": {
+      "dgx_spark_gb10_local": {
+        "embed_hours": 0.09,
+        "probe_sweep_hours": 0.38,
+        "frozen_total_hours": 0.46,
+        "frozen_cost_usd": 0.0,
+        "lora_total_hours": 1.88,
+        "lora_cost_usd": 0.0,
+        "lora_elec_usd": 0.06
+      },
+      "rtx4090_runpod_comm": {
+        "embed_hours": 0.03,
+        "probe_sweep_hours": 0.15,
+        "frozen_total_hours": 0.18,
+        "frozen_cost_usd": 0.06,
+        "lora_total_hours": 0.67,
+        "lora_cost_usd": 0.23,
+        "lora_elec_usd": 0.0
+      },
+      "rtx4090_runpod_sec": {
+        "embed_hours": 0.03,
+        "probe_sweep_hours": 0.15,
+        "frozen_total_hours": 0.18,
+        "frozen_cost_usd": 0.16,
+        "lora_total_hours": 0.67,
+        "lora_cost_usd": 0.59,
+        "lora_elec_usd": 0.0
+      },
+      "l4_runpod_comm": {
+        "embed_hours": 0.1,
+        "probe_sweep_hours": 0.45,
+        "frozen_total_hours": 0.55,
+        "frozen_cost_usd": 0.24,
+        "lora_total_hours": 2.14,
+        "lora_cost_usd": 0.94,
+        "lora_elec_usd": 0.0
+      },
+      "l4_modal": {
+        "embed_hours": 0.1,
+        "probe_sweep_hours": 0.45,
+        "frozen_total_hours": 0.55,
+        "frozen_cost_usd": 0.43,
+        "lora_total_hours": 2.14,
+        "lora_cost_usd": 1.67,
+        "lora_elec_usd": 0.0
+      }
+    },
+    "scenario_rollups": {
+      "lean_local_subs_frozen": {
+        "desc": "#jobs subscription workers + Local DGX Spark GB10 (Cycles 128spp) + Frozen Multi-Crop Probe",
+        "direct_usd": 0.6,
+        "elec_usd": 0.16,
+        "wall_clock_gen_hrs": 35.7,
+        "wall_clock_render_hrs": 5.06,
+        "wall_clock_train_hrs": 0.46
+      },
+      "hybrid_batch_4090comm_frozen": {
+        "desc": "Balanced 4-Family Batch API + RunPod RTX 4090 Community (Cycles 128spp) + Frozen Multi-Crop Probe",
+        "direct_usd": 23.2,
+        "gpu_hrs_render": 2.34,
+        "gpu_hrs_train": 0.18
+      },
+      "hybrid_batch_4090comm_lora": {
+        "desc": "Balanced 4-Family Batch API + RunPod RTX 4090 Community (Cycles 128spp) + End-to-End ViT LoRA",
+        "direct_usd": 23.37,
+        "gpu_hrs_render": 2.34,
+        "gpu_hrs_train": 0.67
+      },
+      "frontier_batch_4090sec_lora_256spp": {
+        "desc": "Frontier 4-Family Batch API + RunPod RTX 4090 Secure (Cycles 256spp) + End-to-End ViT LoRA",
+        "direct_usd": 56.22,
+        "gpu_hrs_render": 3.3,
+        "gpu_hrs_train": 0.67
+      },
+      "serverless_l4_modal_batch_lora": {
+        "desc": "Balanced 4-Family Batch API + Modal Serverless L4 (Cycles 128spp) + End-to-End ViT LoRA",
+        "direct_usd": 29.63,
+        "gpu_hrs_render": 7.2,
+        "gpu_hrs_train": 2.14
+      }
+    }
+  },
+  "v1_benchmark": {
+    "spec": {
+      "total_images": 45000,
+      "bucket_a_real": 15000,
+      "bucket_b_human_proc": 15000,
+      "bucket_b_rerender_cycles": 2000,
+      "bucket_b_rerender_eevee": 1000,
+      "bucket_c_llm_scenes": 2500,
+      "views_per_llm_scene": 6,
+      "llm_cycles_frames": 7800,
+      "llm_eevee_frames": 3000,
+      "llm_threejs_frames": 4200,
+      "critique_preview_frames": 1875,
+      "cycles_spp": 128,
+      "probe_sweep_hours_4090": 0.6,
+      "lora_epochs": 10,
+      "lora_folds": 5,
+      "storage_gb": 350,
+      "isp_sec_per_img_cpu": 0.25
+    },
+    "pillar1_llm_generation": {
+      "balanced_batch": {
+        "blended_in_usd_per_m": 0.8875,
+        "blended_out_usd_per_m": 4.4125,
+        "cost_weighted_mix_usd": 108.77,
+        "cost_pure_single_pass_usd": 76.17,
+        "cost_pure_3turn_vlm_usd": 194.38
+      },
+      "frontier_batch": {
+        "blended_in_usd_per_m": 2.2313,
+        "blended_out_usd_per_m": 10.4437,
+        "cost_weighted_mix_usd": 260.47,
+        "cost_pure_single_pass_usd": 181.76,
+        "cost_pure_3turn_vlm_usd": 465.94
+      },
+      "jobs_subscription_workers": {
+        "marginal_usd": 0.0,
+        "workers": 4,
+        "scenes_per_hr_total": 14.0,
+        "wall_clock_hours": 178.6
+      }
+    },
+    "pillar2_rendering_and_isp": {
+      "frames": {
+        "cycles": 9800,
+        "eevee_plus_previews": 5875,
+        "threejs": 4200
+      },
+      "dgx_spark_gb10_local": {
+        "gpu_hours_cycles128_mix": 37.59,
+        "cost_usd_cycles128_mix": 0.0,
+        "elec_usd_cycles128_mix": 1.13,
+        "gpu_hours_cycles256_mix": 60.15,
+        "cost_usd_cycles256_mix": 0.0,
+        "gpu_hours_all_eevee": 13.7,
+        "cost_usd_all_eevee": 0.0
+      },
+      "rtx4090_runpod_comm": {
+        "gpu_hours_cycles128_mix": 17.54,
+        "cost_usd_cycles128_mix": 5.96,
+        "elec_usd_cycles128_mix": 0.0,
+        "gpu_hours_cycles256_mix": 24.29,
+        "cost_usd_cycles256_mix": 8.26,
+        "gpu_hours_all_eevee": 6.62,
+        "cost_usd_all_eevee": 2.25
+      },
+      "rtx4090_runpod_sec": {
+        "gpu_hours_cycles128_mix": 17.54,
+        "cost_usd_cycles128_mix": 15.61,
+        "elec_usd_cycles128_mix": 0.0,
+        "gpu_hours_cycles256_mix": 24.29,
+        "cost_usd_cycles256_mix": 21.62,
+        "gpu_hours_all_eevee": 6.62,
+        "cost_usd_all_eevee": 5.89
+      },
+      "l4_runpod_comm": {
+        "gpu_hours_cycles128_mix": 52.78,
+        "cost_usd_cycles128_mix": 23.22,
+        "elec_usd_cycles128_mix": 0.0,
+        "gpu_hours_cycles256_mix": 80.7,
+        "cost_usd_cycles256_mix": 35.51,
+        "gpu_hours_all_eevee": 15.47,
+        "cost_usd_all_eevee": 6.81
+      },
+      "l4_runpod_sec": {
+        "gpu_hours_cycles128_mix": 52.78,
+        "cost_usd_cycles128_mix": 36.42,
+        "elec_usd_cycles128_mix": 0.0,
+        "gpu_hours_cycles256_mix": 80.7,
+        "cost_usd_cycles256_mix": 55.68,
+        "gpu_hours_all_eevee": 15.47,
+        "cost_usd_all_eevee": 10.67
+      },
+      "l4_modal": {
+        "gpu_hours_cycles128_mix": 52.78,
+        "cost_usd_cycles128_mix": 41.17,
+        "elec_usd_cycles128_mix": 0.0,
+        "gpu_hours_cycles256_mix": 80.7,
+        "cost_usd_cycles256_mix": 62.95,
+        "gpu_hours_all_eevee": 15.47,
+        "cost_usd_all_eevee": 12.07
+      },
+      "isp_laundering_cpu_hours": 3.12,
+      "storage_gb": 350,
+      "storage_s3_or_r2_monthly_usd": 5.25
+    },
+    "pillar3_embedding_and_training": {
+      "dgx_spark_gb10_local": {
+        "embed_hours": 0.89,
+        "probe_sweep_hours": 1.5,
+        "frozen_total_hours": 2.39,
+        "frozen_cost_usd": 0.0,
+        "lora_total_hours": 31.25,
+        "lora_cost_usd": 0.0,
+        "lora_elec_usd": 0.94
+      },
+      "rtx4090_runpod_comm": {
+        "embed_hours": 0.35,
+        "probe_sweep_hours": 0.6,
+        "frozen_total_hours": 0.95,
+        "frozen_cost_usd": 0.32,
+        "lora_total_hours": 11.11,
+        "lora_cost_usd": 3.78,
+        "lora_elec_usd": 0.0
+      },
+      "rtx4090_runpod_sec": {
+        "embed_hours": 0.35,
+        "probe_sweep_hours": 0.6,
+        "frozen_total_hours": 0.95,
+        "frozen_cost_usd": 0.84,
+        "lora_total_hours": 11.11,
+        "lora_cost_usd": 9.89,
+        "lora_elec_usd": 0.0
+      },
+      "l4_runpod_comm": {
+        "embed_hours": 1.04,
+        "probe_sweep_hours": 1.8,
+        "frozen_total_hours": 2.84,
+        "frozen_cost_usd": 1.25,
+        "lora_total_hours": 35.71,
+        "lora_cost_usd": 15.71,
+        "lora_elec_usd": 0.0
+      },
+      "l4_modal": {
+        "embed_hours": 1.04,
+        "probe_sweep_hours": 1.8,
+        "frozen_total_hours": 2.84,
+        "frozen_cost_usd": 2.22,
+        "lora_total_hours": 35.71,
+        "lora_cost_usd": 27.86,
+        "lora_elec_usd": 0.0
+      }
+    },
+    "scenario_rollups": {
+      "lean_local_subs_frozen": {
+        "desc": "#jobs subscription workers + Local DGX Spark GB10 (Cycles 128spp) + Frozen Multi-Crop Probe",
+        "direct_usd": 5.25,
+        "elec_usd": 1.2,
+        "wall_clock_gen_hrs": 178.6,
+        "wall_clock_render_hrs": 37.59,
+        "wall_clock_train_hrs": 2.39
+      },
+      "hybrid_batch_4090comm_frozen": {
+        "desc": "Balanced 4-Family Batch API + RunPod RTX 4090 Community (Cycles 128spp) + Frozen Multi-Crop Probe",
+        "direct_usd": 120.3,
+        "gpu_hrs_render": 17.54,
+        "gpu_hrs_train": 0.95
+      },
+      "hybrid_batch_4090comm_lora": {
+        "desc": "Balanced 4-Family Batch API + RunPod RTX 4090 Community (Cycles 128spp) + End-to-End ViT LoRA",
+        "direct_usd": 123.76,
+        "gpu_hrs_render": 17.54,
+        "gpu_hrs_train": 11.11
+      },
+      "frontier_batch_4090sec_lora_256spp": {
+        "desc": "Frontier 4-Family Batch API + RunPod RTX 4090 Secure (Cycles 256spp) + End-to-End ViT LoRA",
+        "direct_usd": 297.23,
+        "gpu_hrs_render": 24.29,
+        "gpu_hrs_train": 11.11
+      },
+      "serverless_l4_modal_batch_lora": {
+        "desc": "Balanced 4-Family Batch API + Modal Serverless L4 (Cycles 128spp) + End-to-End ViT LoRA",
+        "direct_usd": 183.05,
+        "gpu_hrs_render": 52.78,
+        "gpu_hrs_train": 35.71
+      }
+    }
+  }
+}
