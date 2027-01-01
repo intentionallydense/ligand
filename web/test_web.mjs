@@ -8222,3 +8222,45 @@ test("VM jobs and spawn_peer subagents group under coordinator repo folder and r
   assert.match(roBar, /VM job finished/);
   assert.doesNotMatch(roBar, /btn-revive-in-folder/);
 });
+
+
+test("SSE handler errors are reported to console.error while malformed JSON frames stay quiet", async () => {
+  const origFetch = globalThis.fetch;
+  const origErr = console.error;
+  const errs = [];
+  const seen = [];
+  console.error = (...args) => errs.push(args);
+  try {
+    const encoder = new TextEncoder();
+    const frames = [
+      "id: 1\nevent: item.updated\ndata: {not-valid-json\n\n",
+      "id: 2\nevent: item.updated\ndata: {\"id\":\"it_boom\"}\n\n",
+      "id: 3\nevent: item.updated\ndata: {\"id\":\"it_ok\"}\n\n",
+    ];
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      body: new ReadableStream({
+        start(controller) {
+          for (const f of frames) controller.enqueue(encoder.encode(f));
+          controller.close();
+        },
+      }),
+    });
+    const api = new LigandApi("http://127.0.0.1:9");
+    api.connectEvents({
+      onEvent(type, data, id) {
+        if (data.id === "it_boom") throw new Error("render crash");
+        seen.push({ type, id: data.id, seq: id });
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    api.disconnectEvents();
+    assert.equal(errs.length, 1, "expected console.error solely for the throwing handler, not malformed JSON");
+    assert.match(String(errs[0][0]), /SSE handler failed on item\.updated/);
+    assert.deepEqual(seen, [{ type: "item.updated", id: "it_ok", seq: "3" }]);
+  } finally {
+    globalThis.fetch = origFetch;
+    console.error = origErr;
+  }
+});
